@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { ERROR_CODES, PROTOCOL_VERSION } from '../src/index.js'
 import { ProtocolError, parseCenterToEdge, parseEdgeToCenter } from '../src/validate.js'
-import { enumOf, example, messages, protocolDir } from './schemas.js'
+import { enumOf, messages, protocolDir } from './schemas.js'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -64,85 +64,48 @@ describe('a rejected message', () => {
     expect(String(error) + JSON.stringify(error)).not.toContain('secret')
     expect(error.cause).toBeUndefined()
   })
-
-  it('points into the member of a nested union that the message is closest to', () => {
-    const raw = records({ kind: 'turn_end', body: { reason: 'secret-reason' } })
-    expect(catchError(() => parseEdgeToCenter(raw))).toMatchObject({
-      at: '/records/0/body/reason',
-      message: 'invalid_message at /records/0/body/reason: enum',
-    })
-  })
-
-  const good = { ...record, kind: 'agent_message', body: { text: 'secret-text' } }
-  const list = (...items: unknown[]) =>
-    JSON.stringify({ type: 'records', sessionId: 's1', records: items })
-  const live = (event: object) =>
-    JSON.stringify({ type: 'live', sessionId: 's1', turnId: 't1', event })
-
-  // 里层联合类型的成员由 `kind` 指定，位置不能落到没有错的字段上
-  it.each([
-    [
-      'turn_end with an empty body',
-      records({ kind: 'turn_end', body: {} }),
-      '/records/0/body',
-      'required',
-    ],
-    ['notice with a null body', records({ kind: 'notice', body: null }), '/records/0/body', 'type'],
-    [
-      'approval_resolved with an extra body field',
-      records({
-        kind: 'approval_resolved',
-        body: { approvalId: 'secret-id', outcome: 'expired', 'secret-key': 1 },
-      }),
-      '/records/0/body',
-      'additionalProperties',
-    ],
-    [
-      'the second record of two',
-      list(good, { ...record, seq: 2, kind: 'turn_end', body: { reason: 'secret-reason' } }),
-      '/records/1/body/reason',
-      'enum',
-    ],
-    [
-      'a live usage event with an extra field',
-      live({ kind: 'usage', used: 1, size: 2, 'secret-key': 1 }),
-      '/event',
-      'additionalProperties',
-    ],
-    [
-      'a record with an unknown kind',
-      records({ kind: 'secret-kind', body: {} }),
-      '/records/0/kind',
-      'enum',
-    ],
-    ['a record without a kind', records({ body: { text: 'secret' } }), '/records/0/kind', 'enum'],
-    ['a record that is a string', list('secret-record'), '/records/0', 'type'],
-  ])('is located in %s', (_, raw, at, keyword) => {
-    const error = catchError(() => parseEdgeToCenter(raw))
-    expect(error).toMatchObject({
-      reason: 'invalid_message',
-      at,
-      message: `invalid_message at ${at}: ${keyword}`,
-    })
-    expect(String(error) + JSON.stringify(error)).not.toContain('secret')
-  })
-
-  it.each([
-    ['an unknown command kind', '{"type":"command","commandId":"c1","kind":"secret"}', '/kind'],
-    ['a command without a kind', '{"type":"command","commandId":"c1"}', '/kind'],
-    ['params of another command kind', paramsOfAnotherKind(), '/params'],
-  ])('is %s', (_, raw, at) => {
-    expect(catchError(() => parseCenterToEdge(raw))).toMatchObject({
-      reason: 'invalid_message',
-      at,
-    })
-  })
 })
 
-function paramsOfAnotherKind() {
-  const prompt = JSON.parse(example('PromptCommand/minimal')) as object
-  return JSON.stringify({ ...prompt, kind: 'check_dir', params: {} })
+// 位置的用例和 Go 那边共用。规则的名字两个库叫法不同，只在这里核对
+const KEYWORDS: Record<string, string> = {
+  'a turn_end reason that is not listed': 'enum',
+  'turn_end with an empty body': 'required',
+  'notice with a null body': 'type',
+  'approval_resolved with an extra body field': 'additionalProperties',
+  'the second record of two': 'enum',
+  'two wrong records': 'required',
+  'the second diff of an approval record': 'type',
+  'a record with an unknown kind': 'enum',
+  'a record without a kind': 'enum',
+  'a record that is a string': 'type',
+  'a wrong outer field with good records': 'minLength',
+  'a wrong outer field together with a wrong record': 'enum',
+  'a live usage event with an extra field': 'additionalProperties',
+  'a successful command result that carries an error': 'false schema',
+  'an unknown command kind': 'enum',
+  'a command without a kind': 'enum',
+  'params of another command kind': 'required',
+  'a command with wrong params': 'minLength',
 }
+
+interface PositionCase {
+  name: string
+  direction: 'EdgeToCenter' | 'CenterToEdge'
+  message: unknown
+  reason: string
+  at: string
+}
+
+const positionCases = JSON.parse(
+  readFileSync(join(protocolDir, 'error-positions.json'), 'utf8'),
+) as PositionCase[]
+
+it.each(positionCases)('locates the fault in $name', ({ name, direction, message, reason, at }) => {
+  const parse = direction === 'EdgeToCenter' ? parseEdgeToCenter : parseCenterToEdge
+  const error = catchError(() => parse(JSON.stringify(message)))
+  expect(error).toMatchObject({ reason, at, message: `${reason} at ${at}: ${KEYWORDS[name]}` })
+  expect(String(error) + JSON.stringify(error)).not.toContain('secret')
+})
 
 describe('constants', () => {
   it('match the definitions', () => {

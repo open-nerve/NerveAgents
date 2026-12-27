@@ -19,6 +19,7 @@ const script = fileURLToPath(new URL('../scripts/gen.mjs', import.meta.url))
 
 const TYPES = 'protocol/ts/src/generated.ts'
 const COPIES = 'server/internal/protocol/schema'
+const GO = 'server/internal/protocol/generated.go'
 
 let work: string
 let root: string
@@ -69,7 +70,8 @@ function addErrorCode() {
   writeFileSync(path, JSON.stringify(schema, null, 2))
 }
 
-describe('gen', { timeout: 30_000 }, () => {
+// 第一次运行要下载并编译 Go 的生成工具
+describe('gen', { timeout: 120_000 }, () => {
   it('passes the check right after generating', () => {
     expect(gen()).toMatchObject({ status: 0 })
     expect(gen('--check')).toMatchObject({ status: 0 })
@@ -84,6 +86,7 @@ describe('gen', { timeout: 30_000 }, () => {
     gen()
     expect(contents()).toEqual(first)
     expect(first[TYPES]).not.toContain(work)
+    expect(first[GO]).not.toContain('nerveagents-gen')
   })
 
   it('fails the check after a definition changes, and names the stale files', () => {
@@ -94,6 +97,7 @@ describe('gen', { timeout: 30_000 }, () => {
     const { status, output } = gen('--check')
     expect(status).toBe(1)
     expect(output).toContain(`stale: ${TYPES}`)
+    expect(output).toContain(`stale: ${GO}`)
     expect(output).toContain(`stale: ${COPIES}/errors.schema.json`)
     expect(output.trim().split('\n').at(-1)).toContain('make gen')
     expect(snapshot()).toEqual(before)
@@ -112,6 +116,31 @@ describe('gen', { timeout: 30_000 }, () => {
 
     expect(gen()).toMatchObject({ status: 0 })
     expect(contents()).toEqual(generated)
+  })
+
+  it('fails the check when only the Go structs are out of date', () => {
+    gen()
+    const generated = contents()
+    writeFileSync(join(root, GO), `${generated[GO]}type ByHand = string\n`)
+
+    const { status, output } = gen('--check')
+    expect(status).toBe(1)
+    expect(output).toContain(`stale: ${GO}`)
+    expect(output).not.toContain(TYPES)
+
+    expect(gen()).toMatchObject({ status: 0 })
+    expect(contents()).toEqual(generated)
+  })
+
+  it('refuses a definition that gives Go no exact type', () => {
+    const path = join(root, 'protocol/schema/errors.schema.json')
+    const schema = JSON.parse(readFileSync(path, 'utf8')) as { $defs: Record<string, object> }
+    schema.$defs['Vague'] = { type: 'object', properties: { anything: {} } }
+    writeFileSync(path, JSON.stringify(schema))
+
+    const { status, output } = gen()
+    expect(status).not.toBe(0)
+    expect(output).toContain('unusable Go types: interface{}')
   })
 
   it('lists every missing and superfluous file, and generating repairs them', () => {

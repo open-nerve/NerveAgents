@@ -1,0 +1,123 @@
+package protocol
+
+import (
+	"encoding/json"
+	"maps"
+	"slices"
+)
+
+// Version is the version of the protocol, the content of
+// protocol/PROTOCOL_VERSION. The two ends only work together on the same one.
+const Version = 1
+
+// The Go type of each "type" of message.
+var (
+	edgeMessages = map[string]func() EdgeToCenter{
+		"hello":          func() EdgeToCenter { return new(Hello) },
+		"machine_status": func() EdgeToCenter { return new(MachineStatus) },
+		"records":        func() EdgeToCenter { return new(Records) },
+		"session_info":   func() EdgeToCenter { return new(SessionInfo) },
+		"live":           func() EdgeToCenter { return new(Live) },
+		"command_result": func() EdgeToCenter { return new(CommandResult) },
+		"commands_state": func() EdgeToCenter { return new(CommandsState) },
+	}
+	centerMessages = map[string]func() CenterToEdge{
+		"hello_ok":           func() CenterToEdge { return new(HelloOK) },
+		"hello_rejected":     func() CenterToEdge { return new(HelloRejected) },
+		"records_ack":        func() CenterToEdge { return new(RecordsAck) },
+		"session_gone":       func() CenterToEdge { return new(SessionGone) },
+		"watch":              func() CenterToEdge { return new(Watch) },
+		"command":            func() CenterToEdge { return new(Command) },
+		"command_result_ack": func() CenterToEdge { return new(CommandResultAck) },
+		"commands_pending":   func() CenterToEdge { return new(CommandsPending) },
+	}
+)
+
+// DecodeEdgeToCenter reads and checks a message of the edge program. Every
+// error is an *Error.
+func DecodeEdgeToCenter(data []byte) (EdgeToCenter, error) {
+	return decode(data, "EdgeToCenter", edgeMessages)
+}
+
+// DecodeCenterToEdge reads and checks a message of the center; the simulated
+// edge program of tests uses it. Every error is an *Error.
+func DecodeCenterToEdge(data []byte) (CenterToEdge, error) {
+	return decode(data, "CenterToEdge", centerMessages)
+}
+
+// EncodeCenterToEdge writes a message, and refuses one that the other end would
+// not accept.
+func EncodeCenterToEdge(m CenterToEdge) ([]byte, error) {
+	return encode(m, DecodeCenterToEdge)
+}
+
+// EncodeEdgeToCenter is the counterpart of EncodeCenterToEdge for the edge
+// program.
+func EncodeEdgeToCenter(m EdgeToCenter) ([]byte, error) {
+	return encode(m, DecodeEdgeToCenter)
+}
+
+// decode finds the one definition that "type" and, for commands, "kind" name,
+// checks the message against it and fills the Go type.
+func decode[T any](data []byte, union string, messages map[string]func() T) (T, error) {
+	var none T
+	value, err := parse(data)
+	if err != nil {
+		return none, err
+	}
+	object, _ := value.(map[string]any)
+	messageType, _ := object["type"].(string)
+	messageKind, _ := object["kind"].(string)
+
+	set := definitions()
+	name, known := "", false
+	for _, member := range set.leaves(union) {
+		if def := set[member]; def.messageType == messageType {
+			known = true
+			if def.kind == "" || def.kind == messageKind {
+				name = member
+			}
+		}
+	}
+	create, registered := messages[messageType]
+	switch {
+	case !known || !registered:
+		return none, &Error{Reason: reasonUnknownType}
+	case name == "":
+		return none, invalidMessage("/kind", "enum")
+	}
+	if err := set.check(name, value); err != nil {
+		return none, err
+	}
+
+	// The Go type is filled from the value that was checked, not from data:
+	// encoding/json ignores the case of names and merges repeated ones. The
+	// handshake accepts unknown names, which therefore are left out.
+	declared := maps.Clone(object)
+	maps.DeleteFunc(declared, func(key string, _ any) bool {
+		return !slices.Contains(set[name].properties, key)
+	})
+	checked, err := marshal(declared)
+	if err != nil {
+		return none, &Error{Reason: reasonInvalidJSON}
+	}
+	message := create()
+	if err := json.Unmarshal(checked, message); err != nil {
+		// A number such as 1.0 or 1e30 is an integer for the schema but does
+		// not fit a Go int. The error of encoding/json quotes it.
+		return none, invalidMessage("", "type")
+	}
+	return message, nil
+}
+
+func encode[T any](m T, decode func([]byte) (T, error)) ([]byte, error) {
+	data, err := marshal(m)
+	if err != nil {
+		// Only raw JSON that is not JSON can get here.
+		return nil, &Error{Reason: reasonInvalidJSON}
+	}
+	if _, err := decode(data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}

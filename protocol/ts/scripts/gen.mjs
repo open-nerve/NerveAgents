@@ -1,18 +1,21 @@
 // 由 protocol/schema 生成两种语言要用的文件。
 // 用法：node scripts/gen.mjs [--check] [--root <仓库根目录>]
+import { execFile } from 'node:child_process'
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import process from 'node:process'
 import { URL, fileURLToPath } from 'node:url'
-import { parseArgs } from 'node:util'
+import { parseArgs, promisify } from 'node:util'
 import { compile } from 'json-schema-to-typescript'
 
 const TYPES_FILE = 'protocol/ts/src/generated.ts'
 const SCHEMA_COPY_DIR = 'server/internal/protocol/schema'
+const GO_FILE = 'server/internal/protocol/generated.go'
+const GO_JSONSCHEMA = 'github.com/atombender/go-jsonschema@v0.24.1'
 
 /** 每一项把自己的产物写到 `out` 下面，路径和仓库里的一样 */
-const GENERATORS = [typescriptTypes, schemaCopies]
+const GENERATORS = [typescriptTypes, goStructs, schemaCopies]
 
 /** 整个目录都是生成物，里面多出来的文件要删掉 */
 const GENERATED_DIRS = [SCHEMA_COPY_DIR]
@@ -87,6 +90,77 @@ async function typescriptTypes({ schemaDir, definitions, protocolVersion }, out)
 
   await mkdir(join(out, dirname(TYPES_FILE)), { recursive: true })
   await writeFile(join(out, TYPES_FILE), text)
+}
+
+const isUnion = (def) => def.oneOf?.every((branch) => branch.$ref) ?? false
+
+/**
+ * go-jsonschema 会把"可以为空""多种之一"生成成 `interface{}`，先改写成它认得的写法。
+ * 返回的是副本，原定义不动
+ */
+function forGo(node, unions) {
+  if (Array.isArray(node)) return node.map((item) => forGo(item, unions))
+  if (node === null || typeof node !== 'object') return node
+
+  const goType = (type, ...imports) => ({
+    ...(node.description && { description: node.description }),
+    goJSONSchema: { type, ...(imports.length > 0 && { imports }) },
+  })
+  // 联合类型由 unions.go 里手写的同名类型承接
+  if (node.$ref && unions.has(refName(node.$ref))) return goType(refName(node.$ref))
+  // 可以为空的对象
+  const [object, empty] = node.oneOf ?? []
+  if (object?.$ref && empty?.type === 'null') return goType(`*${refName(object.$ref)}`)
+  // 可以为空的基本类型。交给工具的话，每一处都会多出一个指针类型的名字
+  if (Array.isArray(node.type) && node.type.includes('null')) {
+    const [type] = node.type.filter((t) => t !== 'null')
+    if (type !== 'string') throw new Error(`no Go type for a nullable ${type}`)
+    return goType('*string')
+  }
+  // 没有写明字段的对象，原样保留
+  if (node.type === 'object' && !node.properties) return goType('json.RawMessage', 'encoding/json')
+
+  // if/then/else 只约束取值，由校验负责
+  return Object.fromEntries(
+    Object.entries(node)
+      .filter(([key]) => !['if', 'then', 'else'].includes(key))
+      .map(([key, value]) => [key, forGo(value, unions)]),
+  )
+}
+
+async function goStructs({ schemaDir, files, definitions }, out) {
+  const unions = new Set([...definitions].filter(([, d]) => isUnion(d.def)).map(([name]) => name))
+  // 指令的完整形式也不生成：参数按 `kind` 另解，外层是手写的 `Command`
+  const commands = definitions.get('Command').def.oneOf.map((b) => refName(b.$ref))
+  const omitted = new Set([...unions, ...commands])
+
+  const work = await mkdtemp(join(tmpdir(), 'nerveagents-gen-go-'))
+  try {
+    for (const file of files) {
+      const schema = JSON.parse(await readFile(join(schemaDir, file), 'utf8'))
+      const kept = Object.entries(schema.$defs).filter(([name]) => !omitted.has(name))
+      schema.$defs = Object.fromEntries(kept.map(([name, def]) => [name, forGo(def, unions)]))
+      await writeFile(join(work, file), JSON.stringify(schema))
+    }
+    await mkdir(join(out, dirname(GO_FILE)), { recursive: true })
+    const flags = ['-p', 'protocol', '--only-models', '--tags', 'json']
+    const initialisms = ['ID', 'OS', 'OK'].flatMap((word) => ['--capitalization', word])
+    // 版本写在包路径上，不进 go.mod。失败时工具的输出带在错误里
+    await promisify(execFile)(
+      'go',
+      ['run', GO_JSONSCHEMA, ...flags, ...initialisms, '-o', join(out, GO_FILE)].concat(
+        files.map((file) => join(work, file)),
+      ),
+      { cwd: fileURLToPath(new URL('../../../server', import.meta.url)) },
+    )
+  } finally {
+    await rm(work, { recursive: true, force: true })
+  }
+
+  const go = await readFile(join(out, GO_FILE), 'utf8')
+  // 出现这两样，说明有定义没能生成出确定的类型
+  const vague = go.match(/interface\s*\{\}|^type \w+_\d+\b/gm)
+  if (vague) throw new Error(`unusable Go types: ${[...new Set(vague)].join(', ')}`)
 }
 
 // Go 只能把自己模块里的文件编进程序
