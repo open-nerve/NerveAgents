@@ -12,19 +12,26 @@ dev-up:
 dev-down:
 	docker compose -f deploy/dev/compose.yaml down
 
+.PHONY: node-lint node-typecheck node-test node-build server-build
+node-lint:
+	pnpm -r lint
+	pnpm exec prettier --check .
+node-typecheck:
+	pnpm -r typecheck
+node-test:
+	pnpm -r test
+node-build:
+	pnpm -r build
+server-build:
+	cd server && go build ./...
+
 .PHONY: setup lint typecheck test test-integration build check
 setup:
 	pnpm install --frozen-lockfile
 	cd server && go mod download
-lint: server-lint
-	pnpm -r lint
-	pnpm exec prettier --check .
-typecheck:
-	pnpm -r typecheck
-test: server-test
-	pnpm -r test
+lint: server-lint node-lint
+typecheck: node-typecheck
+test: server-test node-test
 test-integration: server-test-integration
-build:
-	pnpm -r build
-	cd server && go build ./...
+build: node-build server-build
 check: lint typecheck test test-integration build

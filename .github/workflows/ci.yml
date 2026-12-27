@@ -12,8 +12,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Every command here is a make target or a line from the Makefile, so that a
-# change that passes `make check` also passes here.
+# The checks are make targets, so that whatever a later change adds to `make check`
+# runs here too. The install alone is direct: `make setup` also fetches Go modules.
 jobs:
   server:
     runs-on: ubuntu-latest
@@ -23,7 +23,7 @@ jobs:
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
-      - run: make server-lint server-test server-test-integration
+      - run: make server-lint server-test server-test-integration server-build
 
   node:
     runs-on: ubuntu-latest
@@ -37,8 +37,7 @@ jobs:
           # The development tools need a recent 22.x; an older cached one must not be picked.
           check-latest: true
       - run: pnpm install --frozen-lockfile
-      - run: pnpm -r lint
-      - run: pnpm exec prettier --check .
-      - run: pnpm -r typecheck
-      - run: pnpm -r test
-      - run: pnpm -r build
+      - run: make node-lint
+      - run: make node-typecheck
+      - run: make node-test
+      - run: make node-build
