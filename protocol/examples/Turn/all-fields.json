@@ -1,0 +1,12 @@
+{
+  "id": "t1",
+  "index": 1,
+  "status": "completed",
+  "startedAt": "2026-12-28T09:30:00.000Z",
+  "endedAt": "2026-12-28T09:31:12.345Z",
+  "usage": {
+    "inputTokens": 1200,
+    "outputTokens": 300,
+    "totalTokens": 1500
+  }
+}

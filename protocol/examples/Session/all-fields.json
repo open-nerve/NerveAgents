@@ -1,0 +1,54 @@
+{
+  "id": "s1",
+  "projectId": "p1",
+  "agent": "codex",
+  "title": "修复测试",
+  "chosenOptions": {
+    "model": "model-a",
+    "effort": "medium",
+    "mode": "ask"
+  },
+  "options": {
+    "model": {
+      "current": "model-a",
+      "choices": [
+        {
+          "value": "model-a",
+          "label": "Model A",
+          "description": "默认模型"
+        },
+        {
+          "value": "model-b",
+          "label": "Model B"
+        }
+      ]
+    },
+    "effort": {
+      "current": "medium",
+      "choices": [
+        {
+          "value": "medium",
+          "label": "Medium"
+        }
+      ]
+    },
+    "mode": {
+      "current": "ask",
+      "choices": [
+        {
+          "value": "ask",
+          "label": "Ask"
+        }
+      ]
+    }
+  },
+  "currentTurn": {
+    "id": "t1",
+    "index": 1,
+    "status": "running",
+    "startedAt": "2026-12-28T09:30:00.000Z",
+    "endedAt": null
+  },
+  "createdAt": "2026-12-28T09:30:00.000Z",
+  "updatedAt": "2026-12-28T09:31:12.345Z"
+}

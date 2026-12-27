@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "keyword": "minItems",
+    "path": "/records"
+  },
+  "value": {
+    "type": "records",
+    "sessionId": "s1",
+    "records": []
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "@nerveagents/protocol",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "lint": "eslint .",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "ajv": "8.21.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "vitest": "5.1.2"
+  }
+}

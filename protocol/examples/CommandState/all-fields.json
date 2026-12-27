@@ -1,0 +1,10 @@
+{
+  "id": "c2",
+  "kind": "check_dir",
+  "sessionId": null,
+  "status": "failed",
+  "error": {
+    "code": "dir_not_found",
+    "message": "directory does not exist"
+  }
+}

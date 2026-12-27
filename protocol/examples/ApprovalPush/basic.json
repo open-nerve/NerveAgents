@@ -1,0 +1,8 @@
+{
+  "type": "approval",
+  "sessionId": "s1",
+  "recordId": 3,
+  "state": {
+    "status": "pending"
+  }
+}

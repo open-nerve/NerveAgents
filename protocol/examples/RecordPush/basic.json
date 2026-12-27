@@ -1,0 +1,13 @@
+{
+  "type": "record",
+  "sessionId": "s1",
+  "record": {
+    "id": 1,
+    "turnId": "t1",
+    "at": "2026-12-28T09:30:00.000Z",
+    "kind": "user_message",
+    "body": {
+      "text": "修一下测试"
+    }
+  }
+}

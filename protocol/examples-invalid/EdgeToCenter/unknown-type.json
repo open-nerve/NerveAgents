@@ -1,0 +1,9 @@
+{
+  "expect": {
+    "keyword": "oneOf",
+    "path": ""
+  },
+  "value": {
+    "type": "goodbye"
+  }
+}

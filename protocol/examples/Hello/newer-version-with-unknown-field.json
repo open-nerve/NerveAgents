@@ -1,0 +1,10 @@
+{
+  "type": "hello",
+  "protocolVersion": 2,
+  "edgeVersion": "0.1.0",
+  "machineId": "m1",
+  "credential": "example-credential",
+  "futureField": {
+    "any": true
+  }
+}

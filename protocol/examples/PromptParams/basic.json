@@ -1,0 +1,13 @@
+{
+  "sessionId": "s1",
+  "turnId": "t1",
+  "text": "修一下测试",
+  "agent": "codex",
+  "cwd": "/home/u/project",
+  "nativeSessionId": "native-s1",
+  "options": {
+    "model": "model-a",
+    "effort": "medium",
+    "mode": "ask"
+  }
+}

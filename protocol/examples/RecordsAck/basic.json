@@ -1,0 +1,5 @@
+{
+  "type": "records_ack",
+  "sessionId": "s1",
+  "ackedSeq": 5
+}

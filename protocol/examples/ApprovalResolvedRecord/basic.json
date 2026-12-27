@@ -1,0 +1,10 @@
+{
+  "seq": 3,
+  "turnId": "t1",
+  "at": "2026-12-28T09:30:00.000Z",
+  "kind": "approval_resolved",
+  "body": {
+    "approvalId": "ap1",
+    "outcome": "expired"
+  }
+}

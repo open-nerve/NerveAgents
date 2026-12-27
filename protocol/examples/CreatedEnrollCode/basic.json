@@ -1,0 +1,6 @@
+{
+  "id": "e1",
+  "code": "ABCD-1234",
+  "expiresAt": "2026-12-28T09:31:12.345Z",
+  "installCommand": "curl -fsSL https://example.com/edge/install.sh | sh -s -- ABCD-1234"
+}

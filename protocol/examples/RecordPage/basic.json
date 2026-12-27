@@ -1,0 +1,81 @@
+{
+  "records": [
+    {
+      "id": 1,
+      "turnId": "t1",
+      "at": "2026-12-28T09:30:00.000Z",
+      "kind": "user_message",
+      "body": {
+        "text": "修一下测试"
+      }
+    },
+    {
+      "id": 2,
+      "turnId": "t1",
+      "at": "2026-12-28T09:30:00.000Z",
+      "kind": "agent_message",
+      "body": {
+        "text": "改好了。"
+      }
+    },
+    {
+      "id": 3,
+      "turnId": "t1",
+      "at": "2026-12-28T09:30:00.000Z",
+      "kind": "approval",
+      "body": {
+        "approvalId": "ap1",
+        "toolKind": "execute",
+        "title": "Run npm test",
+        "detail": {
+          "command": "npm test"
+        },
+        "options": [
+          {
+            "optionId": "allow",
+            "kind": "allow_once",
+            "label": "Allow"
+          },
+          {
+            "optionId": "always",
+            "kind": "allow_always",
+            "label": "Always allow"
+          },
+          {
+            "optionId": "no",
+            "kind": "reject_once",
+            "label": "Reject"
+          },
+          {
+            "optionId": "never",
+            "kind": "reject_always",
+            "label": "Always reject"
+          }
+        ],
+        "state": {
+          "status": "pending"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "turnId": "t1",
+      "at": "2026-12-28T09:30:00.000Z",
+      "kind": "turn_end",
+      "body": {
+        "reason": "completed"
+      }
+    },
+    {
+      "id": 5,
+      "turnId": "t1",
+      "at": "2026-12-28T09:30:00.000Z",
+      "kind": "notice",
+      "body": {
+        "code": "agent_not_signed_in",
+        "message": "Codex is not signed in"
+      }
+    }
+  ],
+  "hasMore": false
+}

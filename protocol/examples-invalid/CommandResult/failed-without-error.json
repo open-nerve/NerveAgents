@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "keyword": "required",
+    "path": ""
+  },
+  "value": {
+    "type": "command_result",
+    "commandId": "c1",
+    "ok": false
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "type": "command",
+  "commandId": "c1",
+  "kind": "set_option",
+  "params": {
+    "sessionId": "s1",
+    "option": "effort",
+    "value": "high"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "type": "live",
+  "sessionId": "s1",
+  "turnId": "t1",
+  "event": {
+    "kind": "usage",
+    "used": 1024,
+    "size": 200000
+  }
+}

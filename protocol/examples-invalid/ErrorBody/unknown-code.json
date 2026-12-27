@@ -1,0 +1,12 @@
+{
+  "expect": {
+    "keyword": "enum",
+    "path": "/error/code"
+  },
+  "value": {
+    "error": {
+      "code": "oops",
+      "message": "x"
+    }
+  }
+}

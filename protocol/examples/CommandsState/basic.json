@@ -1,0 +1,10 @@
+{
+  "type": "commands_state",
+  "seen": [
+    {
+      "commandId": "c1",
+      "ok": true
+    }
+  ],
+  "unseen": ["c2"]
+}

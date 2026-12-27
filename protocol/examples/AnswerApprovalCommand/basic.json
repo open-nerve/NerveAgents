@@ -1,0 +1,10 @@
+{
+  "type": "command",
+  "commandId": "c1",
+  "kind": "answer_approval",
+  "params": {
+    "sessionId": "s1",
+    "approvalId": "ap1",
+    "optionId": "allow"
+  }
+}

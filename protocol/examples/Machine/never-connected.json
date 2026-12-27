@@ -1,0 +1,9 @@
+{
+  "id": "m1",
+  "name": "devbox",
+  "status": "offline",
+  "lastSeenAt": null,
+  "edgeVersion": null,
+  "os": null,
+  "agents": []
+}

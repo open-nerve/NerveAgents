@@ -1,0 +1,78 @@
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Ajv2020, type ValidateFunction } from 'ajv/dist/2020.js'
+
+export const protocolDir = fileURLToPath(new URL('../..', import.meta.url))
+
+interface Definition {
+  type?: unknown
+  additionalProperties?: unknown
+  enum?: string[]
+  oneOf?: { $ref?: string }[]
+}
+
+interface Schema {
+  $id: string
+  $defs: Record<string, Definition>
+}
+
+function readSchemas(): Record<string, Schema> {
+  const dir = join(protocolDir, 'schema')
+  return Object.fromEntries(
+    readdirSync(dir)
+      .filter((file) => file.endsWith('.schema.json'))
+      .sort()
+      .map((file) => [file, JSON.parse(readFileSync(join(dir, file), 'utf8')) as Schema]),
+  )
+}
+
+const schemas = readSchemas()
+const entries = Object.values(schemas).flatMap((schema) =>
+  Object.entries(schema.$defs).map(([name, def]) => ({
+    name,
+    def,
+    ref: `${schema.$id}#/$defs/${name}`,
+  })),
+)
+const ajv = new Ajv2020({ strict: true, schemas: Object.values(schemas) })
+
+function entry(name: string) {
+  const found = entries.find((e) => e.name === name)
+  if (!found) throw new Error(`unknown definition: ${name}`)
+  return found
+}
+
+export function loadSchemas(): Record<string, object> {
+  return schemas
+}
+
+export function definitionNames(): string[] {
+  return entries.map((e) => e.name)
+}
+
+/** 联合类型：只由若干个 `$ref` 组成的 `oneOf` */
+export function unionNames(): string[] {
+  return entries.filter((e) => e.def.oneOf?.every((branch) => branch.$ref)).map((e) => e.name)
+}
+
+/** 联合类型直接列出的成员；成员本身可能还是联合类型 */
+export function branchesOf(union: string): string[] {
+  return (entry(union).def.oneOf ?? []).map((branch) => branch.$ref!.split('/').at(-1)!)
+}
+
+export function validatorFor(name: string): ValidateFunction {
+  return ajv.getSchema(entry(name).ref)!
+}
+
+export function isObject(name: string): boolean {
+  return entry(name).def.type === 'object'
+}
+
+export function isClosed(name: string): boolean {
+  return entry(name).def.additionalProperties === false
+}
+
+export function enumOf(name: string): string[] {
+  return [...(entry(name).def.enum ?? [])]
+}

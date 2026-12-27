@@ -1,0 +1,34 @@
+{
+  "model": {
+    "current": "model-a",
+    "choices": [
+      {
+        "value": "model-a",
+        "label": "Model A",
+        "description": "默认模型"
+      },
+      {
+        "value": "model-b",
+        "label": "Model B"
+      }
+    ]
+  },
+  "effort": {
+    "current": "medium",
+    "choices": [
+      {
+        "value": "medium",
+        "label": "Medium"
+      }
+    ]
+  },
+  "mode": {
+    "current": "ask",
+    "choices": [
+      {
+        "value": "ask",
+        "label": "Ask"
+      }
+    ]
+  }
+}

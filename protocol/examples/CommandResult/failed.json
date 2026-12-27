@@ -1,0 +1,9 @@
+{
+  "type": "command_result",
+  "commandId": "c1",
+  "ok": false,
+  "error": {
+    "code": "dir_not_found",
+    "message": "directory does not exist"
+  }
+}

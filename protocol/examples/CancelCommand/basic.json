@@ -1,0 +1,9 @@
+{
+  "type": "command",
+  "commandId": "c1",
+  "kind": "cancel",
+  "params": {
+    "sessionId": "s1",
+    "turnId": "t1"
+  }
+}

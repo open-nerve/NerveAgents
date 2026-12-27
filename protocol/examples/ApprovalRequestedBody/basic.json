@@ -1,0 +1,30 @@
+{
+  "approvalId": "ap1",
+  "toolKind": "execute",
+  "title": "Run npm test",
+  "detail": {
+    "command": "npm test"
+  },
+  "options": [
+    {
+      "optionId": "allow",
+      "kind": "allow_once",
+      "label": "Allow"
+    },
+    {
+      "optionId": "always",
+      "kind": "allow_always",
+      "label": "Always allow"
+    },
+    {
+      "optionId": "no",
+      "kind": "reject_once",
+      "label": "Reject"
+    },
+    {
+      "optionId": "never",
+      "kind": "reject_always",
+      "label": "Always reject"
+    }
+  ]
+}

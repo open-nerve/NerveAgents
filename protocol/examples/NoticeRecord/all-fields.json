@@ -1,0 +1,11 @@
+{
+  "seq": 5,
+  "turnId": "t1",
+  "at": "2026-12-28T09:30:00.000Z",
+  "kind": "notice",
+  "body": {
+    "code": "agent_not_signed_in",
+    "message": "Codex is not signed in"
+  },
+  "nativeId": "native-1"
+}

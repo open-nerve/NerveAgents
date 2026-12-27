@@ -1,0 +1,15 @@
+{
+  "expect": {
+    "keyword": "pattern",
+    "path": "/at"
+  },
+  "value": {
+    "seq": 1,
+    "turnId": "t1",
+    "at": "2026-12-28T17:30:00.000+08:00",
+    "kind": "agent_message",
+    "body": {
+      "text": "改好了。"
+    }
+  }
+}
