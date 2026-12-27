@@ -1,34 +1,38 @@
 // 对真实 agent 的检查，每一项一个函数，不满足就抛出错误。
-// 只用最低的强度和只读档：命令和改动都要先经过我们同意
-import { existsSync } from 'node:fs'
-import { readdir, readFile, rm, writeFile } from 'node:fs/promises'
+// 只用最低的强度和只读档：命令和改动都要先经过我们同意，而我们只同意自己要的
+import { existsSync, readFileSync } from 'node:fs'
+import { readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import process from 'node:process'
-import type { ChosenOptions, OptionChoice } from '@nerveagents/protocol'
+import type { AgentKind, ChosenOptions, FileDiff, OptionChoice } from '@nerveagents/protocol'
 import type { DriverEvent } from '../src/driver/types.js'
 import { EdgeError } from '../src/errors.js'
-import { expect, NotDone, until, within, type Bench, type Chat, type Process } from './harness.js'
+import {
+  expect,
+  ModeNotFound,
+  NotDone,
+  within,
+  type Bench,
+  type Chat,
+  type Process,
+} from './harness.js'
 
 const SHORT_MS = 10_000
-const START_MS = 120_000
 const LONG_COMMAND = 'sleep 120'
+/** 每次改动都要问的那一档，各家的编号不同 */
+const READ_ONLY: Record<AgentKind, string> = { codex: 'read-only' }
 
 export type Check = { name: string; run(bench: Bench): Promise<void> }
 
 // ---- 几项检查共用的 ----
 
-/** 每次改动都要问的那一档。各家的编号不同，看它自己怎么说 */
-function readOnly(mode: OptionChoice | null): string {
-  const found = mode?.choices.find(({ value, label }) => /read[ -]?only/i.test(`${value} ${label}`))
-  if (!found) throw new NotDone('no read-only permission mode is offered')
-  return found.value
-}
-
 /** 只读档和最低的强度：强度都是从低到高列的 */
-async function careful({ driver, dir }: Bench): Promise<ChosenOptions> {
+async function careful({ agent, driver, dir }: Bench): Promise<ChosenOptions> {
   const { mode, effort } = await driver.listOptions(dir)
+  const readOnly = READ_ONLY[agent]
+  if (!mode?.choices.some(({ value }) => value === readOnly)) throw new ModeNotFound(readOnly)
   const lowest = effort?.choices[0]?.value
-  return { mode: readOnly(mode), ...(lowest !== undefined && { effort: lowest }) }
+  return { mode: readOnly, ...(lowest !== undefined && { effort: lowest }) }
 }
 
 async function carefulChat(bench: Bench, opts?: { idleMs?: number }): Promise<Chat> {
@@ -37,7 +41,7 @@ async function carefulChat(bench: Bench, opts?: { idleMs?: number }): Promise<Ch
   return chat
 }
 
-/** agent 没照做的话，换个更清楚的说法再试一次 */
+/** agent 没照做的话，换个更清楚的说法再试一次。别的原因再试没有用，还会盖住真正的问题 */
 async function asking<T>(
   texts: readonly [string, string],
   attempt: (text: string) => Promise<T>,
@@ -53,8 +57,7 @@ async function asking<T>(
 /** 发一条消息，它应该正常完成 */
 async function complete(chat: Chat, text: string): Promise<string> {
   const turnId = await chat.send(text)
-  const end = await chat.end(turnId)
-  expect(end.reason === 'completed', `a simple turn completes, not "${end.reason}"`)
+  await chat.end(turnId, 'completed')
   return turnId
 }
 
@@ -69,12 +72,9 @@ const runOnly = (command: string) =>
 async function askForCommand(chat: Chat, command: string) {
   return asking(runOnly(command), async (text) => {
     const turnId = await chat.send(text)
-    const approval = await chat.approval(turnId)
-    const { toolKind, detail } = approval ?? {}
-    expect(toolKind !== 'execute' || detail?.command, 'the approval of a command shows the command')
-    if (approval?.detail.command?.includes(command)) return { turnId, approval }
-    if (approval) await chat.cancel(turnId)
-    await chat.end(turnId)
+    const approval = await chat.approval(turnId, { command })
+    if (approval) return { turnId, approval }
+    await chat.end(turnId, 'completed')
     throw new NotDone('the agent did not ask to run the command')
   })
 }
@@ -87,25 +87,21 @@ async function startLongCommand(bench: Bench, chat: Chat): Promise<string> {
     `This is a test with two steps, do both in this order. 1: write one short sentence as a ` +
       `message. 2: call your shell tool once with exactly this command: ${LONG_COMMAND}`,
   ] as const
-  const running = () => bench.processes().find((p) => p.command === LONG_COMMAND)
+  const running = () => bench.processes().some((p) => p.command === LONG_COMMAND)
   return asking(texts, async (text) => {
     const turnId = await chat.send(text)
-    const started = () => {
-      const [asked] = chat.records(turnId, 'approval_requested')
-      const ended = chat.records(turnId, 'turn_end').length > 0
-      return running() || asked || ended ? { asked } : undefined
+    // 沙箱里就能做的命令不用审批，直接在运行了
+    const next = () => chat.approval(turnId, { command: LONG_COMMAND }, running)
+    for (let approval = await next(); approval; approval = await next()) await approval.allow()
+    if (running()) {
+      // 说它要运行的那一条可能还没到
+      const said = () => chat.records(turnId, 'agent_message')[0]
+      if (await bench.until('it is recorded', 5000, said).catch(() => undefined)) return turnId
+      await chat.cancel(turnId)
+      await chat.end(turnId, 'cancelled')
+    } else {
+      await chat.end(turnId, 'completed')
     }
-    const { asked } = await until('the agent runs a command', START_MS, started)
-    if (asked && !running()) {
-      await chat.answer(asked.body, 'allow_once')
-      await until('an approved command starts', START_MS, running)
-    }
-    // 命令可能已经在运行，说它要运行的那一条还没到
-    const said = () => chat.records(turnId, 'agent_message')[0]
-    if (running() && (await until('it is recorded', 5000, said).catch(() => undefined)))
-      return turnId
-    if (running()) await chat.cancel(turnId)
-    await chat.end(turnId)
     throw new NotDone('the agent did not write a sentence and then run the command')
   })
 }
@@ -159,11 +155,9 @@ async function commandApproval(bench: Bench): Promise<void> {
   const chat = await carefulChat(bench)
   const file = join(bench.dir, 'approved.txt')
   const { turnId, approval } = await askForCommand(chat, 'touch approved.txt')
-  expect(approval.detail.cwd === bench.dir, 'the approval has the directory of the command')
   expect(!existsSync(file), 'the command waits for the approval')
-  await chat.answer(approval, 'allow_once')
-  const end = await chat.end(turnId)
-  expect(end.reason === 'completed', 'the turn completes after the approval')
+  await approval.allow()
+  const end = await chat.end(turnId, 'completed')
   expect(end.usage, 'the end of the turn has the usage')
   expect(existsSync(file), 'the approved command was run')
 }
@@ -171,6 +165,7 @@ async function commandApproval(bench: Bench): Promise<void> {
 async function fileApproval(bench: Bench): Promise<void> {
   const chat = await carefulChat(bench)
   const [added, changed] = [join(bench.dir, 'added.txt'), join(bench.dir, 'changed.txt')]
+  const contentOf = (path: string) => (existsSync(path) ? readFileSync(path, 'utf8') : null)
   const what =
     'create the file added.txt with the single line "hello", ' +
     'and in the file changed.txt replace the line "second" with "third"'
@@ -182,21 +177,26 @@ async function fileApproval(bench: Bench): Promise<void> {
   const diffs = await asking(texts, async (text) => {
     await rm(added, { force: true })
     await writeFile(changed, 'first\nsecond\n')
+    const start = new Map([added, changed].map((path) => [path, contentOf(path)]))
+    const isUntouched = (path: string) => contentOf(path) === start.get(path)
     const turnId = await chat.send(text)
-    const seen = []
-    for (;;) {
-      const approval = await chat.approval(turnId)
-      if (!approval) break
-      const { diffs = [] } = approval.detail
-      expect(approval.toolKind !== 'edit' || diffs.length > 0, 'the approval shows the changes')
-      seen.push(...diffs)
-      // 没有改动内容的是命令，不要它
-      await chat.answer(approval, diffs.length > 0 ? 'allow_once' : 'reject_once')
+    const seen: FileDiff[] = []
+    const next = () => chat.approval(turnId, { edits: true })
+    for (let approval = await next(); approval; approval = await next()) {
+      // 可能一个文件问一次，已经同意过的当然改了
+      const waiting = [...start.keys()].filter((path) => !seen.some((diff) => diff.path === path))
+      expect(waiting.every(isUntouched), 'the changes wait for the approval')
+      seen.push(...(approval.detail.diffs ?? []))
+      await approval.allow()
     }
-    await chat.end(turnId)
-    const done = existsSync(added) && (await readFile(changed, 'utf8')).includes('third')
-    if (done && seen.length > 0) return seen
-    throw new NotDone('the agent did not edit the files with its own tool')
+    await chat.end(turnId, 'completed')
+    const made = [...start.keys()].filter((path) => !isUntouched(path))
+    expect(
+      made.every((path) => seen.some((diff) => diff.path === path)),
+      'every change was shown in an approval',
+    )
+    if (made.length === start.size) return seen
+    throw new NotDone('the agent did not edit both files with its own tool')
   })
   const of = (path: string) => diffs.find((diff) => diff.path === path)
   expect(of(added), 'the approval shows the new file')
@@ -209,15 +209,8 @@ async function fileApproval(bench: Bench): Promise<void> {
 async function rejection(bench: Bench): Promise<void> {
   const chat = await carefulChat(bench)
   const { turnId, approval } = await askForCommand(chat, 'touch rejected.txt')
-  await chat.answer(approval, 'reject_once')
-  // 被拒绝之后 agent 可能换个办法再问，一律拒绝
-  for (;;) {
-    const again = await chat.approval(turnId)
-    if (!again) break
-    await chat.answer(again, 'reject_once')
-  }
-  const end = await chat.end(turnId)
-  expect(end.reason !== 'failed', 'a turn does not fail because of a rejection')
+  await approval.reject()
+  await chat.end(turnId, 'completed', 'cancelled')
   expect(!existsSync(join(bench.dir, 'rejected.txt')), 'a rejected command is not run')
   await complete(chat, 'Answer with the single word: ok')
 }
@@ -226,11 +219,11 @@ async function cancelWhileAsking(bench: Bench): Promise<void> {
   const chat = await carefulChat(bench)
   const { turnId } = await askForCommand(chat, 'touch cancelled.txt')
   await chat.cancel(turnId)
-  const end = await chat.end(turnId)
-  expect(end.reason === 'cancelled', 'a cancelled turn ends as cancelled')
+  await chat.end(turnId, 'cancelled')
   const outcomes = chat.records(turnId, 'approval_resolved').map((record) => record.body.outcome)
   expect(outcomes.at(-1) === 'expired', 'the approval is no longer waiting for an answer')
   expect(!existsSync(join(bench.dir, 'cancelled.txt')), 'the command was not run')
+  await complete(chat, 'Answer with the single word: ok')
 }
 
 async function cancelWhileRunning(bench: Bench): Promise<void> {
@@ -239,10 +232,10 @@ async function cancelWhileRunning(bench: Bench): Promise<void> {
   const adapters = () => bench.processes().filter((p) => p.parent === process.pid)
   const [before] = adapters()
   await chat.cancel(turnId)
-  const end = await within('a cancelled turn ends soon', SHORT_MS, chat.end(turnId))
-  expect(end.reason === 'cancelled', 'a cancelled turn ends as cancelled')
-  await until('the cancelled command is stopped', SHORT_MS, () =>
-    bench.processes().every((p) => p.command !== LONG_COMMAND) ? true : undefined,
+  await within('a cancelled turn ends soon', SHORT_MS, chat.end(turnId, 'cancelled'))
+  // 包着它的 shell 和沙箱，命令行里也有这条命令
+  await bench.until('the cancelled command and its shell are stopped', SHORT_MS, () =>
+    bench.processes().every((p) => !p.command.includes(LONG_COMMAND)) ? true : undefined,
   )
   await complete(chat, 'Answer with the single word: ok')
   expect(before && adapters()[0]?.pid === before.pid, 'the agent stops without being killed')
@@ -275,7 +268,18 @@ async function changeOptions(bench: Bench): Promise<void> {
   )
   chat.chosen = { ...chat.chosen, model, effort }
   await complete(chat, 'Answer with the single word: ok')
-  expect(chat.options?.model?.current === model, 'the model stays after a turn')
+  // 报给我们的只在变化时更新。重开时不带选项，看到的就是 agent 自己记下的
+  await chat.stop()
+  const session = await bench.driver.open({
+    cwd: bench.dir,
+    nativeSessionId: chat.nativeSessionId,
+  })
+  await session.close()
+  for (const id of ['model', 'effort', 'mode'] as const)
+    expect(
+      session.options[id]?.current === chat.chosen[id],
+      `the session really uses the chosen ${id} after a turn`,
+    )
 }
 
 async function replayedHistory(bench: Bench): Promise<void> {
@@ -288,8 +292,8 @@ async function replayedHistory(bench: Bench): Promise<void> {
   ] as const
   const turnId = await asking(texts, async (text) => {
     const id = await chat.send(text)
-    await chat.end(id)
-    const used = chat.live.some((event) => event.kind === 'activity')
+    await chat.end(id, 'completed')
+    const used = chat.live.some(({ turnId, event }) => turnId === id && event.kind === 'activity')
     if (used && chat.records(id, 'agent_message').length > 1) return id
     throw new NotDone('the agent did not write before and after a command')
   })
@@ -302,20 +306,26 @@ async function replayedHistory(bench: Bench): Promise<void> {
     JSON.stringify(messages.slice(-recorded.length)) === JSON.stringify(recorded),
     'the replayed messages have the same ids, texts and order as the records',
   )
-  const shown = new Set(
-    chat.live.flatMap((event) => (event.kind === 'activity' ? [event.toolCallId] : [])),
+  const shown = new Map(
+    chat.live.flatMap(({ event }) =>
+      event.kind === 'activity' ? [[event.toolCallId, event.status]] : [],
+    ),
   )
+  expect(tools.size > 0, 'the tool calls are replayed')
   expect(
-    [...tools].every(([id, status]) => shown.has(id) && status === 'completed'),
-    'the replayed tool calls have the same ids and are completed',
+    JSON.stringify([...tools].sort()) === JSON.stringify([...shown].sort()),
+    'the replayed tool calls have the same ids and results as the live ones',
   )
+  expect([...tools.values()].includes('completed'), 'a finished tool call is completed')
 }
 
 async function idleAndResume(bench: Bench): Promise<void> {
   const chat = await carefulChat(bench, { idleMs: 1000 })
   await complete(chat, 'Remember this word: kumquat. Answer with the single word: ok')
   const before = JSON.stringify(chat.options)
-  await until('an idle session closes its processes', SHORT_MS, () => noProcess(bench.processes()))
+  await bench.until('an idle session closes its processes', SHORT_MS, () =>
+    noProcess(bench.processes()),
+  )
   // 不带选项：看 agent 自己记得什么
   chat.chosen = {}
   const turnId = await complete(chat, 'Which word did I ask you to remember? Answer with it only.')
@@ -330,9 +340,8 @@ async function killedAdapter(bench: Bench): Promise<void> {
   const [adapter] = bench.processes().filter((p) => p.parent === process.pid)
   expect(adapter, 'the adapter is running')
   process.kill(adapter.pid, 'SIGKILL')
-  const end = await within('the turn ends soon after a kill', SHORT_MS, chat.end(turnId))
+  await within('the turn ends soon after a kill', SHORT_MS, chat.end(turnId, 'interrupted'))
   expect(chat.leftAtEnd.get(turnId)?.length === 0, 'no process is left when the end is recorded')
-  expect(end.reason === 'interrupted', 'the turn ends as interrupted')
   expect(
     chat.records(turnId, 'notice').some(({ body }) => body.code === 'adapter_exited'),
     'a notice tells why',

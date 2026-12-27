@@ -5,6 +5,7 @@ import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
+import { clearTimeout, setTimeout } from 'node:timers'
 import { agentProfiles } from '../src/agents/index.js'
 import { createAcpDriver } from '../src/driver/acp/acp-driver.js'
 import type { AgentDriver, AgentProfile } from '../src/driver/types.js'
@@ -12,12 +13,22 @@ import { readCli, VERSION_TIMEOUT_MS } from '../src/driver/version.js'
 import { EdgeError } from '../src/errors.js'
 import pkg from '../package.json' with { type: 'json' }
 import { checks, type Check } from './checks.js'
-import { createBench, NotDone, Unexpected, within, type Process } from './harness.js'
+import {
+  createBench,
+  ModeNotFound,
+  NotDone,
+  TurnFailed,
+  Unexpected,
+  within,
+  type Process,
+} from './harness.js'
 
 const CHECK_MS = 10 * 60_000
 const CLOSE_MS = 30_000
 
 const print = (line: string) => void process.stdout.write(`${line}\n`)
+// 终端关掉以后没有地方可写，照样要收拾干净
+process.stdout.on('error', () => {})
 
 /** 适配器所在的包的版本 */
 function adapterVersion({ adapterCommand }: AgentProfile): string {
@@ -34,20 +45,18 @@ function adapterVersion({ adapterCommand }: AgentProfile): string {
 function reasonOf(error: unknown): string {
   if (error instanceof Unexpected) return `not as expected: ${error.message}`
   if (error instanceof NotDone) return `the agent did not do what it was asked: ${error.message}`
+  if (error instanceof TurnFailed) return `the turn failed: ${error.message}`
+  if (error instanceof ModeNotFound) return `permission mode not found: ${error.message}`
   if (error instanceof EdgeError) return `unexpected error ${error.code}`
   return `unexpected ${error instanceof Error ? error.name : 'error'}`
 }
 
-/** 按了 Ctrl-C：手上这一项收拾干净，后面的不做了 */
-let stopped = false
-const interrupted = new Promise<never>((_, reject) => {
-  const leave = () => {
-    stopped = true
-    reject(new Unexpected('the run was interrupted'))
-  }
-  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, leave)
-})
-interrupted.catch(() => {})
+/** 按了 Ctrl-C，或者终端关了：手上这一项停下、收拾干净，后面的不做了 */
+const interrupt = new AbortController()
+const stopped = () => new EdgeError('internal', 'the check was stopped')
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+  process.on(signal, () => interrupt.abort(stopped()))
+}
 
 /** 只用在留下来的进程上：都是我们起的 */
 function kill({ pid }: Process): void {
@@ -58,6 +67,16 @@ function kill({ pid }: Process): void {
   }
 }
 
+/** 等 `work`，`signal` 中止之后只再给它一点时间自己停下 */
+async function settled(work: Promise<void>, signal: AbortSignal): Promise<void> {
+  const aborted = new Promise<void>((resolve) => {
+    if (signal.aborted) resolve()
+    else signal.addEventListener('abort', () => resolve())
+  })
+  await Promise.race([work, aborted])
+  await within('a stopped check ends', CLOSE_MS, work)
+}
+
 /** 做一项，在它自己的目录里。返回没过的原因，过了返回 undefined */
 async function runCheck(
   check: Check,
@@ -65,14 +84,21 @@ async function runCheck(
   agent: AgentProfile['kind'],
   root: string,
 ): Promise<string | undefined> {
-  const bench = await createBench({ agent, driver, root })
+  const tooLong = new AbortController()
+  const timer = setTimeout(() => tooLong.abort(stopped()), CHECK_MS)
+  const signal = AbortSignal.any([interrupt.signal, tooLong.signal])
+  const bench = await createBench({ agent, driver, root, signal })
   const problems: string[] = []
-  const attempt = async (work: Promise<unknown>) => {
-    await work.catch((error: unknown) => problems.push(reasonOf(error)))
-  }
-  const work = Promise.race([check.run(bench), interrupted])
-  await attempt(within('the check finishes', CHECK_MS, work))
-  await attempt(within('everything can be closed', CLOSE_MS, bench.close()))
+  await settled(check.run(bench), signal).catch((error: unknown) => {
+    // 叫停之后它抛出什么都不算数
+    if (interrupt.signal.aborted) problems.push('interrupted')
+    else if (tooLong.signal.aborted) problems.push(`not finished in ${CHECK_MS / 60_000} minutes`)
+    else problems.push(reasonOf(error))
+  })
+  clearTimeout(timer)
+  await within('everything can be closed', CLOSE_MS, bench.close()).catch((error: unknown) =>
+    problems.push(reasonOf(error)),
+  )
   const left = bench.processes()
   if (left.length > 0) problems.push('processes were left behind')
   left.forEach(kill)
@@ -94,7 +120,7 @@ async function main([kind, ...names]: string[]): Promise<number> {
   let failed = 0
   try {
     for (const check of chosen) {
-      if (stopped) break
+      if (interrupt.signal.aborted) break
       const startedAt = performance.now()
       const problem = await runCheck(check, driver, profile.kind, join(root, check.name))
       const seconds = ((performance.now() - startedAt) / 1000).toFixed(1)
@@ -108,9 +134,13 @@ async function main([kind, ...names]: string[]): Promise<number> {
   }
   const cli = await readCli(profile, VERSION_TIMEOUT_MS)
   const version = (cli.installed && cli.version) || 'unknown'
+  const skipped = chosen.length - passed - failed
+  const interrupted = interrupt.signal.aborted
   print(`${passed} passed, ${failed} failed`)
+  if (interrupted)
+    print(`The run was interrupted, ${skipped} of ${chosen.length} checks did not run`)
   print(`${profile.kind} CLI ${version}, adapter ${adapterVersion(profile)}, edge ${pkg.version}`)
-  return failed > 0 ? 1 : 0
+  return failed > 0 || interrupted ? 1 : 0
 }
 
 process.exitCode = await main(process.argv.slice(2))

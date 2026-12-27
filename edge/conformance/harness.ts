@@ -1,22 +1,26 @@
 // 一项检查要用的东西：真的存储和会话管理，记下它们交出来的一切，看得到它们起的进程。
 // 只经过我们自己的接口，不认识 ACP。报错用我们自己的话，不带 agent 说的内容
 import { mkdir } from 'node:fs/promises'
-import { readdirSync, readFileSync, readlinkSync } from 'node:fs'
-import { join } from 'node:path'
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import process from 'node:process'
 import { clearTimeout, setTimeout } from 'node:timers'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type {
   AgentKind,
+  ApprovalDetail,
+  ApprovalOption,
   ChosenOptions,
   DurableRecord,
   LiveEvent,
   OptionId,
   SessionOptions,
+  TurnEndBody,
 } from '@nerveagents/protocol'
 import { parseEdgeToCenter } from '@nerveagents/protocol/validate'
 import { systemClock } from '../src/clock.js'
 import type { AgentDriver, DriverSession } from '../src/driver/types.js'
+import { codeOf } from '../src/errors.js'
 import { createSessionManager } from '../src/session/session-manager.js'
 import { openRunningTurns } from '../src/store/running-turns.js'
 import { openSpool } from '../src/store/spool.js'
@@ -29,34 +33,51 @@ const POLL_MS = 20
 export class Unexpected extends Error {}
 /** agent 没有做我们请它做的事，所以什么也没检查到 */
 export class NotDone extends Error {}
+/** 回合失败了：额度、服务，或者我们的驱动。换个说法再试没有用 */
+export class TurnFailed extends Error {}
+/** 没有每次改动都要问的那一档，不能往下做 */
+export class ModeNotFound extends Error {}
 
 export function expect(condition: unknown, expectation: string): asserts condition {
   if (!condition) throw new Unexpected(expectation)
 }
 
 export type RecordOf<K extends DurableRecord['kind']> = Extract<DurableRecord, { kind: K }>
-export type Approval = RecordOf<'approval_requested'>['body']
 export type Process = { pid: number; parent: number; command: string }
+
+/** 检查请 agent 做的事：执行这条命令，或者改自己目录里的文件 */
+export type Asked = { command: string } | { edits: true }
+
+/** 看过了、就是检查要的那件事的审批。别的审批到不了检查手里 */
+export type Approval = {
+  readonly detail: ApprovalDetail
+  allow(): Promise<void>
+  reject(): Promise<void>
+}
 
 /** 一项检查拿到的东西。用完由 `close` 收拾 */
 export interface Bench {
   readonly agent: AgentKind
+  /** 这一项被叫停之后，它的每个操作都抛出错误 */
   readonly driver: AgentDriver
   /** agent 干活的目录，一开始是空的 */
   readonly dir: string
   chat(opts?: { idleMs?: number }): Promise<Chat>
   /** 这一刻被检查的程序起的、还活着的进程 */
   processes(): Process[]
+  /** 等到 `read` 有结果 */
+  until<T>(expectation: string, limitMs: number, read: () => T | undefined): Promise<T>
 }
 
-/** 等到 `read` 有结果 */
-export async function until<T>(
+async function until<T>(
+  signal: AbortSignal,
   expectation: string,
   limitMs: number,
   read: () => T | undefined,
 ): Promise<T> {
   const deadline = performance.now() + limitMs
   for (;;) {
+    signal.throwIfAborted()
     const found = read()
     if (found !== undefined) return found
     if (performance.now() > deadline) throw new Unexpected(`${expectation} (${limitMs / 1000} s)`)
@@ -114,6 +135,55 @@ export function processesOf(root: string): Process[] {
   })
 }
 
+/** `path` 真正所在的地方在 `dir` 里面。`dir` 自己要是没有链接的完整路径 */
+function isInside(dir: string, path: string): boolean {
+  try {
+    // 还没有的文件，看离它最近的、已有的上一级。指向空处的链接是已有的，下面会报错
+    let existing = path
+    while (!lstatSync(existing, { throwIfNoEntry: false })) {
+      if (basename(existing) === '..') return false
+      existing = dirname(existing)
+    }
+    return `${realpathSync.native(existing)}/`.startsWith(`${dir}/`)
+  } catch {
+    return false
+  }
+}
+
+/** Codex 把命令包在用户的 shell 里：/bin/bash -lc 'touch a.txt'。别的包法都不认 */
+const IN_SHELL = /^(?:\/usr)?\/bin\/(?:bash|zsh|sh) -l?c '([^']*)'$/
+
+/** 这个审批为什么不能同意；没有问题返回 undefined。命令差一个字、改动有一处在外面，都不行 */
+function objection(
+  { toolKind, detail }: RecordOf<'approval_requested'>['body'],
+  asked: Asked,
+  dir: string,
+): NotDone | Unexpected | undefined {
+  const { command, cwd, diffs = [], truncated } = detail
+  if (truncated) return new NotDone('the approval does not show everything')
+  if ('command' in asked) {
+    if (toolKind === 'execute' && command === undefined)
+      return new Unexpected('the approval of a command shows the command')
+    if (command === undefined || (IN_SHELL.exec(command)?.[1] ?? command) !== asked.command)
+      return new NotDone('the agent asked for something other than the command')
+    // 命令对了，其余的缺了或者不对就是我们的驱动的事
+    if (toolKind !== 'execute') return new Unexpected('a command is of the kind "execute"')
+    if (cwd === undefined) return new Unexpected('the approval has the directory of the command')
+    if (cwd !== dir) return new NotDone('the command would run in another directory')
+    return undefined
+  }
+  if (toolKind === 'edit' && diffs.length === 0)
+    return new Unexpected('the approval of an edit shows the changes')
+  if (diffs.length === 0 || command !== undefined)
+    return new NotDone('the agent asked for something other than an edit')
+  if (toolKind !== 'edit') return new Unexpected('a change of files is of the kind "edit"')
+  // `..` 前面有链接的话，两种读法不是同一个地方，都要在里面
+  const inside = ({ path }: { path: string }) =>
+    isAbsolute(path) && isInside(dir, path) && isInside(dir, resolve(path))
+  if (!diffs.every(inside)) return new NotDone('the agent asked for a change outside its directory')
+  return undefined
+}
+
 /** 一个会话，和它的会话管理交出来的一切 */
 export interface Chat {
   /** 之后每条消息都带上的选项 */
@@ -121,27 +191,32 @@ export interface Chat {
   /** 最近一次报上来的整套选项 */
   readonly options: SessionOptions | undefined
   readonly nativeSessionId: string
-  readonly live: LiveEvent[]
+  readonly live: readonly { turnId: string; event: LiveEvent }[]
   /** 写下回合结尾的那一刻还在的进程，按回合编号 */
   readonly leftAtEnd: ReadonlyMap<string, Process[]>
   /** 发一条消息，交给 agent 之后返回回合编号 */
   send(text: string): Promise<string>
   cancel(turnId: string): Promise<void>
-  answer(approval: Approval, kind: 'allow_once' | 'reject_once'): Promise<void>
   setOption(option: OptionId, value: string): Promise<SessionOptions>
   records<K extends DurableRecord['kind']>(turnId: string, kind: K): RecordOf<K>[]
-  /** 等下一个还没回答的审批；回合先结束了就返回 undefined */
-  approval(turnId: string): Promise<Approval | undefined>
-  /** 等回合结束，并检查它留下的记录和实时内容是完整、一致的 */
-  end(turnId: string): Promise<RecordOf<'turn_end'>['body']>
+  /**
+   * 等下一个审批。不是 `asked` 的马上拒绝，等回合结束后抛出错误，所以只有要的东西才同意得了。
+   * 回合先结束了，或者 `instead` 先成立了，返回 undefined
+   */
+  approval(turnId: string, asked: Asked, instead?: () => boolean): Promise<Approval | undefined>
+  /**
+   * 等回合按 `reasons` 之一结束，并检查它留下的记录和实时内容是完整、一致的。
+   * 到这时还来的审批都不是检查要的，马上拒绝，抛出 `NotDone`
+   */
+  end(turnId: string, ...reasons: TurnEndBody['reason'][]): Promise<TurnEndBody>
   /** 关掉会话管理，和程序退出时一样 */
   stop(): Promise<void>
 }
 
 /** 按 offset 把实时片段盖在一起，和网页的做法一样 */
-function textsOf(live: LiveEvent[]): Map<string, string> {
+function textsOf(live: Chat['live']): Map<string, string> {
   const texts = new Map<string, string>()
-  for (const event of live) {
+  for (const { event } of live) {
     if (event.kind !== 'message_delta') continue
     const before = texts.get(event.messageId) ?? ''
     texts.set(event.messageId, before.slice(0, event.offset) + event.text)
@@ -150,15 +225,20 @@ function textsOf(live: LiveEvent[]): Map<string, string> {
 }
 
 async function startChat(
-  bench: Pick<Bench, 'agent' | 'driver' | 'dir' | 'processes'>,
+  bench: Pick<Bench, 'agent' | 'driver' | 'dir' | 'processes' | 'until'>,
+  signal: AbortSignal,
   stateDir: string,
   idleMs: number,
 ): Promise<Chat> {
   const spool = await openSpool(join(stateDir, 'spool'))
   const marks = await openRunningTurns(join(stateDir, 'running'))
-  const live: LiveEvent[] = []
+  const live: { turnId: string; event: LiveEvent }[] = []
   const leftAtEnd = new Map<string, Process[]>()
-  const answered = new Set<string>()
+  /** 交给检查或者拒绝过的审批 */
+  const seen = new Set<string>()
+  /** 回答过的审批，和选的选项 */
+  const answers = new Map<string, string>()
+  const cancelled = new Set<string>()
   let options: SessionOptions | undefined
   let nativeSessionId: string | null = null
   let turns = 0
@@ -183,7 +263,7 @@ async function startChat(
     live: {
       emit(sessionId, turnId, event) {
         check({ type: 'live', sessionId, turnId, event })
-        live.push(event)
+        live.push({ turnId, event })
       },
     },
     info: {
@@ -203,6 +283,84 @@ async function startChat(
     all(turnId).filter((record): record is RecordOf<K> => record.kind === kind)
   const params = () => ({ sessionId: SESSION, agent: bench.agent, cwd: bench.dir })
 
+  type Request = RecordOf<'approval_requested'>['body']
+
+  /** 等下一个审批，每个只返回一次；没有等到就返回 undefined。取消了的回合里，审批自己会失效 */
+  const nextRequest = async (turnId: string, instead = () => false) => {
+    const next = () => {
+      const settled = records(turnId, 'approval_resolved').map((record) => record.body.approvalId)
+      const request = records(turnId, 'approval_requested')
+        .map((record) => record.body)
+        .find(({ approvalId }) => !seen.has(approvalId) && !settled.includes(approvalId))
+      if (request && !cancelled.has(turnId)) return { request }
+      return instead() || records(turnId, 'turn_end').length > 0 ? {} : undefined
+    }
+    const found: { request?: Request } = await bench.until(
+      'the turn ends or asks for approval',
+      TURN_MS,
+      next,
+    )
+    if (found.request) seen.add(found.request.approvalId)
+    return found.request
+  }
+
+  const answer = async (
+    { approvalId, options: offered }: Request,
+    kind: ApprovalOption['kind'],
+  ) => {
+    signal.throwIfAborted()
+    const option = offered.find((o) => o.kind === kind)
+    expect(option, `an approval offers ${kind}`)
+    await manager.answerApproval(SESSION, approvalId, option.optionId)
+    answers.set(approvalId, option.optionId)
+  }
+
+  /** 拒绝不能同意的，等回合结束，再说是为什么 */
+  const turnDown = async (turnId: string, first: Request, why: Error): Promise<never> => {
+    let request: Request | undefined = first
+    while (request) {
+      await answer(request, 'reject_once').catch((error: unknown) => {
+        // 刚好失效了，没有东西可以拒绝
+        if (codeOf(error) !== 'approval_not_pending') throw error
+      })
+      request = await nextRequest(turnId)
+    }
+    const { reason } = await finish(turnId)
+    expect(reason !== 'interrupted', 'the adapter keeps running after a rejection')
+    throw why
+  }
+
+  const finish = async (turnId: string): Promise<TurnEndBody> => {
+    const ended = () => records(turnId, 'turn_end')[0]
+    const end = await bench.until('the turn ends', TURN_MS, ended)
+    await bench.until('the mark of a running turn is cleared', 5000, () =>
+      marks.all().length === 0 ? true : undefined,
+    )
+    const kinds = all(turnId).map((record) => record.kind)
+    expect(kinds.indexOf('turn_end') === kinds.length - 1, 'the end of a turn is its last record')
+    const requests = records(turnId, 'approval_requested').map((record) => record.body.approvalId)
+    const results = records(turnId, 'approval_resolved').map((record) => record.body)
+    expect(
+      `${requests.sort()}` === `${results.map(({ approvalId }) => approvalId).sort()}`,
+      'every approval has exactly one result',
+    )
+    expect(
+      results.every(({ approvalId, optionId }) => optionId === answers.get(approvalId)),
+      'the result of an approval is the answer that was given',
+    )
+    const messages = records(turnId, 'agent_message')
+    const texts = textsOf(live)
+    expect(
+      messages.every(({ nativeId, body }) => texts.get(nativeId) === body.text),
+      'the live text of a message is the same as its record',
+    )
+    const natives = spool.pending(SESSION).flatMap((r) => ('nativeId' in r ? [r.nativeId] : []))
+    expect(new Set(natives).size === natives.length, 'no two messages have the same id')
+    expect(invalid === 0, 'everything handed to the center follows the protocol')
+    if (end.body.reason === 'failed') throw new TurnFailed('the quota, the service, or our driver')
+    return end.body
+  }
+
   const chat: Chat = {
     chosen: {},
     live,
@@ -216,90 +374,87 @@ async function startChat(
       return nativeSessionId
     },
     async send(text) {
+      signal.throwIfAborted()
       const turnId = `turn-${++turns}`
       const options = chat.chosen
       const p = { ...params(), turnId, text, nativeSessionId, options, lastSeq: 0 }
       nativeSessionId = (await manager.prompt(p)).nativeSessionId
       return turnId
     },
-    cancel: (turnId) => manager.cancel(SESSION, turnId),
-    async answer({ approvalId, options: offered }, kind) {
-      const option = offered.find((o) => o.kind === kind)
-      expect(option, `an approval offers ${kind}`)
-      await manager.answerApproval(SESSION, approvalId, option.optionId)
-      answered.add(approvalId)
+    async cancel(turnId) {
+      cancelled.add(turnId)
+      await manager.cancel(SESSION, turnId)
     },
     async setOption(option, value) {
+      signal.throwIfAborted()
       const known = { nativeSessionId: chat.nativeSessionId, options: chat.chosen }
       return (await manager.setOption({ ...params(), ...known, option, value })).options
     },
-    async approval(turnId) {
-      const next = () => {
-        const waiting = records(turnId, 'approval_requested')
-          .map((record) => record.body)
-          .find((approval) => !answered.has(approval.approvalId))
-        if (waiting) return { waiting }
-        return records(turnId, 'turn_end').length > 0 ? { waiting: undefined } : undefined
+    async approval(turnId, asked, instead) {
+      const request = await nextRequest(turnId, instead)
+      if (!request) return undefined
+      const why = objection(request, asked, bench.dir)
+      if (why) return turnDown(turnId, request, why)
+      return {
+        detail: request.detail,
+        allow: () => answer(request, 'allow_once'),
+        reject: () => answer(request, 'reject_once'),
       }
-      return (await until('the turn ends or asks for approval', TURN_MS, next)).waiting
     },
-    async end(turnId) {
-      const end = await until('the turn ends', TURN_MS, () => records(turnId, 'turn_end')[0])
-      await until('the mark of a running turn is cleared', 5000, () =>
-        marks.all().length === 0 ? true : undefined,
-      )
-      const kinds = all(turnId).map((record) => record.kind)
-      expect(kinds.indexOf('turn_end') === kinds.length - 1, 'the end of a turn is its last record')
-      const ids = (kind: 'approval_requested' | 'approval_resolved') =>
-        records(turnId, kind).map((record) => record.body.approvalId)
-      expect(
-        `${ids('approval_requested').sort()}` === `${ids('approval_resolved').sort()}`,
-        'every approval has exactly one result',
-      )
-      const messages = records(turnId, 'agent_message')
-      const texts = textsOf(live)
-      expect(
-        messages.every(({ nativeId, body }) => texts.get(nativeId) === body.text),
-        'the live text of a message is the same as its record',
-      )
-      const natives = spool.pending(SESSION).flatMap((r) => ('nativeId' in r ? [r.nativeId] : []))
-      expect(new Set(natives).size === natives.length, 'no two messages have the same id')
-      expect(invalid === 0, 'everything handed to the center follows the protocol')
-      return end.body
+    async end(turnId, ...reasons) {
+      const request = await nextRequest(turnId)
+      if (request) {
+        const why = 'the agent asked for approval of something it was not asked to do'
+        return turnDown(turnId, request, new NotDone(why))
+      }
+      const end = await finish(turnId)
+      expect(reasons.includes(end.reason), `a turn is ${reasons.join(' or ')}, not ${end.reason}`)
+      return end
     },
     stop: () => manager.stop(),
   }
   return chat
 }
 
-/** `root` 是这一项自己的目录 */
+/** `root` 是这一项自己的目录，不能带链接。`signal` 中止就是叫停这一项，它的 `reason` 要是 EdgeError */
 export async function createBench(input: {
   agent: AgentKind
   driver: AgentDriver
   root: string
+  signal: AbortSignal
 }): Promise<Bench & { close(): Promise<void> }> {
-  const { agent, root } = input
+  const { agent, root, signal } = input
   const dir = join(root, 'work')
   await mkdir(dir, { recursive: true })
   const chats: Chat[] = []
   const sessions: DriverSession[] = []
+  const either = (other?: AbortSignal) => (other ? AbortSignal.any([signal, other]) : signal)
   const driver: AgentDriver = {
-    ...input.driver,
+    async detect() {
+      signal.throwIfAborted()
+      return input.driver.detect()
+    },
+    listOptions: (cwd, other) => input.driver.listOptions(cwd, either(other)),
     async open(options) {
-      const session = await input.driver.open(options)
+      const session = await input.driver.open({ ...options, signal: either(options.signal) })
       sessions.push(session)
       return session
     },
   }
   const processes = () => processesOf(root)
-  return {
+  const bench = {
     agent,
     driver,
     dir,
     processes,
+    until: <T>(expectation: string, limitMs: number, read: () => T | undefined) =>
+      until(signal, expectation, limitMs, read),
+  }
+  return {
+    ...bench,
     async chat({ idleMs = 600_000 } = {}) {
       const state = join(root, `state-${chats.length + 1}`)
-      const chat = await startChat({ agent, driver, dir, processes }, state, idleMs)
+      const chat = await startChat(bench, signal, state, idleMs)
       chats.push(chat)
       return chat
     },
