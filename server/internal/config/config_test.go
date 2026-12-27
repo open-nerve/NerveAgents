@@ -79,3 +79,41 @@ func TestLoad_RejectsUnknownLogLevel(t *testing.T) {
 	_, err := config.Load(env(m))
 	require.ErrorContains(t, err, "NA_LOG_LEVEL")
 }
+
+// Trimming the slashes leaves nothing, which must not pass as a valid value.
+func TestLoad_RejectsPublicURLOfOnlySlashes(t *testing.T) {
+	for _, value := range []string{"/", "///", " / "} {
+		m := full()
+		m["NA_PUBLIC_URL"] = value
+		_, err := config.Load(env(m))
+		require.ErrorContains(t, err, "NA_PUBLIC_URL", "value %q", value)
+	}
+}
+
+// A password altered without notice would lock the owner out.
+func TestLoad_RejectsInitialPasswordWithSurroundingWhitespace(t *testing.T) {
+	for _, value := range []string{" initial-secret", "initial-secret ", "initial-secret\n", "\tinitial-secret"} {
+		m := full()
+		m["NA_INITIAL_PASSWORD"] = value
+		_, err := config.Load(env(m))
+		require.ErrorContains(t, err, "NA_INITIAL_PASSWORD", "value %q", value)
+		assert.ErrorContains(t, err, "surrounding whitespace is not allowed")
+		assert.NotContains(t, err.Error(), "initial-secret")
+	}
+}
+
+func TestLoad_BlankInitialPasswordCountsAsMissing(t *testing.T) {
+	m := full()
+	m["NA_INITIAL_PASSWORD"] = "  "
+	_, err := config.Load(env(m))
+	require.ErrorContains(t, err, "missing required environment variables: NA_INITIAL_PASSWORD")
+	assert.NotContains(t, err.Error(), "whitespace")
+}
+
+func TestLoad_KeepsInitialPasswordAsGiven(t *testing.T) {
+	m := full()
+	m["NA_INITIAL_PASSWORD"] = "two  words"
+	cfg, err := config.Load(env(m))
+	require.NoError(t, err)
+	assert.Equal(t, "two  words", cfg.InitialPassword)
+}

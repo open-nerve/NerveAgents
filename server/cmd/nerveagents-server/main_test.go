@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,6 +55,70 @@ func TestOpenRedis_InvalidURL_ErrorHidesPassword(t *testing.T) { // 重点检查
 	_, err := openRedis(context.Background(), "redis://na:super-secret/pw@127.0.0.1:1/0")
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "super-secret")
+}
+
+// Without percent-encoding, the start of such a password is read as the port and
+// the user name as the host, and the URL still parses.
+func TestOpenRedis_MisreadURL_IsRejectedWithoutQuotingIt(t *testing.T) { // 重点检查 2
+	for name, url := range map[string]string{
+		"hash in password":          "redis://leaked-user:9973#rest@127.0.0.1:1/0",
+		"question mark in password": "redis://leaked-user:9973?client_name=rest@127.0.0.1:1",
+		"at sign before hash":       "redis://na:pw@leaked-user:9973#rest@127.0.0.1:1/0",
+		"hash and no host":          "redis://leaked-user:9973#rest",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logged bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logged, nil)))
+			t.Cleanup(func() { slog.SetDefault(previous) })
+
+			_, err := openRedis(context.Background(), url)
+
+			require.ErrorContains(t, err, "invalid redis URL")
+			for _, secret := range []string{"leaked-user", "9973"} {
+				assert.NotContains(t, err.Error(), secret)
+				assert.NotContains(t, logged.String(), secret)
+			}
+		})
+	}
+}
+
+func TestRun_StartupFailure_SaysWhatHappenedAndWhatToDo(t *testing.T) {
+	valid := map[string]string{
+		"NA_PUBLIC_URL":       "http://localhost:8080",
+		"NA_DATABASE_URL":     "postgres://na:na@127.0.0.1:1/na?connect_timeout=1",
+		"NA_REDIS_URL":        "redis://127.0.0.1:1/0",
+		"NA_INITIAL_PASSWORD": "initial-secret",
+	}
+	for name, tc := range map[string]struct {
+		env             map[string]string
+		problem, remedy string
+	}{
+		"missing configuration": {map[string]string{}, "invalid configuration", "environment variables"},
+		"database unreachable":  {valid, "cannot connect to the database", "NA_DATABASE_URL"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			code := run(context.Background(), func(k string) string { return tc.env[k] }, &stderr)
+			assert.Equal(t, 1, code)
+			assertStartupFailure(t, stderr.String(), tc.problem, tc.remedy)
+		})
+	}
+}
+
+// assertStartupFailure checks the last log line of a server that did not start.
+func assertStartupFailure(t *testing.T, log, problem, remedy string) {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(log), "\n")
+	var entry struct {
+		Level, Msg, Impact, Remedy, Error string
+	}
+	require.NoError(t, json.Unmarshal([]byte(lines[len(lines)-1]), &entry))
+	assert.Equal(t, "ERROR", entry.Level)
+	assert.Equal(t, problem, entry.Msg)
+	assert.Equal(t, "the server did not start", entry.Impact)
+	assert.Contains(t, entry.Remedy, remedy)
+	assert.NotEmpty(t, entry.Error)
 }
 
 func TestServe_Cancelled_FinishesRequestsInFlight(t *testing.T) {

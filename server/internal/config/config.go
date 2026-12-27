@@ -23,8 +23,10 @@ type Config struct {
 	LogLevel        string // NA_LOG_LEVEL: debug, info (default), warn or error
 }
 
-// Load reads the settings through getenv. Surrounding white space is removed
-// from every value, and a blank value counts as not set. The returned error
+// Load reads the settings through getenv. A blank value counts as not set.
+// Surrounding white space is removed from every value except the initial
+// password, where it is an error: a password altered without notice would lock
+// its owner out. The returned error
 // reports all problems at once and names variables only, never their values.
 func Load(getenv func(string) string) (Config, error) {
 	var missing []string
@@ -45,21 +47,30 @@ func Load(getenv func(string) string) (Config, error) {
 		return def
 	}
 
+	publicURL := required("NA_PUBLIC_URL")
 	cfg := Config{
-		PublicURL:       strings.TrimRight(required("NA_PUBLIC_URL"), "/"),
+		PublicURL:       strings.TrimRight(publicURL, "/"),
 		ListenAddr:      withDefault("NA_LISTEN_ADDR", defaultListenAddr),
 		DatabaseURL:     required("NA_DATABASE_URL"),
 		RedisURL:        required("NA_REDIS_URL"),
-		InitialPassword: required("NA_INITIAL_PASSWORD"),
+		InitialPassword: getenv("NA_INITIAL_PASSWORD"),
 		LogLevel:        withDefault("NA_LOG_LEVEL", defaultLogLevel),
+	}
+
+	password := strings.TrimSpace(cfg.InitialPassword)
+	if password == "" {
+		missing = append(missing, "NA_INITIAL_PASSWORD")
 	}
 
 	var problems []error
 	if len(missing) > 0 {
 		problems = append(problems, fmt.Errorf("missing required environment variables: %s", strings.Join(missing, ", ")))
 	}
-	if cfg.PublicURL != "" && !isHTTPURL(cfg.PublicURL) {
+	if publicURL != "" && !isHTTPURL(cfg.PublicURL) {
 		problems = append(problems, errors.New("NA_PUBLIC_URL must be a URL that starts with http:// or https:// and names a host"))
+	}
+	if password != "" && password != cfg.InitialPassword {
+		problems = append(problems, errors.New("NA_INITIAL_PASSWORD: surrounding whitespace is not allowed"))
 	}
 	switch cfg.LogLevel {
 	case "debug", "info", "warn", "error":

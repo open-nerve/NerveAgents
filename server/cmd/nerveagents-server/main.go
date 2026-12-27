@@ -9,8 +9,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -39,6 +41,18 @@ func main() {
 	os.Exit(code)
 }
 
+// startupError is why the server did not start and what the person running it
+// can do about it.
+type startupError struct {
+	problem string
+	remedy  string
+	err     error
+}
+
+func (e *startupError) Error() string { return e.problem + ": " + e.err.Error() }
+
+func (e *startupError) Unwrap() error { return e.err }
+
 // run starts the server and blocks until ctx is cancelled. It returns the exit
 // code of the process.
 func run(ctx context.Context, getenv func(string) string, stderr io.Writer) int {
@@ -46,46 +60,60 @@ func run(ctx context.Context, getenv func(string) string, stderr io.Writer) int 
 	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(logger)
 
-	cfg, err := config.Load(getenv)
-	if err != nil {
-		logger.Error("invalid configuration", "error", err)
+	err := start(ctx, getenv, level)
+	var failed *startupError
+	switch {
+	case errors.As(err, &failed):
+		logger.Error(failed.problem, "impact", "the server did not start", "remedy", failed.remedy, "error", failed.err)
 		return 1
-	}
-	if err := level.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
-		logger.Error("invalid configuration", "error", err)
-		return 1
-	}
-
-	if err := start(ctx, cfg); err != nil {
-		if errors.Is(err, db.ErrDatabaseNewer) {
-			logger.Error("数据库的版本比程序新，请升级程序", "error", err)
-		} else {
-			logger.Error("server stopped", "error", err)
-		}
+	case err != nil:
+		logger.Error("server stopped with an error", "error", err)
 		return 1
 	}
 	logger.Info("server stopped")
 	return 0
 }
 
-// start connects to the dependencies and serves until ctx is cancelled.
-func start(ctx context.Context, cfg config.Config) error {
+// start reads the settings, connects to the dependencies and serves until ctx
+// is cancelled. A failure before it serves is a *startupError.
+func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar) error {
+	const fixConfig = "correct the environment variables named in the error, then start the server again"
+	cfg, err := config.Load(getenv)
+	if err != nil {
+		return &startupError{"invalid configuration", fixConfig, err}
+	}
+	if err := level.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
+		return &startupError{"invalid configuration", fixConfig, err}
+	}
+
 	connectCtx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
 
+	const fixDatabase = "check that PostgreSQL is running and reachable and that NA_DATABASE_URL is correct"
 	pool, err := db.Open(connectCtx, cfg.DatabaseURL)
 	if err != nil {
-		return err
+		return &startupError{"cannot connect to the database", fixDatabase, err}
 	}
 	defer pool.Close()
 
 	if err := db.Migrate(ctx, pool); err != nil {
-		return fmt.Errorf("migrate database: %w", err)
+		if errors.Is(err, db.ErrDatabaseNewer) {
+			return &startupError{
+				"数据库的版本比程序新，请升级程序",
+				"upgrade nerveagents-server to the version that last used this database, or a later one",
+				err,
+			}
+		}
+		return &startupError{
+			"cannot bring the database up to date",
+			"fix the cause in the error, for example missing database permissions, then start the server again",
+			err,
+		}
 	}
 
 	redisClient, err := openRedis(ctx, cfg.RedisURL)
 	if err != nil {
-		return err
+		return &startupError{"cannot connect to redis", "check that Redis is running and reachable and that NA_REDIS_URL is correct", err}
 	}
 	defer func() {
 		if err := redisClient.Close(); err != nil {
@@ -95,7 +123,7 @@ func start(ctx context.Context, cfg config.Config) error {
 
 	listener, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
-		return fmt.Errorf("listen: %w", err)
+		return &startupError{"cannot listen for HTTP requests", "free the address, or set NA_LISTEN_ADDR to another one", err}
 	}
 	slog.Info("server listening", "address", listener.Addr().String(), "version", version)
 
@@ -118,11 +146,11 @@ func (redisLogger) Printf(ctx context.Context, format string, args ...any) {
 	slog.WarnContext(ctx, "redis client", "detail", fmt.Sprintf(format, args...))
 }
 
-// openRedis returns a client for the server at url, after checking that it
+// openRedis returns a client for the server at rawURL, after checking that it
 // answers.
-func openRedis(ctx context.Context, url string) (*redis.Client, error) {
-	opts, err := redis.ParseURL(url)
-	if err != nil {
+func openRedis(ctx context.Context, rawURL string) (*redis.Client, error) {
+	opts, err := redis.ParseURL(rawURL)
+	if err != nil || misreadURL(rawURL) {
 		// The parser's message quotes the URL, password included.
 		return nil, errors.New("invalid redis URL: check its format, and percent-encode special characters in the password")
 	}
@@ -137,6 +165,16 @@ func openRedis(ctx context.Context, url string) (*redis.Client, error) {
 		return nil, fmt.Errorf("connect to redis: %w", err)
 	}
 	return client, nil
+}
+
+// misreadURL reports whether rawURL was probably split in the wrong place. A
+// "#", "?" or "/" in a password that is not percent-encoded ends the host part
+// early: the user name is then read as the host and the start of the password
+// as the port, and connection errors repeat both. The "@" that should have
+// ended the password is left behind it.
+func misreadURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	return err != nil || u.Fragment != "" || strings.Contains(u.EscapedPath()+u.RawQuery, "@")
 }
 
 // serve answers requests on listener until ctx is cancelled, then waits for the
