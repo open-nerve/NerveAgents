@@ -22,6 +22,7 @@ export type Scenario = {
   linkedReset?: { when: { option: string; value: string }; drop: string } // 改成某个值后，另一项消失
   turns?: Step[][] // 第 n 条消息演第 n 段；演完了就只回一句话
   startup?: 'hang' | 'exit' // initialize 不应答，或立即退出
+  protocolVersion?: number // initialize 报的版本，默认 1
 }
 
 // gate 的 file、permission 的 withdrawOn 和 spawn_orphan 的 pidFile 写相对路径时，相对于 fakeAgent() 返回的 dir
@@ -42,6 +43,7 @@ export type Step =
       title: string
       withCommand?: boolean
       withdrawOn?: string // 回答到来之前这个文件出现了，就撤回审批；路径规则同 gate
+      noWait?: boolean // 发出审批后不等回答，接着演
     }
   | { do: 'gate'; file: string } // 等到这个文件出现才往下走，测试靠它控制时机
   | { do: 'wait' } // 等到被取消

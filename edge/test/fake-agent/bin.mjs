@@ -95,6 +95,7 @@ const STEP_FIELDS = {
     title: isString,
     withCommand: optional((v) => v === !!v),
     withdrawOn: optional(isString),
+    noWait: optional((v) => v === !!v),
   },
   gate: { file: isString },
   wait: {},
@@ -116,6 +117,7 @@ const SCENARIO_FIELDS = {
   linkedReset: optional(isLink),
   turns: optional(listOf(Array.isArray)),
   startup: optional((v) => v === 'hang' || v === 'exit'),
+  protocolVersion: optional(isInteger),
 }
 
 function checkFields(value, fields, what) {
@@ -398,6 +400,7 @@ async function askPermission(session, turn, step) {
   })
   // 取消时不等回答；回答晚到也照样记进日志
   answer.catch(() => {})
+  if (step.noWait) return
   const ends = [answer, turn.cancelled]
   const watching = new globalThis.AbortController()
   if (step.withdrawOn !== undefined) {
@@ -557,7 +560,7 @@ async function replay(session) {
 function initialize() {
   if (scenario.startup === 'hang') return new Promise(() => {})
   return {
-    protocolVersion: 1,
+    protocolVersion: scenario.protocolVersion ?? 1,
     agentCapabilities: {
       loadSession: true,
       sessionCapabilities: { options: {}, resume: {} },

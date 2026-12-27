@@ -19,6 +19,7 @@
     "build": "tsup"
   },
   "dependencies": {
+    "@agentclientprotocol/codex-acp": "2.18.0",
     "@agentclientprotocol/sdk": "2.16.1"
   },
   "devDependencies": {

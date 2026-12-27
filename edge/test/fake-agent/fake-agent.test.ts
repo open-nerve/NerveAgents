@@ -532,6 +532,26 @@ describe('fake agent', { timeout: 20_000 }, () => {
     expect(withdrawn).toBe(false)
   })
 
+  it('goes on without the answer when the step says not to wait', async () => {
+    const f = await fake({
+      turns: [
+        [
+          { do: 'permission', title: 'Allow network access', noWait: true },
+          { do: 'message', id: 'm1', parts: ['moving on'] },
+        ],
+      ],
+    })
+    const c = await initialized(f, () => new Promise(() => {}))
+    expect((await prompt(c.agent, await newSession(c.agent))).stopReason).toBe('end_turn')
+    expect(chunks(c.updates.items)).toEqual([chunk('m1', 'moving on')])
+  })
+
+  it('reports the protocol version the scenario asks for', async () => {
+    const c = connect(await fake({ protocolVersion: 2 }))
+    const init = await c.agent.request(methods.agent.initialize, { protocolVersion: 1 })
+    expect(init.protocolVersion).toBe(2)
+  })
+
   it.each([
     ['wait', { do: 'wait' }],
     ['gate', { do: 'gate', file: 'never' }],

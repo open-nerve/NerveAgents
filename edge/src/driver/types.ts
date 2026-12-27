@@ -1,0 +1,81 @@
+import type {
+  ActivityEvent,
+  AgentKind,
+  AgentStatus,
+  ApprovalDetail,
+  ApprovalOption,
+  ChosenOptions,
+  ErrorCode,
+  OptionId,
+  SessionOptions,
+  Usage,
+} from '@nerveagents/protocol'
+
+export type ActivityStatus = ActivityEvent['status']
+
+export interface AgentDriver {
+  detect(): Promise<AgentStatus>
+  listOptions(cwd: string): Promise<SessionOptions>
+  open(input: {
+    cwd: string
+    nativeSessionId?: string
+    options?: ChosenOptions
+    replayHistory?: boolean
+  }): Promise<DriverSession>
+}
+
+export interface DriverSession {
+  readonly nativeSessionId: string
+  /** 打开后的整套选项 */
+  readonly options: SessionOptions
+  prompt(text: string): void
+  cancel(): void
+  answerApproval(approvalNativeId: string, optionId: string): void
+  setOption(id: OptionId, value: string): Promise<SessionOptions>
+  /** 只能有一个消费者；close 或 error 之后结束 */
+  readonly events: AsyncIterable<DriverEvent>
+  close(): Promise<void>
+}
+
+export type DriverEvent =
+  | { type: 'message_delta'; messageId: string; text: string; replayed?: true }
+  | { type: 'message_done'; messageId: string; replayed?: true }
+  | {
+      type: 'activity'
+      toolCallId: string
+      toolKind: string
+      title: string
+      status: ActivityStatus
+      replayed?: true
+    }
+  | {
+      type: 'approval_requested'
+      approvalNativeId: string
+      toolKind: string
+      title: string
+      detail: ApprovalDetail
+      options: ApprovalOption[]
+    }
+  | { type: 'approval_withdrawn'; approvalNativeId: string }
+  | {
+      type: 'turn_end'
+      reason: 'completed' | 'cancelled' | 'failed'
+      usage?: Usage
+      message?: string
+    }
+  | { type: 'options_changed'; options: SessionOptions }
+  | { type: 'title_changed'; title: string }
+  | { type: 'usage'; used: number; size: number }
+  /** 适配器没了，这个会话对象不能再用 */
+  | { type: 'error'; code: ErrorCode; message: string }
+
+export type AgentProfile = {
+  kind: AgentKind
+  cliPath: string
+  adapterCommand: string[]
+  /** 用哪个环境变量把 cliPath 告诉适配器 */
+  cliPathEnv: string
+  env: Record<string, string>
+  minCliVersion: string
+  verifiedCliVersion: string
+}
