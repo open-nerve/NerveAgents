@@ -134,6 +134,21 @@ func TestLoad_PublicURL(t *testing.T) {
 		"every unreserved kind":     {"https://na.example/AZaz09-._~", "https://na.example/AZaz09-._~"},
 		"dots that are not . or ..": {"https://na.example/.well/.../a..b", "https://na.example/.well/.../a..b"},
 		"host and trailing slash":   {"https://na.example/", "https://na.example"},
+		"underscore in host":        {"http://nerve_center:8080", "http://nerve_center:8080"},
+		"punycode host":             {"https://xn--fsqu00a.xn--0zwm56d", "https://xn--fsqu00a.xn--0zwm56d"},
+		"IPv4 with port":            {"http://192.168.1.5:8080", "http://192.168.1.5:8080"},
+		"semicolon in host":         {"https://na.example;leaked", ""},
+		"double quote in host":      {`https://leaked"example`, ""},
+		"less-than sign in host":    {"https://leaked<example", ""},
+		"dollar sign in host":       {"https://leaked$example", ""},
+		"apostrophe in host":        {"https://leaked'example", ""},
+		"non-ASCII host":            {"https://例子.测试", ""},
+		"encoded dot in host":       {"https://leaked%2eexample", ""},
+		"encoded letter in host":    {"https://leaked%C3%A9", ""},
+		"IPv6 with zone":            {"http://[fe80::1%25eth0]:8080", ""},
+		"name in brackets":          {"http://[leaked]:8080", ""},
+		"IPv4 in brackets":          {"http://[192.168.1.5]:8080", ""},
+		"IPv6 without brackets":     {"http://::1", ""},
 		"other scheme":              {"ftp://na.example", ""},
 		"port without host name":    {"https://:8080", ""},
 		"empty port":                {"https://na.example:", ""},
@@ -184,6 +199,7 @@ func TestLoad_PublicURL(t *testing.T) {
 			}
 			require.ErrorContains(t, err, notAllowed)
 			assert.ErrorContains(t, err, "https://example.com/nerve")
+			assert.ErrorContains(t, err, "xn--")
 			assert.NotContains(t, err.Error(), "leaked")
 		})
 	}
