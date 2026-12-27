@@ -7,6 +7,7 @@ import (
 	"os"
 	pathpkg "path"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -335,6 +336,82 @@ func TestDecode_RefusesOutsizedNumbers(t *testing.T) {
 		assert.EqualError(t, decodeEdge(data), "invalid_message at /: number", data)
 	}
 	assert.NoError(t, decodeEdge(hello("1", `,"later":[1e999,`+long[1:]+`]`)))
+}
+
+// joined writes n copies of item as the content of a JSON list.
+func joined(item string, n int) string { return strings.TrimSuffix(strings.Repeat(item+",", n), ",") }
+
+func unseenCommands(n int) string {
+	return `{"type":"commands_state","seen":[],"unseen":[` + joined(`"c"`, n) + `]}`
+}
+
+// approvals builds a records message with one approval record per entry, each
+// with that many diffs. Records and diffs are the only items of its lists.
+func approvals(diffs ...int) string {
+	records := make([]string, len(diffs))
+	for i, n := range diffs {
+		records[i] = `{"seq":1,"turnId":"t1","at":"2026-01-01T00:00:00.000Z","kind":"approval_requested",` +
+			`"body":{"approvalId":"a1","toolKind":"edit","title":"t","options":[],"detail":{"diffs":[` +
+			joined(`{"path":"p","oldText":null,"newText":""}`, n) + `]}}}`
+	}
+	return `{"type":"records","sessionId":"s1","records":[` + strings.Join(records, ",") + `]}`
+}
+
+func helloWith(field string) string {
+	return `{"type":"hello","protocolVersion":1,"edgeVersion":"0.1.0","machineId":"m1","credential":"c",` + field + `}`
+}
+
+// The schema library collects every fault, gigabytes for a message full of bad
+// items, so the items of all lists of a message are limited together.
+func TestDecode_LimitsTheItemsOfAllLists(t *testing.T) {
+	const tooMany = "invalid_message at /: items"
+	nine := []int{999, 999, 999, 999, 999, 999, 999, 999, 999} // and the tenth
+	for _, tc := range []struct{ name, within, beyond string }{
+		{"one list", unseenCommands(10_000), unseenCommands(10_001)},
+		{
+			"diffs spread over records",
+			approvals(append(slices.Clone(nine), 999)...),
+			approvals(append(slices.Clone(nine), 1000)...),
+		},
+		{
+			"an unknown field of hello",
+			helloWith(`"later":{"x":[` + joined("0", 10_000) + `]}`),
+			helloWith(`"later":{"x":[` + joined("0", 10_001) + `]}`),
+		},
+		{
+			"lists in lists",
+			helloWith(`"later":[` + joined(`[0,0,0,0]`, 2000) + `]`),
+			helloWith(`"later":[` + joined(`[0,0,0,0]`, 2000) + `,0]`),
+		},
+	} {
+		assert.NoError(t, decodeEdge(tc.within), tc.name)
+		assert.EqualError(t, decodeEdge(tc.beyond), tooMany, tc.name)
+		found := protocolError(t, decodeEdge(tc.beyond))
+		assert.Equal(t, "invalid_message", found.Reason, tc.name)
+		assert.Empty(t, found.At, tc.name)
+	}
+	assert.EqualError(t, protocol.Validate("SessionList", []byte(`{"items":[`+joined("0", 10_001)+`]}`)), tooMany)
+}
+
+// A message that breaks both limits is always reported the same way, although
+// the fields of an object are walked in no fixed order.
+func TestDecode_TooManyItemsBeforeAnOutsizedNumber(t *testing.T) {
+	data := helloWith(`"a":1e999999,"b":[` + joined("0", 10_001) + `],"c":1e999999`)
+	for range 20 {
+		require.EqualError(t, decodeEdge(data), "invalid_message at /: items")
+	}
+}
+
+// The largest message the server reads, made of bad items, took more than 9 GB
+// before the limit.
+func TestDecode_RefusesAHugeListCheaply(t *testing.T) {
+	data := []byte(`{"type":"records","sessionId":"s1","records":[` + joined("0", 2<<20) + `]}`)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := protocol.DecodeEdgeToCenter(data)
+	runtime.ReadMemStats(&after)
+	assert.EqualError(t, err, "invalid_message at /: items")
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<30))
 }
 
 func TestEncode_RefusesAnInvalidMessage(t *testing.T) {

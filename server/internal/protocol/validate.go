@@ -60,8 +60,8 @@ func parse(data []byte) (any, error) {
 	// encoding/json would silently replace invalid bytes.
 	if utf8.Valid(data) {
 		if value, err := jsonschema.UnmarshalJSON(bytes.NewReader(data)); err == nil {
-			if hasOutsizedNumber(value) {
-				return nil, invalidMessage("", "number")
+			if rule := exceededLimit(value); rule != "" {
+				return nil, invalidMessage("", rule)
 			}
 			return value, nil
 		}
@@ -70,33 +70,65 @@ func parse(data []byte) (any, error) {
 	return nil, &Error{Reason: reasonInvalidJSON}
 }
 
+// Limits on what a message holds, checked before the library sees it.
+//
 // The library turns every number that it checks into an exact fraction. That
 // takes milliseconds for the few bytes of 1e999999 and seconds for a number of
-// millions of digits, so such numbers are refused before it sees them. No
-// message needs them.
+// millions of digits. It also collects every fault: a few MiB of bad list items
+// make it allocate gigabytes. No message needs such numbers or so many items.
 const (
 	maxNumberLength   = 64
 	maxExponentDigits = 3
+	maxListItems      = 10_000 // of all lists of a message together
 )
 
-func hasOutsizedNumber(value any) bool {
+// exceededLimit returns the name of the limit that value is beyond, or "".
+func exceededLimit(value any) string {
+	l := limits{}
+	switch {
+	case !l.walk(value):
+		return "items"
+	case l.outsizedNumber:
+		return "number"
+	}
+	return ""
+}
+
+type limits struct {
+	items          int
+	outsizedNumber bool
+}
+
+// walk stops, and returns false, as soon as there are too many items. An
+// outsized number does not stop it: objects are walked in no fixed order, and
+// which limit is reported must not depend on it.
+func (l *limits) walk(value any) bool {
 	switch v := value.(type) {
 	case json.Number:
 		exponent := ""
 		if i := strings.IndexAny(string(v), "eE"); i >= 0 {
 			exponent = strings.TrimLeft(string(v[i+1:]), "+-")
 		}
-		return len(v) > maxNumberLength || len(exponent) > maxExponentDigits
+		if len(v) > maxNumberLength || len(exponent) > maxExponentDigits {
+			l.outsizedNumber = true
+		}
 	case []any:
-		return slices.ContainsFunc(v, hasOutsizedNumber)
+		if l.items += len(v); l.items > maxListItems {
+			return false
+		}
+		for _, item := range v {
+			if !l.walk(item) {
+				return false
+			}
+		}
 	case map[string]any:
 		for _, item := range v {
-			if hasOutsizedNumber(item) {
-				return true
+			if !l.walk(item) {
+				return false
 			}
 		}
 	}
-	return false
+	return true
 }
 
 // marshal encodes without escaping <, > and &, which would make text up to six
