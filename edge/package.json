@@ -18,6 +18,9 @@
     "test": "vitest run",
     "build": "tsup"
   },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.16.1"
+  },
   "devDependencies": {
     "@nerveagents/protocol": "workspace:*",
     "@types/node": "22.20.8",
