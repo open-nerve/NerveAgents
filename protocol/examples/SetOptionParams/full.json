@@ -1,0 +1,11 @@
+{
+  "sessionId": "s1",
+  "agent": "codex",
+  "cwd": "/home/u/project",
+  "nativeSessionId": "native-s1",
+  "options": {
+    "effort": "medium"
+  },
+  "option": "effort",
+  "value": "high"
+}

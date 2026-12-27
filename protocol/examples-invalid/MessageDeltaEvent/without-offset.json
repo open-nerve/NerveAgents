@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "keyword": "required",
+    "path": ""
+  },
+  "value": {
+    "kind": "message_delta",
+    "messageId": "m1",
+    "text": "正在"
+  }
+}

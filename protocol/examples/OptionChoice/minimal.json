@@ -1,0 +1,13 @@
+{
+  "current": "model-a",
+  "choices": [
+    {
+      "value": "model-a",
+      "label": "Model A"
+    },
+    {
+      "value": "model-b",
+      "label": "Model B"
+    }
+  ]
+}

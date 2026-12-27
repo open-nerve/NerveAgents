@@ -1,0 +1,10 @@
+{
+  "reason": "failed",
+  "usage": {
+    "inputTokens": 1200,
+    "outputTokens": 300,
+    "totalTokens": 1500
+  },
+  "durationMs": 5400,
+  "message": "adapter exited"
+}

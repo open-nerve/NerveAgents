@@ -1,0 +1,11 @@
+{
+  "type": "live",
+  "sessionId": "s1",
+  "turnId": "t1",
+  "event": {
+    "kind": "message_delta",
+    "messageId": "m1",
+    "offset": 0,
+    "text": "正在"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "type": "command",
+  "commandId": "c1",
+  "kind": "check_dir",
+  "params": {
+    "path": "~/project"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "expect": {
+    "keyword": "minimum",
+    "path": "/offset"
+  },
+  "value": {
+    "kind": "message_delta",
+    "messageId": "m1",
+    "offset": -1,
+    "text": "正在"
+  }
+}

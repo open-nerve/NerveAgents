@@ -1,0 +1,13 @@
+{
+  "expect": {
+    "keyword": "minimum",
+    "path": "/protocolVersion"
+  },
+  "value": {
+    "type": "hello",
+    "protocolVersion": 0,
+    "edgeVersion": "0.1.0",
+    "machineId": "m1",
+    "credential": "example-credential"
+  }
+}

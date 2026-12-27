@@ -1,0 +1,11 @@
+{
+  "seq": 5,
+  "turnId": "t1",
+  "at": "2026-12-28T09:30:00.000Z",
+  "kind": "notice",
+  "body": {
+    "code": "option_invalid",
+    "message": "model is not offered",
+    "option": "model"
+  }
+}

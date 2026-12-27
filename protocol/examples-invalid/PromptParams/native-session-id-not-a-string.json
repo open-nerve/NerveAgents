@@ -1,0 +1,16 @@
+{
+  "expect": {
+    "keyword": "type",
+    "path": "/nativeSessionId"
+  },
+  "value": {
+    "sessionId": "s1",
+    "turnId": "t1",
+    "text": "修一下测试",
+    "agent": "codex",
+    "cwd": "/home/u/project",
+    "nativeSessionId": 7,
+    "options": {},
+    "lastSeq": 12
+  }
+}

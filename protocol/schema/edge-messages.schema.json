@@ -1,0 +1,892 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nerveagents.dev/schema/edge-messages.schema.json",
+  "$defs": {
+    "EnrollRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "hostname", "platform", "arch"],
+      "properties": {
+        "code": {
+          "description": "接入码明文",
+          "type": "string",
+          "minLength": 1
+        },
+        "hostname": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arch": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "EnrollResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["machineId", "credential"],
+      "properties": {
+        "machineId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "credential": {
+          "description": "这台机器的长期凭证，只在这里返回一次",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "MachineOS": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["platform", "arch", "hostname"],
+      "properties": {
+        "platform": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arch": {
+          "type": "string",
+          "minLength": 1
+        },
+        "hostname": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "AgentStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "installed"],
+      "properties": {
+        "kind": {
+          "$ref": "options.schema.json#/$defs/AgentKind"
+        },
+        "installed": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "minVersion": {
+          "description": "适配器支持的最低 CLI 版本",
+          "type": "string",
+          "minLength": 1
+        },
+        "verifiedVersion": {
+          "description": "我们验证过的 CLI 版本",
+          "type": "string",
+          "minLength": 1
+        },
+        "signedIn": {
+          "type": "boolean"
+        },
+        "plan": {
+          "description": "账号的套餐名称",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "Hello": {
+      "type": "object",
+      "description": "任何协议版本都必须读得懂：允许未知字段，已有字段以后不能改",
+      "required": ["type", "protocolVersion", "edgeVersion", "machineId", "credential"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["hello"]
+        },
+        "protocolVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "edgeVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "machineId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "credential": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "HelloOK": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "serverVersion"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["hello_ok"]
+        },
+        "serverVersion": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "HelloRejected": {
+      "description": "任何协议版本都必须读得懂：允许未知字段，已有字段以后不能改，reason 的取值也不能增减",
+      "type": "object",
+      "required": ["type", "reason", "message"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["hello_rejected"]
+        },
+        "reason": {
+          "type": "string",
+          "enum": ["protocol_mismatch", "credential_invalid"]
+        },
+        "requiredProtocolVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "MachineStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "os", "agents"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["machine_status"]
+        },
+        "os": {
+          "$ref": "#/$defs/MachineOS"
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentStatus"
+          }
+        }
+      }
+    },
+    "Records": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId", "records"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["records"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "records": {
+          "type": "array",
+          "items": {
+            "$ref": "records.schema.json#/$defs/DurableRecord"
+          },
+          "minItems": 1
+        }
+      }
+    },
+    "RecordsAck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId", "ackedSeq"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["records_ack"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ackedSeq": {
+          "description": "中心已经收到的最大 seq",
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "SessionGone": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["session_gone"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "SessionInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["session_info"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "options": {
+          "$ref": "options.schema.json#/$defs/SessionOptions"
+        }
+      }
+    },
+    "Live": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId", "turnId", "event"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["live"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "event": {
+          "$ref": "records.schema.json#/$defs/LiveEvent"
+        }
+      }
+    },
+    "Watch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId", "on"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["watch"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "on": {
+          "description": "是否有网页在看这个会话，决定要不要发实时内容",
+          "type": "boolean"
+        }
+      }
+    },
+    "CommandKind": {
+      "type": "string",
+      "enum": [
+        "check_dir",
+        "list_options",
+        "prompt",
+        "cancel",
+        "answer_approval",
+        "set_option",
+        "close_session"
+      ]
+    },
+    "CheckDirParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ListOptionsParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent", "cwd"],
+      "properties": {
+        "agent": {
+          "$ref": "options.schema.json#/$defs/AgentKind"
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "PromptParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sessionId",
+        "turnId",
+        "text",
+        "agent",
+        "cwd",
+        "nativeSessionId",
+        "options",
+        "lastSeq"
+      ],
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent": {
+          "$ref": "options.schema.json#/$defs/AgentKind"
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nativeSessionId": {
+          "description": "null 表示这是会话的第一条消息",
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "options": {
+          "$ref": "options.schema.json#/$defs/ChosenOptions"
+        },
+        "lastSeq": {
+          "description": "中心已有的最大 seq，没有则为 0。边缘给新记录编的号，是本机记得的最大号和它两者中较大的那个加一",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "CancelParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sessionId", "turnId"],
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "AnswerApprovalParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sessionId", "approvalId", "optionId"],
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "approvalId": {
+          "description": "由边缘生成，在会话内永不重复，适配器重启后也不重复",
+          "type": "string",
+          "minLength": 1
+        },
+        "optionId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "SetOptionParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sessionId", "agent", "cwd", "nativeSessionId", "options", "option", "value"],
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent": {
+          "$ref": "options.schema.json#/$defs/AgentKind"
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nativeSessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "options": {
+          "description": "改动之前的选项",
+          "$ref": "options.schema.json#/$defs/ChosenOptions"
+        },
+        "option": {
+          "$ref": "options.schema.json#/$defs/OptionId"
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "CloseSessionParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sessionId"],
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "CheckDirCommand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "commandId", "kind", "params"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["command"]
+        },
+        "commandId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["check_dir"]
+        },
+        "params": {
+          "$ref": "#/$defs/CheckDirParams"
+        }
+      }
+    },
+    "ListOptionsCommand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "commandId", "kind", "params"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["command"]
+        },
+        "commandId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["list_options"]
+        },
+        "params": {
+          "$ref": "#/$defs/ListOptionsParams"
+        }
+      }
+    },
+    "PromptCommand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "commandId", "kind", "params"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["command"]
+        },
+        "commandId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["prompt"]
+        },
+        "params": {
+          "$ref": "#/$defs/PromptParams"
+        }
+      }
+    },
+    "CancelCommand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "commandId", "kind", "params"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["command"]
+        },
+        "commandId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["cancel"]
+        },
+        "params": {
+          "$ref": "#/$defs/CancelParams"
+        }
+      }
+    },
+    "AnswerApprovalCommand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "commandId", "kind", "params"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["command"]
+        },
+        "commandId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["answer_approval"]
+        },
+        "params": {
+          "$ref": "#/$defs/AnswerApprovalParams"
+        }
+      }
+    },
+    "SetOptionCommand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "commandId", "kind", "params"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["command"]
+        },
+        "commandId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["set_option"]
+        },
+        "params": {
+          "$ref": "#/$defs/SetOptionParams"
+        }
+      }
+    },
+    "CloseSessionCommand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "commandId", "kind", "params"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["command"]
+        },
+        "commandId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["close_session"]
+        },
+        "params": {
+          "$ref": "#/$defs/CloseSessionParams"
+        }
+      }
+    },
+    "Command": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/CheckDirCommand"
+        },
+        {
+          "$ref": "#/$defs/ListOptionsCommand"
+        },
+        {
+          "$ref": "#/$defs/PromptCommand"
+        },
+        {
+          "$ref": "#/$defs/CancelCommand"
+        },
+        {
+          "$ref": "#/$defs/AnswerApprovalCommand"
+        },
+        {
+          "$ref": "#/$defs/SetOptionCommand"
+        },
+        {
+          "$ref": "#/$defs/CloseSessionCommand"
+        }
+      ]
+    },
+    "CheckDirResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resolvedPath"],
+      "properties": {
+        "resolvedPath": {
+          "description": "解析符号链接之后的真实路径",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ListOptionsResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["options"],
+      "properties": {
+        "options": {
+          "$ref": "options.schema.json#/$defs/SessionOptions"
+        }
+      }
+    },
+    "PromptResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nativeSessionId"],
+      "properties": {
+        "nativeSessionId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "SetOptionResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["options"],
+      "properties": {
+        "options": {
+          "$ref": "options.schema.json#/$defs/SessionOptions"
+        }
+      }
+    },
+    "CommandResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "commandId", "ok"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["command_result"]
+        },
+        "commandId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "result": {
+          "description": "形状由指令的 kind 决定，见各个 …Result 定义",
+          "type": "object"
+        },
+        "error": {
+          "$ref": "errors.schema.json#/$defs/ErrorDetail"
+        }
+      },
+      "if": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error": false
+        }
+      },
+      "else": {
+        "required": ["error"],
+        "properties": {
+          "result": false
+        }
+      }
+    },
+    "CommandResultAck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "commandId"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["command_result_ack"]
+        },
+        "commandId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "CommandsPending": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "commandIds"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["commands_pending"]
+        },
+        "commandIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "SeenCommand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commandId", "ok"],
+      "properties": {
+        "commandId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "result": {
+          "description": "形状由指令的 kind 决定，见各个 …Result 定义",
+          "type": "object"
+        },
+        "error": {
+          "$ref": "errors.schema.json#/$defs/ErrorDetail"
+        }
+      },
+      "if": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error": false
+        }
+      },
+      "else": {
+        "required": ["error"],
+        "properties": {
+          "result": false
+        }
+      }
+    },
+    "CommandsState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "seen", "running", "unseen"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["commands_state"]
+        },
+        "seen": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SeenCommand"
+          }
+        },
+        "running": {
+          "description": "收到了、正在执行的指令，结果稍后用 command_result 报；中心继续等，不重发",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "unseen": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "EdgeToCenter": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Hello"
+        },
+        {
+          "$ref": "#/$defs/MachineStatus"
+        },
+        {
+          "$ref": "#/$defs/Records"
+        },
+        {
+          "$ref": "#/$defs/SessionInfo"
+        },
+        {
+          "$ref": "#/$defs/Live"
+        },
+        {
+          "$ref": "#/$defs/CommandResult"
+        },
+        {
+          "$ref": "#/$defs/CommandsState"
+        }
+      ]
+    },
+    "CenterToEdge": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/HelloOK"
+        },
+        {
+          "$ref": "#/$defs/HelloRejected"
+        },
+        {
+          "$ref": "#/$defs/RecordsAck"
+        },
+        {
+          "$ref": "#/$defs/SessionGone"
+        },
+        {
+          "$ref": "#/$defs/Watch"
+        },
+        {
+          "$ref": "#/$defs/Command"
+        },
+        {
+          "$ref": "#/$defs/CommandResultAck"
+        },
+        {
+          "$ref": "#/$defs/CommandsPending"
+        }
+      ]
+    }
+  }
+}

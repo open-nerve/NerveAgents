@@ -1,0 +1,40 @@
+{
+  "id": 4,
+  "turnId": "t1",
+  "at": "2026-12-28T09:30:00.000Z",
+  "kind": "approval",
+  "body": {
+    "approvalId": "ap3",
+    "toolKind": "edit",
+    "title": "Edit 2 files",
+    "detail": {
+      "diffs": [
+        {
+          "path": "/home/u/project/new.txt",
+          "oldText": null,
+          "newText": "hello\n"
+        },
+        {
+          "path": "/home/u/project/a.txt",
+          "oldText": "old\n",
+          "newText": "new\n"
+        }
+      ]
+    },
+    "options": [
+      {
+        "optionId": "allow",
+        "kind": "allow_once",
+        "label": "Allow"
+      },
+      {
+        "optionId": "no",
+        "kind": "reject_once",
+        "label": "Reject"
+      }
+    ],
+    "state": {
+      "status": "expired"
+    }
+  }
+}

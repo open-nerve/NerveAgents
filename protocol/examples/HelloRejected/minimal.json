@@ -1,0 +1,5 @@
+{
+  "type": "hello_rejected",
+  "reason": "credential_invalid",
+  "message": "credential was revoked"
+}

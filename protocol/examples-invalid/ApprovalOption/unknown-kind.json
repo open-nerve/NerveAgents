@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "keyword": "enum",
+    "path": "/kind"
+  },
+  "value": {
+    "optionId": "allow",
+    "kind": "allow_forever",
+    "label": "Allow"
+  }
+}

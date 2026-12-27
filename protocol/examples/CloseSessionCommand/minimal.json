@@ -1,0 +1,8 @@
+{
+  "type": "command",
+  "commandId": "c1",
+  "kind": "close_session",
+  "params": {
+    "sessionId": "s1"
+  }
+}

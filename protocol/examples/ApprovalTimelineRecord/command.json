@@ -1,0 +1,31 @@
+{
+  "id": 3,
+  "turnId": "t1",
+  "at": "2026-12-28T09:30:00.000Z",
+  "kind": "approval",
+  "body": {
+    "approvalId": "ap2",
+    "toolKind": "execute",
+    "title": "Run npm test",
+    "detail": {
+      "command": "npm test",
+      "cwd": "/home/u/project"
+    },
+    "options": [
+      {
+        "optionId": "allow",
+        "kind": "allow_once",
+        "label": "Allow"
+      },
+      {
+        "optionId": "no",
+        "kind": "reject_once",
+        "label": "Reject"
+      }
+    ],
+    "state": {
+      "status": "answered",
+      "optionId": "allow"
+    }
+  }
+}

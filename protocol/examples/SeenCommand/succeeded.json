@@ -1,0 +1,7 @@
+{
+  "commandId": "c1",
+  "ok": true,
+  "result": {
+    "nativeSessionId": "native-s1"
+  }
+}

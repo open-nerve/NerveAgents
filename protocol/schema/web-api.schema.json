@@ -1,0 +1,944 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nerveagents.dev/schema/web-api.schema.json",
+  "$defs": {
+    "ErrorBody": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
+        "error": {
+          "$ref": "errors.schema.json#/$defs/ErrorDetail"
+        }
+      }
+    },
+    "LoginRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["password"],
+      "properties": {
+        "password": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ChangePasswordRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["currentPassword", "newPassword"],
+      "properties": {
+        "currentPassword": {
+          "type": "string",
+          "minLength": 1
+        },
+        "newPassword": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "Me": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["serverVersion", "edgeVersion"],
+      "properties": {
+        "serverVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "edgeVersion": {
+          "description": "中心提供下载的边缘程序版本，用来判断机器是否落后",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "EnrollCode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "status", "createdAt", "expiresAt"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": ["unused", "used", "revoked", "expired"]
+        },
+        "createdAt": {
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "expiresAt": {
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        }
+      }
+    },
+    "CreatedEnrollCode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "code", "expiresAt", "installCommand"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "code": {
+          "description": "接入码明文，只在创建时返回这一次",
+          "type": "string",
+          "minLength": 1
+        },
+        "expiresAt": {
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "installCommand": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "MachineState": {
+      "description": "needs_upgrade：边缘的协议版本和中心不一致，升级前不能工作",
+      "type": "string",
+      "enum": ["online", "offline", "needs_upgrade"]
+    },
+    "Machine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "status", "lastSeenAt", "edgeVersion", "os", "agents"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "$ref": "#/$defs/MachineState"
+        },
+        "lastSeenAt": {
+          "type": ["string", "null"],
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+        },
+        "edgeVersion": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "os": {
+          "oneOf": [
+            {
+              "$ref": "edge-messages.schema.json#/$defs/MachineOS"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "edge-messages.schema.json#/$defs/AgentStatus"
+          }
+        }
+      }
+    },
+    "EnrollCodeList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EnrollCode"
+          }
+        }
+      }
+    },
+    "MachineList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Machine"
+          }
+        }
+      }
+    },
+    "ProjectList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Project"
+          }
+        }
+      }
+    },
+    "SessionList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Session"
+          }
+        }
+      }
+    },
+    "RenameRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "Project": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "machineId", "path", "name"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "machineId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "CreateProjectRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "Session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "projectId",
+        "agent",
+        "title",
+        "chosenOptions",
+        "options",
+        "currentTurn",
+        "createdAt",
+        "updatedAt"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent": {
+          "$ref": "options.schema.json#/$defs/AgentKind"
+        },
+        "title": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "chosenOptions": {
+          "$ref": "options.schema.json#/$defs/ChosenOptions"
+        },
+        "options": {
+          "oneOf": [
+            {
+              "$ref": "options.schema.json#/$defs/SessionOptions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "currentTurn": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Turn"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "createdAt": {
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "updatedAt": {
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        }
+      }
+    },
+    "CreateSessionRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent", "options"],
+      "properties": {
+        "agent": {
+          "$ref": "options.schema.json#/$defs/AgentKind"
+        },
+        "options": {
+          "$ref": "options.schema.json#/$defs/ChosenOptions"
+        }
+      }
+    },
+    "UpdateSessionRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title"],
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "Turn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "index", "status", "startedAt", "endedAt"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "index": {
+          "description": "回合在会话里的序号",
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "records.schema.json#/$defs/TurnStatus"
+        },
+        "startedAt": {
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "endedAt": {
+          "type": ["string", "null"],
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+        },
+        "usage": {
+          "$ref": "records.schema.json#/$defs/Usage"
+        }
+      }
+    },
+    "UserMessageBody": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ApprovalState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["pending", "answered", "expired"]
+        },
+        "optionId": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["answered"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "optionId": true
+        },
+        "required": ["optionId"]
+      },
+      "else": {
+        "properties": {
+          "optionId": false
+        }
+      }
+    },
+    "ApprovalBody": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approvalId", "toolKind", "title", "detail", "options", "state"],
+      "properties": {
+        "approvalId": {
+          "description": "由边缘生成，在会话内永不重复，适配器重启后也不重复",
+          "type": "string",
+          "minLength": 1
+        },
+        "toolKind": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "detail": {
+          "$ref": "records.schema.json#/$defs/ApprovalDetail"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "records.schema.json#/$defs/ApprovalOption"
+          }
+        },
+        "state": {
+          "$ref": "#/$defs/ApprovalState"
+        }
+      }
+    },
+    "UserMessageTimelineRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "turnId", "at", "kind", "body"],
+      "properties": {
+        "id": {
+          "description": "中心分配的记录编号，决定显示顺序",
+          "type": "integer",
+          "minimum": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "description": "只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间",
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["user_message"]
+        },
+        "body": {
+          "$ref": "#/$defs/UserMessageBody"
+        }
+      }
+    },
+    "AgentMessageTimelineRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "turnId", "at", "kind", "messageId", "body"],
+      "properties": {
+        "id": {
+          "description": "中心分配的记录编号，决定显示顺序",
+          "type": "integer",
+          "minimum": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "description": "只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间",
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["agent_message"]
+        },
+        "messageId": {
+          "description": "等于边缘记录的 nativeId，也就是实时片段里的 messageId；网页据此用整段替换实时片段",
+          "type": "string",
+          "minLength": 1
+        },
+        "body": {
+          "$ref": "records.schema.json#/$defs/AgentMessageBody"
+        }
+      }
+    },
+    "ApprovalTimelineRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "turnId", "at", "kind", "body"],
+      "properties": {
+        "id": {
+          "description": "中心分配的记录编号，决定显示顺序",
+          "type": "integer",
+          "minimum": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "description": "只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间",
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["approval"]
+        },
+        "body": {
+          "$ref": "#/$defs/ApprovalBody"
+        }
+      }
+    },
+    "TurnEndTimelineRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "turnId", "at", "kind", "body"],
+      "properties": {
+        "id": {
+          "description": "中心分配的记录编号，决定显示顺序",
+          "type": "integer",
+          "minimum": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "description": "只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间",
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["turn_end"]
+        },
+        "body": {
+          "$ref": "records.schema.json#/$defs/TurnEndBody"
+        }
+      }
+    },
+    "NoticeTimelineRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "turnId", "at", "kind", "body"],
+      "properties": {
+        "id": {
+          "description": "中心分配的记录编号，决定显示顺序",
+          "type": "integer",
+          "minimum": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "description": "只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间",
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["notice"]
+        },
+        "body": {
+          "$ref": "records.schema.json#/$defs/NoticeBody"
+        }
+      }
+    },
+    "TimelineRecord": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/UserMessageTimelineRecord"
+        },
+        {
+          "$ref": "#/$defs/AgentMessageTimelineRecord"
+        },
+        {
+          "$ref": "#/$defs/ApprovalTimelineRecord"
+        },
+        {
+          "$ref": "#/$defs/TurnEndTimelineRecord"
+        },
+        {
+          "$ref": "#/$defs/NoticeTimelineRecord"
+        }
+      ]
+    },
+    "RecordPage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["records", "hasMore"],
+      "properties": {
+        "records": {
+          "description": "按编号从小到大",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TimelineRecord"
+          }
+        },
+        "hasMore": {
+          "type": "boolean"
+        }
+      }
+    },
+    "PromptRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "PromptResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["turnId", "commandId"],
+      "properties": {
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "commandId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "CommandAccepted": {
+      "type": "object",
+      "description": "取消和回答审批的响应，不等边缘执行完；之后的进展看 command 事件",
+      "additionalProperties": false,
+      "required": ["commandId"],
+      "properties": {
+        "commandId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "AnswerApprovalRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["optionId"],
+      "properties": {
+        "optionId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "SetOptionRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["option", "value"],
+      "properties": {
+        "option": {
+          "$ref": "options.schema.json#/$defs/OptionId"
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "CommandStatus": {
+      "description": "unknown：发出后连接断开，结果未知；undelivered：边缘没见过且已过期限",
+      "type": "string",
+      "enum": ["pending", "sent", "unknown", "done", "failed", "undelivered"]
+    },
+    "CommandState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "sessionId", "status"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "$ref": "edge-messages.schema.json#/$defs/CommandKind"
+        },
+        "sessionId": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "status": {
+          "$ref": "#/$defs/CommandStatus"
+        },
+        "error": {
+          "$ref": "errors.schema.json#/$defs/ErrorDetail"
+        }
+      }
+    },
+    "Subscribe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["subscribe"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "Unsubscribe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["unsubscribe"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "WebToCenter": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Subscribe"
+        },
+        {
+          "$ref": "#/$defs/Unsubscribe"
+        }
+      ]
+    },
+    "RecordPush": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId", "record"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["record"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "record": {
+          "$ref": "#/$defs/TimelineRecord"
+        }
+      }
+    },
+    "TurnPush": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId", "turn"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["turn"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turn": {
+          "$ref": "#/$defs/Turn"
+        }
+      }
+    },
+    "ApprovalPush": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId", "recordId", "state"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["approval"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "recordId": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "state": {
+          "$ref": "#/$defs/ApprovalState"
+        }
+      }
+    },
+    "LivePush": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId", "turnId", "event"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["live"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "event": {
+          "$ref": "records.schema.json#/$defs/LiveEvent"
+        }
+      }
+    },
+    "SessionPush": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "session"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["session"]
+        },
+        "session": {
+          "$ref": "#/$defs/Session"
+        }
+      }
+    },
+    "CommandPush": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "command"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["command"]
+        },
+        "command": {
+          "$ref": "#/$defs/CommandState"
+        }
+      }
+    },
+    "MachinePush": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "machine"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["machine"]
+        },
+        "machine": {
+          "$ref": "#/$defs/Machine"
+        }
+      }
+    },
+    "SessionRemovedPush": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["session_removed"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "MachineRemovedPush": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "machineId"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["machine_removed"]
+        },
+        "machineId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "KeepalivePush": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["keepalive"]
+        }
+      }
+    },
+    "CenterToWeb": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/RecordPush"
+        },
+        {
+          "$ref": "#/$defs/TurnPush"
+        },
+        {
+          "$ref": "#/$defs/ApprovalPush"
+        },
+        {
+          "$ref": "#/$defs/LivePush"
+        },
+        {
+          "$ref": "#/$defs/SessionPush"
+        },
+        {
+          "$ref": "#/$defs/CommandPush"
+        },
+        {
+          "$ref": "#/$defs/MachinePush"
+        },
+        {
+          "$ref": "#/$defs/SessionRemovedPush"
+        },
+        {
+          "$ref": "#/$defs/MachineRemovedPush"
+        },
+        {
+          "$ref": "#/$defs/KeepalivePush"
+        }
+      ]
+    }
+  }
+}

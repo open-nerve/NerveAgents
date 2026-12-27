@@ -1,0 +1,12 @@
+{
+  "expect": {
+    "keyword": "minimum",
+    "path": "/requiredProtocolVersion"
+  },
+  "value": {
+    "type": "hello_rejected",
+    "reason": "credential_invalid",
+    "message": "credential was revoked",
+    "requiredProtocolVersion": 0
+  }
+}

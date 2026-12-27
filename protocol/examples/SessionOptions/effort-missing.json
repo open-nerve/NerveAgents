@@ -1,0 +1,25 @@
+{
+  "model": {
+    "current": "model-a",
+    "choices": [
+      {
+        "value": "model-a",
+        "label": "Model A"
+      },
+      {
+        "value": "model-b",
+        "label": "Model B"
+      }
+    ]
+  },
+  "effort": null,
+  "mode": {
+    "current": "ask",
+    "choices": [
+      {
+        "value": "ask",
+        "label": "Ask"
+      }
+    ]
+  }
+}

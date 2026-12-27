@@ -1,0 +1,407 @@
+[
+  {
+    "name": "a turn_end reason that is not listed",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-01-01T00:00:00.000Z",
+          "kind": "turn_end",
+          "body": {
+            "reason": "secret-reason"
+          }
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0/body/reason"
+  },
+  {
+    "name": "turn_end with an empty body",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-01-01T00:00:00.000Z",
+          "kind": "turn_end",
+          "body": {}
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0/body"
+  },
+  {
+    "name": "notice with a null body",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-01-01T00:00:00.000Z",
+          "kind": "notice",
+          "body": null
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0/body"
+  },
+  {
+    "name": "approval_resolved with an extra body field",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-01-01T00:00:00.000Z",
+          "kind": "approval_resolved",
+          "body": {
+            "approvalId": "secret-id",
+            "outcome": "expired",
+            "secret-key": 1
+          }
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0/body"
+  },
+  {
+    "name": "an answered approval without the option",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-12-28T09:30:00.000Z",
+          "kind": "approval_resolved",
+          "body": {
+            "approvalId": "secret-id",
+            "outcome": "answered"
+          }
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0/body"
+  },
+  {
+    "name": "an expired approval with an option",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-12-28T09:30:00.000Z",
+          "kind": "approval_resolved",
+          "body": {
+            "approvalId": "secret-id",
+            "outcome": "expired",
+            "optionId": "secret-option"
+          }
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0/body/optionId"
+  },
+  {
+    "name": "the second record of two",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-01-01T00:00:00.000Z",
+          "kind": "agent_message",
+          "body": {
+            "text": "secret-text"
+          },
+          "nativeId": "msg-1"
+        },
+        {
+          "seq": 2,
+          "turnId": "t1",
+          "at": "2026-01-01T00:00:00.000Z",
+          "kind": "turn_end",
+          "body": {
+            "reason": "secret-reason"
+          }
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/1/body/reason"
+  },
+  {
+    "name": "two wrong records",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-01-01T00:00:00.000Z",
+          "kind": "notice",
+          "body": {
+            "code": "internal"
+          }
+        },
+        {
+          "seq": 2,
+          "turnId": "t1",
+          "at": "2026-01-01T00:00:00.000Z",
+          "kind": "turn_end",
+          "body": {
+            "reason": "secret-reason"
+          }
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0/body"
+  },
+  {
+    "name": "the second diff of an approval record",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-01-01T00:00:00.000Z",
+          "kind": "approval_requested",
+          "body": {
+            "approvalId": "a1",
+            "toolKind": "edit",
+            "title": "secret-title",
+            "detail": {
+              "diffs": [
+                {
+                  "path": "secret-a",
+                  "oldText": null,
+                  "newText": "secret-new"
+                },
+                {
+                  "path": "secret-b",
+                  "oldText": null,
+                  "newText": 5
+                }
+              ]
+            },
+            "options": []
+          }
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0/body/detail/diffs/1/newText"
+  },
+  {
+    "name": "a record with an unknown kind",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-01-01T00:00:00.000Z",
+          "kind": "secret-kind",
+          "body": {}
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0/kind"
+  },
+  {
+    "name": "a record without a kind",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-01-01T00:00:00.000Z",
+          "body": {
+            "text": "secret"
+          }
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0/kind"
+  },
+  {
+    "name": "a record that is a string",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": ["secret-record"]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0"
+  },
+  {
+    "name": "a wrong outer field with good records",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-01-01T00:00:00.000Z",
+          "kind": "agent_message",
+          "body": {
+            "text": "secret-text"
+          },
+          "nativeId": "msg-1"
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/sessionId"
+  },
+  {
+    "name": "a wrong outer field together with a wrong record",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "",
+      "records": [
+        {
+          "seq": 2,
+          "turnId": "t1",
+          "at": "2026-01-01T00:00:00.000Z",
+          "kind": "turn_end",
+          "body": {
+            "reason": "secret-reason"
+          }
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0/body/reason"
+  },
+  {
+    "name": "a live usage event with an extra field",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "live",
+      "sessionId": "s1",
+      "turnId": "t1",
+      "event": {
+        "kind": "usage",
+        "used": 1,
+        "size": 2,
+        "secret-key": 1
+      }
+    },
+    "reason": "invalid_message",
+    "at": "/event"
+  },
+  {
+    "name": "a successful command result that carries an error",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "command_result",
+      "commandId": "c1",
+      "ok": true,
+      "error": {
+        "code": "internal",
+        "message": "secret-message"
+      }
+    },
+    "reason": "invalid_message",
+    "at": "/error"
+  },
+  {
+    "name": "an unknown command kind",
+    "direction": "CenterToEdge",
+    "message": {
+      "type": "command",
+      "commandId": "c1",
+      "kind": "secret"
+    },
+    "reason": "invalid_message",
+    "at": "/kind"
+  },
+  {
+    "name": "a command without a kind",
+    "direction": "CenterToEdge",
+    "message": {
+      "type": "command",
+      "commandId": "c1"
+    },
+    "reason": "invalid_message",
+    "at": "/kind"
+  },
+  {
+    "name": "params of another command kind",
+    "direction": "CenterToEdge",
+    "message": {
+      "type": "command",
+      "commandId": "c1",
+      "kind": "check_dir",
+      "params": {}
+    },
+    "reason": "invalid_message",
+    "at": "/params"
+  },
+  {
+    "name": "a command with wrong params",
+    "direction": "CenterToEdge",
+    "message": {
+      "type": "command",
+      "commandId": "c1",
+      "kind": "prompt",
+      "params": {
+        "sessionId": "s1",
+        "turnId": "t1",
+        "text": "",
+        "agent": "codex",
+        "cwd": "/home/u/project",
+        "nativeSessionId": "native-s1",
+        "options": {},
+        "lastSeq": 0
+      }
+    },
+    "reason": "invalid_message",
+    "at": "/params/text"
+  }
+]

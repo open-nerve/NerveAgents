@@ -1,0 +1,9 @@
+{
+  "type": "command",
+  "commandId": "c1",
+  "kind": "list_options",
+  "params": {
+    "agent": "codex",
+    "cwd": "/home/u/project"
+  }
+}

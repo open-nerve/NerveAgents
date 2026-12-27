@@ -16,7 +16,7 @@ describe('nerveagents-edge', () => {
   it('prints the version', async () => {
     const c = capture()
     expect(await runCli(['--version'], c.io)).toBe(0)
-    expect(c.out.join('')).toBe(`${pkg.version}\n`)
+    expect(c.out.join('')).toBe(`${pkg.version} (protocol 1)\n`)
     expect(c.err).toEqual([])
   })
 

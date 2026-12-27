@@ -1,0 +1,8 @@
+{
+  "type": "command_result",
+  "commandId": "c1",
+  "ok": true,
+  "result": {
+    "resolvedPath": "/home/u/project"
+  }
+}

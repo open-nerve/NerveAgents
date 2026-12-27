@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "keyword": "minimum",
+    "path": "/size"
+  },
+  "value": {
+    "kind": "usage",
+    "used": 1024,
+    "size": -1
+  }
+}

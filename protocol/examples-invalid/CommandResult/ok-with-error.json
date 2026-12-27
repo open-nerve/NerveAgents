@@ -1,0 +1,15 @@
+{
+  "expect": {
+    "keyword": "false schema",
+    "path": "/error"
+  },
+  "value": {
+    "type": "command_result",
+    "commandId": "c1",
+    "ok": true,
+    "error": {
+      "code": "dir_not_found",
+      "message": "directory does not exist"
+    }
+  }
+}

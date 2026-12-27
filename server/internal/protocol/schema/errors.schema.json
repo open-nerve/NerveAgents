@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nerveagents.dev/schema/errors.schema.json",
+  "$defs": {
+    "ErrorCode": {
+      "type": "string",
+      "enum": [
+        "machine_offline",
+        "dir_not_found",
+        "dir_not_a_directory",
+        "dir_not_allowed",
+        "dir_duplicate",
+        "agent_not_installed",
+        "agent_not_signed_in",
+        "agent_version_too_old",
+        "turn_in_progress",
+        "no_turn_in_progress",
+        "session_not_found",
+        "approval_not_pending",
+        "option_invalid",
+        "adapter_exited",
+        "command_undelivered",
+        "spool_full",
+        "storage_error",
+        "unauthorized",
+        "rate_limited",
+        "invalid_request",
+        "internal",
+        "command_result_unknown",
+        "machine_not_found",
+        "project_not_found",
+        "native_session_lost",
+        "enroll_code_invalid",
+        "enroll_code_expired",
+        "enroll_code_used",
+        "enroll_code_revoked",
+        "password_incorrect",
+        "password_too_weak",
+        "origin_mismatch"
+      ]
+    },
+    "ErrorDetail": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "message": {
+          "type": "string"
+        },
+        "option": {
+          "description": "只在 code 是 option_invalid 时有，指明是哪一项",
+          "$ref": "options.schema.json#/$defs/OptionId"
+        }
+      }
+    }
+  }
+}

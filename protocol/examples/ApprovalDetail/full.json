@@ -1,0 +1,12 @@
+{
+  "command": "npm test",
+  "cwd": "/home/u/project",
+  "diffs": [
+    {
+      "path": "/home/u/project/a.txt",
+      "oldText": "old\n",
+      "newText": "new\n"
+    }
+  ],
+  "truncated": true
+}
