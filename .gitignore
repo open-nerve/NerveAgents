@@ -7,3 +7,11 @@ release/
 
 # 本地工作流的临时文件
 .superpowers/
+
+# 本地配置里可能有密码，只提交示例
+.env
+.env.*
+!.env.example
+
+# 在 server/ 里执行 go build ./cmd/nerveagents-server 留下的程序
+/server/nerveagents-server
