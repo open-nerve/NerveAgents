@@ -102,14 +102,6 @@ describe('opening a session', { timeout: 20_000 }, () => {
       message: expect.stringContaining('ENOENT'),
     })
   })
-
-  it('does not do yet what later tasks add', async () => {
-    const { f } = await open()
-    const driver = createAcpDriver(profileOf(f))
-    for (const call of [() => driver.open({ cwd: f.dir, nativeSessionId: 'x' })]) {
-      await expect(call()).rejects.toMatchObject({ code: 'internal' })
-    }
-  })
 })
 
 describe('turns', { timeout: 20_000 }, () => {

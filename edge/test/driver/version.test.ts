@@ -30,6 +30,11 @@ describe('parseVersion', () => {
     ['codex-cli 0.179.0\n', '0.179.0'],
     ['2.1.358 (Claude Code)', '2.1.358'],
     ['v1.0.0-beta.1 then 2.0.0', '1.0.0-beta.1'],
+    ['warning: took 1.5s\ncodex-cli 0.179.0\n', '0.179.0'],
+    ['warning: cannot reach 127.0.0.1\ncodex-cli 0.179.0\n', '0.179.0'],
+    ['updated to 0.179.0.', '0.179.0'],
+    ['took 1.5s on 127.0.0.1', undefined],
+    ['1.2.3.4', undefined],
     ['no version here', undefined],
     ['', undefined],
   ])('reads %j', (output, version) => {

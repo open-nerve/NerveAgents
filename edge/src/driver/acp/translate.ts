@@ -22,7 +22,7 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 
 const MESSAGE_LIMIT = 500
 // 长度都有上限，很长的文字里找起来也不会慢
-const EMAIL = /[^\s@<>()[\]{}"'`,;:=/\\]{1,64}@[\p{L}\p{N}-]{1,63}(?:\.[\p{L}\p{N}-]{1,63})+/gu
+const EMAIL = /[^\s@<>()[\]{}"`,;:=/\\]{1,64}@[\p{L}\p{N}_-]{1,63}(?:\.[\p{L}\p{N}_-]{1,63})+/gu
 
 /** agent 报错时给用户看的说明。里面可能带账号邮箱，换掉之后才能截断 */
 export function agentText(error: unknown): string {
@@ -149,9 +149,15 @@ export class Translator {
     }
   }
 
-  turnEnd(result: TurnResult): DriverEvent[] {
+  /** 一个回合到头了：正在说的话结束，工具调用不再累积。重放里靠用户消息和应答认出这里 */
+  boundary(): DriverEvent[] {
     const events = this.endMessage()
     this.tools.clear()
+    return events
+  }
+
+  turnEnd(result: TurnResult): DriverEvent[] {
+    const events = this.boundary()
     if ('error' in result) {
       return [...events, { type: 'turn_end', reason: 'failed', message: result.error }]
     }

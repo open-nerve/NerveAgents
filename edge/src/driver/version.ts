@@ -9,9 +9,9 @@ export const VERSION_TIMEOUT_MS = 5000
 
 export type CliState = { installed: false } | { installed: true; version?: string }
 
-/** 输出里第一个像版本号的东西 */
+/** 输出里第一个三段数字的版本号；`1.5s`、IP 地址这些不算 */
 export function parseVersion(output: string): string | undefined {
-  return /\d+(?:\.\d+)+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?/.exec(output)?.[0]
+  return /(?<![\d.])\d+\.\d+\.\d+(?!\.?\d)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?/.exec(output)?.[0]
 }
 
 /** 数字按大小比，文字按字典序比，数字排在文字前面 */

@@ -7,19 +7,17 @@ import { checkCli, VERSION_TIMEOUT_MS } from '../version.js'
 import { AdapterConnection, CANCELLED, type PermissionResponse } from './connection.js'
 import { detectAgent, SIGN_IN_TIMEOUT_MS } from './detect.js'
 import { OPTION_IDS, parseOptions, toSessionOptions, type AgentOptions } from './options.js'
+import { Replay, reopenSession } from './reopen.js'
 import { agentText, approvalOptions, isRecord, Translator, type TurnResult } from './translate.js'
 
 const INVALID_PARAMS = -32602
+export const RESPONSE_TIMEOUT_MS = 60_000
 /** 回合之外来的这些是迟到的，丢掉，免得混进下一个回合 */
 const TURN_ONLY = new Set<unknown>(['agent_message_chunk', 'tool_call', 'tool_call_update'])
 
 type PendingApproval = {
   optionIds: string[]
   respond(response: PermissionResponse): void
-}
-
-function notYet(what: string): EdgeError {
-  return new EdgeError('internal', `${what} is not supported yet`)
 }
 
 class AcpSession implements DriverSession {
@@ -31,11 +29,17 @@ class AcpSession implements DriverSession {
   private readonly approvals = new Map<string, PendingApproval>()
   private approvalCount = 0
   private turn: { cancelled: boolean } | undefined
+  private replay: Replay | undefined
+  private losing: Promise<void> | undefined
   private lost = false
   private closing: Promise<void> | undefined
   private readonly connection: AdapterConnection
 
-  constructor(profile: AgentProfile, cwd: string) {
+  constructor(
+    profile: AgentProfile,
+    cwd: string,
+    private readonly responseMs: number,
+  ) {
     this.connection = new AdapterConnection(profile, cwd, {
       update: (update) => this.receive(update),
       permission: (params, signal) => this.askPermission(params, signal),
@@ -46,21 +50,45 @@ class AcpSession implements DriverSession {
     return this.current.options
   }
 
-  async start(cwd: string, chosen: ChosenOptions, skipRefused: boolean): Promise<void> {
+  async start(input: {
+    cwd: string
+    nativeSessionId?: string
+    replayHistory: boolean
+    chosen: ChosenOptions
+    skipRefused: boolean
+  }): Promise<void> {
     try {
-      await this.connection.initialize()
-      const created = await this.connection.agent.request(methods.agent.session.new, {
-        cwd,
-        mcpServers: [],
+      await this.connection.unlessSilent(this.responseMs, async () => {
+        await this.connection.initialize()
+        await this.enter(input.cwd, input.nativeSessionId, input.replayHistory)
+        await this.choose(input.chosen, input.skipRefused)
       })
-      this.nativeSessionId = created.sessionId
-      this.current = parseOptions(created.configOptions)
-      await this.choose(chosen, skipRefused)
     } catch (error) {
       throw await this.connection.failure(error)
     }
-    this.connection.signal.addEventListener('abort', () => void this.adapterLost())
-    if (this.connection.signal.aborted) void this.adapterLost()
+    this.connection.signal.addEventListener('abort', () => this.adapterLost())
+    if (this.connection.signal.aborted) this.adapterLost()
+  }
+
+  /** 新建会话，或者重开已有的 */
+  private async enter(cwd: string, sessionId: string | undefined, history: boolean): Promise<void> {
+    const { agent } = this.connection
+    if (sessionId === undefined) {
+      const created = await agent.request(methods.agent.session.new, { cwd, mcpServers: [] })
+      this.nativeSessionId = created.sessionId
+      this.current = parseOptions(created.configOptions)
+      return
+    }
+    this.nativeSessionId = sessionId
+    if (history) this.replay = new Replay()
+    const configOptions = await reopenSession(agent, { sessionId, cwd, history })
+    this.current = parseOptions(configOptions)
+    if (!this.replay) return
+    // 应答之后的消息还没有读到，攒下的都在它们前面
+    this.emit(this.translator.boundary())
+    const { replay } = this
+    this.replay = undefined
+    this.emit(replay.finish())
   }
 
   prompt(text: string): void {
@@ -105,12 +133,20 @@ class AcpSession implements DriverSession {
   async setOption(id: OptionId, value: string): Promise<SessionOptions> {
     const gone = () => new EdgeError('adapter_exited', 'the adapter is gone')
     if (this.lost || this.closing) throw gone()
+    let timer: NodeJS.Timeout | undefined
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new EdgeError('internal', 'the agent did not answer in time'))
+      }, this.responseMs)
+    })
     try {
-      await this.requestOption(id, value)
+      await Promise.race([this.requestOption(id, value), late])
     } catch (error) {
       if (error instanceof EdgeError) throw error
       if (this.connection.signal.aborted || this.closing) throw gone()
       throw new EdgeError('internal', agentText(error))
+    } finally {
+      clearTimeout(timer)
     }
     return this.options
   }
@@ -156,24 +192,38 @@ class AcpSession implements DriverSession {
   private async shutDown(): Promise<void> {
     for (const pending of this.approvals.values()) pending.respond(CANCELLED)
     this.approvals.clear()
+    await this.connection.answersSent()
     await this.connection.close()
+    // 适配器先出了事的话，让它把 error 发完
+    await this.losing
     this.events.end()
   }
 
   private receive(update: unknown): void {
     const kind = isRecord(update) ? update.sessionUpdate : undefined
     if (isRecord(update) && kind === 'config_option_update') {
+      const before = JSON.stringify(this.options)
       this.current = parseOptions(update.configOptions)
+      if (JSON.stringify(this.options) === before) return
       this.emit([{ type: 'options_changed', options: this.options }])
       return
     }
-    if (!this.turn && TURN_ONLY.has(kind)) return
+    // 重放里的用户消息不要，但它说明上一个回合到头了
+    if (this.replay && kind === 'user_message_chunk') {
+      this.emit(this.translator.boundary())
+      this.replay.boundary()
+    }
+    if (!this.turn && !this.replay && TURN_ONLY.has(kind)) return
     this.emit(this.translator.update(update))
   }
 
-  private async adapterLost(): Promise<void> {
+  private adapterLost(): void {
     if (this.lost || this.closing) return
     this.lost = true
+    this.losing = this.reportLoss()
+  }
+
+  private async reportLoss(): Promise<void> {
     this.withdrawAll()
     // 连接也可能是单方面断的（比如一条消息超过 32 MiB），这时进程还在
     const reason = await this.connection.stopProcess()
@@ -221,37 +271,51 @@ class AcpSession implements DriverSession {
   }
 
   private emit(events: DriverEvent[]): void {
-    for (const event of events) this.events.push(event)
+    for (const event of events) {
+      if (this.replay) this.replay.add(event)
+      else this.events.push(event)
+    }
   }
 }
 
 export function createAcpDriver(
   profile: AgentProfile,
-  // responseTimeoutMs：开会话多久不应答就放弃，T2.4 实现
+  // responseTimeoutMs：开会话时适配器多久没有任何消息、改选项多久没应答就放弃
   opts: { responseTimeoutMs?: number; versionTimeoutMs?: number; signInTimeoutMs?: number } = {},
 ): AgentDriver {
   const versionMs = opts.versionTimeoutMs ?? VERSION_TIMEOUT_MS
   const signInMs = opts.signInTimeoutMs ?? SIGN_IN_TIMEOUT_MS
+  const responseMs = opts.responseTimeoutMs ?? RESPONSE_TIMEOUT_MS
   return {
     detect: () => detectAgent(profile, { versionMs, signInMs }),
     async listOptions(cwd) {
       await checkCli(profile, versionMs)
       const connection = new AdapterConnection(profile, cwd)
       try {
-        await connection.initialize()
-        const response = await connection.agent.request(methods.agent.session.options, { cwd })
-        return toSessionOptions(response.configOptions)
+        return await connection.unlessSilent(responseMs, async () => {
+          await connection.initialize()
+          const response = await connection.agent.request(methods.agent.session.options, { cwd })
+          return toSessionOptions(response.configOptions)
+        })
       } catch (error) {
         throw await connection.failure(error)
       } finally {
         await connection.close()
       }
     },
-    async open({ cwd, nativeSessionId, options, skipRefusedOptions }) {
-      if (nativeSessionId !== undefined) throw notYet('reopening a session')
+    async open({ cwd, nativeSessionId, options, replayHistory, skipRefusedOptions }) {
+      if (replayHistory && nativeSessionId === undefined) {
+        throw new EdgeError('internal', 'there is no history without a session')
+      }
       await checkCli(profile, versionMs)
-      const session = new AcpSession(profile, cwd)
-      await session.start(cwd, options ?? {}, skipRefusedOptions ?? false)
+      const session = new AcpSession(profile, cwd, responseMs)
+      await session.start({
+        cwd,
+        ...(nativeSessionId !== undefined && { nativeSessionId }),
+        replayHistory: replayHistory ?? false,
+        chosen: options ?? {},
+        skipRefused: skipRefusedOptions ?? false,
+      })
       return session
     },
   }

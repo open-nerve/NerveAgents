@@ -47,6 +47,20 @@ describe('detect', { timeout: 30_000 }, () => {
     expect((await detected({ auth: { state } })).status).toEqual({ ...installed, signedIn })
   })
 
+  it('does not wait out the limit when the adapter exits while the state is unknown', async () => {
+    const auth = { state: 'unknown', exitAfterStatus: true } as const
+    // 时限比这条测试的时限还长：靠等到时限是过不了的
+    const { f, status } = await detected({ auth }, { signInTimeoutMs: 120_000 })
+    expect(status).toEqual(installed)
+    expect(await methodsSeen(f)).toEqual(['initialize', 'auth/status'])
+  })
+
+  it('takes a state pushed before the query is answered', async () => {
+    const auth = { state: 'authenticated', plan: 'Fake Pro', pushFirst: true } as const
+    const { status } = await detected({ auth }, { signInTimeoutMs: 120_000 })
+    expect(status).toEqual({ ...installed, signedIn: true, plan: 'Fake Pro' })
+  })
+
   it('takes a direct answer', async () => {
     const auth = { state: 'not_required', immediate: true } as const
     expect((await detected({ auth })).status).toEqual({ ...installed, signedIn: true })

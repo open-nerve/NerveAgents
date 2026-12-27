@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { approvalOptions, Translator } from '../../src/driver/acp/translate.js'
+import { agentText, approvalOptions, Translator } from '../../src/driver/acp/translate.js'
 
 const chunk = (text: string, messageId?: string) => ({
   sessionUpdate: 'agent_message_chunk',
@@ -176,5 +176,15 @@ describe('end of turn', () => {
         { type: 'turn_end', reason: 'completed' },
       ])
     }
+  })
+})
+
+describe('agent error text', () => {
+  it.each([
+    ["no access for o'brien@example.com today", 'no access for … today'],
+    ['no access for a.b@my_host.example.com today', 'no access for … today'],
+    ['no access for ops@corp.ex_ample today', 'no access for … today'],
+  ])('leaves no part of an address in %j', (message, shown) => {
+    expect(agentText(new Error(message))).toBe(shown)
   })
 })

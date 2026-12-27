@@ -304,6 +304,19 @@ describe('fake agent', { timeout: 20_000 }, () => {
     expect(second.updates.items).toEqual([chunk('m3', 'Again.')])
   })
 
+  it('pauses before each replayed update when told to', async () => {
+    const f = await fake()
+    const first = await initialized(f)
+    const sessionId = await newSession(first.agent)
+    await prompt(first.agent, sessionId)
+    await writeFile(f.env.FAKE_AGENT_SCENARIO!, JSON.stringify({ replayGapMs: 200 }))
+    const second = await initialized(f)
+    const started = Date.now()
+    await second.agent.request(methods.agent.session.load, { sessionId, ...where })
+    // 存下的是用户消息和回答两条
+    expect(Date.now() - started).toBeGreaterThanOrEqual(400)
+  })
+
   it('replays an interrupted tool call as failed', async () => {
     const f = await fake({
       turns: [
@@ -449,6 +462,58 @@ describe('fake agent', { timeout: 20_000 }, () => {
       'config_option_update',
       'session_info_update',
     ])
+  })
+
+  it('pushes the whole set before answering a change from the client', async () => {
+    const c = await initialized(await fake())
+    const sessionId = await newSession(c.agent)
+    const set = { sessionId, configId: 'fake-model', value: 'fake-small' }
+    const answer = await c.agent.request(methods.agent.session.setConfigOption, set)
+    expect(c.updates.items).toEqual([
+      { sessionUpdate: 'config_option_update', ...(answer as object) },
+    ])
+  })
+
+  it('never answers the request it is told to be silent on', async () => {
+    const c = await initialized(await fake({ silentOn: 'setOption' }))
+    const sessionId = await newSession(c.agent)
+    let answered = false
+    const set = { sessionId, configId: 'fake-model', value: 'fake-small' }
+    void c.agent.request(methods.agent.session.setConfigOption, set).then(
+      () => (answered = true),
+      () => {},
+    )
+    // 后发的请求已经应答，前一个还没有
+    await c.agent.request(methods.agent.auth.status, {})
+    expect(answered).toBe(false)
+  })
+
+  it('pushes the sign-in state before answering, or exits after answering, when told to', async () => {
+    const pushing = await initialized(
+      await fake({ auth: { state: 'not_required', pushFirst: true } }),
+    )
+    expect(await pushing.agent.request(methods.agent.auth.status, {})).toEqual({ state: 'unknown' })
+    expect(pushing.auth.items).toEqual([{ state: 'not_required', accounts: [] }])
+
+    const auth = { state: 'unknown', exitAfterStatus: true } as const
+    const leaving = await initialized(await fake({ auth }))
+    expect(await leaving.agent.request(methods.agent.auth.status, {})).toEqual({ state: 'unknown' })
+    expect(await exited(leaving.child)).toBe(0)
+  })
+
+  it('leaves a child in its own group holding the output, when told to', async () => {
+    const orphan: Step = { do: 'spawn_orphan', pidFile: 'orphan.pid', ownGroup: true }
+    const f = await fake({ turns: [[orphan, { do: 'exit', code: 0 }]] })
+    const c = await initialized(f)
+    let closed = false
+    c.child.stdout.on('close', () => (closed = true))
+    void prompt(c.agent, await newSession(c.agent)).catch(() => {})
+    await exited(c.child)
+    const pid = Number(await readFile(join(f.dir, 'orphan.pid'), 'utf8'))
+    expect(await processStat(pid)).toEqual({ alive: true, group: pid })
+    expect(closed).toBe(false)
+    await f.cleanup()
+    expect((await processStat(pid)).alive).toBe(false)
   })
 
   it('answers a status query at once when told to, and never when unknown', async () => {

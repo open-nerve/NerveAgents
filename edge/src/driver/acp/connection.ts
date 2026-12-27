@@ -8,7 +8,7 @@ import {
 } from '@agentclientprotocol/sdk'
 import { EdgeError } from '../../errors.js'
 import type { AgentProfile } from '../types.js'
-import { startAdapter, type AdapterProcess } from './adapter-process.js'
+import { EXIT_GRACE_MS, startAdapter, type AdapterProcess } from './adapter-process.js'
 import { agentText, isRecord } from './translate.js'
 
 const PROTOCOL_VERSION = 1
@@ -33,9 +33,10 @@ const asIs = (params: unknown) => params
  * 应答前面的更新一定已经从这里过去、进了队列。官方库取一条这里才读一条，
  * 所以审批请求后面的更新也不会跑到它前面
  */
-function takeNotifications(stream: Stream, handlers: Handlers): Stream {
+function takeNotifications(stream: Stream, handlers: Handlers, heard: () => void): Stream {
   const rest = new TransformStream<AnyMessage, AnyMessage>({
     transform(message, controller) {
+      heard()
       const method = 'method' in message && !('id' in message) ? message.method : undefined
       const params = 'params' in message ? message.params : undefined
       if (method === methods.client.session.update) {
@@ -50,9 +51,25 @@ function takeNotifications(stream: Stream, handlers: Handlers): Stream {
   return { writable: stream.writable, readable: stream.readable.pipeThrough(rest) }
 }
 
+/** 应答写出去之后告诉一声，关闭前要等审批的回答写完 */
+function reportResponses(stream: Stream, sent: (id: unknown) => void): Stream {
+  const writer = stream.writable.getWriter()
+  const writable = new WritableStream<AnyMessage>({
+    async write(message) {
+      await writer.write(message)
+      if (!('method' in message)) sent(message.id)
+    },
+  })
+  return { writable, readable: stream.readable }
+}
+
 export class AdapterConnection {
   private readonly adapter: AdapterProcess
   private readonly link
+  /** 收到了、回答还没写出去的审批请求 */
+  private readonly unanswered = new Set<unknown>()
+  private allAnswered: (() => void) | undefined
+  private heard: (() => void) | undefined
 
   constructor(profile: AgentProfile, cwd: string, handlers: Handlers = {}) {
     try {
@@ -67,10 +84,19 @@ export class AdapterConnection {
       throw new EdgeError('adapter_exited', `the adapter could not be started (${code})`)
     }
     this.link = client()
-      .onRequest(methods.client.session.requestPermission, asIs, ({ params, signal }) =>
-        handlers.permission ? handlers.permission(params, signal) : CANCELLED,
+      .onRequest(methods.client.session.requestPermission, asIs, (request) => {
+        this.unanswered.add(request.requestId)
+        return handlers.permission ? handlers.permission(request.params, request.signal) : CANCELLED
+      })
+      .connect(
+        reportResponses(
+          takeNotifications(this.adapter.stream, handlers, () => this.heard?.()),
+          (id) => {
+            this.unanswered.delete(id)
+            if (this.unanswered.size === 0) this.allAnswered?.()
+          },
+        ),
       )
-      .connect(takeNotifications(this.adapter.stream, handlers))
   }
 
   get agent() {
@@ -95,12 +121,44 @@ export class AdapterConnection {
     }
   }
 
+  /** 做一件要适配器应答的事。它连续这么久没有任何消息就放弃；每来一条重新计时 */
+  async unlessSilent<T>(limitMs: number, work: () => Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout | undefined
+    const silent = new Promise<never>((_, reject) => {
+      this.heard = () => {
+        clearTimeout(timer)
+        timer = setTimeout(() => {
+          reject(new EdgeError('adapter_exited', 'the adapter stopped answering'))
+        }, limitMs)
+      }
+      this.heard()
+    })
+    try {
+      return await Promise.race([work(), silent])
+    } finally {
+      this.heard = undefined
+      clearTimeout(timer)
+    }
+  }
+
+  /** 等审批的回答都写出去。适配器不读输入或者没了，就不再等 */
+  async answersSent(): Promise<void> {
+    if (this.unanswered.size === 0 || this.signal.aborted) return
+    let timer: NodeJS.Timeout | undefined
+    await new Promise<void>((resolve) => {
+      this.allAnswered = resolve
+      this.signal.addEventListener('abort', () => resolve())
+      timer = setTimeout(resolve, EXIT_GRACE_MS)
+    })
+    clearTimeout(timer)
+  }
+
   /** 只结束进程，返回它怎么没的 */
   stopProcess(): Promise<string> {
     return this.adapter.stop()
   }
 
-  /** 返回时进程已经不在了 */
+  /** 返回时进程组里一个都不剩 */
   async close(): Promise<void> {
     await this.adapter.stop()
     this.link.close()

@@ -110,7 +110,7 @@ const STEP_FIELDS = {
   ignore_cancel: {},
   hang: {},
   exit: { code: isInteger },
-  spawn_orphan: { pidFile: isString },
+  spawn_orphan: { pidFile: isString, ownGroup: optional((v) => v === !!v) },
   title: { title: isString },
   usage: { used: isInteger, size: isInteger },
   fail: { message: isString, details: optional(isString) },
@@ -127,6 +127,8 @@ const SCENARIO_FIELDS = {
   turns: optional(listOf(Array.isArray)),
   startup: optional((v) => v === 'hang' || v === 'exit'),
   protocolVersion: optional(isInteger),
+  replayGapMs: optional(isInteger),
+  silentOn: optional((v) => v === 'setOption'),
 }
 
 function checkFields(value, fields, what) {
@@ -226,7 +228,8 @@ function failIfAsked(what) {
   if (error) throw agentError(error)
 }
 
-function setOption({ sessionId, configId, value }) {
+async function setOption({ sessionId, configId, value }) {
+  if (scenario.silentOn === 'setOption') return new Promise(() => {})
   failIfAsked('setOption')
   const session = findSession(sessionId)
   const option = configOptions(session.values).find((o) => o.id === configId)
@@ -238,6 +241,8 @@ function setOption({ sessionId, configId, value }) {
   const drop = scenario.linkedReset?.drop
   if (drop && !shown.some((o) => o.id === drop)) delete session.values[drop]
   save(session)
+  // 和真实适配器一样，我们改的也先推一次整套
+  await send(session, { sessionUpdate: 'config_option_update', configOptions: shown })
   return { configOptions: shown }
 }
 
@@ -322,6 +327,7 @@ function afterResponse(id) {
   }
   const session = loading.get(id)
   if (loading.delete(id)) void sendSessionInfo(session)
+  if (method === 'auth/status' && scenario.auth?.exitAfterStatus) process.exit(0)
   const followUp = followUps.get(id)
   if (followUps.delete(id)) void followUp()
 }
@@ -442,8 +448,8 @@ async function askPermission(session, turn, step) {
   })
 }
 
-/** 子进程留在我们的进程组里，不理 SIGTERM；装好处理之后才写 pidFile */
-async function spawnOrphan(turn, pidFile) {
+/** 子进程默认留在我们的进程组里，不理 SIGTERM；装好处理之后才写 pidFile */
+async function spawnOrphan(turn, pidFile, ownGroup = false) {
   const code = `
     const fs = require('node:fs')
     process.on('SIGTERM', () => {})
@@ -459,7 +465,10 @@ async function spawnOrphan(turn, pidFile) {
   }
   // token 只出现在这个子进程的命令行里，cleanup() 靠它认人
   const token = randomUUID()
-  const child = spawn(process.execPath, ['-e', code, pidFile, token], { stdio: 'ignore' })
+  const child = spawn(process.execPath, ['-e', code, pidFile, token], {
+    detached: ownGroup,
+    stdio: ownGroup ? ['ignore', 'inherit', 'ignore'] : 'ignore',
+  })
   let failure
   child.on('error', (error) => (failure = error.message))
   child.on('exit', (status, signal) => (failure = `it exited with ${signal ?? status}`))
@@ -519,7 +528,7 @@ async function playStep(session, turn, step) {
       process.exit(step.code)
       return
     case 'spawn_orphan':
-      return spawnOrphan(turn, resolve(baseDir, step.pidFile))
+      return spawnOrphan(turn, resolve(baseDir, step.pidFile), step.ownGroup)
     case 'title':
       session.title = step.title
       save(session)
@@ -592,6 +601,7 @@ async function replay(session) {
   for (const update of session.history) {
     // 被打断的工具调用在重放里是失败
     const interrupted = update.sessionUpdate === 'tool_call' && update.status === 'in_progress'
+    if (scenario.replayGapMs) await sleep(scenario.replayGapMs)
     await send(session, interrupted ? { ...update, status: 'failed' } : update)
   }
 }
@@ -616,6 +626,10 @@ const connection = agent()
   .onRequest(methods.agent.initialize, initialize)
   .onRequest(methods.agent.auth.status, () => {
     failIfAsked('authStatus')
+    if (scenario.auth?.pushFirst && !authKnown) {
+      announceAuth()
+      return { state: 'unknown' }
+    }
     return { state: authKnown ? authState : 'unknown' }
   })
   .onRequest(methods.agent.session.options, () => {

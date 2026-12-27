@@ -1,4 +1,5 @@
 // 驱动测试共用：起假 agent、按顺序读事件、确认进程没了
+import { readdirSync, readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { expect, vi } from 'vitest'
 import { codexProfile } from '../../src/agents/codex.js'
@@ -63,6 +64,23 @@ export function reader(session: DriverSession) {
 export async function alive(pid: number): Promise<boolean> {
   const text = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => undefined)
   return text !== undefined && text[text.lastIndexOf(')') + 2] !== 'Z'
+}
+
+/** 进程组里还活着的进程。同步读，调用的那一刻是什么就是什么 */
+export function groupMembers(group: number): number[] {
+  return readdirSync('/proc')
+    .filter((name) => /^\d+$/.test(name))
+    .map(Number)
+    .filter((pid) => {
+      let stat: string
+      try {
+        stat = readFileSync(`/proc/${pid}/stat`, 'latin1')
+      } catch {
+        return false
+      }
+      const [state, , pgrp] = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
+      return Number(pgrp) === group && state !== 'Z'
+    })
 }
 
 /** 假 agent 起过的适配器进程都没了 */

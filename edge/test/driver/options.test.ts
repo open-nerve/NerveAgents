@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createAcpDriver } from '../../src/driver/acp/acp-driver.js'
 import { toSessionOptions } from '../../src/driver/acp/options.js'
-import type { Scenario } from '../fake-agent/scenario.js'
+import type { Scenario, Step } from '../fake-agent/scenario.js'
 import {
   cleanup,
   expectNoAdapters,
@@ -12,6 +12,7 @@ import {
   open,
   openOn,
   profileOf,
+  reader,
   type Fake,
 } from './helpers.js'
 
@@ -182,18 +183,36 @@ describe('setting an option', { timeout: 20_000 }, () => {
     })
   })
 
-  it('reports what the agent changes by itself, not what we change', async () => {
-    const { session, until } = await open({
-      turns: [[{ do: 'set_option', option: 'fake-effort', value: 'high' }]],
-    })
+  it('reports each change of the set once, whoever made it', async () => {
+    const set: Step = { do: 'set_option', option: 'fake-effort', value: 'high' }
+    const { session, until } = await open({ turns: [[set, set]] })
     await session.setOption('mode', 'read-only')
+    const ours = { model: model('fake-large'), effort: effort('medium'), mode: mode('read-only') }
     session.prompt('go')
-    const changed = { model: model('fake-large'), effort: effort('high'), mode: mode('read-only') }
+    const changed = { ...ours, effort: effort('high') }
     expect(await until('turn_end')).toEqual([
+      { type: 'options_changed', options: ours },
       { type: 'options_changed', options: changed },
       expect.objectContaining({ type: 'turn_end' }),
     ])
     expect(session.options).toEqual(changed)
+  })
+
+  it('gives up on a change that is never answered, and leaves the adapter alone', async () => {
+    const f = await fake({ silentOn: 'setOption' })
+    const driver = createAcpDriver(profileOf(f), { responseTimeoutMs: 3000 })
+    const session = await driver.open({ cwd: f.dir })
+    try {
+      await expect(session.setOption('mode', 'read-only')).rejects.toMatchObject({
+        code: 'internal',
+      })
+      session.prompt('go')
+      expect((await reader(session).until('turn_end')).at(-1)).toMatchObject({
+        reason: 'completed',
+      })
+    } finally {
+      await session.close()
+    }
   })
 })
 

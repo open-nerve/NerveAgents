@@ -27,6 +27,8 @@ export type Scenario = {
     state: 'authenticated' | 'unauthenticated' | 'not_required' | 'unknown'
     plan?: string
     immediate?: boolean
+    pushFirst?: boolean // 第一次查状态时先推送，再应答 unknown
+    exitAfterStatus?: boolean // 应答完查状态就退出
   }
   errors?: Partial<Record<'options' | 'newSession' | 'setOption' | 'authStatus', FakeError>>
   options?: FakeOption[] // 默认 model、thought_level、mode 各一项，编号故意和 Codex 不同
@@ -34,6 +36,8 @@ export type Scenario = {
   turns?: Step[][] // 第 n 条消息演第 n 段；演完了就只回一句话
   startup?: 'hang' | 'exit' // initialize 不应答，或立即退出
   protocolVersion?: number // initialize 报的版本，默认 1
+  replayGapMs?: number // 重放时每条之前停这么久
+  silentOn?: 'setOption' // 这个请求收下后永远不应答
 }
 
 // gate 的 file、permission 的 withdrawOn 和 spawn_orphan 的 pidFile 写相对路径时，相对于 fakeAgent() 返回的 dir
@@ -61,7 +65,8 @@ export type Step =
   | { do: 'ignore_cancel' }
   | { do: 'hang' }
   | { do: 'exit'; code: number }
-  | { do: 'spawn_orphan'; pidFile: string }
+  // ownGroup：子进程另起进程组，并占着适配器的输出管道
+  | { do: 'spawn_orphan'; pidFile: string; ownGroup?: boolean }
   | { do: 'title'; title: string }
   | { do: 'usage'; used: number; size: number }
   | { do: 'fail'; message: string; details?: string }
@@ -149,5 +154,10 @@ async function killOrphan({ pid, token }: Orphan): Promise<void> {
     (await readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '')).split('\0').includes(token)
   if (!(await isOurs())) return
   process.kill(pid, 'SIGKILL')
-  while (await isOurs()) await sleep(5)
+  // 正在死的进程先没了命令行，过一会儿才算结束，所以这里看状态
+  const running = async () => {
+    const stat = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => undefined)
+    return stat !== undefined && stat[stat.lastIndexOf(')') + 2] !== 'Z'
+  }
+  while (await running()) await sleep(5)
 }
