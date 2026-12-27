@@ -1,0 +1,9 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node"],
+    // tsup 9.0.0 自带的类型声明引用了包里没有的 ./types.cts 和可选依赖 @swc/core
+    "skipLibCheck": true
+  },
+  "include": ["src", "test", "tsup.config.ts", "vitest.config.ts"]
+}

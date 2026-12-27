@@ -1,0 +1,78 @@
+# NerveAgents
+
+NerveAgents 是一个自己部署的网页控制台：在一个页面里，把任务派给多台开发机上的 coding agent（Codex CLI、Claude Code 等），集中查看进展和结论，并完成审批。它由你自己部署，不提供 SaaS 服务。
+
+**当前状态：v0.1 正在开发中，还没有可以使用的发布版。** v0.1 只接入 Codex，干活机器只支持 Linux。
+
+## 目录
+
+| 目录      | 内容                                   |
+| --------- | -------------------------------------- |
+| `server/` | 中心（Go）                             |
+| `edge/`   | 装在干活机器上的边缘程序（TypeScript） |
+| `web/`    | 网页（React + TypeScript）             |
+
+## 开发
+
+需要先装好：
+
+- Go 1.27 或更新
+- Node `^22.22.2 || ^24.15.0 || >=26.0.0`
+- pnpm 12.28.0
+- Docker（带 compose）
+
+安装依赖，运行全部检查（集成测试要用 Docker）：
+
+```sh
+make setup
+make check
+```
+
+启动开发用的数据库。PostgreSQL 在 `127.0.0.1:55432`，Redis 在 `127.0.0.1:56379`：
+
+```sh
+make dev-up
+```
+
+编译并启动中心。先把 `<换成你自己的密码>` 换掉：
+
+```sh
+(cd server && go build -o nerveagents-server ./cmd/nerveagents-server)
+NA_PUBLIC_URL=http://localhost:18080 \
+NA_LISTEN_ADDR=127.0.0.1:18080 \
+NA_DATABASE_URL=postgres://na:na@127.0.0.1:55432/na \
+NA_REDIS_URL=redis://127.0.0.1:56379/0 \
+NA_INITIAL_PASSWORD='<换成你自己的密码>' \
+server/nerveagents-server
+```
+
+在另一个终端做健康检查，正常时返回的 `status` 是 `ok`：
+
+```sh
+curl -fsS http://127.0.0.1:18080/healthz
+```
+
+按 Ctrl+C 停止中心。停止数据库：
+
+```sh
+make dev-down
+```
+
+## 中心的环境变量
+
+只有空格的值按没填处理。除初始密码外，值的首尾空格会被去掉。
+
+| 变量                  | 含义                                                                                                                                                                                                                                   | 必填 | 默认值  |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- | ------- |
+| `NA_PUBLIC_URL`       | 访问中心用的地址：`http://` 或 `https://`、主机名、可选的端口和路径，例如 `https://example.com/nerve`；路径各段只能用字母、数字和 `-._~`；不能带用户名、查询、片段。v0.1 还没有网页，路径目前只做检查和保存，`/healthz` 仍只在根路径下 | 是   | 无      |
+| `NA_DATABASE_URL`     | PostgreSQL 的连接地址                                                                                                                                                                                                                  | 是   | 无      |
+| `NA_REDIS_URL`        | Redis 的连接地址                                                                                                                                                                                                                       | 是   | 无      |
+| `NA_INITIAL_PASSWORD` | 账号的初始密码，首尾不能有空格。登录功能还没有实现，目前只检查它已经填写                                                                                                                                                               | 是   | 无      |
+| `NA_LISTEN_ADDR`      | 中心监听 HTTP 请求的地址                                                                                                                                                                                                               | 否   | `:8080` |
+| `NA_LOG_LEVEL`        | 日志级别：`debug`、`info`、`warn`、`error`                                                                                                                                                                                             | 否   | `info`  |
+
+数据库和 Redis 地址里的密码如果含有特殊字符，要做百分号编码。
+
+## 文档
+
+见 [`docs/README.md`](docs/README.md)。

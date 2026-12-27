@@ -1,0 +1,207 @@
+// Command nerveagents-server is the NerveAgents central server.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
+	"github.com/open-nerve/nerveagents/server/internal/config"
+	"github.com/open-nerve/nerveagents/server/internal/db"
+	"github.com/open-nerve/nerveagents/server/internal/httpapi"
+)
+
+// version is set at build time: -ldflags "-X main.version=1.2.3".
+var version = "dev"
+
+const (
+	connectTimeout    = 10 * time.Second
+	readHeaderTimeout = 10 * time.Second
+	shutdownTimeout   = 30 * time.Second
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// After the first signal, a second one ends the process at once.
+	context.AfterFunc(ctx, stop)
+	code := run(ctx, os.Getenv, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+// startupError is why the server did not start and what the person running it
+// can do about it.
+type startupError struct {
+	problem string
+	remedy  string
+	err     error
+}
+
+func (e *startupError) Error() string { return e.problem + ": " + e.err.Error() }
+
+func (e *startupError) Unwrap() error { return e.err }
+
+// run starts the server and blocks until ctx is cancelled. It returns the exit
+// code of the process.
+func run(ctx context.Context, getenv func(string) string, stderr io.Writer) int {
+	level := new(slog.LevelVar)
+	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: level}))
+	slog.SetDefault(logger)
+
+	err := start(ctx, getenv, level)
+	var failed *startupError
+	switch {
+	case errors.As(err, &failed):
+		logger.Error(failed.problem, "impact", "the server did not start", "remedy", failed.remedy, "error", failed.err)
+		return 1
+	case err != nil:
+		logger.Error("server stopped with an error", "error", err)
+		return 1
+	}
+	logger.Info("server stopped")
+	return 0
+}
+
+// start reads the settings, connects to the dependencies and serves until ctx
+// is cancelled. A failure before it serves is a *startupError.
+func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar) error {
+	const fixConfig = "correct the environment variables named in the error, then start the server again"
+	cfg, err := config.Load(getenv)
+	if err != nil {
+		return &startupError{"invalid configuration", fixConfig, err}
+	}
+	if err := level.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
+		return &startupError{"invalid configuration", fixConfig, err}
+	}
+
+	connectCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+
+	const fixDatabase = "check that PostgreSQL is running and reachable and that NA_DATABASE_URL is correct"
+	pool, err := db.Open(connectCtx, cfg.DatabaseURL)
+	if err != nil {
+		return &startupError{"cannot connect to the database", fixDatabase, err}
+	}
+	defer pool.Close()
+
+	if err := db.Migrate(ctx, pool); err != nil {
+		if errors.Is(err, db.ErrDatabaseNewer) {
+			return &startupError{
+				"the database is newer than this program",
+				"upgrade nerveagents-server to the version that last used this database, or a later one",
+				err,
+			}
+		}
+		return &startupError{
+			"cannot bring the database up to date",
+			"fix the cause in the error, for example missing database permissions, then start the server again",
+			err,
+		}
+	}
+
+	redisClient, err := openRedis(ctx, cfg.RedisURL)
+	if err != nil {
+		return &startupError{"cannot connect to redis", "check that Redis is running and reachable and that NA_REDIS_URL is correct", err}
+	}
+	defer func() {
+		if err := redisClient.Close(); err != nil {
+			slog.Warn("closing redis failed", "error", err)
+		}
+	}()
+
+	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return &startupError{"cannot listen for HTTP requests", "free the address, or set NA_LISTEN_ADDR to another one", err}
+	}
+	slog.Info("server listening", "address", listener.Addr().String(), "version", version)
+
+	return serve(ctx, listener, httpapi.NewRouter(httpapi.Deps{
+		Version: version,
+		Checks: map[string]httpapi.Check{
+			"database": pool.Ping,
+			"redis":    func(ctx context.Context) error { return redisClient.Ping(ctx).Err() },
+		},
+	}))
+}
+
+// The redis client library prints its own messages as plain text unless it is
+// given a logger.
+func init() { redis.SetLogger(redisLogger{}) }
+
+type redisLogger struct{}
+
+func (redisLogger) Printf(ctx context.Context, format string, args ...any) {
+	slog.WarnContext(ctx, "redis client", "detail", fmt.Sprintf(format, args...))
+}
+
+// openRedis returns a client for the server at rawURL, after checking that it
+// answers.
+func openRedis(ctx context.Context, rawURL string) (*redis.Client, error) {
+	opts, err := redis.ParseURL(rawURL)
+	if err != nil || misreadURL(rawURL) {
+		// The parser's message quotes the URL, password included.
+		return nil, errors.New("invalid redis URL: check its format, and percent-encode special characters in the password")
+	}
+	// Without this, commands ignore the deadline of their context.
+	opts.ContextTimeoutEnabled = true
+	client := redis.NewClient(opts)
+
+	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	if err := client.Ping(ctx).Err(); err != nil {
+		_ = client.Close() // the ping failure is what matters
+		return nil, fmt.Errorf("connect to redis: %w", err)
+	}
+	return client, nil
+}
+
+// misreadURL reports whether rawURL was probably split in the wrong place. A
+// "#", "?" or "/" in a password that is not percent-encoded ends the host part
+// early: the user name is then read as the host and the start of the password
+// as the port, and connection errors repeat both. The "@" that should have
+// ended the password is left behind it.
+func misreadURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	return err != nil || u.Fragment != "" || strings.Contains(u.EscapedPath()+u.RawQuery, "@")
+}
+
+// serve answers requests on listener until ctx is cancelled, then waits for the
+// requests in flight to finish.
+func serve(ctx context.Context, listener net.Listener, handler http.Handler) error {
+	server := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		// Without this, its messages, among them panics in handlers, are
+		// logged as information and lost at the higher log levels.
+		ErrorLog: slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
+	}
+
+	failed := make(chan error, 1)
+	go func() { failed <- server.Serve(listener) }()
+
+	select {
+	case err := <-failed:
+		return fmt.Errorf("serve: %w", err)
+	case <-ctx.Done():
+	}
+
+	slog.Info("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("shut down: %w", err)
+	}
+	return nil
+}

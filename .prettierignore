@@ -1,0 +1,8 @@
+# 文档里的中文表格不由 prettier 排版，Go 代码由 gofmt 管
+docs/
+server/
+refer/
+.superpowers/
+pnpm-lock.yaml
+dist/
+release/
