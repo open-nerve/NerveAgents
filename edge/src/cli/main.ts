@@ -1,3 +1,4 @@
+import { PROTOCOL_VERSION } from '@nerveagents/protocol'
 import pkg from '../../package.json' with { type: 'json' }
 
 export type CliIO = {
@@ -18,7 +19,7 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
     return 0
   }
   if (command === '--version') {
-    io.stdout(`${pkg.version}\n`)
+    io.stdout(`${pkg.version} (protocol ${PROTOCOL_VERSION})\n`)
     return 0
   }
   io.stderr(`unknown command: ${command}\n\n${usage}`)

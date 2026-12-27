@@ -8,6 +8,7 @@ import {
   enumOf,
   isClosed,
   isObject,
+  leavesOf,
   loadSchemas,
   protocolDir,
   unionNames,
@@ -107,11 +108,6 @@ function files(dir: string): [string, string, string][] {
       join(root, def, file),
     ]),
   )
-}
-
-/** 联合类型里套着联合类型时（`CenterToEdge` 里的 `Command`），一直展开到具体的消息 */
-function leavesOf(union: string): string[] {
-  return branchesOf(union).flatMap((b) => (unionNames().includes(b) ? leavesOf(b) : [b]))
 }
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json }

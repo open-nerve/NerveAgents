@@ -25,6 +25,12 @@ node-build:
 server-build:
 	cd server && go build ./...
 
+.PHONY: gen gen-check
+gen:
+	pnpm --filter @nerveagents/protocol gen
+gen-check:
+	pnpm --filter @nerveagents/protocol gen --check
+
 .PHONY: setup lint typecheck test test-integration build check
 setup:
 	pnpm install --frozen-lockfile
@@ -34,4 +40,4 @@ typecheck: node-typecheck
 test: server-test node-test
 test-integration: server-test-integration
 build: node-build server-build
-check: lint typecheck test test-integration build
+check: gen-check lint typecheck test test-integration build

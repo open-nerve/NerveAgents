@@ -6,3 +6,5 @@ refer/
 pnpm-lock.yaml
 dist/
 release/
+# make gen 的产物
+protocol/ts/src/generated.ts

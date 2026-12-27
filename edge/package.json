@@ -19,6 +19,7 @@
     "build": "tsup"
   },
   "devDependencies": {
+    "@nerveagents/protocol": "workspace:*",
     "@types/node": "22.20.8",
     "tsup": "9.0.0",
     "vitest": "5.1.2"

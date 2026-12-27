@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nerveagents.dev/schema/errors.schema.json",
+  "$defs": {
+    "ErrorCode": {
+      "type": "string",
+      "enum": [
+        "machine_offline",
+        "dir_not_found",
+        "dir_not_a_directory",
+        "dir_not_allowed",
+        "dir_duplicate",
+        "agent_not_installed",
+        "agent_not_signed_in",
+        "agent_version_too_old",
+        "turn_in_progress",
+        "no_turn_in_progress",
+        "session_not_found",
+        "approval_not_pending",
+        "option_invalid",
+        "adapter_exited",
+        "command_undelivered",
+        "spool_full",
+        "storage_error",
+        "unauthorized",
+        "rate_limited",
+        "invalid_request",
+        "internal"
+      ]
+    },
+    "ErrorDetail": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

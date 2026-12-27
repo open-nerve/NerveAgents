@@ -1,0 +1,440 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nerveagents.dev/schema/records.schema.json",
+  "$defs": {
+    "Timestamp": {
+      "description": "UTC、带毫秒的 ISO 时间",
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+    },
+    "TurnStatus": {
+      "type": "string",
+      "enum": ["running", "awaiting_approval", "completed", "cancelled", "failed", "interrupted"]
+    },
+    "TurnEndReason": {
+      "description": "interrupted：边缘程序或适配器进程在回合中途退出",
+      "type": "string",
+      "enum": ["completed", "cancelled", "failed", "interrupted"]
+    },
+    "Usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inputTokens", "outputTokens", "totalTokens"],
+      "properties": {
+        "inputTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outputTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "totalTokens": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "AgentMessageBody": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "truncated": {
+          "description": "内容超过单条上限，已截断",
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "FileDiff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "oldText", "newText"],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "oldText": {
+          "description": "null 表示原来没有这个文件",
+          "type": ["string", "null"]
+        },
+        "newText": {
+          "type": "string"
+        }
+      }
+    },
+    "ApprovalDetail": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "diffs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FileDiff"
+          }
+        },
+        "truncated": {
+          "description": "内容超过单条上限，已截断",
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "ApprovalOption": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["optionId", "kind", "label"],
+      "properties": {
+        "optionId": {
+          "description": "agent 给出的选项编号，回答审批时原样带回",
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["allow_once", "allow_always", "reject_once", "reject_always"]
+        },
+        "label": {
+          "type": "string"
+        }
+      }
+    },
+    "ApprovalRequestedBody": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approvalId", "toolKind", "title", "detail", "options"],
+      "properties": {
+        "approvalId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "toolKind": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "detail": {
+          "$ref": "#/$defs/ApprovalDetail"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ApprovalOption"
+          }
+        }
+      }
+    },
+    "ApprovalResolvedBody": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approvalId", "outcome"],
+      "properties": {
+        "approvalId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["answered", "expired"]
+        },
+        "optionId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "TurnEndBody": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason"],
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/TurnEndReason"
+        },
+        "usage": {
+          "$ref": "#/$defs/Usage"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "NoticeBody": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "description": "提示的种类",
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "AgentMessageRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "turnId", "at", "kind", "body"],
+      "properties": {
+        "seq": {
+          "description": "边缘按会话从 1 递增的编号",
+          "type": "integer",
+          "minimum": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "nativeId": {
+          "description": "agent 原生的编号，用于重放时去重",
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["agent_message"]
+        },
+        "body": {
+          "$ref": "#/$defs/AgentMessageBody"
+        }
+      }
+    },
+    "ApprovalRequestedRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "turnId", "at", "kind", "body"],
+      "properties": {
+        "seq": {
+          "description": "边缘按会话从 1 递增的编号",
+          "type": "integer",
+          "minimum": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "nativeId": {
+          "description": "agent 原生的编号，用于重放时去重",
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["approval_requested"]
+        },
+        "body": {
+          "$ref": "#/$defs/ApprovalRequestedBody"
+        }
+      }
+    },
+    "ApprovalResolvedRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "turnId", "at", "kind", "body"],
+      "properties": {
+        "seq": {
+          "description": "边缘按会话从 1 递增的编号",
+          "type": "integer",
+          "minimum": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "nativeId": {
+          "description": "agent 原生的编号，用于重放时去重",
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["approval_resolved"]
+        },
+        "body": {
+          "$ref": "#/$defs/ApprovalResolvedBody"
+        }
+      }
+    },
+    "TurnEndRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "turnId", "at", "kind", "body"],
+      "properties": {
+        "seq": {
+          "description": "边缘按会话从 1 递增的编号",
+          "type": "integer",
+          "minimum": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "nativeId": {
+          "description": "agent 原生的编号，用于重放时去重",
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["turn_end"]
+        },
+        "body": {
+          "$ref": "#/$defs/TurnEndBody"
+        }
+      }
+    },
+    "NoticeRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "turnId", "at", "kind", "body"],
+      "properties": {
+        "seq": {
+          "description": "边缘按会话从 1 递增的编号",
+          "type": "integer",
+          "minimum": 1
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "nativeId": {
+          "description": "agent 原生的编号，用于重放时去重",
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["notice"]
+        },
+        "body": {
+          "$ref": "#/$defs/NoticeBody"
+        }
+      }
+    },
+    "DurableRecord": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/AgentMessageRecord"
+        },
+        {
+          "$ref": "#/$defs/ApprovalRequestedRecord"
+        },
+        {
+          "$ref": "#/$defs/ApprovalResolvedRecord"
+        },
+        {
+          "$ref": "#/$defs/TurnEndRecord"
+        },
+        {
+          "$ref": "#/$defs/NoticeRecord"
+        }
+      ]
+    },
+    "MessageDeltaEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "messageId", "text"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["message_delta"]
+        },
+        "messageId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "ActivityEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "toolCallId", "toolKind", "title", "status"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["activity"]
+        },
+        "toolCallId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "toolKind": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "in_progress", "completed", "failed"]
+        }
+      }
+    },
+    "UsageEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "used", "size"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["usage"]
+        },
+        "used": {
+          "description": "已占用的上下文量",
+          "type": "integer",
+          "minimum": 0
+        },
+        "size": {
+          "description": "上下文总量",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "LiveEvent": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/MessageDeltaEvent"
+        },
+        {
+          "$ref": "#/$defs/ActivityEvent"
+        },
+        {
+          "$ref": "#/$defs/UsageEvent"
+        }
+      ]
+    }
+  }
+}

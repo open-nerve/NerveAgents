@@ -83,3 +83,24 @@ export function isClosed(name: string): boolean {
 export function enumOf(name: string): string[] {
   return [...(entry(name).def.enum ?? [])]
 }
+
+/** 联合类型里套着联合类型时（`CenterToEdge` 里的 `Command`），一直展开到具体的消息 */
+export function leavesOf(union: string): string[] {
+  const unions = unionNames()
+  return branchesOf(union).flatMap((b) => (unions.includes(b) ? leavesOf(b) : [b]))
+}
+
+/** `examples/<定义名>/<文件名>.json` 的原文；参数不带 `.json` */
+export function example(name: string): string {
+  return readFileSync(join(protocolDir, 'examples', `${name}.json`), 'utf8')
+}
+
+/** 联合类型里所有消息的合法示例：`[显示名, 原文]` */
+export function messages(union: string): [string, string][] {
+  return leavesOf(union).flatMap((def) =>
+    readdirSync(join(protocolDir, 'examples', def)).map((file): [string, string] => {
+      const name = `${def}/${file.replace(/\.json$/, '')}`
+      return [name, example(name)]
+    }),
+  )
+}

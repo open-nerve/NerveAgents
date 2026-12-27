@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nerveagents.dev/schema/options.schema.json",
+  "$defs": {
+    "AgentKind": {
+      "type": "string",
+      "enum": ["codex"]
+    },
+    "OptionId": {
+      "description": "会话上可改的三项：模型、强度、档位",
+      "type": "string",
+      "enum": ["model", "effort", "mode"]
+    },
+    "Choice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "label"],
+      "properties": {
+        "value": {
+          "type": "string",
+          "minLength": 1
+        },
+        "label": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        }
+      }
+    },
+    "OptionChoice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["current", "choices"],
+      "properties": {
+        "current": {
+          "description": "当前选中项的 value",
+          "type": "string",
+          "minLength": 1
+        },
+        "choices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Choice"
+          }
+        }
+      }
+    },
+    "SessionOptions": {
+      "type": "object",
+      "description": "agent 当前提供的可选项；某一项为 null 表示没有这一项",
+      "additionalProperties": false,
+      "required": ["model", "effort", "mode"],
+      "properties": {
+        "model": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/OptionChoice"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effort": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/OptionChoice"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mode": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/OptionChoice"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ChosenOptions": {
+      "type": "object",
+      "description": "用户选定的值；没有的项沿用 CLI 自己的当前值",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "effort": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}
