@@ -134,10 +134,16 @@ export class AdapterConnection {
     }
   }
 
-  /** 做一件要适配器应答的事。它连续这么久没有任何消息就放弃；每来一条重新计时 */
-  async unlessSilent<T>(limitMs: number, work: () => Promise<T>): Promise<T> {
+  /**
+   * 做一件要适配器应答的事。它连续这么久没有任何消息就放弃，每来一条重新计时；
+   * `signal` 中止时也放弃
+   */
+  async unlessSilent<T>(limitMs: number, work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     let timer: NodeJS.Timeout | undefined
-    const silent = new Promise<never>((_, reject) => {
+    let leave = () => {}
+    const givenUp = new Promise<never>((_, reject) => {
+      leave = () => reject(signal?.reason)
+      signal?.addEventListener('abort', leave)
       this.heard = () => {
         clearTimeout(timer)
         timer = setTimeout(() => {
@@ -147,10 +153,11 @@ export class AdapterConnection {
       this.heard()
     })
     try {
-      return await Promise.race([work(), silent])
+      return await Promise.race([work(), givenUp])
     } finally {
       this.heard = undefined
       clearTimeout(timer)
+      signal?.removeEventListener('abort', leave)
     }
   }
 

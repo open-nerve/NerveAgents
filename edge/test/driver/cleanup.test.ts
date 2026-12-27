@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAcpDriver } from '../../src/driver/acp/acp-driver.js'
 import { startAdapter, type AdapterProcess } from '../../src/driver/acp/adapter-process.js'
 import type { DriverSession } from '../../src/driver/types.js'
+import { EdgeError } from '../../src/errors.js'
 import type { Step } from '../fake-agent/scenario.js'
 import { alive, cleanup, fake, groupMembers, open, profileOf, slow, type Fake } from './helpers.js'
 
@@ -208,6 +209,27 @@ describe('an adapter that does not answer', { timeout: 30_000 }, () => {
     })
     expect(groupMembers(await adapterPid(f))).toEqual([])
   })
+
+  it.each(['open', 'listOptions'] as const)(
+    'is stopped when the caller gives up: %s',
+    async (call) => {
+      const f = await fake({ startup: 'hang' })
+      const driver = createAcpDriver(profileOf(f))
+      const caller = new AbortController()
+      const { signal } = caller
+      const start = () =>
+        call === 'open' ? driver.open({ cwd: f.dir, signal }) : driver.listOptions(f.dir, signal)
+      const reason = new EdgeError('no_turn_in_progress', 'not needed any more')
+      const givenUp = expect(start()).rejects.toBe(reason)
+      await vi.waitFor(async () => expect(await f.log()).toHaveLength(1), slow)
+      caller.abort(reason)
+      await givenUp
+      expect(groupMembers(await adapterPid(f))).toEqual([])
+      // 已经放弃了就不再起进程
+      await expect(start()).rejects.toBe(reason)
+      expect(await f.log()).toHaveLength(1)
+    },
+  )
 })
 
 describe('the adapter process', { timeout: 30_000 }, () => {

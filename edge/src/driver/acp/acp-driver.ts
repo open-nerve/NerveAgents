@@ -59,13 +59,15 @@ class AcpSession implements DriverSession {
     replayHistory: boolean
     chosen: ChosenOptions
     skipRefused: boolean
+    signal: AbortSignal | undefined
   }): Promise<void> {
+    const work = async () => {
+      await this.connection.initialize()
+      await this.enter(input.cwd, input.nativeSessionId, input.replayHistory)
+      await this.choose(input.chosen, input.skipRefused)
+    }
     try {
-      await this.connection.unlessSilent(this.responseMs, async () => {
-        await this.connection.initialize()
-        await this.enter(input.cwd, input.nativeSessionId, input.replayHistory)
-        await this.choose(input.chosen, input.skipRefused)
-      })
+      await this.connection.unlessSilent(this.responseMs, work, input.signal)
     } catch (error) {
       throw await this.connection.failure(error)
     }
@@ -324,26 +326,29 @@ export function createAcpDriver(
   const responseMs = opts.responseTimeoutMs ?? RESPONSE_TIMEOUT_MS
   return {
     detect: () => detectAgent(profile, { versionMs, signInMs }),
-    async listOptions(cwd) {
+    async listOptions(cwd, signal) {
       await checkCli(profile, versionMs)
+      signal?.throwIfAborted()
       const connection = new AdapterConnection(profile, cwd)
+      const ask = async () => {
+        await connection.initialize()
+        const response = await connection.agent.request(methods.agent.session.options, { cwd })
+        return toSessionOptions(response.configOptions)
+      }
       try {
-        return await connection.unlessSilent(responseMs, async () => {
-          await connection.initialize()
-          const response = await connection.agent.request(methods.agent.session.options, { cwd })
-          return toSessionOptions(response.configOptions)
-        })
+        return await connection.unlessSilent(responseMs, ask, signal)
       } catch (error) {
         throw await connection.failure(error)
       } finally {
         await connection.close()
       }
     },
-    async open({ cwd, nativeSessionId, options, replayHistory, skipRefusedOptions }) {
+    async open({ cwd, nativeSessionId, options, replayHistory, skipRefusedOptions, signal }) {
       if (replayHistory && nativeSessionId === undefined) {
         throw new EdgeError('internal', 'there is no history without a session')
       }
       await checkCli(profile, versionMs)
+      signal?.throwIfAborted()
       const session = new AcpSession(profile, cwd, responseMs)
       await session.start({
         cwd,
@@ -351,6 +356,7 @@ export function createAcpDriver(
         replayHistory: replayHistory ?? false,
         chosen: options ?? {},
         skipRefused: skipRefusedOptions ?? false,
+        signal,
       })
       return session
     },

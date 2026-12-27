@@ -15,7 +15,7 @@ export type ActivityStatus = ActivityEvent['status']
 
 export interface AgentDriver {
   detect(): Promise<AgentStatus>
-  listOptions(cwd: string): Promise<SessionOptions>
+  listOptions(cwd: string, signal?: AbortSignal): Promise<SessionOptions>
   open(input: {
     cwd: string
     nativeSessionId?: string
@@ -23,6 +23,8 @@ export interface AgentDriver {
     replayHistory?: boolean
     /** 被拒绝的选项跳过，不让打开失败 */
     skipRefusedOptions?: boolean
+    /** 中止后不再打开，收拾好进程，抛出它的 `reason`（要是 EdgeError）。`listOptions` 的也一样 */
+    signal?: AbortSignal
   }): Promise<DriverSession>
 }
 
@@ -68,7 +70,7 @@ export type DriverEvent =
   | { type: 'options_changed'; options: SessionOptions }
   | { type: 'title_changed'; title: string }
   | { type: 'usage'; used: number; size: number }
-  /** 适配器没了，这个会话对象不能再用 */
+  /** 适配器没了，这个会话对象不能再用。`message` 是驱动自己的话，会进日志，不能带 agent 说的内容 */
   | { type: 'error'; code: ErrorCode; message: string }
 
 export type AgentProfile = {
