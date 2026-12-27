@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -49,7 +50,7 @@ func Load(getenv func(string) string) (Config, error) {
 
 	publicURL := required("NA_PUBLIC_URL")
 	cfg := Config{
-		PublicURL:       strings.TrimRight(publicURL, "/"),
+		PublicURL:       strings.TrimSuffix(publicURL, "/"),
 		ListenAddr:      withDefault("NA_LISTEN_ADDR", defaultListenAddr),
 		DatabaseURL:     required("NA_DATABASE_URL"),
 		RedisURL:        required("NA_REDIS_URL"),
@@ -66,8 +67,9 @@ func Load(getenv func(string) string) (Config, error) {
 	if len(missing) > 0 {
 		problems = append(problems, fmt.Errorf("missing required environment variables: %s", strings.Join(missing, ", ")))
 	}
-	if publicURL != "" && !isHTTPURL(cfg.PublicURL) {
-		problems = append(problems, errors.New("NA_PUBLIC_URL must be a URL that starts with http:// or https:// and names a host"))
+	if publicURL != "" && !isOrigin(publicURL) {
+		problems = append(problems, errors.New("NA_PUBLIC_URL must be http:// or https://, a host name and optionally a port, "+
+			"such as https://na.example.com; user names, passwords, paths, queries and fragments are not allowed"))
 	}
 	if password != "" && password != cfg.InitialPassword {
 		problems = append(problems, errors.New("NA_INITIAL_PASSWORD: surrounding whitespace is not allowed"))
@@ -83,7 +85,26 @@ func Load(getenv func(string) string) (Config, error) {
 	return cfg, nil
 }
 
-func isHTTPURL(s string) bool {
+// isOrigin reports whether s is an http or https URL that consists of a host and
+// an optional port, with at most a single "/" after them.
+func isOrigin(s string) bool {
 	u, err := url.Parse(s)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+	// An empty fragment leaves no trace in the parsed URL.
+	if err != nil || strings.Contains(s, "#") {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return false
+		}
+	} else if strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	return u.Path == "" || u.Path == "/"
 }

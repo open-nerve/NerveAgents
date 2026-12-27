@@ -117,3 +117,44 @@ func TestLoad_KeepsInitialPasswordAsGiven(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "two  words", cfg.InitialPassword)
 }
+
+func TestLoad_PublicURL(t *testing.T) {
+	const notAllowed = "NA_PUBLIC_URL must be http:// or https://"
+	for name, tc := range map[string]struct {
+		value string
+		want  string // the stored value; empty means the value is rejected
+	}{
+		"host":                      {"https://na.example", "https://na.example"},
+		"http with port":            {"http://localhost:8080", "http://localhost:8080"},
+		"port and trailing slash":   {"https://na.example:8443/", "https://na.example:8443"},
+		"IPv6 with port":            {"http://[::1]:8080", "http://[::1]:8080"},
+		"other scheme":              {"ftp://na.example", ""},
+		"port without host name":    {"https://:8080", ""},
+		"empty port":                {"https://na.example:", ""},
+		"port out of range":         {"https://na.example:65536", ""},
+		"port zero":                 {"https://na.example:0", ""},
+		"user name":                 {"https://leaked-user@na.example", ""},
+		"user name and password":    {"https://leaked-user:leaked-pw@na.example", ""},
+		"query":                     {"https://na.example?leaked-pw", ""},
+		"empty query":               {"https://na.example?", ""},
+		"fragment":                  {"https://na.example#leaked-pw", ""},
+		"empty fragment":            {"https://na.example#", ""},
+		"path":                      {"https://na.example/leaked-pw", ""},
+		"two trailing slashes":      {"https://na.example//", ""},
+		"encoded slash as the path": {"https://na.example/%2F", ""},
+		"unparsable with password":  {"https://leaked-user:leaked-pw@na.example:port", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := full()
+			m["NA_PUBLIC_URL"] = tc.value
+			cfg, err := config.Load(env(m))
+			if tc.want != "" {
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, cfg.PublicURL)
+				return
+			}
+			require.ErrorContains(t, err, notAllowed)
+			assert.NotContains(t, err.Error(), "leaked")
+		})
+	}
+}

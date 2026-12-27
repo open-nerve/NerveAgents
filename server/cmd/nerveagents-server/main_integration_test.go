@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -29,24 +28,6 @@ func serverEnv(databaseURL, redisURL, listenAddr string) func(string) string {
 		"NA_INITIAL_PASSWORD": "initial-secret",
 	}
 	return func(k string) string { return env[k] }
-}
-
-// syncBuffer collects the log of a server while the test reads it.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }
 
 // listeningAddress returns the address the server logged, or "" if none yet.
@@ -127,5 +108,5 @@ func TestRun_DatabaseNewerThanProgram_TellsToUpgrade(t *testing.T) {
 	code := run(ctx, serverEnv(databaseURL, "redis://127.0.0.1:1/0", "127.0.0.1:0"), &stderr)
 
 	assert.Equal(t, 1, code)
-	assertStartupFailure(t, stderr.String(), "数据库的版本比程序新，请升级程序", "upgrade nerveagents-server")
+	assertStartupFailure(t, stderr.String(), "the database is newer than this program", "upgrade nerveagents-server")
 }

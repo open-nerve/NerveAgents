@@ -99,7 +99,7 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 	if err := db.Migrate(ctx, pool); err != nil {
 		if errors.Is(err, db.ErrDatabaseNewer) {
 			return &startupError{
-				"数据库的版本比程序新，请升级程序",
+				"the database is newer than this program",
 				"upgrade nerveagents-server to the version that last used this database, or a later one",
 				err,
 			}
@@ -180,7 +180,13 @@ func misreadURL(rawURL string) bool {
 // serve answers requests on listener until ctx is cancelled, then waits for the
 // requests in flight to finish.
 func serve(ctx context.Context, listener net.Listener, handler http.Handler) error {
-	server := &http.Server{Handler: handler, ReadHeaderTimeout: readHeaderTimeout}
+	server := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		// Without this, its messages, among them panics in handlers, are
+		// logged as information and lost at the higher log levels.
+		ErrorLog: slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
+	}
 
 	failed := make(chan error, 1)
 	go func() { failed <- server.Serve(listener) }()

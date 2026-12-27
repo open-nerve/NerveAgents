@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -173,5 +175,65 @@ func TestServe_Cancelled_FinishesRequestsInFlight(t *testing.T) {
 	got := <-replies
 	require.NoError(t, got.err)
 	assert.Equal(t, "done", got.body)
+	require.NoError(t, <-served)
+}
+
+// syncBuffer collects the log of a server while the test reads it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// The HTTP server reports a panic in a handler through its error log. That must
+// not be filtered out together with the informational messages.
+func TestServe_HandlerPanic_IsLoggedAsErrorAtWarnLevel(t *testing.T) {
+	var logged syncBuffer
+	previous, output, flags := slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logged, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() {
+		slog.SetDefault(previous)
+		// SetDefault also redirects the log package, and restoring the
+		// original logger does not undo that.
+		log.SetOutput(output)
+		log.SetFlags(flags)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	served := make(chan error, 1)
+	go func() {
+		served <- serve(ctx, listener, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			panic("handler broke")
+		}))
+	}()
+
+	// The server logs the panic before it closes the connection, so the record
+	// is there once the request has failed.
+	res, err := http.Get("http://" + listener.Addr().String())
+	if err == nil {
+		_ = res.Body.Close()
+	}
+	require.Error(t, err)
+
+	var entry struct{ Level, Msg string }
+	require.NoError(t, json.Unmarshal([]byte(logged.String()), &entry), "log: %q", logged.String())
+	assert.Equal(t, "ERROR", entry.Level)
+	assert.Contains(t, entry.Msg, "handler broke")
+
+	cancel()
 	require.NoError(t, <-served)
 }
