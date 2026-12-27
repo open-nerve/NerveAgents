@@ -8,15 +8,19 @@ on:
 permissions:
   contents: read
 
+# A new commit on a pull request cancels the run of the previous one. Every commit on
+# main gets its own group: a group keeps only one pending run and drops older ones.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# The checks are make targets, so that whatever a later change adds to `make check`
-# runs here too. The install alone is direct: `make setup` also fetches Go modules.
+# The checks are make targets, so that what a later change adds inside the targets
+# listed here runs in CI too. A new target in `make check` must also be listed here.
+# The install alone is direct: `make setup` also fetches Go modules.
 jobs:
   server:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -27,6 +31,7 @@ jobs:
 
   node:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The pnpm version comes from packageManager in package.json.

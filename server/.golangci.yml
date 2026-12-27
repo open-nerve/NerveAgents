@@ -1,5 +1,9 @@
 version: "2"
 
+formatters:
+  enable:
+    - gofmt
+
 run:
   # Lint the integration tests and their helpers too.
   build-tags:
