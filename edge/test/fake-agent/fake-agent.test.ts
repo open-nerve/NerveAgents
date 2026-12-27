@@ -304,6 +304,22 @@ describe('fake agent', { timeout: 20_000 }, () => {
     expect(second.updates.items).toEqual([chunk('m3', 'Again.')])
   })
 
+  it('sends only the usage after a session is resumed', async () => {
+    const f = await fake({ turns: [editTurn] })
+    const first = await initialized(f)
+    const sessionId = await newSession(first.agent)
+    await prompt(first.agent, sessionId)
+    await kill(first.child)
+
+    const second = await initialized(f)
+    await second.agent.request(methods.agent.session.resume, { sessionId, ...where })
+    expect(second.updates.items).toEqual([])
+    await second.updates.next((u) => u.sessionUpdate === 'usage_update')
+    expect(second.updates.items).toEqual([
+      { sessionUpdate: 'usage_update', used: 1200, size: 200000 },
+    ])
+  })
+
   it('pauses before each replayed update when told to', async () => {
     const f = await fake()
     const first = await initialized(f)
