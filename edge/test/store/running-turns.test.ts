@@ -1,8 +1,8 @@
 import { readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { openRunningTurns } from '../../src/store/running-turns.js'
-import { breakDir, cleanup, modes, tempDir } from './helpers.js'
+import { openRunningTurns, type TurnMark } from '../../src/store/running-turns.js'
+import { breakDir, cleanup, expectSyncOrder, modes, tempDir } from './helpers.js'
 
 afterEach(cleanup)
 
@@ -76,6 +76,36 @@ describe('running turns', () => {
     const turns = await openRunningTurns(dir)
     expect(turns.damaged).toEqual(['s2'])
     expect(turns.all()).toEqual([marked])
+  })
+
+  it.each([
+    ['options that are a list', { options: [] }],
+    ['an unknown option', { options: { speed: 'fast' } }],
+    ['an option that is not a string', { options: { model: 1 } }],
+    ['a negative lastSeq', { lastSeq: -1 }],
+    ['a fractional lastSeq', { lastSeq: 1.5 }],
+  ])('refuse %s, on reading and on writing', async (_, fields) => {
+    const dir = await tempDir()
+    const first = await openRunningTurns(dir)
+    const bad = { ...turn, ...fields } as unknown as TurnMark
+    await expect(first.mark('s1', bad)).rejects.toMatchObject({ code: 'internal' })
+    expect(first.all()).toEqual([])
+    const file = { version: 1, ...turn, nativeIds: [], pendingApprovals: [], ...fields }
+    await writeFile(join(dir, 's1.json'), JSON.stringify(file))
+    const turns = await openRunningTurns(dir)
+    expect(turns.damaged).toEqual(['s1'])
+    expect(turns.all()).toEqual([])
+  })
+
+  it('sync the content before putting it in place, then the directory', async () => {
+    const dir = await tempDir()
+    const turns = await openRunningTurns(dir)
+    await turns.mark('s1', turn)
+    await expectSyncOrder(
+      join(dir, 's1.json'),
+      () => turns.addNativeId('s1', 'm1'),
+      () => turns.mark('other', turn),
+    )
   })
 
   it('throw storage_error when they cannot be written and work again afterwards', async () => {

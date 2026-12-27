@@ -3,6 +3,7 @@ import {
   mkdtemp,
   open,
   readdir,
+  readFile,
   rename,
   rm,
   stat,
@@ -11,7 +12,7 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 const roots: string[] = []
 
@@ -68,4 +69,41 @@ export async function modes(dir: string): Promise<Record<string, number>> {
   const found: Record<string, number> = { '.': (await stat(dir)).mode & 0o777 }
   for (const name of await readdir(dir)) found[name] = (await stat(join(dir, name))).mode & 0o777
   return found
+}
+
+/**
+ * 检查整写一个文件的顺序：内容落盘之后才换到原名上，换完再同步目录。
+ * `meanwhile` 是另一次完整的写入：不等落盘就往下走的实现，在它做完之前早该走到了
+ */
+export async function expectSyncOrder(
+  path: string,
+  write: () => Promise<unknown>,
+  meanwhile: () => Promise<unknown>,
+): Promise<void> {
+  const prototype = await fileHandlePrototype()
+  const { datasync, sync } = prototype
+  const before = await readFile(path, 'utf8')
+  const reached = gate()
+  const released = gate()
+  vi.spyOn(prototype, 'datasync').mockImplementationOnce(async function (this: FileHandle) {
+    reached.open()
+    await released.opened
+    await datasync.call(this)
+  })
+  let resolved = false
+  const written = write().then(() => (resolved = true))
+  await Promise.race([reached.opened, written])
+  await meanwhile()
+  expect(resolved).toBe(false)
+  expect(await readFile(path, 'utf8')).toBe(before)
+
+  let atDirectorySync: string | undefined
+  vi.spyOn(prototype, 'sync').mockImplementationOnce(async function (this: FileHandle) {
+    atDirectorySync = await readFile(path, 'utf8')
+    await sync.call(this)
+  })
+  released.open()
+  await written
+  expect(atDirectorySync).toBeDefined()
+  expect(atDirectorySync).not.toBe(before)
 }

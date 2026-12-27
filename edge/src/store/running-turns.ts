@@ -1,7 +1,16 @@
 // 进行中回合的标记，一个会话一个文件。程序中途退出后，恢复步骤靠它知道哪些回合没有结尾
 import { join } from 'node:path'
 import type { AgentKind, ChosenOptions } from '@nerveagents/protocol'
-import { checkId, guard, keyedQueue, openJsonDir, removeFile, writeWhole } from './files.js'
+import {
+  checkId,
+  guard,
+  invalidData,
+  keyedQueue,
+  openJsonDir,
+  removeFile,
+  toJson,
+  writeWhole,
+} from './files.js'
 
 const FORMAT_VERSION = 1
 const WHAT = 'running turn file'
@@ -32,7 +41,13 @@ export interface RunningTurns {
   readonly damaged: string[]
 }
 
+const OPTION_KEYS = ['model', 'effort', 'mode']
 const isString = (value: unknown) => typeof value === 'string'
+const isOptions = (value: unknown) =>
+  typeof value === 'object' &&
+  value !== null &&
+  !Array.isArray(value) &&
+  Object.entries(value).every(([key, chosen]) => OPTION_KEYS.includes(key) && isString(chosen))
 const isStrings = (value: unknown) => Array.isArray(value) && value.every(isString)
 
 function parseTurn(sessionId: string, value: unknown): RunningTurn | undefined {
@@ -43,10 +58,9 @@ function parseTurn(sessionId: string, value: unknown): RunningTurn | undefined {
     version === FORMAT_VERSION &&
     [turnId, cwd, nativeSessionId].every(isString) &&
     agent === 'codex' &&
-    typeof options === 'object' &&
-    options !== null &&
-    Object.values(options).every(isString) &&
+    isOptions(options) &&
     Number.isSafeInteger(lastSeq) &&
+    (lastSeq as number) >= 0 &&
     isStrings(nativeIds) &&
     isStrings(pendingApprovals)
   if (!valid) return undefined
@@ -61,9 +75,12 @@ export async function openRunningTurns(dir: string): Promise<RunningTurns> {
 
   async function save(turn: RunningTurn): Promise<void> {
     const { sessionId, ...rest } = turn
-    const content = JSON.stringify({ version: FORMAT_VERSION, ...rest })
+    const content = toJson(WHAT, { version: FORMAT_VERSION, ...rest })
+    // 用读的时候那套规则：写得进却读不回来的标记，重启后就没了
+    const saved = parseTurn(sessionId, JSON.parse(content))
+    if (!saved) throw invalidData(WHAT)
     await guard(WHAT, () => writeWhole(pathOf(sessionId), content))
-    entries.set(sessionId, turn)
+    entries.set(sessionId, saved)
   }
 
   /** 改一个列表。没有变化就不写盘 */
@@ -89,7 +106,7 @@ export async function openRunningTurns(dir: string): Promise<RunningTurns> {
 
     async mark(sessionId, turn) {
       checkId(sessionId)
-      const copy = structuredClone(turn)
+      const copy = JSON.parse(toJson(WHAT, turn)) as TurnMark
       return queue(sessionId, () =>
         save({ ...copy, sessionId, nativeIds: [], pendingApprovals: [] }),
       )

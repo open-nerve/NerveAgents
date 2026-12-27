@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
@@ -201,11 +201,14 @@ describe('the size limit', () => {
 describe('damaged files', () => {
   it('drops an unfinished last line without calling it damage', async () => {
     const dir = await filled(2)
-    await writeFile(fileOf(dir), '{"kind":"agent_mess', { flag: 'a' })
+    await writeFile(fileOf(dir), `{"kind":"agent_message","body":"${'x'.repeat(500)}`, {
+      flag: 'a',
+    })
     const spool = await openSpool(dir)
     expect(spool.damaged).toEqual([])
     expect(seqs(spool.pending('s1'))).toEqual([1, 2])
     expect(await spool.append('s1', message('next'))).toBe(3)
+    expect((await lines(dir)).slice(4)).toEqual([''])
     expect(seqs((await openSpool(dir)).pending('s1'))).toEqual([1, 2, 3])
     expect(await set(dir)).toEqual([])
   })
@@ -214,7 +217,7 @@ describe('damaged files', () => {
     ['is not JSON', () => 'garbage'],
     ['does not follow the protocol', (line: string) => line.replace('"record 2"', '""')],
     ['does not count up', (line: string) => line.replace('"seq":2', '"seq":1')],
-  ])('keeps what comes before a line that %s', async (_, spoil) => {
+  ])('skips only a line that %s', async (_, spoil) => {
     const dir = await filled(3)
     const content = await lines(dir)
     content[2] = spoil(content[2]!)
@@ -222,7 +225,7 @@ describe('damaged files', () => {
 
     const spool = await openSpool(dir)
     expect(spool.damaged).toEqual(['s1'])
-    expect(seqs(spool.pending('s1'))).toEqual([1])
+    expect(seqs(spool.pending('s1'))).toEqual([1, 3])
     const [aside, ...more] = await set(dir)
     expect(more).toEqual([])
     expect(aside).toMatch(/^s1\.jsonl\.damaged-\d+/)
@@ -230,7 +233,8 @@ describe('damaged files', () => {
 
     const again = await openSpool(dir)
     expect(again.damaged).toEqual([])
-    expect(seqs(again.pending('s1'))).toEqual([1])
+    expect(seqs(again.pending('s1'))).toEqual([1, 3])
+    expect(await again.append('s1', message())).toBe(4)
   })
 
   it('keeps the records after a broken first line and numbers on from them', async () => {
@@ -247,7 +251,6 @@ describe('damaged files', () => {
   it.each([
     ['a broken first line and nothing else', 'garbage\n'],
     ['nothing at all', ''],
-    ['an unknown format version', '{"version":2,"next":9}\nwhatever\n'],
   ])('relies on lastSeq for a file with %s', async (_, content) => {
     const dir = await filled(0)
     await writeFile(fileOf(dir), content)
@@ -256,6 +259,55 @@ describe('damaged files', () => {
     expect(spool.sessions()).toEqual([])
     expect(await set(dir)).toHaveLength(1)
     expect(await spool.append('s1', message(), 7)).toBe(8)
+  })
+
+  const header = '{"version":1,"next":1}'
+  const record = (seq: number) => JSON.stringify({ ...message(), seq })
+
+  it.each([
+    ['the last of three lines', [header, record(1), record(2), 'garbage'], 4],
+    ['the only record line', [header, 'garbage'], 2],
+    ['a line, after a jump', [header, 'garbage', record(41)], 42],
+    ['the first line and the last record', ['garbage', record(1), 'garbage'], 3],
+    ['a line that still shows its number', [header, '{"seq":90,"kind":"?"}'], 91],
+    ['the format version', ['{"version":2,"next":9}', 'whatever', 'more'], 11],
+    ['the format version, with numbers', ['{"version":2,"next":9}', record(20)], 21],
+  ])('does not reuse a number after damage to %s', async (_, content, expected) => {
+    const dir = await filled(0)
+    await writeFile(fileOf(dir), `${content.join('\n')}\n`)
+    expect((await openSpool(dir)).damaged).toEqual(['s1'])
+    const spool = await openSpool(dir)
+    expect(spool.damaged).toEqual([])
+    expect(await spool.append('s1', message())).toBe(expected)
+  })
+
+  it('uses nothing from a file of an unknown format version', async () => {
+    const dir = await filled(0)
+    await writeFile(fileOf(dir), `{"version":2,"next":9}\n${record(1)}\n`)
+    expect((await openSpool(dir)).pending('s1')).toEqual([])
+  })
+
+  it('opens the other sessions when the disk is too full to rewrite a damaged one', async () => {
+    const dir = await filled(2)
+    await (await openSpool(dir)).append('s2', message())
+    await writeFile(fileOf(dir), 'garbage\n', { flag: 'a' })
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await fillDiskMidWrite()
+      const spool = await openSpool(dir)
+      expect(spool.damaged).toEqual(['s1'])
+      expect(seqs(spool.pending('s1'))).toEqual([1, 2])
+      expect(seqs(spool.pending('s2'))).toEqual([1])
+      expect(await set(dir)).toHaveLength(1)
+    }
+
+    await fillDiskMidWrite()
+    const spool = await openSpool(dir)
+    expect(await spool.append('s1', message())).toBe(4)
+    const reopened = await openSpool(dir)
+    expect(reopened.damaged).toEqual([])
+    expect(seqs(reopened.pending('s1'))).toEqual([1, 2, 4])
+    expect(await set(dir)).toHaveLength(1)
   })
 
   it('never overwrites an earlier damaged file', async () => {
@@ -398,6 +450,75 @@ describe('when writing fails', () => {
     expect(seqs(spool.pending('s1'))).toEqual([1, 2, 3])
     await spool.append('s1', message())
     expect(seqs((await openSpool(dir)).pending('s1'))).toEqual([1, 2, 3, 4])
+  })
+})
+
+describe('what is written', () => {
+  const badAt = { ...message(), at: '2026-12-28T00:00:00Z' }
+  const badDuration: NewRecord = {
+    kind: 'turn_end',
+    turnId: 't1',
+    at,
+    body: { reason: 'completed', durationMs: 1.5 },
+  }
+
+  it.each([
+    ['an empty text', message('')],
+    ['a fractional duration', badDuration],
+    ['a time without milliseconds', badAt],
+  ])('refuses %s, using no number', async (_, record) => {
+    const dir = await filled(1)
+    const spool = await openSpool(dir)
+    await expect(spool.append('s1', record)).rejects.toMatchObject({ code: 'internal' })
+    await expect(spool.append('s2', record)).rejects.toMatchObject({ code: 'internal' })
+    expect(spool.sessions()).toEqual(['s1'])
+    expect(await spool.append('s1', message())).toBe(2)
+    const reopened = await openSpool(dir)
+    expect(reopened.damaged).toEqual([])
+    expect(seqs(reopened.pending('s1'))).toEqual([1, 2])
+  })
+
+  it('is the record as it was at the call, and pending() hands out copies', async () => {
+    const spool = await openSpool(await tempDir())
+    const body = { text: 'as called' }
+    const appended = spool.append('s1', {
+      ...message(),
+      kind: 'agent_message',
+      nativeId: 'm',
+      body,
+    })
+    body.text = 'changed'
+    await appended
+    const [first] = spool.pending('s1')
+    if (first?.kind === 'agent_message') first.body.text = 'changed'
+    expect(spool.pending('s1')).toMatchObject([{ body: { text: 'as called' } }])
+  })
+})
+
+describe('a file changed behind our back', () => {
+  it.each([
+    ['deleted', (path: string) => rm(path)],
+    ['cut short', (path: string) => truncate(path, 30)],
+    ['emptied', (path: string) => truncate(path, 0)],
+  ])('is written again from memory after being %s', async (_, spoil) => {
+    const dir = await filled(2)
+    const spool = await openSpool(dir)
+    await spoil(fileOf(dir))
+    expect(await spool.append('s1', message())).toBe(3)
+    expect(await readFile(fileOf(dir), 'utf8')).not.toContain('\0')
+    const reopened = await openSpool(dir)
+    expect(reopened.damaged).toEqual([])
+    expect(seqs(reopened.pending('s1'))).toEqual([1, 2, 3])
+  })
+
+  it('is replaced as a whole by the write after a failed one', async () => {
+    const dir = await filled(1)
+    const spool = await openSpool(dir)
+    const before = (await stat(fileOf(dir))).ino
+    await fillDiskMidWrite()
+    await expect(spool.append('s1', message())).rejects.toMatchObject({ code: 'storage_error' })
+    await spool.append('s1', message())
+    expect((await stat(fileOf(dir))).ino).not.toBe(before)
   })
 })
 

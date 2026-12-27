@@ -2,7 +2,7 @@ import { readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { openCommandStore, type StoredResult } from '../../src/store/commands.js'
-import { breakDir, cleanup, fillDiskMidWrite, modes, tempDir } from './helpers.js'
+import { breakDir, cleanup, expectSyncOrder, fillDiskMidWrite, modes, tempDir } from './helpers.js'
 
 afterEach(cleanup)
 
@@ -53,6 +53,51 @@ describe('the command store', () => {
     await store.finish('c1', done)
     await store.begin('c1')
     expect(store.get('c1')).toEqual({ state: 'done', result: done })
+  })
+
+  it('says once that a command is new, also when asked twice at the same time', async () => {
+    const dir = await tempDir()
+    const store = await openCommandStore(dir)
+    expect(await Promise.all([store.begin('c1'), store.begin('c1')])).toEqual([true, false])
+    await store.finish('c1', done)
+    expect(await store.begin('c1')).toBe(false)
+    expect(await (await openCommandStore(dir)).begin('c1')).toBe(false)
+  })
+
+  it.each([
+    ['an unknown error code', { ok: false, error: { code: 'nope', message: 'x' } }],
+    ['a success with an error', { ok: true, error: { code: 'internal', message: 'x' } }],
+    ['a result that is not an object', { ok: true, result: 'n1' }],
+  ])('refuses to store %s', async (_, result) => {
+    const dir = await tempDir()
+    const store = await openCommandStore(dir)
+    await store.begin('c1')
+    const bad = result as unknown as StoredResult
+    await expect(store.finish('c1', bad)).rejects.toMatchObject({ code: 'internal' })
+    expect(store.get('c1')).toEqual({ state: 'running' })
+    const reopened = await openCommandStore(dir)
+    expect(reopened.damaged).toEqual([])
+    expect(reopened.get('c1')).toEqual({ state: 'running' })
+  })
+
+  it('stores the result as it was at the call', async () => {
+    const store = await openCommandStore(await tempDir())
+    const result = { ok: true, result: { nativeSessionId: 'n1' } }
+    const finished = store.finish('c1', result)
+    result.result.nativeSessionId = 'changed'
+    await finished
+    expect(store.get('c1')).toEqual({ state: 'done', result: done })
+  })
+
+  it('syncs the content before putting it in place, then the directory', async () => {
+    const dir = await tempDir()
+    const store = await openCommandStore(dir)
+    await store.begin('c1')
+    await expectSyncOrder(
+      join(dir, 'c1.json'),
+      () => store.finish('c1', done),
+      () => store.begin('other'),
+    )
   })
 
   it('does not acknowledge a command that has no result yet', async () => {

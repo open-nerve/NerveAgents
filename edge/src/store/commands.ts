@@ -2,7 +2,16 @@
 import { join } from 'node:path'
 import type { CommandResult } from '@nerveagents/protocol'
 import { parseEdgeToCenter } from '@nerveagents/protocol/validate'
-import { checkId, guard, keyedQueue, openJsonDir, removeFile, writeWhole } from './files.js'
+import {
+  checkId,
+  guard,
+  invalidData,
+  keyedQueue,
+  openJsonDir,
+  removeFile,
+  toJson,
+  writeWhole,
+} from './files.js'
 
 const FORMAT_VERSION = 1
 const WHAT = 'command file'
@@ -14,8 +23,8 @@ type State = { state: 'running' } | { state: 'done'; result: StoredResult }
 type Entry = State & { turnId?: string }
 
 export interface CommandStore {
-  /** 已经记过的指令不改动 */
-  begin(commandId: string, turnId?: string): Promise<void>
+  /** 第一次见到这条指令返回 true。已经记过的不改动，返回 false */
+  begin(commandId: string, turnId?: string): Promise<boolean>
   finish(commandId: string, result: StoredResult): Promise<void>
   get(commandId: string): State | undefined
   /** 打开时还是“正在执行”、到现在也没有结果的 */
@@ -48,10 +57,16 @@ export async function openCommandStore(dir: string): Promise<CommandStore> {
   const queue = keyedQueue()
   const pathOf = (commandId: string) => join(dir, `${commandId}.json`)
 
-  async function save(commandId: string, entry: Entry): Promise<void> {
-    const content = JSON.stringify({ version: FORMAT_VERSION, ...entry })
+  /** 定格要写的内容，并用读的时候那套规则检查 */
+  function encode(commandId: string, entry: Entry): string {
+    const content = toJson(WHAT, { version: FORMAT_VERSION, ...entry })
+    if (!parseEntry(commandId, JSON.parse(content))) throw invalidData(WHAT)
+    return content
+  }
+
+  async function save(commandId: string, content: string): Promise<void> {
     await guard(WHAT, () => writeWhole(pathOf(commandId), content))
-    entries.set(commandId, JSON.parse(content) as Entry)
+    entries.set(commandId, parseEntry(commandId, JSON.parse(content))!)
   }
 
   return {
@@ -59,15 +74,19 @@ export async function openCommandStore(dir: string): Promise<CommandStore> {
 
     async begin(commandId, turnId) {
       checkId(commandId)
+      const turn = turnId === undefined ? {} : { turnId }
+      const content = encode(commandId, { state: 'running', ...turn })
       return queue(commandId, async () => {
-        if (entries.has(commandId)) return
-        await save(commandId, { state: 'running', ...(turnId !== undefined && { turnId }) })
+        if (entries.has(commandId)) return false
+        await save(commandId, content)
+        return true
       })
     },
 
     async finish(commandId, result) {
       checkId(commandId)
-      return queue(commandId, () => save(commandId, { state: 'done', result }))
+      const content = encode(commandId, { state: 'done', result })
+      return queue(commandId, () => save(commandId, content))
     },
 
     get(commandId) {
