@@ -10,7 +10,9 @@ import { ndJsonStream, type Stream } from '@agentclientprotocol/sdk'
 export const EXIT_GRACE_MS = 2000
 const TERM_GRACE_MS = 3000
 const KILL_GRACE_MS = 5000
-const GROUP_POLL_MS = 20
+// 查进程组的间隔从短的开始，逐次加倍到长的
+const FIRST_POLL_MS = 20
+const LAST_POLL_MS = 200
 // 进程退出后，管道里这么久读不到新东西就算读完了
 const QUIET_MS = 20
 const DRAIN_LIMIT_MS = 1000
@@ -29,6 +31,12 @@ export interface AdapterProcess {
 
 /** 组里还有没有活着的进程。已经结束、只是没人回收的不算 */
 function groupAlive(group: number): boolean {
+  try {
+    // 只问不发。大多数时候组已经空了，不用扫 /proc
+    process.kill(-group, 0)
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ESRCH') return false
+  }
   return readdirSync('/proc').some((name) => {
     if (!/^\d+$/.test(name)) return false
     let stat: string
@@ -57,7 +65,11 @@ async function endGroup(group: number): Promise<void> {
       // 刚好都没了，或者剩下的不许我们动
     }
     const deadline = Date.now() + grace
-    while (groupAlive(group) && Date.now() < deadline) await sleep(GROUP_POLL_MS)
+    let pause = FIRST_POLL_MS
+    while (groupAlive(group) && Date.now() < deadline) {
+      await sleep(Math.min(pause, Math.max(deadline - Date.now(), 0)))
+      pause = Math.min(pause * 2, LAST_POLL_MS)
+    }
   }
 }
 

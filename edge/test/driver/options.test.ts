@@ -216,6 +216,45 @@ describe('setting an option', { timeout: 20_000 }, () => {
   })
 })
 
+describe('an answer that comes after the limit', { timeout: 20_000 }, () => {
+  async function late() {
+    const f = await fake({ holdSetOption: 'read-only' })
+    const driver = createAcpDriver(profileOf(f), { responseTimeoutMs: 3000 })
+    const session = await driver.open({ cwd: f.dir })
+    await expect(session.setOption('mode', 'read-only')).rejects.toMatchObject({
+      code: 'internal',
+    })
+    return { session, ...reader(session) }
+  }
+
+  it('is announced when it changes the set', async () => {
+    const { session, until } = await late()
+    try {
+      expect(session.options).toEqual(defaults)
+      session.prompt('go')
+      const changed = { ...defaults, mode: mode('read-only') }
+      expect((await until('turn_end'))[0]).toEqual({ type: 'options_changed', options: changed })
+      expect(session.options).toEqual(changed)
+    } finally {
+      await session.close()
+    }
+  })
+
+  it('does not overwrite a newer change', async () => {
+    const { session, until } = await late()
+    try {
+      const newer = await session.setOption('effort', 'high')
+      expect(newer.effort?.current).toBe('high')
+      // 扣着的应答这时才放出来，里面的强度还是旧的
+      session.prompt('go')
+      await until('turn_end')
+      expect(session.options).toEqual(newer)
+    } finally {
+      await session.close()
+    }
+  })
+})
+
 describe('opening with options', { timeout: 20_000 }, () => {
   it('sets them in order, leaving out what already has that value', async () => {
     const chosen = { mode: 'read-only', effort: 'medium', model: 'fake-small' }

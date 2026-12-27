@@ -110,7 +110,12 @@ const STEP_FIELDS = {
   ignore_cancel: {},
   hang: {},
   exit: { code: isInteger },
-  spawn_orphan: { pidFile: isString, ownGroup: optional((v) => v === !!v) },
+  spawn_orphan: {
+    pidFile: isString,
+    ownGroup: optional((v) => v === !!v),
+    holdOutput: optional((v) => v === !!v),
+    speakOn: optional(isString),
+  },
   title: { title: isString },
   usage: { used: isInteger, size: isInteger },
   fail: { message: isString, details: optional(isString) },
@@ -129,6 +134,8 @@ const SCENARIO_FIELDS = {
   protocolVersion: optional(isInteger),
   replayGapMs: optional(isInteger),
   silentOn: optional((v) => v === 'setOption'),
+  holdSetOption: optional(isString),
+  replayExitAfter: optional(isInteger),
 }
 
 function checkFields(value, fields, what) {
@@ -241,6 +248,10 @@ async function setOption({ sessionId, configId, value }) {
   const drop = scenario.linkedReset?.drop
   if (drop && !shown.some((o) => o.id === drop)) delete session.values[drop]
   save(session)
+  if (value === scenario.holdSetOption) {
+    await new Promise((release) => held.push(release))
+    return { configOptions: shown }
+  }
   // 和真实适配器一样，我们改的也先推一次整套
   await send(session, { sessionUpdate: 'config_option_update', configOptions: shown })
   return { configOptions: shown }
@@ -339,6 +350,7 @@ function requireSignedIn() {
 // ---- 演剧本 ----
 
 const running = new Map() // sessionId -> 进行中的回合
+const held = [] // 扣着的应答，下一条消息到来时放出
 
 function send(session, update) {
   return connection.client.notify(methods.client.session.update, {
@@ -449,12 +461,43 @@ async function askPermission(session, turn, step) {
 }
 
 /** 子进程默认留在我们的进程组里，不理 SIGTERM；装好处理之后才写 pidFile */
-async function spawnOrphan(turn, pidFile, ownGroup = false) {
+/** 子进程要往管道里写的两行：一段文字和一个审批请求 */
+function lateLines(session) {
+  const update = {
+    sessionUpdate: 'agent_message_chunk',
+    messageId: 'late',
+    content: { type: 'text', text: 'from the pipe' },
+  }
+  const messages = [
+    { method: methods.client.session.update, params: { sessionId: session.id, update } },
+    {
+      id: 'late-permission',
+      method: methods.client.session.requestPermission,
+      params: {
+        sessionId: session.id,
+        toolCall: { toolCallId: 'late-tool', title: 'late', status: 'pending' },
+        options: PERMISSION_OPTIONS,
+      },
+    },
+  ]
+  return messages.map((m) => `${JSON.stringify({ jsonrpc: '2.0', ...m })}\n`).join('')
+}
+
+async function spawnOrphan(session, turn, step) {
+  const pidFile = resolve(baseDir, step.pidFile)
+  const speakOn = step.speakOn === undefined ? '' : resolve(baseDir, step.speakOn)
+  const holds = step.ownGroup || step.holdOutput
   const code = `
     const fs = require('node:fs')
     process.on('SIGTERM', () => {})
     fs.writeFileSync(process.argv[1] + '.tmp', String(process.pid))
     fs.renameSync(process.argv[1] + '.tmp', process.argv[1])
+    const [speakOn, lines] = process.argv.slice(3)
+    const speak = setInterval(() => {
+      if (!speakOn || !fs.existsSync(speakOn)) return
+      clearInterval(speak)
+      process.stdout.write(lines)
+    }, 10)
     setInterval(() => {}, 60000)`
   const failed = (reason) => die(`spawn_orphan could not write ${pidFile}: ${reason}`)
   // 上一次留下的 pidFile 会让这一次以为子进程已经就绪
@@ -465,9 +508,10 @@ async function spawnOrphan(turn, pidFile, ownGroup = false) {
   }
   // token 只出现在这个子进程的命令行里，cleanup() 靠它认人
   const token = randomUUID()
-  const child = spawn(process.execPath, ['-e', code, pidFile, token], {
-    detached: ownGroup,
-    stdio: ownGroup ? ['ignore', 'inherit', 'ignore'] : 'ignore',
+  const argv = ['-e', code, pidFile, token, speakOn, lateLines(session)]
+  const child = spawn(process.execPath, argv, {
+    detached: step.ownGroup === true,
+    stdio: holds ? ['ignore', 'inherit', 'ignore'] : 'ignore',
   })
   let failure
   child.on('error', (error) => (failure = error.message))
@@ -528,7 +572,7 @@ async function playStep(session, turn, step) {
       process.exit(step.code)
       return
     case 'spawn_orphan':
-      return spawnOrphan(turn, resolve(baseDir, step.pidFile), step.ownGroup)
+      return spawnOrphan(session, turn, step)
     case 'title':
       session.title = step.title
       save(session)
@@ -566,6 +610,11 @@ function followUp(session, turn) {
 
 async function playTurn({ sessionId, prompt }, requestId) {
   const session = findSession(sessionId)
+  if (held.length > 0) {
+    for (const release of held.splice(0)) release()
+    // 让扣着的应答排在本回合的任何消息前面
+    await sleep(0)
+  }
   if (running.has(sessionId)) throw RequestError.invalidRequest(undefined, 'a turn is running')
   const turn = startTurn()
   running.set(sessionId, turn)
@@ -598,7 +647,8 @@ async function playTurn({ sessionId, prompt }, requestId) {
 }
 
 async function replay(session) {
-  for (const update of session.history) {
+  for (const [sent, update] of session.history.entries()) {
+    if (sent === scenario.replayExitAfter) process.exit(1)
     // 被打断的工具调用在重放里是失败
     const interrupted = update.sessionUpdate === 'tool_call' && update.status === 'in_progress'
     if (scenario.replayGapMs) await sleep(scenario.replayGapMs)

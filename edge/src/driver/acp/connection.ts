@@ -108,6 +108,19 @@ export class AdapterConnection {
     return this.link.signal
   }
 
+  /** 适配器进程一退出就给出结果；这时管道里可能还有没读的消息 */
+  get exited(): Promise<string> {
+    return this.adapter.exited
+  }
+
+  /** 连接断开时返回，适配器写出来的消息这时都读过了 */
+  disconnected(): Promise<void> {
+    return new Promise((resolve) => {
+      if (this.signal.aborted) resolve()
+      else this.signal.addEventListener('abort', () => resolve())
+    })
+  }
+
   async initialize(): Promise<void> {
     const { protocolVersion } = await this.agent.request(methods.agent.initialize, {
       protocolVersion: PROTOCOL_VERSION,

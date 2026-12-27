@@ -399,10 +399,12 @@ describe('cancelling', { timeout: 20_000 }, () => {
 describe('losing the adapter', { timeout: 30_000 }, () => {
   it('reports the exit, ends the events and refuses further use', async () => {
     const { f, session, until, ended } = await open({
-      turns: [[run, { ...ask, noWait: true }, { do: 'exit', code: 7 }]],
+      turns: [[run, { ...ask, noWait: true }, { do: 'gate', file: 'go' }, { do: 'exit', code: 7 }]],
     })
     session.prompt('go')
-    const events = await until('error')
+    const events = await until('approval_requested')
+    await writeFile(join(f.dir, 'go'), '')
+    events.push(...(await until('error')))
     expect(events.map((e) => e.type)).toEqual([
       'activity',
       'approval_requested',

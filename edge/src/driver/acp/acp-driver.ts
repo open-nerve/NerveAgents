@@ -31,7 +31,10 @@ class AcpSession implements DriverSession {
   private turn: { cancelled: boolean } | undefined
   private replay: Replay | undefined
   private losing: Promise<void> | undefined
-  private lost = false
+  /** 适配器没了就中止 */
+  private readonly lost = new AbortController()
+  private optionsAsked = 0
+  private optionsAnswered = 0
   private closing: Promise<void> | undefined
   private readonly connection: AdapterConnection
 
@@ -66,8 +69,9 @@ class AcpSession implements DriverSession {
     } catch (error) {
       throw await this.connection.failure(error)
     }
-    this.connection.signal.addEventListener('abort', () => this.adapterLost())
-    if (this.connection.signal.aborted) this.adapterLost()
+    // 进程退出和连接断开，哪个先到都算没了。退出到断开之间可能隔好几秒
+    void this.connection.exited.then(() => this.adapterLost())
+    void this.connection.disconnected().then(() => this.adapterLost())
   }
 
   /** 新建会话，或者重开已有的 */
@@ -92,7 +96,9 @@ class AcpSession implements DriverSession {
   }
 
   prompt(text: string): void {
-    if (this.lost || this.closing) throw new EdgeError('adapter_exited', 'the adapter is gone')
+    if (this.lost.signal.aborted || this.closing) {
+      throw new EdgeError('adapter_exited', 'the adapter is gone')
+    }
     if (this.turn) throw new EdgeError('turn_in_progress', 'a turn is running')
     this.turn = { cancelled: false }
     this.connection.agent
@@ -111,7 +117,7 @@ class AcpSession implements DriverSession {
   }
 
   cancel(): void {
-    if (!this.turn || this.lost || this.closing) return
+    if (!this.turn || this.lost.signal.aborted || this.closing) return
     this.turn.cancelled = true
     // 发不出去说明连接断了，由 adapterLost 处理
     this.connection.agent
@@ -132,23 +138,49 @@ class AcpSession implements DriverSession {
 
   async setOption(id: OptionId, value: string): Promise<SessionOptions> {
     const gone = () => new EdgeError('adapter_exited', 'the adapter is gone')
-    if (this.lost || this.closing) throw gone()
+    const { signal } = this.lost
+    if (signal.aborted || this.closing) throw gone()
+    const asked = this.requestOption(id, value)
     let timer: NodeJS.Timeout | undefined
-    const late = new Promise<never>((_, reject) => {
+    let leave = () => {}
+    const givenUp = new Promise<never>((_, reject) => {
+      leave = () => reject(gone())
+      signal.addEventListener('abort', leave)
       timer = setTimeout(() => {
+        // 调用方按没改成处理，之后应答到了、整套变了，要另外告诉它
+        this.announceLate(asked)
         reject(new EdgeError('internal', 'the agent did not answer in time'))
       }, this.responseMs)
     })
     try {
-      await Promise.race([this.requestOption(id, value), late])
+      await Promise.race([asked, givenUp])
     } catch (error) {
       if (error instanceof EdgeError) throw error
       if (this.connection.signal.aborted || this.closing) throw gone()
       throw new EdgeError('internal', agentText(error))
     } finally {
       clearTimeout(timer)
+      signal.removeEventListener('abort', leave)
     }
     return this.options
+  }
+
+  private announceLate(asked: Promise<boolean>): void {
+    asked.then(
+      (changed) => {
+        if (!changed || this.lost.signal.aborted || this.closing) return
+        this.emit([{ type: 'options_changed', options: this.options }])
+      },
+      // 晚到的是拒绝或者出错，整套没变
+      () => {},
+    )
+  }
+
+  /** 换上 agent 给的整套，返回有没有变化 */
+  private refresh(configOptions: unknown): boolean {
+    const before = JSON.stringify(this.options)
+    this.current = parseOptions(configOptions)
+    return JSON.stringify(this.options) !== before
   }
 
   /** 按模型、强度、档位的顺序设；前一项可能改变后面几项的可选值 */
@@ -165,19 +197,23 @@ class AcpSession implements DriverSession {
     }
   }
 
-  /** 拒绝这个值时抛 `option_invalid`，别的错误原样抛出 */
-  private async requestOption(id: OptionId, value: string): Promise<void> {
+  /** 返回整套有没有变化。拒绝这个值时抛 `option_invalid`，别的错误原样抛出 */
+  private async requestOption(id: OptionId, value: string): Promise<boolean> {
     const refused = () =>
       new EdgeError('option_invalid', `the value of ${id} is not available`, id, this.options)
     const configId = this.current.configIds[id]
     if (configId === undefined) throw refused()
+    const order = ++this.optionsAsked
     try {
       const response = await this.connection.agent.request(methods.agent.session.setConfigOption, {
         sessionId: this.nativeSessionId,
         configId,
         value,
       })
-      this.current = parseOptions(isRecord(response) ? response.configOptions : undefined)
+      // 后问的已经应答过了，这个就是旧的
+      if (order < this.optionsAnswered) return false
+      this.optionsAnswered = order
+      return this.refresh(isRecord(response) ? response.configOptions : undefined)
     } catch (error) {
       if (error instanceof RequestError && error.code === INVALID_PARAMS) throw refused()
       throw error
@@ -192,19 +228,17 @@ class AcpSession implements DriverSession {
   private async shutDown(): Promise<void> {
     for (const pending of this.approvals.values()) pending.respond(CANCELLED)
     this.approvals.clear()
+    // 适配器先出了事的话，等剩下的输出和 error 都发完，这之前不能掐断连接
+    await this.losing
     await this.connection.answersSent()
     await this.connection.close()
-    // 适配器先出了事的话，让它把 error 发完
-    await this.losing
     this.events.end()
   }
 
   private receive(update: unknown): void {
     const kind = isRecord(update) ? update.sessionUpdate : undefined
     if (isRecord(update) && kind === 'config_option_update') {
-      const before = JSON.stringify(this.options)
-      this.current = parseOptions(update.configOptions)
-      if (JSON.stringify(this.options) === before) return
+      if (!this.refresh(update.configOptions)) return
       this.emit([{ type: 'options_changed', options: this.options }])
       return
     }
@@ -218,13 +252,15 @@ class AcpSession implements DriverSession {
   }
 
   private adapterLost(): void {
-    if (this.lost || this.closing) return
-    this.lost = true
+    if (this.lost.signal.aborted || this.closing) return
+    this.lost.abort()
+    this.withdrawAll()
     this.losing = this.reportLoss()
   }
 
   private async reportLoss(): Promise<void> {
-    this.withdrawAll()
+    // 进程先退出的话，管道里剩下的话都读完连接才会断
+    await this.connection.disconnected()
     // 连接也可能是单方面断的（比如一条消息超过 32 MiB），这时进程还在
     const reason = await this.connection.stopProcess()
     this.emit([{ type: 'error', code: 'adapter_exited', message: `adapter exited (${reason})` }])
@@ -239,7 +275,7 @@ class AcpSession implements DriverSession {
 
   private askPermission(params: unknown, signal: AbortSignal): Promise<PermissionResponse> {
     // 回合之外或者取消之后来的审批没人能回答
-    if (!this.turn || this.turn.cancelled || this.lost || this.closing) {
+    if (!this.turn || this.turn.cancelled || this.lost.signal.aborted || this.closing) {
       return Promise.resolve(CANCELLED)
     }
     const request = isRecord(params) ? params : {}

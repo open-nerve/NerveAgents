@@ -38,6 +38,9 @@ export type Scenario = {
   protocolVersion?: number // initialize 报的版本，默认 1
   replayGapMs?: number // 重放时每条之前停这么久
   silentOn?: 'setOption' // 这个请求收下后永远不应答
+  // 设成这个值的应答扣到下一条消息到来时才发：内容是收到请求那一刻的整套，也不推送
+  holdSetOption?: string
+  replayExitAfter?: number // 重放发出这么多条之后退出
 }
 
 // gate 的 file、permission 的 withdrawOn 和 spawn_orphan 的 pidFile 写相对路径时，相对于 fakeAgent() 返回的 dir
@@ -65,8 +68,15 @@ export type Step =
   | { do: 'ignore_cancel' }
   | { do: 'hang' }
   | { do: 'exit'; code: number }
-  // ownGroup：子进程另起进程组，并占着适配器的输出管道
-  | { do: 'spawn_orphan'; pidFile: string; ownGroup?: boolean }
+  // ownGroup：子进程另起进程组，并占着适配器的输出管道。holdOutput：留在组里，同样占着
+  // speakOn：这个文件出现后，子进程往管道里写一段文字和一个审批请求（要同时占着管道）
+  | {
+      do: 'spawn_orphan'
+      pidFile: string
+      ownGroup?: boolean
+      holdOutput?: boolean
+      speakOn?: string
+    }
   | { do: 'title'; title: string }
   | { do: 'usage'; used: number; size: number }
   | { do: 'fail'; message: string; details?: string }

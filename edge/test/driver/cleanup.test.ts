@@ -36,10 +36,21 @@ async function answers(f: Fake, count: number) {
 describe('an adapter that exits during a turn', { timeout: 30_000 }, () => {
   it('has left nothing in its group when error arrives', async () => {
     const { f, session, until, ended } = await open({
-      turns: [[orphan, run, { ...ask, noWait: true }, { do: 'exit', code: 3 }]],
+      turns: [
+        [
+          orphan,
+          run,
+          { ...ask, noWait: true },
+          { do: 'gate', file: 'go' },
+          { do: 'exit', code: 3 },
+        ],
+      ],
     })
     session.prompt('go')
-    const events = await until('error')
+    // 审批要在退出之前就到手：退出时还堵在路上的审批不给人看
+    const events = await until('approval_requested')
+    await writeFile(join(f.dir, 'go'), '')
+    events.push(...(await until('error')))
     const group = await adapterPid(f)
     // 收到 error 的这一刻就看，不等
     expect(groupMembers(group)).toEqual([])
@@ -66,17 +77,65 @@ describe('an adapter that exits during a turn', { timeout: 30_000 }, () => {
     expect(await alive(await orphanPid(f))).toBe(true)
   })
 
-  it('gives error before the events end, also when closed meanwhile', async () => {
-    const { session, until, ended } = await open({
-      turns: [[orphan, run, { do: 'exit', code: 3 }]],
-    })
+  // 组里占着输出管道、不理 SIGTERM 的子进程：适配器退出到连接断开之间有好几秒
+  const holder: Step = { ...orphan, holdOutput: true, speakOn: 'speak' }
+  const turns: Step[][] = [
+    [holder, run, { ...ask, noWait: true }, { do: 'gate', file: 'go' }, { do: 'exit', code: 3 }],
+  ]
+
+  it('takes no more input as soon as it exits, and still delivers what is in the pipe', async () => {
+    const { f, session, approval, until, ended } = await open({ turns })
     session.prompt('go')
-    await until('activity')
-    // 驱动已经知道适配器没了，子进程不理 SIGTERM，清理还在进行
-    await vi.waitFor(() => expect(() => session.prompt('x')).toThrow(/gone/), slow)
-    await session.close()
-    await until('error')
+    const { approvalNativeId } = await approval()
+    await writeFile(join(f.dir, 'go'), '')
+    expect(await until('approval_withdrawn')).toEqual([
+      { type: 'approval_withdrawn', approvalNativeId },
+    ])
+    expect(await alive(await orphanPid(f))).toBe(true)
+    const gone = expect.objectContaining({ code: 'adapter_exited' })
+    expect(() => session.answerApproval(approvalNativeId, 'yes')).toThrow(
+      expect.objectContaining({ code: 'approval_not_pending' }),
+    )
+    expect(() => session.prompt('more')).toThrow(gone)
+    await expect(session.setOption('mode', 'read-only')).rejects.toMatchObject({
+      code: 'adapter_exited',
+    })
+    // 管道里还有话：文字照样给，审批不给人看
+    await writeFile(join(f.dir, 'speak'), '')
+    const rest = await until('error')
+    expect(rest).toContainEqual({
+      type: 'message_delta',
+      messageId: 'late',
+      text: 'from the pipe',
+    })
+    expect(rest.map((e) => e.type)).not.toContain('approval_requested')
+    expect(groupMembers(await adapterPid(f))).toEqual([])
     expect(await ended()).toBe(true)
+  })
+
+  it('ends a change that is waiting for its answer', async () => {
+    const { f, session, until } = await open({ turns, holdSetOption: 'read-only' })
+    session.prompt('go')
+    await until('approval_requested')
+    const change = session.setOption('mode', 'read-only')
+    const refused = expect(change).rejects.toMatchObject({ code: 'adapter_exited' })
+    await writeFile(join(f.dir, 'go'), '')
+    await refused
+    expect(await alive(await orphanPid(f))).toBe(true)
+  })
+
+  it('still gives the withdrawal and the error when closed right after the exit', async () => {
+    const { f, session, approval, until, ended } = await open({ turns })
+    session.prompt('go')
+    await approval()
+    const pid = await adapterPid(f)
+    await writeFile(join(f.dir, 'go'), '')
+    // 进程号整个没了，说明退出已经被收到
+    await vi.waitFor(() => expect(existsSync(`/proc/${pid}`)).toBe(false), slow)
+    await session.close()
+    expect((await until('error')).map((e) => e.type)).toEqual(['approval_withdrawn', 'error'])
+    expect(await ended()).toBe(true)
+    expect(groupMembers(pid)).toEqual([])
   })
 })
 

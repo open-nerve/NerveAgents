@@ -488,6 +488,52 @@ describe('fake agent', { timeout: 20_000 }, () => {
     expect(answered).toBe(false)
   })
 
+  it('holds the answer to one value until the next message, without pushing', async () => {
+    const c = await initialized(await fake({ holdSetOption: 'fake-small' }))
+    const sessionId = await newSession(c.agent)
+    const order: string[] = []
+    const set = { sessionId, configId: 'fake-model', value: 'fake-small' }
+    const held = c.agent
+      .request(methods.agent.session.setConfigOption, set)
+      .then(() => order.push('set'))
+    await c.agent.request(methods.agent.auth.status, {})
+    expect(order).toEqual([])
+    await prompt(c.agent, sessionId).then(() => order.push('turn'))
+    await held
+    expect(order).toEqual(['set', 'turn'])
+    expect(c.updates.items.map((u) => u.sessionUpdate)).toEqual(['agent_message_chunk'])
+  })
+
+  it('exits in the middle of a replay when told to', async () => {
+    const f = await fake()
+    const first = await initialized(f)
+    const sessionId = await newSession(first.agent)
+    await prompt(first.agent, sessionId)
+    await writeFile(f.env.FAKE_AGENT_SCENARIO!, JSON.stringify({ replayExitAfter: 1 }))
+    const second = await initialized(f)
+    void second.agent.request(methods.agent.session.load, { sessionId, ...where }).catch(() => {})
+    expect(await exited(second.child)).toBe(1)
+    expect(second.updates.items.map((u) => u.sessionUpdate)).toEqual(['user_message_chunk'])
+  })
+
+  it('has a child in its group speak into the output after it is gone', async () => {
+    const orphan: Step = {
+      do: 'spawn_orphan',
+      pidFile: 'orphan.pid',
+      holdOutput: true,
+      speakOn: 'speak',
+    }
+    const f = await fake({ turns: [[orphan, { do: 'exit', code: 0 }]] })
+    const c = await initialized(f)
+    void prompt(c.agent, await newSession(c.agent)).catch(() => {})
+    await exited(c.child)
+    const pid = Number(await readFile(join(f.dir, 'orphan.pid'), 'utf8'))
+    expect(await processStat(pid)).toEqual({ alive: true, group: c.child.pid })
+    await writeFile(join(f.dir, 'speak'), '')
+    await c.permissions.next()
+    expect(c.updates.items).toEqual([chunk('late', 'from the pipe')])
+  })
+
   it('pushes the sign-in state before answering, or exits after answering, when told to', async () => {
     const pushing = await initialized(
       await fake({ auth: { state: 'not_required', pushFirst: true } }),

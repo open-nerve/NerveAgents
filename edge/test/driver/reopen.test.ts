@@ -235,6 +235,29 @@ describe('reopening without the history', { timeout: 30_000 }, () => {
     await expectNoAdapters(f)
   })
 
+  it.each([false, true])('handles a refused option (history: %s)', async (replayHistory) => {
+    const { f, nativeSessionId } = await once({})
+    const input = { nativeSessionId, replayHistory, options: { model: 'gone', mode: 'read-only' } }
+    await expect(openOn(f, input)).rejects.toMatchObject({
+      code: 'option_invalid',
+      option: 'model',
+    })
+    await expectNoAdapters(f)
+    const session = await openOn(f, { ...input, skipRefusedOptions: true })
+    expect(session.options.model?.current).toBe('fake-large')
+    expect(session.options.mode?.current).toBe('read-only')
+  })
+
+  it('fails when the adapter exits during the replay', async () => {
+    const { f, nativeSessionId } = await once({ turns: [[chunkOf('m1', 'hello')]] })
+    await writeFile(f.env.FAKE_AGENT_SCENARIO!, JSON.stringify({ replayExitAfter: 1 }))
+    await expect(openOn(f, { nativeSessionId, replayHistory: true })).rejects.toMatchObject({
+      code: 'adapter_exited',
+      message: expect.stringContaining('code 1'),
+    })
+    await expectNoAdapters(f)
+  })
+
   it('takes a history without a session as a programming error', async () => {
     const f = await fake()
     await expect(openOn(f, { replayHistory: true })).rejects.toMatchObject({ code: 'internal' })
