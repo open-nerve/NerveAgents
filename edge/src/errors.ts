@@ -14,3 +14,6 @@ export class EdgeError extends Error {
     if (available !== undefined) this.available = available
   }
 }
+
+export const codeOf = (error: unknown): ErrorCode =>
+  error instanceof EdgeError ? error.code : 'internal'

@@ -1,0 +1,356 @@
+// 一个回合，从消息交给 agent 起，到结尾写成、标记清掉为止
+import type {
+  ActivityEvent,
+  ApprovalResolvedBody,
+  ErrorCode,
+  LiveEvent,
+  PromptParams,
+  TurnEndBody,
+  Usage,
+} from '@nerveagents/protocol'
+import type { Clock } from '../clock.js'
+import type { DriverEvent, DriverSession } from '../driver/types.js'
+import { codeOf, EdgeError } from '../errors.js'
+import type { Fields, Logger } from '../log.js'
+import type { RunningTurns } from '../store/running-turns.js'
+import type { NewRecord } from '../store/spool.js'
+import { PendingApprovals, type Approval } from './approvals.js'
+import { Assembler, type Message } from './assembler.js'
+import { clean, limitApproval, limitText } from './limits.js'
+
+/** 磁盘出错后隔这么久再试 */
+const RETRY_MS = 5000
+
+/** 一条记录为什么写不进去，对应提示里的说明 */
+const FAILURES = {
+  spool_full: 'too many records are waiting for the center, the turn was stopped',
+  storage_error: 'records could not be written to the disk, the turn was stopped',
+  internal: 'a request for approval could not be recorded, the turn was stopped',
+}
+type Failure = keyof typeof FAILURES
+
+/** 暂存直接满足它 */
+export interface RecordSink {
+  append(sessionId: string, record: NewRecord, lastSeq?: number): Promise<number>
+}
+
+export interface TurnDeps {
+  records: RecordSink
+  runningTurns: RunningTurns
+  clock: Clock
+  log: Logger
+  cancelGraceMs: number
+  live(event: LiveEvent): void
+  /** agent 不理会取消。关掉适配器，事件断了之后会调 `adapterGone` */
+  closeAdapter(): void
+  /** 结尾写成了，可以开始下一个回合 */
+  ended(): void
+}
+
+type WithoutEnvelope<T> = T extends unknown ? Omit<T, 'turnId' | 'at'> : never
+
+export const isCount = (value: number) => Number.isSafeInteger(value) && value >= 0
+
+const validUsage = (usage: Usage | undefined) =>
+  usage && [usage.inputTokens, usage.outputTokens, usage.totalTokens].every(isCount)
+
+export class Turn {
+  readonly turnId: string
+  /** 有记录因为磁盘出错还没写进去 */
+  stuck = false
+  /** 这个回合再也不会写任何东西 */
+  readonly settled: Promise<void>
+
+  private readonly sessionId: string
+  private readonly lastSeq: number
+  private readonly startedAt: number
+  private readonly texts = new Assembler()
+  private readonly approvals = new PendingApprovals()
+  /** 没结束的工具调用 */
+  private readonly tools = new Map<string, ActivityEvent>()
+  /** 前一条写完才写下一条 */
+  private writes: Promise<void> = Promise.resolve()
+  private settle: () => void = () => {}
+  private cancelling = false
+  /** 适配器是我们关掉的，回合按这个原因结束 */
+  private forced: 'cancelled' | 'interrupted' | undefined
+  /** agent 那边结束了，或者不用再管了；之后的事件都不要 */
+  private over = false
+  /** 剩下的都不写了 */
+  private abandoned = false
+  private lastTry = false
+  private toldFull = false
+  private stopGrace: () => void = () => {}
+  private wake: () => void = () => {}
+
+  constructor(
+    private readonly deps: TurnDeps,
+    private readonly agent: DriverSession,
+    params: PromptParams,
+  ) {
+    this.sessionId = params.sessionId
+    this.turnId = params.turnId
+    this.lastSeq = params.lastSeq
+    this.startedAt = deps.clock.monotonic()
+    this.settled = new Promise((resolve) => (this.settle = resolve))
+  }
+
+  handle(event: DriverEvent): void {
+    if (this.over) return
+    switch (event.type) {
+      case 'message_delta': {
+        const piece = this.texts.add(clean(event.messageId), event.text)
+        if (piece) this.deps.live(piece)
+        return
+      }
+      case 'message_done': {
+        const message = this.texts.finish(clean(event.messageId))
+        if (message) this.writeMessage(message)
+        return
+      }
+      case 'activity':
+        return this.showActivity(event)
+      case 'approval_requested':
+        return this.requestApproval(event)
+      case 'approval_withdrawn': {
+        const approval = this.approvals.findNative(event.approvalNativeId)
+        if (approval) this.resolveApproval(approval, { outcome: 'expired' })
+        return
+      }
+      case 'turn_end': {
+        const { reason, usage, message } = event
+        // 适配器是我们关掉的：审批被回了取消、连接要断了，它这时说的结果都是关出来的
+        if (this.forced) return this.end({ reason: this.forced })
+        return this.end({
+          reason,
+          ...(usage && validUsage(usage) && { usage }),
+          ...(message !== undefined && { message: clean(message) }),
+        })
+      }
+    }
+  }
+
+  /** 没说完的文字和没结束的工具调用，给刚开始看的人 */
+  unfinished(): LiveEvent[] {
+    return this.over ? [] : [...this.texts.unfinished(), ...this.tools.values()]
+  }
+
+  /** 让 agent 停下，过了时限就关掉适配器。已经在取消或者已经结束的，返回 false */
+  cancel(): boolean {
+    if (this.over || this.cancelling) return false
+    this.cancelling = true
+    this.stopGrace = this.deps.clock.after(this.deps.cancelGraceMs, () => {
+      this.log('warn', 'the agent ignored the cancel')
+      this.forceEnd('cancelled')
+      this.deps.closeAdapter()
+    })
+    this.agent.cancel()
+    return true
+  }
+
+  answer(approvalId: string, optionId: string): void {
+    const approval = this.approvals.get(approvalId)
+    if (!approval || this.over)
+      throw new EdgeError('approval_not_pending', 'the approval is not pending')
+    // 驱动不接受就在这里抛出，什么也不记
+    this.agent.answerApproval(approval.nativeId, optionId)
+    this.resolveApproval(approval, { outcome: 'answered', optionId })
+  }
+
+  /** 接下来由我们关掉适配器，回合按这个原因结束 */
+  forceEnd(reason: 'cancelled' | 'interrupted'): void {
+    this.forced ??= reason
+  }
+
+  /** 适配器没了，不会再有事件。`error` 是它自己出事时给的原因 */
+  adapterGone(error: { code: ErrorCode; message: string } | undefined): void {
+    if (this.forced) return this.end({ reason: this.forced })
+    const { code, message } = error ?? { code: 'adapter_exited', message: 'the adapter is gone' }
+    this.end({ reason: 'interrupted' }, { code, message })
+  }
+
+  /** 程序要退出了：正在等磁盘的话马上再试一次，还不行就把标记留给下次启动 */
+  hurry(): void {
+    this.lastTry = true
+    this.wake()
+  }
+
+  /** 什么都不再写。正在写的那一条写完后 `settled` */
+  abandon(): void {
+    this.abandoned = true
+    this.stopGrace()
+    this.wake()
+    if (this.over) return
+    this.over = true
+    this.finishWriting()
+  }
+
+  // ---- 事件变成记录 ----
+
+  private showActivity(event: Extract<DriverEvent, { type: 'activity' }>): void {
+    const { toolCallId, toolKind, title, status } = event
+    const activity = { toolCallId, toolKind, title: limitText(clean(title)), status }
+    const shown: ActivityEvent = { kind: 'activity', ...activity }
+    if (status === 'completed' || status === 'failed') this.tools.delete(toolCallId)
+    else this.tools.set(toolCallId, shown)
+    this.deps.live(shown)
+  }
+
+  private writeMessage({ messageId, ...body }: Message): void {
+    const record = this.record({ kind: 'agent_message', nativeId: messageId, body })
+    this.queue(async () => {
+      if (!(await this.store(record))) return
+      await this.note(() => this.deps.runningTurns.addNativeId(this.sessionId, messageId))
+    })
+  }
+
+  private requestApproval(event: Extract<DriverEvent, { type: 'approval_requested' }>): void {
+    const { approvalNativeId, toolKind, title, detail, options } = event
+    const approval = this.approvals.add(approvalNativeId)
+    const { approvalId } = approval
+    const body = limitApproval({ approvalId, toolKind, title, detail, options })
+    const record = this.record({ kind: 'approval_requested', body })
+    this.queue(async () => {
+      // 先记进标记：写完记录就崩溃的话，重启后要知道有它，才能让它失效
+      await this.note(() => this.deps.runningTurns.addApproval(this.sessionId, approvalId))
+      approval.recorded = await this.store(record)
+    })
+  }
+
+  private resolveApproval(
+    approval: Approval,
+    outcome: Omit<ApprovalResolvedBody, 'approvalId'>,
+  ): void {
+    if (!this.approvals.settle(approval)) return
+    const { approvalId } = approval
+    const record = this.record({ kind: 'approval_resolved', body: { approvalId, ...outcome } })
+    this.queue(async () => {
+      if (approval.recorded && !(await this.store(record))) return
+      await this.note(() => this.deps.runningTurns.resolveApproval(this.sessionId, approvalId))
+    })
+  }
+
+  private end(
+    body: Omit<TurnEndBody, 'durationMs'>,
+    notice?: { code: ErrorCode; message: string },
+  ): void {
+    if (this.over) return
+    this.over = true
+    this.stopGrace()
+    for (const message of this.texts.finishAll()) this.writeMessage(message)
+    for (const approval of this.approvals.all()) {
+      this.resolveApproval(approval, { outcome: 'expired' })
+    }
+    if (notice) {
+      const record = this.record({ kind: 'notice', body: notice })
+      this.queue(async () => void (await this.store(record)))
+    }
+    const durationMs = Math.max(0, Math.round(this.deps.clock.monotonic() - this.startedAt))
+    const record = this.record({ kind: 'turn_end', body: { ...body, durationMs } })
+    this.log('info', 'turn ended', { reason: body.reason, durationMs })
+    this.queue(async () => {
+      await this.store(record)
+      if (this.abandoned) return
+      this.deps.ended()
+      await this.clearMark()
+    })
+    this.finishWriting()
+  }
+
+  // ---- 写 ----
+
+  private record(content: WithoutEnvelope<NewRecord>): NewRecord {
+    const at = new Date(this.deps.clock.now()).toISOString()
+    return { turnId: this.turnId, at, ...content }
+  }
+
+  /** 任务自己处理错误，不能抛出 */
+  private queue(task: () => Promise<void>): void {
+    this.writes = this.writes.then(() => (this.abandoned ? undefined : task()))
+  }
+
+  private finishWriting(): void {
+    void this.writes.then(this.settle)
+  }
+
+  /**
+   * 写一条，返回写进去了没有。磁盘出错就停在这一条上隔一会儿再试，后面的都排在它后面。
+   * 写不进去要让人知道的，在它后面补一条提示
+   */
+  private async store(record: NewRecord): Promise<boolean> {
+    const isRequest = record.kind === 'approval_requested'
+    let notice: Failure | undefined
+    let failure = await this.append(record)
+    while (failure) {
+      // 不合协议的只跳过它自己；但审批请求没写进去就没有人能回答，不能让 agent 一直等
+      const stopped = (failure !== 'internal' || isRequest) && this.cancel()
+      // 因为它才停下的，或者内容丢了，要说一声
+      if (stopped || (failure === 'spool_full' && !this.toldFull)) notice = failure
+      // 审批请求不再试：回合已经在取消，写进去也没有人回答得了
+      if (failure !== 'storage_error' || isRequest || !(await this.pause())) break
+      failure = await this.append(record)
+    }
+    if (notice) {
+      this.toldFull ||= notice === 'spool_full'
+      const body = { code: notice, message: FAILURES[notice] }
+      await this.store(this.record({ kind: 'notice', body }))
+    }
+    return !failure
+  }
+
+  /** 写成了返回 undefined */
+  private async append(record: NewRecord): Promise<Failure | undefined> {
+    if (this.abandoned) return 'storage_error'
+    try {
+      await this.deps.records.append(this.sessionId, record, this.lastSeq)
+      this.stuck = false
+      return undefined
+    } catch (error) {
+      const code = codeOf(error)
+      // 重试期间不反复记
+      const again = this.stuck && code === 'storage_error'
+      if (!again) this.log('warn', 'record not stored', { kind: record.kind, code })
+      this.stuck = code === 'storage_error'
+      return code === 'storage_error' || code === 'spool_full' ? code : 'internal'
+    }
+  }
+
+  /** 改标记。改不成只影响重启后的恢复：多补一条，中心会去掉重复的 */
+  private async note(change: () => Promise<void>): Promise<void> {
+    try {
+      await change()
+    } catch (error) {
+      this.log('warn', 'mark not updated', { code: codeOf(error) })
+    }
+  }
+
+  private async clearMark(): Promise<void> {
+    let told = false
+    do {
+      try {
+        return await this.deps.runningTurns.clear(this.sessionId)
+      } catch (error) {
+        if (!told) this.log('warn', 'mark not cleared', { code: codeOf(error) })
+        told = true
+      }
+    } while (await this.pause())
+  }
+
+  /** 等一会儿再试。返回 false 就不用再试了 */
+  private async pause(): Promise<boolean> {
+    if (this.lastTry) this.abandoned = true
+    if (this.abandoned) return false
+    await new Promise<void>((resolve) => {
+      const cancel = this.deps.clock.after(RETRY_MS, resolve)
+      this.wake = () => {
+        cancel()
+        resolve()
+      }
+    })
+    return !this.abandoned
+  }
+
+  private log(level: 'info' | 'warn', message: string, fields: Fields = {}): void {
+    this.deps.log[level](message, { sessionId: this.sessionId, turnId: this.turnId, ...fields })
+  }
+}
