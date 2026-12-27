@@ -22,9 +22,15 @@ export class ProtocolError extends Error {
   }
 }
 
+interface Property {
+  $ref?: string
+  items?: { $ref?: string }
+  enum?: string[]
+}
+
 interface Definition {
   oneOf?: { $ref: string }[]
-  properties?: Record<string, { enum?: string[] }>
+  properties?: Record<string, Property>
 }
 
 const schemas: { $id: string; $defs: object }[] = [edgeMessages, errors, options, records]
@@ -38,18 +44,21 @@ const definitions = new Map(
   ),
 )
 
-/** 联合类型里的全部消息，里层的联合类型（`Command`）也展开 */
-function messagesOf(union: string): { ref: string; type: string; kind: string | undefined }[] {
+const refName = (ref: string) => ref.split('/').at(-1)!
+
+/** 联合类型里的全部成员和它们固定的 `type`、`kind`，里层的联合类型（`Command`）也展开 */
+function membersOf(union: string): { ref: string; type?: string; kind?: string }[] {
   const { def, ref } = definitions.get(union)!
-  if (def.oneOf) return def.oneOf.flatMap((b) => messagesOf(b.$ref.split('/').at(-1)!))
-  const fixed = (field: string) => def.properties?.[field]?.enum?.[0]
-  return [{ ref, type: fixed('type')!, kind: fixed('kind') }]
+  if (def.oneOf) return def.oneOf.flatMap((b) => membersOf(refName(b.$ref)))
+  const type = def.properties?.['type']?.enum?.[0]
+  const kind = def.properties?.['kind']?.enum?.[0]
+  return [{ ref, ...(type && { type }), ...(kind && { kind }) }]
 }
 
 /** 先按 `type`，同一个 `type` 有多种时（`command`）再按 `kind`，找到唯一的那个定义 */
 function parser<T>(union: string): (raw: string) => T {
-  const byType = new Map<string, Map<string | undefined, string>>()
-  for (const { ref, type, kind } of messagesOf(union)) {
+  const byType = new Map<string | undefined, Map<string | undefined, string>>()
+  for (const { ref, type, kind } of membersOf(union)) {
     const byKind = byType.get(type) ?? new Map<string | undefined, string>()
     byType.set(type, byKind.set(kind, ref))
   }
@@ -71,20 +80,58 @@ function parser<T>(union: string): (raw: string) => T {
 
     const validate = ajv.getSchema(ref)!
     if (!validate(value)) {
-      const { instancePath, keyword } = closest(validate.errors!)
-      throw new ProtocolError('invalid_message', instancePath, keyword)
+      // 能否通过只看上面这一次校验，下面只决定报哪个位置
+      const fault = faultInUnionField(ref, value as object) ?? firstFault(validate.errors!)
+      throw new ProtocolError('invalid_message', fault.at, fault.keyword)
     }
     return value as T
   }
 }
 
+interface Fault {
+  at: string
+  keyword: string
+}
+
+function firstFault([error]: ErrorObject[]): Fault {
+  return { at: error!.instancePath, keyword: error!.keyword }
+}
+
 /**
- * 里层的联合类型不匹配时，每个成员都会报一条。走得最深的那一条来自最接近的成员，
- * 例如 `kind` 对得上、只是正文有错的那种记录
+ * 整条消息一起校验时，联合类型的每个成员都会报错，分不清该看哪一个。
+ * 所以取值是联合类型的字段（`records[]`、`event`）单独判断：每一项只按它的 `kind` 指定的成员校验
  */
-function closest(found: ErrorObject[]): ErrorObject {
-  const depth = (error: ErrorObject) => error.instancePath.split('/').length
-  return found.reduce((best, error) => (depth(error) > depth(best) ? error : best))
+function faultInUnionField(ref: string, message: object): Fault | undefined {
+  const { def } = definitions.get(refName(ref))!
+  for (const [field, property] of Object.entries(def.properties ?? {})) {
+    const value = (message as Record<string, unknown>)[field]
+    const single = property.$ref
+    const each = property.items?.$ref
+    const union = single ?? each
+    if (value === undefined || !union || !definitions.get(refName(union))!.def.oneOf) continue
+
+    let items: [string, unknown][] = []
+    if (single) items = [[`/${field}`, value]]
+    else if (Array.isArray(value)) items = value.map((item, i) => [`/${field}/${i}`, item])
+
+    for (const [at, item] of items) {
+      const fault = faultInItem(refName(union), at, item)
+      if (fault) return fault
+    }
+  }
+  return undefined
+}
+
+function faultInItem(union: string, at: string, item: unknown): Fault | undefined {
+  if (typeof item !== 'object' || item === null || Array.isArray(item))
+    return { at, keyword: 'type' }
+  const { kind } = item as { kind?: unknown }
+  const member = membersOf(union).find((m) => m.kind === kind && kind !== undefined)
+  if (!member) return { at: `${at}/kind`, keyword: 'enum' }
+  const validate = ajv.getSchema(member.ref)!
+  if (validate(item)) return undefined
+  const fault = firstFault(validate.errors!)
+  return { at: at + fault.at, keyword: fault.keyword }
 }
 
 export const parseEdgeToCenter = parser<EdgeToCenter>('EdgeToCenter')

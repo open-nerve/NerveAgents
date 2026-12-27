@@ -99,6 +99,21 @@ describe('gen', { timeout: 30_000 }, () => {
     expect(snapshot()).toEqual(before)
   })
 
+  it('fails the check after an output is edited by hand, and generating restores it', () => {
+    gen()
+    const generated = contents()
+    writeFileSync(join(root, TYPES), `${generated[TYPES]}export type ByHand = string\n`)
+    const before = snapshot()
+
+    const { status, output } = gen('--check')
+    expect(status).toBe(1)
+    expect(output).toContain(`stale: ${TYPES}`)
+    expect(snapshot()).toEqual(before)
+
+    expect(gen()).toMatchObject({ status: 0 })
+    expect(contents()).toEqual(generated)
+  })
+
   it('lists every missing and superfluous file, and generating repairs them', () => {
     gen()
     const generated = contents()

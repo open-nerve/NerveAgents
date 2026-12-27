@@ -73,6 +73,60 @@ describe('a rejected message', () => {
     })
   })
 
+  const good = { ...record, kind: 'agent_message', body: { text: 'secret-text' } }
+  const list = (...items: unknown[]) =>
+    JSON.stringify({ type: 'records', sessionId: 's1', records: items })
+  const live = (event: object) =>
+    JSON.stringify({ type: 'live', sessionId: 's1', turnId: 't1', event })
+
+  // 里层联合类型的成员由 `kind` 指定，位置不能落到没有错的字段上
+  it.each([
+    [
+      'turn_end with an empty body',
+      records({ kind: 'turn_end', body: {} }),
+      '/records/0/body',
+      'required',
+    ],
+    ['notice with a null body', records({ kind: 'notice', body: null }), '/records/0/body', 'type'],
+    [
+      'approval_resolved with an extra body field',
+      records({
+        kind: 'approval_resolved',
+        body: { approvalId: 'secret-id', outcome: 'expired', 'secret-key': 1 },
+      }),
+      '/records/0/body',
+      'additionalProperties',
+    ],
+    [
+      'the second record of two',
+      list(good, { ...record, seq: 2, kind: 'turn_end', body: { reason: 'secret-reason' } }),
+      '/records/1/body/reason',
+      'enum',
+    ],
+    [
+      'a live usage event with an extra field',
+      live({ kind: 'usage', used: 1, size: 2, 'secret-key': 1 }),
+      '/event',
+      'additionalProperties',
+    ],
+    [
+      'a record with an unknown kind',
+      records({ kind: 'secret-kind', body: {} }),
+      '/records/0/kind',
+      'enum',
+    ],
+    ['a record without a kind', records({ body: { text: 'secret' } }), '/records/0/kind', 'enum'],
+    ['a record that is a string', list('secret-record'), '/records/0', 'type'],
+  ])('is located in %s', (_, raw, at, keyword) => {
+    const error = catchError(() => parseEdgeToCenter(raw))
+    expect(error).toMatchObject({
+      reason: 'invalid_message',
+      at,
+      message: `invalid_message at ${at}: ${keyword}`,
+    })
+    expect(String(error) + JSON.stringify(error)).not.toContain('secret')
+  })
+
   it.each([
     ['an unknown command kind', '{"type":"command","commandId":"c1","kind":"secret"}', '/kind'],
     ['a command without a kind', '{"type":"command","commandId":"c1"}', '/kind'],
