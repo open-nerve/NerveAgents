@@ -3,10 +3,13 @@
 // 有几处为了写测试方便，比真实的宽松。客户端在这些地方做错了，回合照样能走完，
 // 所以测试要查 log()，不能只看回合结果：
 // - 待回答的审批一直没人回答，取消时回合照样结束
-// - 审批回答什么 optionId 都接受，拒绝也不会让剧本停下或让工具调用失败
+// - 审批回答什么 optionId 都接受
 // - 消息片段先存盘再发，客户端没收到的部分，重放时也有
 // - session/load 和 session/resume 不看 cwd
-// - 两个进程同时用一个会话，会互相覆盖会话文件
+// - 两个进程同时用一个会话，会互相覆盖会话文件；真实的不让第二个打开，报 -32600
+// - 发过消息的会话就存盘；真实的只算交给了模型的，只发过 /status 这类命令的，进程一关就找不到
+// - 输入一关就退出；真实的总要再过 2 秒，它起的 CLI 早就没了
+// - 真实的还会推送命令列表、额度、只有 _meta 的会话信息，这里不推
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
@@ -32,10 +35,11 @@ const AUTH_PUSH_FALLBACK_MS = 1000
 const GATE_POLL_MS = 10
 const EMAIL = 'fake-user@example.com'
 const USAGE = { totalTokens: 30, inputTokens: 20, outputTokens: 10 }
+const REJECT = 'no'
 const PERMISSION_OPTIONS = [
   { optionId: 'yes', name: 'Allow once', kind: 'allow_once' },
   { optionId: 'yes-always', name: 'Always allow', kind: 'allow_always' },
-  { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+  { optionId: REJECT, name: 'Reject', kind: 'reject_once' },
 ]
 
 function choice(id, name, category, currentValue, values) {
@@ -89,7 +93,7 @@ const isLink = (v) =>
   isObject(v) && isString(v.drop) && isString(v.when?.option) && isString(v.when?.value)
 
 const STEP_FIELDS = {
-  message: { id: isString, parts: isStrings },
+  message: { id: optional(isString), parts: isStrings },
   tool: {
     id: isString,
     kind: isString,
@@ -118,7 +122,11 @@ const STEP_FIELDS = {
   },
   title: { title: isString },
   usage: { used: isInteger, size: isInteger },
-  fail: { message: isString, details: optional(isString) },
+  fail: {
+    message: optional(isString),
+    details: optional(isString),
+    dataMessage: optional(isString),
+  },
   set_option: { option: isString, value: isString },
   after_turn: { steps: Array.isArray },
 }
@@ -226,8 +234,12 @@ function configOptions(values = {}) {
   return linked ? all.filter((o) => o.id !== link.drop) : all
 }
 
-function agentError({ message, details }) {
-  return RequestError.internalError(details === undefined ? undefined : { details }, message)
+function agentError({ message, details, dataMessage }) {
+  const data = {
+    ...(details !== undefined && { details }),
+    ...(dataMessage !== undefined && { message: dataMessage }),
+  }
+  return RequestError.internalError(Object.keys(data).length > 0 ? data : undefined, message)
 }
 
 function failIfAsked(what) {
@@ -261,7 +273,7 @@ async function setOption({ sessionId, configId, value }) {
 
 const sentMethods = new Map() // 我们发出的请求：id -> { method, params }
 const receivedMethods = new Map() // 对方发来的请求：id -> method
-const loading = new Map() // 应答发出后还要补发标题和用量的 session/load：id -> 会话
+const reopened = new Map() // 应答发出后还要补发用量的 session/load 和 session/resume：id -> 会话
 const followUps = new Map() // 应答发出后还要接着演的回合：id -> 演它的函数
 
 function record(message) {
@@ -336,8 +348,8 @@ function afterResponse(id) {
   } else if (method) {
     announceAuth()
   }
-  const session = loading.get(id)
-  if (loading.delete(id)) void sendSessionInfo(session)
+  const session = reopened.get(id)
+  if (reopened.delete(id) && session.usage) void send(session, usageUpdate(session))
   if (method === 'auth/status' && scenario.auth?.exitAfterStatus) process.exit(0)
   const followUp = followUps.get(id)
   if (followUps.delete(id)) void followUp()
@@ -361,11 +373,6 @@ function send(session, update) {
 
 const titleUpdate = ({ title }) => ({ sessionUpdate: 'session_info_update', title })
 const usageUpdate = ({ usage }) => ({ sessionUpdate: 'usage_update', ...usage })
-
-async function sendSessionInfo(session) {
-  if (session.title !== undefined) await send(session, titleUpdate(session))
-  if (session.usage) await send(session, usageUpdate(session))
-}
 
 async function updateTool(session, tool, changes) {
   Object.assign(tool, changes)
@@ -440,8 +447,13 @@ async function askPermission(session, turn, step) {
     cancellationSignal: withdrawal.signal,
     stopWaitingOnCancel: true,
   })
-  // 取消时不等回答；回答晚到也照样记进日志
-  answer.catch(() => {})
+  // 和真实适配器一样，拒绝了整个回合就停下。取消时不等回答；回答晚到也照样记进日志
+  answer.then(
+    ({ outcome }) => {
+      if (outcome.optionId === REJECT) turn.abort.abort()
+    },
+    () => {},
+  )
   if (step.noWait) return
   const ends = [answer, turn.cancelled]
   const watching = new globalThis.AbortController()
@@ -547,10 +559,11 @@ async function playStep(session, turn, step) {
         if (turn.abort.signal.aborted) return
         const update = {
           sessionUpdate: 'agent_message_chunk',
-          messageId: step.id,
+          ...(step.id !== undefined && { messageId: step.id }),
           content: { type: 'text', text },
         }
-        storeChunk(session, turn, update)
+        // 没有编号的是适配器自己说的，重放时没有
+        if (step.id !== undefined) storeChunk(session, turn, update)
         await send(session, update)
       }
       return
@@ -647,6 +660,7 @@ async function playTurn({ sessionId, prompt }, requestId) {
 }
 
 async function replay(session) {
+  if (session.title !== undefined) await send(session, titleUpdate(session))
   for (const [sent, update] of session.history.entries()) {
     if (sent === scenario.replayExitAfter) process.exit(1)
     // 被打断的工具调用在重放里是失败
@@ -695,12 +709,14 @@ const connection = agent()
     requireSignedIn()
     const session = reopenSession(params.sessionId)
     await replay(session)
-    loading.set(requestId, session)
+    reopened.set(requestId, session)
     return { configOptions: configOptions(session.values) }
   })
-  .onRequest(methods.agent.session.resume, ({ params }) => {
+  .onRequest(methods.agent.session.resume, ({ params, requestId }) => {
     requireSignedIn()
-    return { configOptions: configOptions(reopenSession(params.sessionId).values) }
+    const session = reopenSession(params.sessionId)
+    reopened.set(requestId, session)
+    return { configOptions: configOptions(session.values) }
   })
   .onRequest(methods.agent.session.setConfigOption, ({ params }) => setOption(params))
   .onRequest(methods.agent.session.prompt, ({ params, requestId }) => playTurn(params, requestId))

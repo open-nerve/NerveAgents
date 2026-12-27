@@ -282,14 +282,15 @@ describe('approvals', { timeout: 20_000 }, () => {
 
     const second = await approval()
     expect(second).toMatchObject({ toolKind: 'edit', title: 'Edit a.txt', detail: { diffs } })
-    session.answerApproval(second.approvalNativeId, 'no')
+    session.answerApproval(second.approvalNativeId, 'yes-always')
 
     const third = await approval()
     expect(third).toMatchObject({ toolKind: 'other', title: 'Allow network access', detail: {} })
-    session.answerApproval(third.approvalNativeId, 'yes-always')
+    session.answerApproval(third.approvalNativeId, 'no')
 
-    await until('turn_end')
-    expect(await answers(f, 3)).toEqual([selected('yes'), selected('no'), selected('yes-always')])
+    // Codex 被拒绝后不往下做，把整个回合停下
+    expect((await until('turn_end')).at(-1)).toMatchObject({ reason: 'cancelled' })
+    expect(await answers(f, 3)).toEqual([selected('yes'), selected('yes-always'), selected('no')])
   })
 
   it('gives each request its own id, also for the same tool call', async () => {

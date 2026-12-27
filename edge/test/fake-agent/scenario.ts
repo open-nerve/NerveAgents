@@ -45,7 +45,8 @@ export type Scenario = {
 
 // gate 的 file、permission 的 withdrawOn 和 spawn_orphan 的 pidFile 写相对路径时，相对于 fakeAgent() 返回的 dir
 export type Step =
-  | { do: 'message'; id: string; parts: string[] }
+  // 不写 id 是适配器自己说的话（警告、出错的原因），重放时没有
+  | { do: 'message'; id?: string; parts: string[] }
   | {
       do: 'tool'
       id: string
@@ -79,7 +80,8 @@ export type Step =
     }
   | { do: 'title'; title: string }
   | { do: 'usage'; used: number; size: number }
-  | { do: 'fail'; message: string; details?: string }
+  // dataMessage 放在 data.message 里。真实适配器的回合失败时只有它，message 是固定的一句
+  | { do: 'fail'; message?: string; details?: string; dataMessage?: string }
   | { do: 'set_option'; option: string; value: string } // agent 自己改了一项并推送整套
   | { do: 'after_turn'; steps: Step[] } // 回合的应答发出之后才演
 

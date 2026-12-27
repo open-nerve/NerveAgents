@@ -85,18 +85,18 @@ describe('reopening with the history', { timeout: 30_000 }, () => {
     session.prompt('next')
     const events = await until('turn_end')
     const mark = { replayed: true }
-    expect(events.slice(0, 5)).toEqual([
+    expect(events.slice(0, 6)).toEqual([
+      { type: 'title_changed', title: 'A title' },
       { type: 'message_delta', messageId: 'm1', text: 'I will look.', ...mark },
       { type: 'message_done', messageId: 'm1', ...mark },
       { ...activity, title: 'ls', status: 'completed', ...mark },
       { type: 'message_delta', messageId: 'm2', text: 'Done.', ...mark },
       { type: 'message_done', messageId: 'm2', ...mark },
     ])
-    expect(messages(events.slice(0, 5))).toEqual(messages(live))
-    // 重放之后来的标题和用量是实时的，之后对话照常
-    const rest = events.slice(5)
+    expect(messages(events.slice(0, 6))).toEqual(messages(live))
+    // 重放之后来的用量是实时的，之后对话照常
+    const rest = events.slice(6)
     expect(rest.filter((e) => 'replayed' in e)).toEqual([])
-    expect(rest).toContainEqual({ type: 'title_changed', title: 'A title' })
     expect(rest).toContainEqual({ type: 'usage', used: 10, size: 100 })
     expect(messages(rest)).toEqual([['fake-reply-2', 'Done.']])
     expect(rest.at(-1)).toMatchObject({ type: 'turn_end', reason: 'completed' })

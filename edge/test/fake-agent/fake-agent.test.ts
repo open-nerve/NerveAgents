@@ -256,7 +256,7 @@ describe('fake agent', { timeout: 20_000 }, () => {
     expect(c.output.stderr).toBe('')
   })
 
-  it('replays each message and tool call once, then the title and usage', async () => {
+  it('replays the title, each message and tool call once, then the usage', async () => {
     const f = await fake({ turns: [editTurn, [{ do: 'message', id: 'm3', parts: ['Again.'] }]] })
     const first = await initialized(f)
     const sessionId = await newSession(first.agent)
@@ -267,6 +267,7 @@ describe('fake agent', { timeout: 20_000 }, () => {
     await second.agent.request(methods.agent.session.load, { sessionId, ...where })
     const replayed = second.updates.items.slice()
     expect(replayed).toEqual([
+      { sessionUpdate: 'session_info_update', title: 'A new file' },
       chunk('user-1', 'make a file', 'user'),
       // 编号和实时收到的相同，文字是各片段拼起来的
       chunk('m1', joined(first.updates.items, 'm1')),
@@ -290,10 +291,9 @@ describe('fake agent', { timeout: 20_000 }, () => {
       chunk('m2', joined(first.updates.items, 'm2')),
     ])
     expect(joined(first.updates.items, 'm1')).toBe('I will create a file.')
-    // 标题和用量在 load 的应答之后才到
+    // 用量在 load 的应答之后才到
     await second.updates.next((u) => u.sessionUpdate === 'usage_update')
     expect(second.updates.items.slice(replayed.length)).toEqual([
-      { sessionUpdate: 'session_info_update', title: 'A new file' },
       { sessionUpdate: 'usage_update', used: 1200, size: 200000 },
     ])
     expect(second.permissions.items).toEqual([])
@@ -800,6 +800,51 @@ describe('fake agent', { timeout: 20_000 }, () => {
       message: 'Internal error: model overloaded',
     })
     expect((await prompt(c.agent, sessionId)).stopReason).toBe('end_turn')
+  })
+
+  it('ends the turn when an approval is rejected', async () => {
+    const f = await fake({
+      turns: [
+        [
+          { do: 'tool', id: 't1', kind: 'execute', titles: ['ls -a'], command },
+          { do: 'permission', toolId: 't1', title: 'ls -a', withCommand: true },
+          { do: 'message', id: 'm1', parts: ['never said'] },
+        ],
+      ],
+    })
+    const c = await initialized(f, select('no'))
+    expect((await prompt(c.agent, await newSession(c.agent))).stopReason).toBe('cancelled')
+    expect(chunks(c.updates.items)).toEqual([])
+    expect(c.updates.items.at(-1)).toEqual({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 't1',
+      status: 'failed',
+    })
+  })
+
+  it('keeps what has no id out of the replay', async () => {
+    const f = await fake({
+      turns: [
+        [
+          { do: 'message', parts: ['Cannot reach the service.'] },
+          { do: 'fail', dataMessage: 'The turn failed.' },
+        ],
+      ],
+    })
+    const c = await initialized(f)
+    const sessionId = await newSession(c.agent)
+    await expect(prompt(c.agent, sessionId)).rejects.toMatchObject({
+      code: -32603,
+      message: 'Internal error',
+      data: { message: 'The turn failed.' },
+    })
+    const content = { type: 'text', text: 'Cannot reach the service.' }
+    expect(c.updates.items).toEqual([{ sessionUpdate: 'agent_message_chunk', content }])
+    await kill(c.child)
+
+    const again = await initialized(f)
+    await again.agent.request(methods.agent.session.load, { sessionId, ...where })
+    expect(again.updates.items).toEqual([chunk('user-1', 'go', 'user')])
   })
 
   it('exits with the given code after sending what came before', async () => {

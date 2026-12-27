@@ -24,7 +24,11 @@ async function asked(s: Started) {
 }
 
 describe('an approval', { timeout: 30_000 }, () => {
-  it.each(['yes', 'no'])('is answered with %s', async (optionId) => {
+  it.each([
+    { optionId: 'yes', after: ['agent_message', 'turn_end'], reason: 'completed' },
+    // Codex 被拒绝后把整个回合停下
+    { optionId: 'no', after: ['turn_end'], reason: 'cancelled' },
+  ])('is answered with $optionId', async ({ optionId, after, reason }) => {
     const s = await start({ turns: [[push, ask, done]] })
     const body = await asked(s)
     expect(body).toEqual({
@@ -41,12 +45,14 @@ describe('an approval', { timeout: 30_000 }, () => {
     const { approvalId } = body
     expect(s.marks.all()).toMatchObject([{ pendingApprovals: [approvalId] }])
     await s.manager.answerApproval('s1', approvalId, optionId)
-    expect(await s.ended()).toMatchObject([
-      { kind: 'approval_requested' },
-      { kind: 'approval_resolved', body: { approvalId, outcome: 'answered', optionId } },
-      { kind: 'agent_message' },
-      { kind: 'turn_end', body: { reason: 'completed' } },
-    ])
+    const [requested, resolved, ...rest] = await s.ended()
+    expect(requested).toMatchObject({ kind: 'approval_requested' })
+    expect(resolved).toEqual({
+      kind: 'approval_resolved',
+      body: { approvalId, outcome: 'answered', optionId },
+    })
+    expect(rest.map((record) => record.kind)).toEqual(after)
+    expect(rest.at(-1)!.body).toMatchObject({ reason })
     expect(await answers(s)).toEqual([{ outcome: 'selected', optionId }])
     // 已经处理过的
     await expect(s.manager.answerApproval('s1', approvalId, 'yes')).rejects.toMatchObject(
@@ -133,7 +139,7 @@ describe('an approval', { timeout: 30_000 }, () => {
     }, slow)
     expect(new Set(ids).size).toBe(2)
     expect(s.marks.all()).toMatchObject([{ pendingApprovals: ids }])
-    await s.manager.answerApproval('s1', ids[1]!, 'no')
+    await s.manager.answerApproval('s1', ids[1]!, 'yes')
     await vi.waitFor(
       () => expect(s.marks.all()).toMatchObject([{ pendingApprovals: [ids[0]] }]),
       slow,
@@ -141,7 +147,7 @@ describe('an approval', { timeout: 30_000 }, () => {
     await s.manager.cancel('s1', 't1')
     const resolved = (await s.ended()).filter((r) => r.kind === 'approval_resolved')
     expect(resolved.map((r) => r.body)).toEqual([
-      { approvalId: ids[1], outcome: 'answered', optionId: 'no' },
+      { approvalId: ids[1], outcome: 'answered', optionId: 'yes' },
       { approvalId: ids[0], outcome: 'expired' },
     ])
   })
