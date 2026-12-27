@@ -221,6 +221,16 @@ describe('turns', { timeout: 20_000 }, () => {
     ])
   })
 
+  it.each([
+    { details: '', dataMessage: 'No quota left.', message: 'Internal error: No quota left.' },
+    { details: '', message: 'Internal error' },
+    { details: 'Disk full.', dataMessage: 'ignored', message: 'Internal error: Disk full.' },
+  ])('skips an empty reason: $message', async ({ message, ...step }) => {
+    const { session, until } = await open({ turns: [[{ do: 'fail', ...step }]] })
+    session.prompt('go')
+    expect(await until('turn_end')).toEqual([{ type: 'turn_end', reason: 'failed', message }])
+  })
+
   it('shows the same when a session cannot be opened', async () => {
     const newSession = { message: 'blocked for a@b.example', details: 'ask admin@b.example.' }
     const f = await fake({ errors: { newSession } })
