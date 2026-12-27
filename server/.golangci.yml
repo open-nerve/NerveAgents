@@ -1,0 +1,19 @@
+version: "2"
+
+run:
+  # Lint the integration tests and their helpers too.
+  build-tags:
+    - integration
+
+linters:
+  enable:
+    - errorlint
+    - gosec
+    - misspell
+    - revive
+  exclusions:
+    rules:
+      # Tests use made-up passwords to prove that real ones are never printed.
+      - path: _test\.go
+        linters: [gosec]
+        text: G101
