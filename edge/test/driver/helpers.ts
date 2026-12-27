@@ -1,0 +1,76 @@
+// 驱动测试共用：起假 agent、按顺序读事件、确认进程没了
+import { readFile } from 'node:fs/promises'
+import { expect, vi } from 'vitest'
+import { codexProfile } from '../../src/agents/codex.js'
+import { createAcpDriver } from '../../src/driver/acp/acp-driver.js'
+import type { AgentProfile, DriverEvent, DriverSession } from '../../src/driver/types.js'
+import { fakeAgent, type Scenario } from '../fake-agent/scenario.js'
+
+export type Fake = Awaited<ReturnType<typeof fakeAgent>>
+type Approval = Extract<DriverEvent, { type: 'approval_requested' }>
+type OpenInput = Parameters<ReturnType<typeof createAcpDriver>['open']>[0]
+
+const fakes: Fake[] = []
+const sessions: DriverSession[] = []
+
+export async function cleanup(): Promise<void> {
+  await Promise.all(sessions.splice(0).map((session) => session.close()))
+  for (const fake of fakes.splice(0)) await fake.cleanup()
+}
+
+// 起 Node 进程的等待：机器忙的时候一秒不够
+export const slow = { timeout: 10_000 }
+
+export async function fake(scenario: Scenario = {}): Promise<Fake> {
+  const created = await fakeAgent(scenario)
+  fakes.push(created)
+  return created
+}
+
+export const profileOf = (f: Fake): AgentProfile => ({
+  ...codexProfile({ cliPath: f.cliPath, adapterCommand: f.command }),
+  env: f.env,
+})
+
+export async function openOn(f: Fake, input: Omit<OpenInput, 'cwd'> = {}) {
+  const session = await createAcpDriver(profileOf(f)).open({ cwd: f.dir, ...input })
+  sessions.push(session)
+  return session
+}
+
+export async function open(scenario: Scenario = {}, input: Omit<OpenInput, 'cwd'> = {}) {
+  const f = await fake(scenario)
+  const session = await openOn(f, input)
+  return { f, session, ...reader(session) }
+}
+
+/** 按顺序读事件；每次读到指定类型的那一条为止 */
+export function reader(session: DriverSession) {
+  const iterator = session.events[Symbol.asyncIterator]()
+  async function until(type: DriverEvent['type']): Promise<DriverEvent[]> {
+    const seen: DriverEvent[] = []
+    for (;;) {
+      const next = await iterator.next()
+      if (next.done) throw new Error(`events ended before ${type}: ${JSON.stringify(seen)}`)
+      seen.push(next.value)
+      if (next.value.type === type) return seen
+    }
+  }
+  const approval = async () => (await until('approval_requested')).at(-1) as Approval
+  return { until, approval, ended: async () => (await iterator.next()).done }
+}
+
+export async function alive(pid: number): Promise<boolean> {
+  const text = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => undefined)
+  return text !== undefined && text[text.lastIndexOf(')') + 2] !== 'Z'
+}
+
+/** 假 agent 起过的适配器进程都没了 */
+export async function expectNoAdapters(f: Fake): Promise<void> {
+  await vi.waitFor(async () => {
+    const pids = [...new Set((await f.log()).map((entry) => entry.pid))]
+    expect(await Promise.all(pids.map(alive))).not.toContain(true)
+  }, slow)
+}
+
+export const methodsSeen = async (f: Fake) => (await f.log()).map((entry) => entry.method)

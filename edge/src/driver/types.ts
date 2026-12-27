@@ -21,12 +21,14 @@ export interface AgentDriver {
     nativeSessionId?: string
     options?: ChosenOptions
     replayHistory?: boolean
+    /** 被拒绝的选项跳过，不让打开失败 */
+    skipRefusedOptions?: boolean
   }): Promise<DriverSession>
 }
 
 export interface DriverSession {
   readonly nativeSessionId: string
-  /** 打开后的整套选项 */
+  /** 打开后的整套选项，之后跟着变化更新 */
   readonly options: SessionOptions
   prompt(text: string): void
   cancel(): void

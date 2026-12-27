@@ -1,6 +1,7 @@
 // 把 ACP 的更新翻成我们的事件。这里不碰连接和进程，只记自己攒下的状态。
 // 传进来的是线路上的原样数据，每个字段都先检查再用：不认识的东西忽略，不报错
 import { randomUUID } from 'node:crypto'
+import { RequestError } from '@agentclientprotocol/sdk'
 import type { ApprovalDetail, ApprovalOption, Usage } from '@nerveagents/protocol'
 import type { ActivityStatus, DriverEvent } from '../types.js'
 
@@ -17,6 +18,21 @@ export type TurnResult = { response: unknown } | { error: string }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+const MESSAGE_LIMIT = 500
+// 长度都有上限，很长的文字里找起来也不会慢
+const EMAIL = /[^\s@<>()[\]{}"'`,;:=/\\]{1,64}@[\p{L}\p{N}-]{1,63}(?:\.[\p{L}\p{N}-]{1,63})+/gu
+
+/** agent 报错时给用户看的说明。里面可能带账号邮箱，换掉之后才能截断 */
+export function agentText(error: unknown): string {
+  if (!(error instanceof Error)) return 'request failed'
+  const data = error instanceof RequestError && isRecord(error.data) ? error.data : {}
+  const full =
+    typeof data.details === 'string' ? `${error.message}: ${data.details}` : error.message
+  const cut = full.replace(EMAIL, '…').slice(0, MESSAGE_LIMIT)
+  // 不把一个字符切成两半
+  return /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut
 }
 
 const text = (value: unknown) => (typeof value === 'string' ? value : undefined)

@@ -5,19 +5,30 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
+type FakeChoice = { value: string; name: string; description?: string }
+
 export type FakeOption = {
   id: string
   name: string
   category: string
   currentValue: string
-  options: { value: string; name: string; description?: string }[]
+  options: (FakeChoice | { group: string; name: string; options: FakeChoice[] })[]
 }
+
+/** 让一个请求报内部错误；details 放在 data.details 里 */
+export type FakeError = { message: string; details?: string }
 
 export type Diff = { path: string; oldText: string | null; newText: string }
 
 export type Scenario = {
   cliVersion?: string // 默认 '0.200.0'，由假的 CLI 报出
-  auth?: { state: 'authenticated' | 'unauthenticated'; plan?: string } // 默认已登录；状态在 initialize 之后才推
+  // 默认已登录，状态在 initialize 之后才推。unknown 是一直不知道；immediate 是查的时候就答得出、不推送
+  auth?: {
+    state: 'authenticated' | 'unauthenticated' | 'not_required' | 'unknown'
+    plan?: string
+    immediate?: boolean
+  }
+  errors?: Partial<Record<'options' | 'newSession' | 'setOption' | 'authStatus', FakeError>>
   options?: FakeOption[] // 默认 model、thought_level、mode 各一项，编号故意和 Codex 不同
   linkedReset?: { when: { option: string; value: string }; drop: string } // 改成某个值后，另一项消失
   turns?: Step[][] // 第 n 条消息演第 n 段；演完了就只回一句话
@@ -53,7 +64,9 @@ export type Step =
   | { do: 'spawn_orphan'; pidFile: string }
   | { do: 'title'; title: string }
   | { do: 'usage'; used: number; size: number }
-  | { do: 'fail'; message: string }
+  | { do: 'fail'; message: string; details?: string }
+  | { do: 'set_option'; option: string; value: string } // agent 自己改了一项并推送整套
+  | { do: 'after_turn'; steps: Step[] } // 回合的应答发出之后才演
 
 /** 假 agent 收到的一条请求、通知或回答。回答的 method 和 params 是它回答的那个请求的 */
 export type LogEntry = {

@@ -1,93 +1,63 @@
-import {
-  client,
-  methods,
-  RequestError,
-  type AnyMessage,
-  type Stream,
-} from '@agentclientprotocol/sdk'
-import type { SessionOptions } from '@nerveagents/protocol'
+import { methods, RequestError } from '@agentclientprotocol/sdk'
+import type { ChosenOptions, OptionId, SessionOptions } from '@nerveagents/protocol'
 import { EdgeError } from '../../errors.js'
 import { AsyncQueue } from '../async-queue.js'
 import type { AgentDriver, AgentProfile, DriverEvent, DriverSession } from '../types.js'
-import { startAdapter, type AdapterProcess } from './adapter-process.js'
-import { approvalOptions, isRecord, Translator, type TurnResult } from './translate.js'
+import { checkCli, VERSION_TIMEOUT_MS } from '../version.js'
+import { AdapterConnection, CANCELLED, type PermissionResponse } from './connection.js'
+import { detectAgent, SIGN_IN_TIMEOUT_MS } from './detect.js'
+import { OPTION_IDS, parseOptions, toSessionOptions, type AgentOptions } from './options.js'
+import { agentText, approvalOptions, isRecord, Translator, type TurnResult } from './translate.js'
 
-const PROTOCOL_VERSION = 1
-const AUTH_REQUIRED = -32000
-const CANCELLED = { outcome: { outcome: 'cancelled' as const } }
-
-type PermissionResponse = typeof CANCELLED | { outcome: { outcome: 'selected'; optionId: string } }
+const INVALID_PARAMS = -32602
+/** 回合之外来的这些是迟到的，丢掉，免得混进下一个回合 */
+const TURN_ONLY = new Set<unknown>(['agent_message_chunk', 'tool_call', 'tool_call_update'])
 
 type PendingApproval = {
   optionIds: string[]
   respond(response: PermissionResponse): void
 }
 
-/** 不让官方库按它的结构定义检查：不认识的值会让它拒掉整条消息 */
-const asIs = (params: unknown) => params
-
 function notYet(what: string): EdgeError {
   return new EdgeError('internal', `${what} is not supported yet`)
 }
 
-/**
- * 会话更新在读到时就同步翻成事件，不交给官方库。官方库要读到回合的应答，
- * 应答前面的更新一定已经从这里过去、进了队列。官方库取一条这里才读一条，
- * 所以审批请求后面的更新也不会跑到它前面
- */
-function takeUpdates(stream: Stream, onUpdate: (update: unknown) => void): Stream {
-  const rest = new TransformStream<AnyMessage, AnyMessage>({
-    transform(message, controller) {
-      if ('method' in message && message.method === methods.client.session.update) {
-        if (isRecord(message.params)) onUpdate(message.params.update)
-      } else {
-        controller.enqueue(message)
-      }
-    },
-  })
-  return { writable: stream.writable, readable: stream.readable.pipeThrough(rest) }
-}
-
 class AcpSession implements DriverSession {
   nativeSessionId = ''
-  readonly options: SessionOptions = { model: null, effort: null, mode: null }
   readonly events = new AsyncQueue<DriverEvent>()
 
   private readonly translator = new Translator()
+  private current: AgentOptions = parseOptions(undefined)
   private readonly approvals = new Map<string, PendingApproval>()
   private approvalCount = 0
   private turn: { cancelled: boolean } | undefined
   private lost = false
   private closing: Promise<void> | undefined
-  private readonly connection
+  private readonly connection: AdapterConnection
 
-  constructor(private readonly adapter: AdapterProcess) {
-    this.connection = client()
-      .onRequest(methods.client.session.requestPermission, asIs, ({ params, signal }) =>
-        this.askPermission(params, signal),
-      )
-      .connect(takeUpdates(adapter.stream, (update) => this.emit(this.translator.update(update))))
+  constructor(profile: AgentProfile, cwd: string) {
+    this.connection = new AdapterConnection(profile, cwd, {
+      update: (update) => this.receive(update),
+      permission: (params, signal) => this.askPermission(params, signal),
+    })
   }
 
-  async start(cwd: string): Promise<void> {
+  get options(): SessionOptions {
+    return this.current.options
+  }
+
+  async start(cwd: string, chosen: ChosenOptions, skipRefused: boolean): Promise<void> {
     try {
-      const { protocolVersion } = await this.connection.agent.request(methods.agent.initialize, {
-        protocolVersion: PROTOCOL_VERSION,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      })
-      if (protocolVersion !== PROTOCOL_VERSION) {
-        throw new EdgeError(
-          'adapter_exited',
-          `adapter speaks ACP protocol version ${protocolVersion}, only ${PROTOCOL_VERSION} works`,
-        )
-      }
+      await this.connection.initialize()
       const created = await this.connection.agent.request(methods.agent.session.new, {
         cwd,
         mcpServers: [],
       })
       this.nativeSessionId = created.sessionId
+      this.current = parseOptions(created.configOptions)
+      await this.choose(chosen, skipRefused)
     } catch (error) {
-      throw await this.openFailure(error)
+      throw await this.connection.failure(error)
     }
     this.connection.signal.addEventListener('abort', () => void this.adapterLost())
     if (this.connection.signal.aborted) void this.adapterLost()
@@ -107,7 +77,7 @@ class AcpSession implements DriverSession {
         (error: unknown) => {
           // 连接断了由 adapterLost 报告，不算回合自己结束
           if (this.connection.signal.aborted) return
-          this.finishTurn({ error: error instanceof Error ? error.message : 'request failed' })
+          this.finishTurn({ error: agentText(error) })
         },
       )
   }
@@ -132,8 +102,50 @@ class AcpSession implements DriverSession {
     pending.respond({ outcome: { outcome: 'selected', optionId } })
   }
 
-  async setOption(): Promise<SessionOptions> {
-    throw notYet('setOption')
+  async setOption(id: OptionId, value: string): Promise<SessionOptions> {
+    const gone = () => new EdgeError('adapter_exited', 'the adapter is gone')
+    if (this.lost || this.closing) throw gone()
+    try {
+      await this.requestOption(id, value)
+    } catch (error) {
+      if (error instanceof EdgeError) throw error
+      if (this.connection.signal.aborted || this.closing) throw gone()
+      throw new EdgeError('internal', agentText(error))
+    }
+    return this.options
+  }
+
+  /** 按模型、强度、档位的顺序设；前一项可能改变后面几项的可选值 */
+  private async choose(chosen: ChosenOptions, skipRefused: boolean): Promise<void> {
+    for (const id of OPTION_IDS) {
+      const value = chosen[id]
+      if (value === undefined || this.options[id]?.current === value) continue
+      try {
+        await this.requestOption(id, value)
+      } catch (error) {
+        const refused = error instanceof EdgeError && error.code === 'option_invalid'
+        if (!refused || !skipRefused) throw error
+      }
+    }
+  }
+
+  /** 拒绝这个值时抛 `option_invalid`，别的错误原样抛出 */
+  private async requestOption(id: OptionId, value: string): Promise<void> {
+    const refused = () =>
+      new EdgeError('option_invalid', `the value of ${id} is not available`, id, this.options)
+    const configId = this.current.configIds[id]
+    if (configId === undefined) throw refused()
+    try {
+      const response = await this.connection.agent.request(methods.agent.session.setConfigOption, {
+        sessionId: this.nativeSessionId,
+        configId,
+        value,
+      })
+      this.current = parseOptions(isRecord(response) ? response.configOptions : undefined)
+    } catch (error) {
+      if (error instanceof RequestError && error.code === INVALID_PARAMS) throw refused()
+      throw error
+    }
   }
 
   close(): Promise<void> {
@@ -144,24 +156,19 @@ class AcpSession implements DriverSession {
   private async shutDown(): Promise<void> {
     for (const pending of this.approvals.values()) pending.respond(CANCELLED)
     this.approvals.clear()
-    await this.adapter.stop()
-    this.connection.close()
+    await this.connection.close()
     this.events.end()
   }
 
-  private async openFailure(error: unknown): Promise<EdgeError> {
-    const disconnected = this.connection.signal.aborted
-    const reason = await this.adapter.stop()
-    this.connection.close()
-    if (error instanceof EdgeError) return error
-    if (disconnected) {
-      return new EdgeError('adapter_exited', `adapter exited while opening a session (${reason})`)
+  private receive(update: unknown): void {
+    const kind = isRecord(update) ? update.sessionUpdate : undefined
+    if (isRecord(update) && kind === 'config_option_update') {
+      this.current = parseOptions(update.configOptions)
+      this.emit([{ type: 'options_changed', options: this.options }])
+      return
     }
-    const code = error instanceof RequestError ? error.code : undefined
-    if (code === AUTH_REQUIRED) {
-      return new EdgeError('agent_not_signed_in', 'the agent is not signed in')
-    }
-    return new EdgeError('internal', `adapter refused to open a session (error ${code})`)
+    if (!this.turn && TURN_ONLY.has(kind)) return
+    this.emit(this.translator.update(update))
   }
 
   private async adapterLost(): Promise<void> {
@@ -169,7 +176,7 @@ class AcpSession implements DriverSession {
     this.lost = true
     this.withdrawAll()
     // 连接也可能是单方面断的（比如一条消息超过 32 MiB），这时进程还在
-    const reason = await this.adapter.stop()
+    const reason = await this.connection.stopProcess()
     this.emit([{ type: 'error', code: 'adapter_exited', message: `adapter exited (${reason})` }])
     this.events.end()
   }
@@ -220,30 +227,31 @@ class AcpSession implements DriverSession {
 
 export function createAcpDriver(
   profile: AgentProfile,
-  // 开会话多久不应答就放弃，T2.4 实现
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  opts: { responseTimeoutMs?: number } = {},
+  // responseTimeoutMs：开会话多久不应答就放弃，T2.4 实现
+  opts: { responseTimeoutMs?: number; versionTimeoutMs?: number; signInTimeoutMs?: number } = {},
 ): AgentDriver {
+  const versionMs = opts.versionTimeoutMs ?? VERSION_TIMEOUT_MS
+  const signInMs = opts.signInTimeoutMs ?? SIGN_IN_TIMEOUT_MS
   return {
-    async detect() {
-      throw notYet('detect')
-    },
-    async listOptions() {
-      throw notYet('listOptions')
-    },
-    async open({ cwd, nativeSessionId, options }) {
-      if (nativeSessionId !== undefined) throw notYet('reopening a session')
-      if (Object.values(options ?? {}).some((value) => value !== undefined)) {
-        throw notYet('choosing options')
+    detect: () => detectAgent(profile, { versionMs, signInMs }),
+    async listOptions(cwd) {
+      await checkCli(profile, versionMs)
+      const connection = new AdapterConnection(profile, cwd)
+      try {
+        await connection.initialize()
+        const response = await connection.agent.request(methods.agent.session.options, { cwd })
+        return toSessionOptions(response.configOptions)
+      } catch (error) {
+        throw await connection.failure(error)
+      } finally {
+        await connection.close()
       }
-      const session = new AcpSession(
-        startAdapter({
-          command: profile.adapterCommand,
-          cwd,
-          env: { ...profile.env, [profile.cliPathEnv]: profile.cliPath },
-        }),
-      )
-      await session.start(cwd)
+    },
+    async open({ cwd, nativeSessionId, options, skipRefusedOptions }) {
+      if (nativeSessionId !== undefined) throw notYet('reopening a session')
+      await checkCli(profile, versionMs)
+      const session = new AcpSession(profile, cwd)
+      await session.start(cwd, options ?? {}, skipRefusedOptions ?? false)
       return session
     },
   }

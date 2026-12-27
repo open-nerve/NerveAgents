@@ -404,6 +404,66 @@ describe('fake agent', { timeout: 20_000 }, () => {
     expect((await set('fake-model', 'fake-large'))[1]).toEqual(['fake-effort', 'medium'])
   })
 
+  it('takes grouped choices and reports the errors it is told to', async () => {
+    const f = await fake({
+      options: [
+        {
+          id: 'm',
+          name: 'Model',
+          category: 'model',
+          currentValue: 'a',
+          options: [
+            { group: 'g', name: 'G', options: [{ value: 'a', name: 'A' }] },
+            { group: 'h', name: 'H', options: [{ value: 'b', name: 'B' }] },
+          ],
+        },
+      ],
+      errors: { options: { message: 'no options', details: 'why' } },
+    })
+    const c = await initialized(f)
+    await expect(c.agent.request(methods.agent.session.options, where)).rejects.toMatchObject({
+      message: 'Internal error: no options',
+      data: { details: 'why' },
+    })
+    const sessionId = await newSession(c.agent)
+    const set = { sessionId, configId: 'm', value: 'b' }
+    await expect(
+      c.agent.request(methods.agent.session.setConfigOption, set),
+    ).resolves.toMatchObject({ configOptions: [{ currentValue: 'b' }] })
+  })
+
+  it('pushes changed options, and plays after_turn once the turn is answered', async () => {
+    const f = await fake({
+      turns: [
+        [
+          { do: 'set_option', option: 'fake-model', value: 'fake-small' },
+          { do: 'after_turn', steps: [{ do: 'title', title: 'late' }] },
+        ],
+      ],
+    })
+    const c = await initialized(f)
+    const sessionId = await newSession(c.agent)
+    await prompt(c.agent, sessionId)
+    await c.updates.next((u) => u.sessionUpdate === 'session_info_update')
+    expect(c.updates.items.map((u) => u.sessionUpdate)).toEqual([
+      'config_option_update',
+      'session_info_update',
+    ])
+  })
+
+  it('answers a status query at once when told to, and never when unknown', async () => {
+    const known = await initialized(
+      await fake({ auth: { state: 'not_required', immediate: true } }),
+    )
+    expect(await known.agent.request(methods.agent.auth.status, {})).toEqual({
+      state: 'not_required',
+    })
+    const unknown = await initialized(await fake({ auth: { state: 'unknown' } }))
+    await unknown.agent.request(methods.agent.auth.status, {})
+    expect(await unknown.agent.request(methods.agent.auth.status, {})).toEqual({ state: 'unknown' })
+    expect([...known.auth.items, ...unknown.auth.items]).toEqual([])
+  })
+
   it('knows the sign-in state only some time after initialize', async () => {
     const f = await fake({ auth: { state: 'authenticated', plan: 'Fake Pro' } })
     const c = await initialized(f)

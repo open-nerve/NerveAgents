@@ -73,10 +73,18 @@ const isDiff = (v) =>
   isString(v.path) &&
   isString(v.newText) &&
   (v.oldText === null || isString(v.oldText))
+const isChoice = (c) => isObject(c) && isString(c.value) && isString(c.name)
+const isGroup = (g) => isObject(g) && isString(g.group) && listOf(isChoice)(g.options)
 const isOption = (v) =>
   isObject(v) &&
   [v.id, v.name, v.category, v.currentValue].every(isString) &&
-  listOf((c) => isObject(c) && isString(c.value) && isString(c.name))(v.options)
+  listOf((c) => isChoice(c) || isGroup(c))(v.options)
+const isAuth = (v) =>
+  isObject(v) && ['authenticated', 'unauthenticated', 'not_required', 'unknown'].includes(v.state)
+const ERROR_KEYS = ['options', 'newSession', 'setOption', 'authStatus']
+const isErrors = (v) =>
+  isObject(v) &&
+  Object.entries(v).every(([key, e]) => ERROR_KEYS.includes(key) && isString(e?.message))
 const isLink = (v) =>
   isObject(v) && isString(v.drop) && isString(v.when?.option) && isString(v.when?.value)
 
@@ -105,14 +113,15 @@ const STEP_FIELDS = {
   spawn_orphan: { pidFile: isString },
   title: { title: isString },
   usage: { used: isInteger, size: isInteger },
-  fail: { message: isString },
+  fail: { message: isString, details: optional(isString) },
+  set_option: { option: isString, value: isString },
+  after_turn: { steps: Array.isArray },
 }
 
 const SCENARIO_FIELDS = {
   cliVersion: optional(isString),
-  auth: optional(
-    (v) => isObject(v) && (v.state === 'authenticated' || v.state === 'unauthenticated'),
-  ),
+  auth: optional(isAuth),
+  errors: optional(isErrors),
   options: optional(listOf(isOption)),
   linkedReset: optional(isLink),
   turns: optional(listOf(Array.isArray)),
@@ -136,6 +145,7 @@ function checkStep(step) {
   }
   const { do: name, ...fields } = step
   checkFields(fields, STEP_FIELDS[name], name)
+  if (name === 'after_turn') step.steps.forEach(checkStep)
 }
 
 function loadScenario(path) {
@@ -207,11 +217,22 @@ function configOptions(values = {}) {
   return linked ? all.filter((o) => o.id !== link.drop) : all
 }
 
+function agentError({ message, details }) {
+  return RequestError.internalError(details === undefined ? undefined : { details }, message)
+}
+
+function failIfAsked(what) {
+  const error = scenario.errors?.[what]
+  if (error) throw agentError(error)
+}
+
 function setOption({ sessionId, configId, value }) {
+  failIfAsked('setOption')
   const session = findSession(sessionId)
   const option = configOptions(session.values).find((o) => o.id === configId)
   // 和真实适配器一样，不说是哪一项
-  if (!option?.options.some((o) => o.value === value)) throw RequestError.invalidParams()
+  const choices = option?.options.flatMap((o) => o.options ?? [o])
+  if (!choices?.some((o) => o.value === value)) throw RequestError.invalidParams()
   session.values[configId] = value
   const shown = configOptions(session.values)
   const drop = scenario.linkedReset?.drop
@@ -225,6 +246,7 @@ function setOption({ sessionId, configId, value }) {
 const sentMethods = new Map() // 我们发出的请求：id -> { method, params }
 const receivedMethods = new Map() // 对方发来的请求：id -> method
 const loading = new Map() // 应答发出后还要补发标题和用量的 session/load：id -> 会话
+const followUps = new Map() // 应答发出后还要接着演的回合：id -> 演它的函数
 
 function record(message) {
   const answered = 'method' in message ? undefined : sentMethods.get(message.id)
@@ -278,11 +300,11 @@ const outgoing = new WritableStream({
 // ---- 登录状态：initialize 之后过一会儿才知道 ----
 
 const authState = scenario.auth?.state ?? 'authenticated'
-let authKnown = false
+let authKnown = scenario.auth?.immediate === true
 let authTimer
 
 function announceAuth() {
-  if (authKnown) return
+  if (authKnown || authState === 'unknown') return
   authKnown = true
   clearTimeout(authTimer)
   const label = scenario.auth?.plan ?? 'Fake account'
@@ -300,6 +322,8 @@ function afterResponse(id) {
   }
   const session = loading.get(id)
   if (loading.delete(id)) void sendSessionInfo(session)
+  const followUp = followUps.get(id)
+  if (followUps.delete(id)) void followUp()
 }
 
 function requireSignedIn() {
@@ -505,7 +529,17 @@ async function playStep(session, turn, step) {
       save(session)
       return send(session, usageUpdate(session))
     case 'fail':
-      throw RequestError.internalError(undefined, step.message)
+      throw agentError(step)
+    case 'set_option':
+      session.values[step.option] = step.value
+      save(session)
+      return send(session, {
+        sessionUpdate: 'config_option_update',
+        configOptions: configOptions(session.values),
+      })
+    case 'after_turn':
+      turn.after = step.steps
+      return
   }
 }
 
@@ -515,7 +549,13 @@ function startTurn() {
   return { abort, cancelled, ignoresCancel: false, tools: new Map(), messages: new Map() }
 }
 
-async function playTurn({ sessionId, prompt }) {
+function followUp(session, turn) {
+  return async () => {
+    for (const step of turn.after) await playStep(session, turn, step)
+  }
+}
+
+async function playTurn({ sessionId, prompt }, requestId) {
   const session = findSession(sessionId)
   if (running.has(sessionId)) throw RequestError.invalidRequest(undefined, 'a turn is running')
   const turn = startTurn()
@@ -537,6 +577,7 @@ async function playTurn({ sessionId, prompt }) {
       if (turn.abort.signal.aborted) break
       await playStep(session, turn, step)
     }
+    if (turn.after) followUps.set(requestId, followUp(session, turn))
     if (!turn.abort.signal.aborted) return { stopReason: 'end_turn', usage: USAGE }
     for (const tool of turn.tools.values()) {
       if (tool.status === 'in_progress') await updateTool(session, tool, { status: 'failed' })
@@ -573,10 +614,17 @@ function initialize() {
 
 const connection = agent()
   .onRequest(methods.agent.initialize, initialize)
-  .onRequest(methods.agent.auth.status, () => ({ state: authKnown ? authState : 'unknown' }))
-  .onRequest(methods.agent.session.options, () => ({ configOptions: configOptions() }))
+  .onRequest(methods.agent.auth.status, () => {
+    failIfAsked('authStatus')
+    return { state: authKnown ? authState : 'unknown' }
+  })
+  .onRequest(methods.agent.session.options, () => {
+    failIfAsked('options')
+    return { configOptions: configOptions() }
+  })
   .onRequest(methods.agent.session.new, ({ params }) => {
     requireSignedIn()
+    failIfAsked('newSession')
     return { sessionId: createSession(params.cwd).id, configOptions: configOptions() }
   })
   .onRequest(methods.agent.session.load, async ({ params, requestId }) => {
@@ -591,7 +639,7 @@ const connection = agent()
     return { configOptions: configOptions(reopenSession(params.sessionId).values) }
   })
   .onRequest(methods.agent.session.setConfigOption, ({ params }) => setOption(params))
-  .onRequest(methods.agent.session.prompt, ({ params }) => playTurn(params))
+  .onRequest(methods.agent.session.prompt, ({ params, requestId }) => playTurn(params, requestId))
   .onNotification(methods.agent.session.cancel, ({ params }) => {
     const turn = running.get(params.sessionId)
     if (turn && !turn.ignoresCancel) turn.abort.abort()

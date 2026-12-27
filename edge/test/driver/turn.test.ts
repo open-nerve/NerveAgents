@@ -3,62 +3,23 @@ import { delimiter, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { codexProfile } from '../../src/agents/codex.js'
 import { createAcpDriver } from '../../src/driver/acp/acp-driver.js'
-import type { AgentProfile, DriverEvent, DriverSession } from '../../src/driver/types.js'
-import { fakeAgent, type Scenario, type Step } from '../fake-agent/scenario.js'
-
-type Fake = Awaited<ReturnType<typeof fakeAgent>>
-type Approval = Extract<DriverEvent, { type: 'approval_requested' }>
-
-const fakes: Fake[] = []
-const sessions: DriverSession[] = []
+import type { Step } from '../fake-agent/scenario.js'
+import {
+  alive,
+  cleanup,
+  fake,
+  open,
+  openOn,
+  profileOf,
+  reader,
+  slow,
+  type Fake,
+} from './helpers.js'
 
 afterEach(async () => {
   vi.unstubAllEnvs()
-  await Promise.all(sessions.splice(0).map((session) => session.close()))
-  for (const fake of fakes.splice(0)) await fake.cleanup()
+  await cleanup()
 })
-
-// 起 Node 进程的等待：机器忙的时候一秒不够
-const slow = { timeout: 10_000 }
-
-async function fake(scenario: Scenario = {}): Promise<Fake> {
-  const created = await fakeAgent(scenario)
-  fakes.push(created)
-  return created
-}
-
-const profileOf = (f: Fake): AgentProfile => ({
-  ...codexProfile({ cliPath: f.cliPath, adapterCommand: f.command }),
-  env: f.env,
-})
-
-async function open(scenario: Scenario = {}) {
-  const f = await fake(scenario)
-  const session = await createAcpDriver(profileOf(f)).open({ cwd: f.dir })
-  sessions.push(session)
-  return { f, session, ...reader(session) }
-}
-
-/** 按顺序读事件；每次读到指定类型的那一条为止 */
-function reader(session: DriverSession) {
-  const iterator = session.events[Symbol.asyncIterator]()
-  async function until(type: DriverEvent['type']): Promise<DriverEvent[]> {
-    const seen: DriverEvent[] = []
-    for (;;) {
-      const next = await iterator.next()
-      if (next.done) throw new Error(`events ended before ${type}: ${JSON.stringify(seen)}`)
-      seen.push(next.value)
-      if (next.value.type === type) return seen
-    }
-  }
-  const approval = async () => (await until('approval_requested')).at(-1) as Approval
-  return { until, approval, ended: async () => (await iterator.next()).done }
-}
-
-async function alive(pid: number): Promise<boolean> {
-  const text = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => undefined)
-  return text !== undefined && text[text.lastIndexOf(')') + 2] !== 'Z'
-}
 
 const adapterPid = async (f: Fake) => (await f.log())[0]!.pid
 
@@ -84,14 +45,13 @@ const options = [
   { optionId: 'no', kind: 'reject_once', label: 'Reject' },
 ]
 const usage = { totalTokens: 30, inputTokens: 20, outputTokens: 10 }
-const none = { model: null, effort: null, mode: null }
 
 describe('opening a session', { timeout: 20_000 }, () => {
   it('starts the adapter in its own group, in the directory, pointing at the CLI', async () => {
     const { f, session } = await open()
     const pid = await adapterPid(f)
     expect(session.nativeSessionId).toMatch(/^[0-9a-f-]{36}$/)
-    expect(session.options).toEqual(none)
+    expect(session.options.model?.current).toBe('fake-large')
     expect(await readlink(`/proc/${pid}/cwd`)).toBe(f.dir)
     const environment = (await readFile(`/proc/${pid}/environ`, 'utf8')).split('\0')
     expect(environment).toContain(`CODEX_PATH=${f.cliPath}`)
@@ -144,15 +104,9 @@ describe('opening a session', { timeout: 20_000 }, () => {
   })
 
   it('does not do yet what later tasks add', async () => {
-    const { f, session } = await open()
+    const { f } = await open()
     const driver = createAcpDriver(profileOf(f))
-    for (const call of [
-      () => driver.detect(),
-      () => driver.listOptions(f.dir),
-      () => driver.open({ cwd: f.dir, nativeSessionId: 'x' }),
-      () => driver.open({ cwd: f.dir, options: { model: 'fake-small' } }),
-      () => session.setOption('model', 'fake-small'),
-    ]) {
+    for (const call of [() => driver.open({ cwd: f.dir, nativeSessionId: 'x' })]) {
       await expect(call()).rejects.toMatchObject({ code: 'internal' })
     }
   })
@@ -217,8 +171,7 @@ describe('turns', { timeout: 20_000 }, () => {
 
   it('keeps events for a consumer that starts late', async () => {
     const f = await fake()
-    const session = await createAcpDriver(profileOf(f)).open({ cwd: f.dir })
-    sessions.push(session)
+    const session = await openOn(f)
     session.prompt('go')
     await vi.waitFor(async () => {
       expect((await f.log()).map((e) => e.method)).toContain('session/prompt')
@@ -240,6 +193,47 @@ describe('turns', { timeout: 20_000 }, () => {
     session.prompt('go')
     expect(await until('turn_end')).toEqual([
       { type: 'turn_end', reason: 'failed', message: expect.stringContaining('boom') },
+    ])
+  })
+
+  it('shows what the agent reports when a turn fails, without email addresses', async () => {
+    const details = `signed in as some.one+x@mail.example.co, ${'长'.repeat(600)}`
+    const { session, until } = await open({
+      turns: [[{ do: 'fail', message: 'quota of fake-user@example.com is used up', details }]],
+    })
+    session.prompt('go')
+    const [end] = await until('turn_end')
+    const message = end?.type === 'turn_end' ? end.message : undefined
+    const start = 'Internal error: quota of … is used up: signed in as …, 长'
+    expect(message?.slice(0, start.length)).toBe(start)
+    expect(message).toHaveLength(500)
+    expect(message).not.toContain('@')
+  })
+
+  it('shows the same when a session cannot be opened', async () => {
+    const newSession = { message: 'blocked for a@b.example', details: 'ask admin@b.example.' }
+    const f = await fake({ errors: { newSession } })
+    await expect(openOn(f)).rejects.toMatchObject({
+      code: 'internal',
+      message: 'Internal error: blocked for …: ask ….',
+    })
+  })
+
+  it('drops text and tool calls that arrive after their turn', async () => {
+    const late: Step[] = [
+      { do: 'message', id: 'late', parts: ['too late'] },
+      { do: 'tool', id: 't9', kind: 'execute', titles: ['late'] },
+      { do: 'title', title: 'after' },
+    ]
+    const { session, until } = await open({ turns: [[{ do: 'after_turn', steps: late }]] })
+    session.prompt('go')
+    await until('turn_end')
+    expect(await until('title_changed')).toEqual([{ type: 'title_changed', title: 'after' }])
+    session.prompt('again')
+    expect((await until('turn_end')).map((e) => e.type)).toEqual([
+      'message_delta',
+      'message_done',
+      'turn_end',
     ])
   })
 
