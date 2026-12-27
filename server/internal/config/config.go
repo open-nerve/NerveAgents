@@ -12,6 +12,9 @@ import (
 const (
 	defaultListenAddr = ":8080"
 	defaultLogLevel   = "info"
+
+	// unreserved lists the URL characters that never need percent-encoding.
+	unreserved = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
 )
 
 // Config holds the settings of the server.
@@ -67,9 +70,10 @@ func Load(getenv func(string) string) (Config, error) {
 	if len(missing) > 0 {
 		problems = append(problems, fmt.Errorf("missing required environment variables: %s", strings.Join(missing, ", ")))
 	}
-	if publicURL != "" && !isOrigin(publicURL) {
-		problems = append(problems, errors.New("NA_PUBLIC_URL must be http:// or https://, a host name and optionally a port, "+
-			"such as https://na.example.com; user names, passwords, paths, queries and fragments are not allowed"))
+	if publicURL != "" && !isPublicURL(publicURL) {
+		problems = append(problems, errors.New("NA_PUBLIC_URL must be http:// or https://, a host name, optionally a port and optionally a path, "+
+			"such as https://example.com/nerve; path segments may contain only letters, digits, -, ., _ and ~, and must not be empty, . or ..; "+
+			"user names, passwords, queries and fragments are not allowed"))
 	}
 	if password != "" && password != cfg.InitialPassword {
 		problems = append(problems, errors.New("NA_INITIAL_PASSWORD: surrounding whitespace is not allowed"))
@@ -85,9 +89,9 @@ func Load(getenv func(string) string) (Config, error) {
 	return cfg, nil
 }
 
-// isOrigin reports whether s is an http or https URL that consists of a host and
-// an optional port, with at most a single "/" after them.
-func isOrigin(s string) bool {
+// isPublicURL reports whether s is an http or https URL that consists of a host,
+// an optional port and an optional path that isPublicPath accepts.
+func isPublicURL(s string) bool {
 	u, err := url.Parse(s)
 	// An empty fragment leaves no trace in the parsed URL.
 	if err != nil || strings.Contains(s, "#") {
@@ -106,5 +110,24 @@ func isOrigin(s string) bool {
 	} else if strings.HasSuffix(u.Host, ":") {
 		return false
 	}
-	return u.Path == "" || u.Path == "/"
+	// The path is checked as written: u.Path has the percent-encoding decoded.
+	_, afterScheme, _ := strings.Cut(s, "://")
+	_, path, found := strings.Cut(afterScheme, "/")
+	return !found || isPublicPath(path)
+}
+
+// isPublicPath reports whether path, the part after the slash that follows the
+// host, is empty or consists of segments of unreserved URL characters, with at
+// most one trailing slash. The path goes into cookies, an HTML page and a shell
+// command, so nothing that could need escaping there is let through.
+func isPublicPath(path string) bool {
+	if path == "" {
+		return true
+	}
+	for segment := range strings.SplitSeq(strings.TrimSuffix(path, "/"), "/") {
+		if segment == "" || segment == "." || segment == ".." || strings.Trim(segment, unreserved) != "" {
+			return false
+		}
+	}
+	return true
 }

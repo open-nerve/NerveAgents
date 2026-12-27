@@ -128,6 +128,12 @@ func TestLoad_PublicURL(t *testing.T) {
 		"http with port":            {"http://localhost:8080", "http://localhost:8080"},
 		"port and trailing slash":   {"https://na.example:8443/", "https://na.example:8443"},
 		"IPv6 with port":            {"http://[::1]:8080", "http://[::1]:8080"},
+		"path":                      {"https://example.com/nerve", "https://example.com/nerve"},
+		"path and trailing slash":   {"https://example.com/nerve/", "https://example.com/nerve"},
+		"several segments and port": {"http://[::1]:8080/a/b/c", "http://[::1]:8080/a/b/c"},
+		"every unreserved kind":     {"https://na.example/AZaz09-._~", "https://na.example/AZaz09-._~"},
+		"dots that are not . or ..": {"https://na.example/.well/.../a..b", "https://na.example/.well/.../a..b"},
+		"host and trailing slash":   {"https://na.example/", "https://na.example"},
 		"other scheme":              {"ftp://na.example", ""},
 		"port without host name":    {"https://:8080", ""},
 		"empty port":                {"https://na.example:", ""},
@@ -139,9 +145,32 @@ func TestLoad_PublicURL(t *testing.T) {
 		"empty query":               {"https://na.example?", ""},
 		"fragment":                  {"https://na.example#leaked-pw", ""},
 		"empty fragment":            {"https://na.example#", ""},
-		"path":                      {"https://na.example/leaked-pw", ""},
 		"two trailing slashes":      {"https://na.example//", ""},
+		"leading empty segment":     {"https://na.example//leaked", ""},
+		"inner empty segment":       {"https://na.example/leaked//b", ""},
+		"two slashes after a path":  {"https://na.example/leaked//", ""},
+		"dot segment":               {"https://na.example/leaked/.", ""},
+		"dot segment inside":        {"https://na.example/./leaked", ""},
+		"dot-dot segment":           {"https://na.example/leaked/..", ""},
+		"dot-dot segment inside":    {"https://na.example/../leaked/", ""},
 		"encoded slash as the path": {"https://na.example/%2F", ""},
+		"encoded letter":            {"https://na.example/leaked%61", ""},
+		"encoded dot-dot":           {"https://na.example/%2e%2e/leaked", ""},
+		"encoded space":             {"https://na.example/leaked%20pw", ""},
+		"broken percent-encoding":   {"https://na.example/leaked%zz", ""},
+		"space in path":             {"https://na.example/leaked pw", ""},
+		"semicolon in path":         {"https://na.example/leaked;pw", ""},
+		"double quote in path":      {`https://na.example/leaked"pw`, ""},
+		"less-than sign in path":    {"https://na.example/leaked<pw", ""},
+		"apostrophe in path":        {"https://na.example/leaked'pw", ""},
+		"dollar sign in path":       {"https://na.example/leaked$pw", ""},
+		"backslash in path":         {`https://na.example/leaked\pw`, ""},
+		"colon in path":             {"https://na.example/leaked:pw", ""},
+		"at sign in path":           {"https://na.example/leaked@pw", ""},
+		"non-ASCII letter in path":  {"https://na.example/leaked-é", ""},
+		"query after path":          {"https://na.example/nerve?leaked-pw", ""},
+		"empty query after path":    {"https://na.example/nerve?", ""},
+		"fragment after path":       {"https://na.example/nerve#leaked-pw", ""},
 		"unparsable with password":  {"https://leaked-user:leaked-pw@na.example:port", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -154,6 +183,7 @@ func TestLoad_PublicURL(t *testing.T) {
 				return
 			}
 			require.ErrorContains(t, err, notAllowed)
+			assert.ErrorContains(t, err, "https://example.com/nerve")
 			assert.NotContains(t, err.Error(), "leaked")
 		})
 	}
