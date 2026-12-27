@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "keyword": "false schema",
+    "path": "/optionId"
+  },
+  "value": {
+    "approvalId": "ap1",
+    "outcome": "expired",
+    "optionId": "allow"
+  }
+}

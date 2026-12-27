@@ -5,5 +5,6 @@
     "outputTokens": 300,
     "totalTokens": 1500
   },
+  "durationMs": 5400,
   "message": "adapter exited"
 }

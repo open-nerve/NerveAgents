@@ -4,6 +4,10 @@
   "kind": "set_option",
   "params": {
     "sessionId": "s1",
+    "agent": "codex",
+    "cwd": "/home/u/project",
+    "nativeSessionId": "native-s1",
+    "options": {},
     "option": "effort",
     "value": "high"
   }

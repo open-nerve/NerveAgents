@@ -1,0 +1,10 @@
+{
+  "expect": {
+    "keyword": "minimum",
+    "path": "/durationMs"
+  },
+  "value": {
+    "reason": "completed",
+    "durationMs": -1
+  }
+}

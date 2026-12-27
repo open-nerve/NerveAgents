@@ -24,6 +24,17 @@ export const ERROR_CODES: readonly ErrorCode[] = [
   'rate_limited',
   'invalid_request',
   'internal',
+  'command_result_unknown',
+  'machine_not_found',
+  'project_not_found',
+  'native_session_lost',
+  'enroll_code_invalid',
+  'enroll_code_expired',
+  'enroll_code_used',
+  'enroll_code_revoked',
+  'password_incorrect',
+  'password_too_weak',
+  'origin_mismatch',
 ]
 
 export interface EnrollRequest {
@@ -81,7 +92,7 @@ export interface HelloOK {
   serverVersion: string
 }
 /**
- * 任何协议版本都必须读得懂：允许未知字段，已有字段以后不能改
+ * 任何协议版本都必须读得懂：允许未知字段，已有字段以后不能改，reason 的取值也不能增减
  */
 export interface HelloRejected {
   type: 'hello_rejected'
@@ -116,13 +127,13 @@ export interface AgentMessageRecord {
   seq: number
   turnId: string
   /**
-   * UTC、带毫秒的 ISO 时间
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
    */
   at: string
   /**
-   * agent 原生的编号，用于重放时去重
+   * agent 原生的编号，用于重放时去重；等于实时片段里的 messageId
    */
-  nativeId?: string
+  nativeId: string
   kind: 'agent_message'
   body: AgentMessageBody
 }
@@ -140,17 +151,16 @@ export interface ApprovalRequestedRecord {
   seq: number
   turnId: string
   /**
-   * UTC、带毫秒的 ISO 时间
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
    */
   at: string
-  /**
-   * agent 原生的编号，用于重放时去重
-   */
-  nativeId?: string
   kind: 'approval_requested'
   body: ApprovalRequestedBody
 }
 export interface ApprovalRequestedBody {
+  /**
+   * 由边缘生成，在会话内永不重复，适配器重启后也不重复
+   */
   approvalId: string
   toolKind: string
   title: string
@@ -189,17 +199,16 @@ export interface ApprovalResolvedRecord {
   seq: number
   turnId: string
   /**
-   * UTC、带毫秒的 ISO 时间
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
    */
   at: string
-  /**
-   * agent 原生的编号，用于重放时去重
-   */
-  nativeId?: string
   kind: 'approval_resolved'
   body: ApprovalResolvedBody
 }
 export interface ApprovalResolvedBody {
+  /**
+   * 由边缘生成，在会话内永不重复，适配器重启后也不重复
+   */
   approvalId: string
   outcome: 'answered' | 'expired'
   optionId?: string
@@ -211,13 +220,9 @@ export interface TurnEndRecord {
   seq: number
   turnId: string
   /**
-   * UTC、带毫秒的 ISO 时间
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
    */
   at: string
-  /**
-   * agent 原生的编号，用于重放时去重
-   */
-  nativeId?: string
   kind: 'turn_end'
   body: TurnEndBody
 }
@@ -227,6 +232,10 @@ export interface TurnEndBody {
    */
   reason: 'completed' | 'cancelled' | 'failed' | 'interrupted'
   usage?: Usage
+  /**
+   * 边缘计时的回合时长；重启后补记的 interrupted 没有这一项
+   */
+  durationMs?: number
   message?: string
 }
 export interface Usage {
@@ -241,13 +250,9 @@ export interface NoticeRecord {
   seq: number
   turnId: string
   /**
-   * UTC、带毫秒的 ISO 时间
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
    */
   at: string
-  /**
-   * agent 原生的编号，用于重放时去重
-   */
-  nativeId?: string
   kind: 'notice'
   body: NoticeBody
 }
@@ -255,8 +260,48 @@ export interface NoticeBody {
   /**
    * 提示的种类
    */
-  code: string
+  code:
+    | 'machine_offline'
+    | 'dir_not_found'
+    | 'dir_not_a_directory'
+    | 'dir_not_allowed'
+    | 'dir_duplicate'
+    | 'agent_not_installed'
+    | 'agent_not_signed_in'
+    | 'agent_version_too_old'
+    | 'turn_in_progress'
+    | 'no_turn_in_progress'
+    | 'session_not_found'
+    | 'approval_not_pending'
+    | 'option_invalid'
+    | 'adapter_exited'
+    | 'command_undelivered'
+    | 'spool_full'
+    | 'storage_error'
+    | 'unauthorized'
+    | 'rate_limited'
+    | 'invalid_request'
+    | 'internal'
+    | 'command_result_unknown'
+    | 'machine_not_found'
+    | 'project_not_found'
+    | 'native_session_lost'
+    | 'enroll_code_invalid'
+    | 'enroll_code_expired'
+    | 'enroll_code_used'
+    | 'enroll_code_revoked'
+    | 'password_incorrect'
+    | 'password_too_weak'
+    | 'origin_mismatch'
   message: string
+  /**
+   * 只在 code 是 option_invalid 时有，指明是哪一项
+   */
+  option?:
+    /**
+     * 会话上可改的三项：模型、强度、档位
+     */
+    'model' | 'effort' | 'mode'
 }
 export interface RecordsAck {
   type: 'records_ack'
@@ -305,6 +350,10 @@ export interface Live {
 export interface MessageDeltaEvent {
   kind: 'message_delta'
   messageId: string
+  /**
+   * 这段文字在整条消息里的起始位置，按 JavaScript 字符串的长度计。网页从这个位置起覆盖，所以重复收到不会显示两遍
+   */
+  offset: number
   text: string
 }
 export interface ActivityEvent {
@@ -351,6 +400,10 @@ export interface PromptParams {
    */
   nativeSessionId: string | null
   options: ChosenOptions
+  /**
+   * 中心已有的最大 seq，没有则为 0。边缘给新记录编的号，是本机记得的最大号和它两者中较大的那个加一
+   */
+  lastSeq: number
 }
 /**
  * 用户选定的值；没有的项沿用 CLI 自己的当前值
@@ -366,11 +419,21 @@ export interface CancelParams {
 }
 export interface AnswerApprovalParams {
   sessionId: string
+  /**
+   * 由边缘生成，在会话内永不重复，适配器重启后也不重复
+   */
   approvalId: string
   optionId: string
 }
 export interface SetOptionParams {
   sessionId: string
+  agent: 'codex'
+  cwd: string
+  nativeSessionId: string
+  /**
+   * 改动之前的选项
+   */
+  options: ChosenOptions
   /**
    * 会话上可改的三项：模型、强度、档位
    */
@@ -472,7 +535,26 @@ export interface ErrorDetail {
     | 'rate_limited'
     | 'invalid_request'
     | 'internal'
+    | 'command_result_unknown'
+    | 'machine_not_found'
+    | 'project_not_found'
+    | 'native_session_lost'
+    | 'enroll_code_invalid'
+    | 'enroll_code_expired'
+    | 'enroll_code_used'
+    | 'enroll_code_revoked'
+    | 'password_incorrect'
+    | 'password_too_weak'
+    | 'origin_mismatch'
   message: string
+  /**
+   * 只在 code 是 option_invalid 时有，指明是哪一项
+   */
+  option?:
+    /**
+     * 会话上可改的三项：模型、强度、档位
+     */
+    'model' | 'effort' | 'mode'
 }
 export interface CommandResultAck {
   type: 'command_result_ack'
@@ -496,6 +578,10 @@ export interface SeenCommand {
 export interface CommandsState {
   type: 'commands_state'
   seen: SeenCommand[]
+  /**
+   * 收到了、正在执行的指令，结果稍后用 command_result 报；中心继续等，不重发
+   */
+  running: string[]
   unseen: string[]
 }
 export interface ErrorBody {
@@ -622,6 +708,9 @@ export interface ApprovalState {
   optionId?: string
 }
 export interface ApprovalBody {
+  /**
+   * 由边缘生成，在会话内永不重复，适配器重启后也不重复
+   */
   approvalId: string
   toolKind: string
   title: string
@@ -636,7 +725,7 @@ export interface UserMessageTimelineRecord {
   id: number
   turnId: string
   /**
-   * UTC、带毫秒的 ISO 时间
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
    */
   at: string
   kind: 'user_message'
@@ -649,10 +738,14 @@ export interface AgentMessageTimelineRecord {
   id: number
   turnId: string
   /**
-   * UTC、带毫秒的 ISO 时间
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
    */
   at: string
   kind: 'agent_message'
+  /**
+   * 等于边缘记录的 nativeId，也就是实时片段里的 messageId；网页据此用整段替换实时片段
+   */
+  messageId: string
   body: AgentMessageBody
 }
 export interface ApprovalTimelineRecord {
@@ -662,7 +755,7 @@ export interface ApprovalTimelineRecord {
   id: number
   turnId: string
   /**
-   * UTC、带毫秒的 ISO 时间
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
    */
   at: string
   kind: 'approval'
@@ -675,7 +768,7 @@ export interface TurnEndTimelineRecord {
   id: number
   turnId: string
   /**
-   * UTC、带毫秒的 ISO 时间
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
    */
   at: string
   kind: 'turn_end'
@@ -688,7 +781,7 @@ export interface NoticeTimelineRecord {
   id: number
   turnId: string
   /**
-   * UTC、带毫秒的 ISO 时间
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
    */
   at: string
   kind: 'notice'
@@ -712,6 +805,12 @@ export interface PromptRequest {
 }
 export interface PromptResponse {
   turnId: string
+  commandId: string
+}
+/**
+ * 取消和回答审批的响应，不等边缘执行完；之后的进展看 command 事件
+ */
+export interface CommandAccepted {
   commandId: string
 }
 export interface AnswerApprovalRequest {
@@ -788,6 +887,17 @@ export interface MachinePush {
   type: 'machine'
   machine: Machine
 }
+export interface SessionRemovedPush {
+  type: 'session_removed'
+  sessionId: string
+}
+export interface MachineRemovedPush {
+  type: 'machine_removed'
+  machineId: string
+}
+export interface KeepalivePush {
+  type: 'keepalive'
+}
 
 export type CommandKind =
   | 'check_dir'
@@ -848,6 +958,17 @@ export type ErrorCode =
   | 'rate_limited'
   | 'invalid_request'
   | 'internal'
+  | 'command_result_unknown'
+  | 'machine_not_found'
+  | 'project_not_found'
+  | 'native_session_lost'
+  | 'enroll_code_invalid'
+  | 'enroll_code_expired'
+  | 'enroll_code_used'
+  | 'enroll_code_revoked'
+  | 'password_incorrect'
+  | 'password_too_weak'
+  | 'origin_mismatch'
 
 export type AgentKind = 'codex'
 
@@ -921,3 +1042,6 @@ export type CenterToWeb =
   | SessionPush
   | CommandPush
   | MachinePush
+  | SessionRemovedPush
+  | MachineRemovedPush
+  | KeepalivePush

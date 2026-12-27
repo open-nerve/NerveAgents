@@ -49,6 +49,7 @@ describe('a rejected message', () => {
 
   it('says where it is wrong without repeating its content', () => {
     const raw = records({
+      nativeId: 'n1',
       at: 'secret-in-at',
       kind: 'agent_message',
       body: { text: 'secret-in-text' },
@@ -72,6 +73,8 @@ const KEYWORDS: Record<string, string> = {
   'turn_end with an empty body': 'required',
   'notice with a null body': 'type',
   'approval_resolved with an extra body field': 'additionalProperties',
+  'an answered approval without the option': 'required',
+  'an expired approval with an option': 'false schema',
   'the second record of two': 'enum',
   'two wrong records': 'required',
   'the second diff of an approval record': 'type',

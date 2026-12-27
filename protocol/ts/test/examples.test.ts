@@ -37,6 +37,17 @@ const ERROR_CODES_IN_PLAN = [
   'rate_limited',
   'invalid_request',
   'internal',
+  'command_result_unknown',
+  'machine_not_found',
+  'project_not_found',
+  'native_session_lost',
+  'enroll_code_invalid',
+  'enroll_code_expired',
+  'enroll_code_used',
+  'enroll_code_revoked',
+  'password_incorrect',
+  'password_too_weak',
+  'origin_mismatch',
 ]
 
 /** 每个联合类型应有的成员。成员少了，只按现存成员去查的测试是发现不了的 */
@@ -93,8 +104,95 @@ const UNIONS: Record<string, string[]> = {
     'SessionPush',
     'CommandPush',
     'MachinePush',
+    'SessionRemovedPush',
+    'MachineRemovedPush',
+    'KeepalivePush',
   ],
 }
+
+/**
+ * 握手的两条消息，不含说明。版本不同的两端靠它们认出对方，一旦发布就**永远不能改**：
+ * 不能增删字段、改类型或必填项，取值清单也不能增减
+ */
+const FROZEN_HANDSHAKE = {
+  Hello: {
+    type: 'object',
+    required: ['type', 'protocolVersion', 'edgeVersion', 'machineId', 'credential'],
+    properties: {
+      type: { type: 'string', enum: ['hello'] },
+      protocolVersion: { type: 'integer', minimum: 1 },
+      edgeVersion: { type: 'string', minLength: 1 },
+      machineId: { type: 'string', minLength: 1 },
+      credential: { type: 'string', minLength: 1 },
+    },
+  },
+  HelloRejected: {
+    type: 'object',
+    required: ['type', 'reason', 'message'],
+    properties: {
+      type: { type: 'string', enum: ['hello_rejected'] },
+      reason: { type: 'string', enum: ['protocol_mismatch', 'credential_invalid'] },
+      requiredProtocolVersion: { type: 'integer', minimum: 1 },
+      message: { type: 'string' },
+    },
+  },
+}
+
+/** 允许为空的字符串字段，按原因分组。其余的字符串字段都要有 `enum`、`pattern` 或 `minLength` */
+const MAY_BE_EMPTY = {
+  // agent 或适配器给出的文字，原样转交。拒绝空串会让整条记录永远发不出去
+  'text of the agent, passed on as it is': [
+    'ApprovalRequestedBody.toolKind',
+    'ApprovalRequestedBody.title',
+    'ApprovalBody.toolKind',
+    'ApprovalBody.title',
+    'ApprovalDetail.command',
+    'ApprovalOption.label',
+    'ActivityEvent.toolKind',
+    'ActivityEvent.title',
+    'Choice.label',
+    'Choice.description',
+    'TurnEndBody.message',
+  ],
+  // 实时片段是整段文字的一截，agent 可能给出空的一截
+  'a piece of a message': ['MessageDeltaEvent.text'],
+  // 原来没有内容或者改完是空文件
+  'content of a file': ['FileDiff.oldText', 'FileDiff.newText'],
+  // 给人看的说明，程序只认代码；说明缺了不该让整条消息作废
+  'explanation next to a code': ['ErrorDetail.message', 'NoticeBody.message'],
+  // 握手已经冻结，不加以后可能要放宽的限制
+  'frozen handshake': ['HelloRejected.message'],
+}
+
+interface Node {
+  type?: string | string[]
+  enum?: unknown
+  pattern?: unknown
+  minLength?: unknown
+  properties?: Record<string, Node>
+  items?: Node
+  oneOf?: Node[]
+}
+
+/** 定义里没有任何限制的字符串字段，名字是 `定义.字段`，列表项记在它所在的字段上 */
+function unlimitedStrings(): string[] {
+  const found = new Set<string>()
+  const walk = (node: Node, at: string) => {
+    const isString = [node.type].flat().includes('string')
+    if (isString && !node.enum && !node.pattern && !node.minLength) found.add(at)
+    for (const [field, child] of Object.entries(node.properties ?? {}))
+      walk(child, `${at}.${field}`)
+    for (const child of [node.items ?? [], node.oneOf ?? []].flat()) walk(child, at)
+  }
+  for (const name of definitionNames()) walk(definition(name) as Node, name)
+  return [...found]
+}
+
+/** 去掉每一层的说明，只留决定接受什么的部分 */
+const withoutDescriptions = (value: unknown): unknown =>
+  JSON.parse(JSON.stringify(value), (key, v: unknown) =>
+    key === 'description' && typeof v === 'string' ? undefined : v,
+  )
 
 const read = (p: string) => JSON.parse(readFileSync(p, 'utf8'))
 
@@ -236,10 +334,35 @@ describe('definitions', () => {
     }
     expect(without('ApprovalBody', 'state')).toEqual(without('ApprovalRequestedBody'))
     expect(without('SeenCommand')).toEqual(without('CommandResult', 'type'))
+    expect(withoutDescriptions(without('NoticeBody'))).toEqual(
+      withoutDescriptions(without('ErrorDetail')),
+    )
+    // 有意的差别：只有 agent 消息带它在 agent 那边的编号
+    const own: Record<string, string> = {
+      AgentMessageRecord: 'nativeId',
+      AgentMessageTimelineRecord: 'messageId',
+    }
+    for (const [name, field] of Object.entries(own))
+      expect(definition(name)['required'], name).toContain(field)
     for (const union of ['DurableRecord', 'TimelineRecord']) {
-      const [first, ...rest] = branchesOf(union).map((name) => without(name, 'kind', 'body'))
+      const [first, ...rest] = branchesOf(union).map((name) =>
+        without(name, 'kind', 'body', ...(own[name] ? [own[name]] : [])),
+      )
       for (const envelope of rest) expect(envelope, union).toEqual(first)
     }
+  })
+
+  it('never change the two handshake messages', () => {
+    for (const [name, frozen] of Object.entries(FROZEN_HANDSHAKE))
+      expect(
+        withoutDescriptions(definition(name)),
+        `${name} 是握手消息：Hello 和 HelloRejected 这两条永远不能改（may never change）`,
+      ).toEqual(frozen)
+  })
+
+  it('limit every string field, except the ones listed as possibly empty', () => {
+    // 名单里多了不再适用的一项，这里同样会失败
+    expect(unlimitedStrings().sort()).toEqual(Object.values(MAY_BE_EMPTY).flat().sort())
   })
 
   it('use one time pattern everywhere', () => {

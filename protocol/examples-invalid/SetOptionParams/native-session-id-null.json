@@ -1,0 +1,17 @@
+{
+  "expect": {
+    "keyword": "type",
+    "path": "/nativeSessionId"
+  },
+  "value": {
+    "sessionId": "s1",
+    "agent": "codex",
+    "cwd": "/home/u/project",
+    "nativeSessionId": null,
+    "options": {
+      "effort": "medium"
+    },
+    "option": "effort",
+    "value": "high"
+  }
+}

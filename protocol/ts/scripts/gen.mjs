@@ -144,7 +144,7 @@ async function goStructs({ schemaDir, files, definitions }, out) {
     }
     await mkdir(join(out, dirname(GO_FILE)), { recursive: true })
     const flags = ['-p', 'protocol', '--only-models', '--tags', 'json']
-    const initialisms = ['ID', 'OS', 'OK'].flatMap((word) => ['--capitalization', word])
+    const initialisms = ['ID', 'IDs', 'OS', 'OK'].flatMap((word) => ['--capitalization', word])
     // 版本写在包路径上，不进 go.mod。失败时工具的输出带在错误里
     await promisify(execFile)(
       'go',

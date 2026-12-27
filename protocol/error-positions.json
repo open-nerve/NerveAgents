@@ -82,6 +82,51 @@
     "at": "/records/0/body"
   },
   {
+    "name": "an answered approval without the option",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-12-28T09:30:00.000Z",
+          "kind": "approval_resolved",
+          "body": {
+            "approvalId": "secret-id",
+            "outcome": "answered"
+          }
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0/body"
+  },
+  {
+    "name": "an expired approval with an option",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-12-28T09:30:00.000Z",
+          "kind": "approval_resolved",
+          "body": {
+            "approvalId": "secret-id",
+            "outcome": "expired",
+            "optionId": "secret-option"
+          }
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0/body/optionId"
+  },
+  {
     "name": "the second record of two",
     "direction": "EdgeToCenter",
     "message": {
@@ -95,7 +140,8 @@
           "kind": "agent_message",
           "body": {
             "text": "secret-text"
-          }
+          },
+          "nativeId": "msg-1"
         },
         {
           "seq": 2,
@@ -124,7 +170,7 @@
           "at": "2026-01-01T00:00:00.000Z",
           "kind": "notice",
           "body": {
-            "code": "c"
+            "code": "internal"
           }
         },
         {
@@ -243,7 +289,8 @@
           "kind": "agent_message",
           "body": {
             "text": "secret-text"
-          }
+          },
+          "nativeId": "msg-1"
         }
       ]
     },
@@ -350,7 +397,8 @@
         "agent": "codex",
         "cwd": "/home/u/project",
         "nativeSessionId": "native-s1",
-        "options": {}
+        "options": {},
+        "lastSeq": 0
       }
     },
     "reason": "invalid_message",

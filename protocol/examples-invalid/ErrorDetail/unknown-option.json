@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "keyword": "enum",
+    "path": "/option"
+  },
+  "value": {
+    "code": "option_invalid",
+    "message": "x",
+    "option": "temperature"
+  }
+}

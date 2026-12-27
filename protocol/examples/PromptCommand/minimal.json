@@ -9,6 +9,7 @@
     "agent": "codex",
     "cwd": "/home/u/project",
     "nativeSessionId": "native-s1",
-    "options": {}
+    "options": {},
+    "lastSeq": 12
   }
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	pathpkg "path"
 	"reflect"
@@ -57,29 +58,35 @@ func samplesOf(t testing.TB, definition string) []sample {
 	return found
 }
 
-// leaves reads the schemas and lists the members of a union, with nested unions
-// (Command) expanded.
-func leaves(t testing.TB, union string) []string {
+// schemaDefinition is what the tests need to know of a definition.
+type schemaDefinition struct {
+	Type  any `json:"type"`
+	OneOf []struct {
+		Ref string `json:"$ref"`
+	} `json:"oneOf"`
+}
+
+func schemaDefinitions(t testing.TB) map[string]schemaDefinition {
 	t.Helper()
-	type definition struct {
-		OneOf []struct {
-			Ref string `json:"$ref"`
-		} `json:"oneOf"`
-	}
-	all := map[string]definition{}
+	all := map[string]schemaDefinition{}
 	paths, err := fs.Glob(protocolFiles, "schema/*.schema.json")
 	require.NoError(t, err)
 	for _, path := range paths {
 		var file struct {
-			Defs map[string]json.RawMessage `json:"$defs"`
+			Defs map[string]schemaDefinition `json:"$defs"`
 		}
 		require.NoError(t, json.Unmarshal(readFile(t, path), &file))
-		for name, raw := range file.Defs {
-			var def definition
-			require.NoError(t, json.Unmarshal(raw, &def))
-			all[name] = def
-		}
+		maps.Copy(all, file.Defs)
 	}
+	require.NotEmpty(t, all)
+	return all
+}
+
+// leaves reads the schemas and lists the members of a union, with nested unions
+// (Command) expanded.
+func leaves(t testing.TB, union string) []string {
+	t.Helper()
+	all := schemaDefinitions(t)
 	var expand func(string) []string
 	expand = func(name string) []string {
 		if len(all[name].OneOf) == 0 {
@@ -163,11 +170,17 @@ func TestExamples_InvalidOnes_AreRejected(t *testing.T) {
 	}
 }
 
+// The handshake accepts unknown names, which are left out when decoding.
+var withUnknownNames = []string{
+	"Hello/newer-version-with-unknown-field",
+	"HelloRejected/newer-version-with-unknown-field",
+}
+
 func TestDecodeEncode_KeepsEveryField(t *testing.T) {
 	for _, d := range directions {
 		for _, definition := range leaves(t, d.union) {
 			for _, s := range samplesOf(t, definition) {
-				if s.name == "Hello/newer-version-with-unknown-field" {
+				if slices.Contains(withUnknownNames, s.name) {
 					continue
 				}
 				_, out, err := d.roundTrip(s.data)
@@ -185,6 +198,14 @@ func TestDecode_HelloFromNewerVersion(t *testing.T) {
 	require.NoError(t, err)
 	require.IsType(t, &protocol.Hello{}, m)
 	assert.Equal(t, 2, m.(*protocol.Hello).ProtocolVersion)
+}
+
+func TestDecode_HelloRejectedFromNewerVersion(t *testing.T) {
+	data := readFile(t, "examples/HelloRejected/newer-version-with-unknown-field.json")
+	m, err := protocol.DecodeCenterToEdge(data)
+	require.NoError(t, err)
+	require.IsType(t, &protocol.HelloRejected{}, m)
+	assert.Equal(t, protocol.HelloRejectedReasonProtocolMismatch, m.(*protocol.HelloRejected).Reason)
 }
 
 func TestDecode_EveryMemberOfTheUnionIsRegistered(t *testing.T) {
@@ -309,7 +330,7 @@ func TestDecode_RejectsInvalidUTF8(t *testing.T) {
 func TestDecode_IntegerThatGoCannotHold(t *testing.T) {
 	for _, seq := range []string{"1.0", "1e3", "1e30", "99999999999999999999"} {
 		err := decodeEdge(`{"type":"records","sessionId":"s1","records":[{"seq":` + seq + `,"turnId":"t1",` +
-			`"at":"2026-01-01T00:00:00.000Z","kind":"notice","body":{"code":"c","message":"m"}}]}`)
+			`"at":"2026-01-01T00:00:00.000Z","kind":"notice","body":{"code":"internal","message":"m"}}]}`)
 		assert.Equal(t, "invalid_message", protocolError(t, err).Reason, seq)
 	}
 	// An exponent that the number library refuses must not make it panic.
@@ -342,7 +363,7 @@ func TestDecode_RefusesOutsizedNumbers(t *testing.T) {
 func joined(item string, n int) string { return strings.TrimSuffix(strings.Repeat(item+",", n), ",") }
 
 func unseenCommands(n int) string {
-	return `{"type":"commands_state","seen":[],"unseen":[` + joined(`"c"`, n) + `]}`
+	return `{"type":"commands_state","seen":[],"running":[],"unseen":[` + joined(`"c"`, n) + `]}`
 }
 
 // approvals builds a records message with one approval record per entry, each
@@ -552,7 +573,140 @@ func TestUnionPayloads_DecodeIntoTheirGeneratedTypes(t *testing.T) {
 	assert.Len(t, commandParams, len(leaves(t, "Command")))
 }
 
-// A live event is passed on as it is.
+// goTypes names the Go type of every object definition. Those without a type of
+// their own, the forms of a command and of a record, go through their carrier.
+var goTypes = map[string]any{
+	"ActivityEvent":              protocol.ActivityEvent{},
+	"AgentMessageBody":           protocol.AgentMessageBody{},
+	"AgentMessageRecord":         protocol.DurableRecord{},
+	"AgentMessageTimelineRecord": protocol.TimelineRecord{},
+	"AgentStatus":                protocol.AgentStatus{},
+	"AnswerApprovalCommand":      protocol.Command{},
+	"AnswerApprovalParams":       protocol.AnswerApprovalParams{},
+	"AnswerApprovalRequest":      protocol.AnswerApprovalRequest{},
+	"ApprovalBody":               protocol.ApprovalBody{},
+	"ApprovalDetail":             protocol.ApprovalDetail{},
+	"ApprovalOption":             protocol.ApprovalOption{},
+	"ApprovalPush":               protocol.ApprovalPush{},
+	"ApprovalRequestedBody":      protocol.ApprovalRequestedBody{},
+	"ApprovalRequestedRecord":    protocol.DurableRecord{},
+	"ApprovalResolvedBody":       protocol.ApprovalResolvedBody{},
+	"ApprovalResolvedRecord":     protocol.DurableRecord{},
+	"ApprovalState":              protocol.ApprovalState{},
+	"ApprovalTimelineRecord":     protocol.TimelineRecord{},
+	"CancelCommand":              protocol.Command{},
+	"CancelParams":               protocol.CancelParams{},
+	"ChangePasswordRequest":      protocol.ChangePasswordRequest{},
+	"CheckDirCommand":            protocol.Command{},
+	"CheckDirParams":             protocol.CheckDirParams{},
+	"CheckDirResult":             protocol.CheckDirResult{},
+	"Choice":                     protocol.Choice{},
+	"ChosenOptions":              protocol.ChosenOptions{},
+	"CloseSessionCommand":        protocol.Command{},
+	"CloseSessionParams":         protocol.CloseSessionParams{},
+	"CommandAccepted":            protocol.CommandAccepted{},
+	"CommandPush":                protocol.CommandPush{},
+	"CommandResult":              protocol.CommandResult{},
+	"CommandResultAck":           protocol.CommandResultAck{},
+	"CommandState":               protocol.CommandState{},
+	"CommandsPending":            protocol.CommandsPending{},
+	"CommandsState":              protocol.CommandsState{},
+	"CreateProjectRequest":       protocol.CreateProjectRequest{},
+	"CreateSessionRequest":       protocol.CreateSessionRequest{},
+	"CreatedEnrollCode":          protocol.CreatedEnrollCode{},
+	"EnrollCode":                 protocol.EnrollCode{},
+	"EnrollCodeList":             protocol.EnrollCodeList{},
+	"EnrollRequest":              protocol.EnrollRequest{},
+	"EnrollResponse":             protocol.EnrollResponse{},
+	"ErrorBody":                  protocol.ErrorBody{},
+	"ErrorDetail":                protocol.ErrorDetail{},
+	"FileDiff":                   protocol.FileDiff{},
+	"Hello":                      protocol.Hello{},
+	"HelloOK":                    protocol.HelloOK{},
+	"HelloRejected":              protocol.HelloRejected{},
+	"KeepalivePush":              protocol.KeepalivePush{},
+	"ListOptionsCommand":         protocol.Command{},
+	"ListOptionsParams":          protocol.ListOptionsParams{},
+	"ListOptionsResult":          protocol.ListOptionsResult{},
+	"Live":                       protocol.Live{},
+	"LivePush":                   protocol.LivePush{},
+	"LoginRequest":               protocol.LoginRequest{},
+	"Machine":                    protocol.Machine{},
+	"MachineList":                protocol.MachineList{},
+	"MachineOS":                  protocol.MachineOS{},
+	"MachinePush":                protocol.MachinePush{},
+	"MachineRemovedPush":         protocol.MachineRemovedPush{},
+	"MachineStatus":              protocol.MachineStatus{},
+	"Me":                         protocol.Me{},
+	"MessageDeltaEvent":          protocol.MessageDeltaEvent{},
+	"NoticeBody":                 protocol.NoticeBody{},
+	"NoticeRecord":               protocol.DurableRecord{},
+	"NoticeTimelineRecord":       protocol.TimelineRecord{},
+	"OptionChoice":               protocol.OptionChoice{},
+	"Project":                    protocol.Project{},
+	"ProjectList":                protocol.ProjectList{},
+	"PromptCommand":              protocol.Command{},
+	"PromptParams":               protocol.PromptParams{},
+	"PromptRequest":              protocol.PromptRequest{},
+	"PromptResponse":             protocol.PromptResponse{},
+	"PromptResult":               protocol.PromptResult{},
+	"RecordPage":                 protocol.RecordPage{},
+	"RecordPush":                 protocol.RecordPush{},
+	"Records":                    protocol.Records{},
+	"RecordsAck":                 protocol.RecordsAck{},
+	"RenameRequest":              protocol.RenameRequest{},
+	"SeenCommand":                protocol.SeenCommand{},
+	"Session":                    protocol.Session{},
+	"SessionGone":                protocol.SessionGone{},
+	"SessionInfo":                protocol.SessionInfo{},
+	"SessionList":                protocol.SessionList{},
+	"SessionOptions":             protocol.SessionOptions{},
+	"SessionPush":                protocol.SessionPush{},
+	"SessionRemovedPush":         protocol.SessionRemovedPush{},
+	"SetOptionCommand":           protocol.Command{},
+	"SetOptionParams":            protocol.SetOptionParams{},
+	"SetOptionRequest":           protocol.SetOptionRequest{},
+	"SetOptionResult":            protocol.SetOptionResult{},
+	"Subscribe":                  protocol.Subscribe{},
+	"Turn":                       protocol.Turn{},
+	"TurnEndBody":                protocol.TurnEndBody{},
+	"TurnEndRecord":              protocol.DurableRecord{},
+	"TurnEndTimelineRecord":      protocol.TimelineRecord{},
+	"TurnPush":                   protocol.TurnPush{},
+	"Unsubscribe":                protocol.Unsubscribe{},
+	"UpdateSessionRequest":       protocol.UpdateSessionRequest{},
+	"Usage":                      protocol.Usage{},
+	"UsageEvent":                 protocol.UsageEvent{},
+	"UserMessageBody":            protocol.UserMessageBody{},
+	"UserMessageTimelineRecord":  protocol.TimelineRecord{},
+	"Watch":                      protocol.Watch{},
+}
+
+// Every message and every request and response of the web interface must survive
+// the Go types: decoded and encoded again, nothing is lost or added.
+func TestGoTypes_KeepEveryExample(t *testing.T) {
+	var objects []string
+	for name, def := range schemaDefinitions(t) {
+		if def.Type == "object" {
+			objects = append(objects, name)
+		}
+	}
+	require.ElementsMatch(t, objects, slices.Collect(maps.Keys(goTypes)),
+		"goTypes must list exactly the object definitions")
+
+	for _, s := range samples(t, "examples") {
+		if slices.Contains(withUnknownNames, s.name) {
+			continue
+		}
+		require.Contains(t, goTypes, s.definition, s.name)
+		assertKeeps(t, goTypes[s.definition], s.data, s.name)
+	}
+	for _, name := range objects {
+		samplesOf(t, name) // fails when there is none
+	}
+}
+
+// A live event is passed on with its content unchanged.
 func TestLiveEvent_IsKeptAsJSON(t *testing.T) {
 	for _, definition := range leaves(t, "LiveEvent") {
 		for _, s := range samplesOf(t, definition) {

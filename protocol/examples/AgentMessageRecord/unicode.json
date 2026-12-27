@@ -4,6 +4,7 @@
   "at": "2026-12-28T09:30:00.000Z",
   "kind": "agent_message",
   "body": {
-    "text": "中文 🚀\n第二行 <script>alert(1)</script>\u2028结束"
-  }
+    "text": "中文 🚀\n第二行 <script>alert(1)</script> 结束"
+  },
+  "nativeId": "msg-1"
 }

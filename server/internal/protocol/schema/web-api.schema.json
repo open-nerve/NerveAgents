@@ -18,7 +18,8 @@
       "required": ["password"],
       "properties": {
         "password": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -28,10 +29,12 @@
       "required": ["currentPassword", "newPassword"],
       "properties": {
         "currentPassword": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "newPassword": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -41,11 +44,13 @@
       "required": ["serverVersion", "edgeVersion"],
       "properties": {
         "serverVersion": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "edgeVersion": {
           "description": "中心提供下载的边缘程序版本，用来判断机器是否落后",
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -88,7 +93,8 @@
           "$ref": "records.schema.json#/$defs/Timestamp"
         },
         "installCommand": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -107,7 +113,8 @@
           "minLength": 1
         },
         "name": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "status": {
           "$ref": "#/$defs/MachineState"
@@ -117,7 +124,8 @@
           "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
         },
         "edgeVersion": {
-          "type": ["string", "null"]
+          "type": ["string", "null"],
+          "minLength": 1
         },
         "os": {
           "oneOf": [
@@ -218,7 +226,8 @@
           "minLength": 1
         },
         "name": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -264,7 +273,8 @@
           "$ref": "options.schema.json#/$defs/AgentKind"
         },
         "title": {
-          "type": ["string", "null"]
+          "type": ["string", "null"],
+          "minLength": 1
         },
         "chosenOptions": {
           "$ref": "options.schema.json#/$defs/ChosenOptions"
@@ -356,7 +366,8 @@
       "required": ["text"],
       "properties": {
         "text": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -373,6 +384,25 @@
           "type": "string",
           "minLength": 1
         }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["answered"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "optionId": true
+        },
+        "required": ["optionId"]
+      },
+      "else": {
+        "properties": {
+          "optionId": false
+        }
       }
     },
     "ApprovalBody": {
@@ -381,6 +411,7 @@
       "required": ["approvalId", "toolKind", "title", "detail", "options", "state"],
       "properties": {
         "approvalId": {
+          "description": "由边缘生成，在会话内永不重复，适配器重启后也不重复",
           "type": "string",
           "minLength": 1
         },
@@ -419,6 +450,7 @@
           "minLength": 1
         },
         "at": {
+          "description": "只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间",
           "$ref": "records.schema.json#/$defs/Timestamp"
         },
         "kind": {
@@ -433,7 +465,7 @@
     "AgentMessageTimelineRecord": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "turnId", "at", "kind", "body"],
+      "required": ["id", "turnId", "at", "kind", "messageId", "body"],
       "properties": {
         "id": {
           "description": "中心分配的记录编号，决定显示顺序",
@@ -445,11 +477,17 @@
           "minLength": 1
         },
         "at": {
+          "description": "只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间",
           "$ref": "records.schema.json#/$defs/Timestamp"
         },
         "kind": {
           "type": "string",
           "enum": ["agent_message"]
+        },
+        "messageId": {
+          "description": "等于边缘记录的 nativeId，也就是实时片段里的 messageId；网页据此用整段替换实时片段",
+          "type": "string",
+          "minLength": 1
         },
         "body": {
           "$ref": "records.schema.json#/$defs/AgentMessageBody"
@@ -471,6 +509,7 @@
           "minLength": 1
         },
         "at": {
+          "description": "只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间",
           "$ref": "records.schema.json#/$defs/Timestamp"
         },
         "kind": {
@@ -497,6 +536,7 @@
           "minLength": 1
         },
         "at": {
+          "description": "只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间",
           "$ref": "records.schema.json#/$defs/Timestamp"
         },
         "kind": {
@@ -523,6 +563,7 @@
           "minLength": 1
         },
         "at": {
+          "description": "只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间",
           "$ref": "records.schema.json#/$defs/Timestamp"
         },
         "kind": {
@@ -590,6 +631,18 @@
           "type": "string",
           "minLength": 1
         },
+        "commandId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "CommandAccepted": {
+      "type": "object",
+      "description": "取消和回答审批的响应，不等边缘执行完；之后的进展看 command 事件",
+      "additionalProperties": false,
+      "required": ["commandId"],
+      "properties": {
         "commandId": {
           "type": "string",
           "minLength": 1
@@ -812,6 +865,47 @@
         }
       }
     },
+    "SessionRemovedPush": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["session_removed"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "MachineRemovedPush": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "machineId"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["machine_removed"]
+        },
+        "machineId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "KeepalivePush": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["keepalive"]
+        }
+      }
+    },
     "CenterToWeb": {
       "oneOf": [
         {
@@ -834,6 +928,15 @@
         },
         {
           "$ref": "#/$defs/MachinePush"
+        },
+        {
+          "$ref": "#/$defs/SessionRemovedPush"
+        },
+        {
+          "$ref": "#/$defs/MachineRemovedPush"
+        },
+        {
+          "$ref": "#/$defs/KeepalivePush"
         }
       ]
     }

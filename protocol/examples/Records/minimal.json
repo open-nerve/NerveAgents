@@ -9,7 +9,8 @@
       "kind": "agent_message",
       "body": {
         "text": "改好了。"
-      }
+      },
+      "nativeId": "msg-1"
     },
     {
       "seq": 2,

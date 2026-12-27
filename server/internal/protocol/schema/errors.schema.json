@@ -25,7 +25,18 @@
         "unauthorized",
         "rate_limited",
         "invalid_request",
-        "internal"
+        "internal",
+        "command_result_unknown",
+        "machine_not_found",
+        "project_not_found",
+        "native_session_lost",
+        "enroll_code_invalid",
+        "enroll_code_expired",
+        "enroll_code_used",
+        "enroll_code_revoked",
+        "password_incorrect",
+        "password_too_weak",
+        "origin_mismatch"
       ]
     },
     "ErrorDetail": {
@@ -38,6 +49,10 @@
         },
         "message": {
           "type": "string"
+        },
+        "option": {
+          "description": "只在 code 是 option_invalid 时有，指明是哪一项",
+          "$ref": "options.schema.json#/$defs/OptionId"
         }
       }
     }

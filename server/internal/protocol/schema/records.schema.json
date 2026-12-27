@@ -41,7 +41,8 @@
       "required": ["text"],
       "properties": {
         "text": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "truncated": {
           "description": "内容超过单条上限，已截断",
@@ -56,7 +57,8 @@
       "required": ["path", "oldText", "newText"],
       "properties": {
         "path": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "oldText": {
           "description": "null 表示原来没有这个文件",
@@ -75,7 +77,8 @@
           "type": "string"
         },
         "cwd": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "diffs": {
           "type": "array",
@@ -115,6 +118,7 @@
       "required": ["approvalId", "toolKind", "title", "detail", "options"],
       "properties": {
         "approvalId": {
+          "description": "由边缘生成，在会话内永不重复，适配器重启后也不重复",
           "type": "string",
           "minLength": 1
         },
@@ -141,6 +145,7 @@
       "required": ["approvalId", "outcome"],
       "properties": {
         "approvalId": {
+          "description": "由边缘生成，在会话内永不重复，适配器重启后也不重复",
           "type": "string",
           "minLength": 1
         },
@@ -151,6 +156,25 @@
         "optionId": {
           "type": "string",
           "minLength": 1
+        }
+      },
+      "if": {
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "enum": ["answered"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "optionId": true
+        },
+        "required": ["optionId"]
+      },
+      "else": {
+        "properties": {
+          "optionId": false
         }
       }
     },
@@ -165,6 +189,11 @@
         "usage": {
           "$ref": "#/$defs/Usage"
         },
+        "durationMs": {
+          "description": "边缘计时的回合时长；重启后补记的 interrupted 没有这一项",
+          "type": "integer",
+          "minimum": 0
+        },
         "message": {
           "type": "string"
         }
@@ -177,18 +206,21 @@
       "properties": {
         "code": {
           "description": "提示的种类",
-          "type": "string",
-          "minLength": 1
+          "$ref": "errors.schema.json#/$defs/ErrorCode"
         },
         "message": {
           "type": "string"
+        },
+        "option": {
+          "description": "只在 code 是 option_invalid 时有，指明是哪一项",
+          "$ref": "options.schema.json#/$defs/OptionId"
         }
       }
     },
     "AgentMessageRecord": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["seq", "turnId", "at", "kind", "body"],
+      "required": ["seq", "turnId", "at", "nativeId", "kind", "body"],
       "properties": {
         "seq": {
           "description": "边缘按会话从 1 递增的编号",
@@ -200,10 +232,11 @@
           "minLength": 1
         },
         "at": {
+          "description": "只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间",
           "$ref": "#/$defs/Timestamp"
         },
         "nativeId": {
-          "description": "agent 原生的编号，用于重放时去重",
+          "description": "agent 原生的编号，用于重放时去重；等于实时片段里的 messageId",
           "type": "string",
           "minLength": 1
         },
@@ -231,12 +264,8 @@
           "minLength": 1
         },
         "at": {
+          "description": "只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间",
           "$ref": "#/$defs/Timestamp"
-        },
-        "nativeId": {
-          "description": "agent 原生的编号，用于重放时去重",
-          "type": "string",
-          "minLength": 1
         },
         "kind": {
           "type": "string",
@@ -262,12 +291,8 @@
           "minLength": 1
         },
         "at": {
+          "description": "只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间",
           "$ref": "#/$defs/Timestamp"
-        },
-        "nativeId": {
-          "description": "agent 原生的编号，用于重放时去重",
-          "type": "string",
-          "minLength": 1
         },
         "kind": {
           "type": "string",
@@ -293,12 +318,8 @@
           "minLength": 1
         },
         "at": {
+          "description": "只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间",
           "$ref": "#/$defs/Timestamp"
-        },
-        "nativeId": {
-          "description": "agent 原生的编号，用于重放时去重",
-          "type": "string",
-          "minLength": 1
         },
         "kind": {
           "type": "string",
@@ -324,12 +345,8 @@
           "minLength": 1
         },
         "at": {
+          "description": "只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间",
           "$ref": "#/$defs/Timestamp"
-        },
-        "nativeId": {
-          "description": "agent 原生的编号，用于重放时去重",
-          "type": "string",
-          "minLength": 1
         },
         "kind": {
           "type": "string",
@@ -362,7 +379,7 @@
     "MessageDeltaEvent": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["kind", "messageId", "text"],
+      "required": ["kind", "messageId", "offset", "text"],
       "properties": {
         "kind": {
           "type": "string",
@@ -371,6 +388,11 @@
         "messageId": {
           "type": "string",
           "minLength": 1
+        },
+        "offset": {
+          "description": "这段文字在整条消息里的起始位置，按 JavaScript 字符串的长度计。网页从这个位置起覆盖，所以重复收到不会显示两遍",
+          "type": "integer",
+          "minimum": 0
         },
         "text": {
           "type": "string"

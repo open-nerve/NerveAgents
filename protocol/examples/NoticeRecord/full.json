@@ -4,8 +4,8 @@
   "at": "2026-12-28T09:30:00.000Z",
   "kind": "notice",
   "body": {
-    "code": "agent_not_signed_in",
-    "message": "Codex is not signed in"
-  },
-  "nativeId": "native-1"
+    "code": "option_invalid",
+    "message": "model is not offered",
+    "option": "model"
+  }
 }

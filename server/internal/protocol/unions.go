@@ -8,24 +8,29 @@ import "encoding/json"
 // The generator cannot express "one of several", so these types stand in for
 // the unions of the definitions. What differs from member to member stays raw:
 // decode it into the generated type that Kind calls for.
+//
+// A decoded message keeps the content of these raw parts (Body, Params, the
+// result of a command, a live event), not their bytes: names are sorted, and of
+// a repeated name only the last one remains.
 
 // DurableRecord is one record that the edge program reports.
 type DurableRecord struct {
 	Seq      int             `json:"seq"`
 	TurnID   string          `json:"turnId"`
 	At       string          `json:"at"`
-	NativeID *string         `json:"nativeId,omitempty"`
+	NativeID *string         `json:"nativeId,omitempty"` // only agent_message has one
 	Kind     string          `json:"kind"`
 	Body     json.RawMessage `json:"body"`
 }
 
 // TimelineRecord is one record as the web page shows it.
 type TimelineRecord struct {
-	ID     int64           `json:"id"`
-	TurnID string          `json:"turnId"`
-	At     string          `json:"at"`
-	Kind   string          `json:"kind"`
-	Body   json.RawMessage `json:"body"`
+	ID        int64           `json:"id"`
+	TurnID    string          `json:"turnId"`
+	At        string          `json:"at"`
+	Kind      string          `json:"kind"`
+	MessageID *string         `json:"messageId,omitempty"` // only agent_message has one
+	Body      json.RawMessage `json:"body"`
 }
 
 // Command is an instruction of the center to the edge program.
@@ -36,7 +41,7 @@ type Command struct {
 	Params    json.RawMessage `json:"params"`
 }
 
-// LiveEvent is passed on as it arrives.
+// LiveEvent is one of the live events, which the center only passes on.
 type LiveEvent = json.RawMessage
 
 // EdgeToCenter is a message from the edge program to the center.

@@ -16,7 +16,8 @@
       "kind": "agent_message",
       "body": {
         "text": "改好了。"
-      }
+      },
+      "messageId": "msg-1"
     },
     {
       "id": 3,

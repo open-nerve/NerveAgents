@@ -13,13 +13,16 @@
           "minLength": 1
         },
         "hostname": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "platform": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "arch": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -45,13 +48,16 @@
       "required": ["platform", "arch", "hostname"],
       "properties": {
         "platform": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "arch": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "hostname": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -67,22 +73,26 @@
           "type": "boolean"
         },
         "version": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "minVersion": {
           "description": "适配器支持的最低 CLI 版本",
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "verifiedVersion": {
           "description": "我们验证过的 CLI 版本",
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "signedIn": {
           "type": "boolean"
         },
         "plan": {
           "description": "账号的套餐名称",
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -100,14 +110,16 @@
           "minimum": 1
         },
         "edgeVersion": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "machineId": {
           "type": "string",
           "minLength": 1
         },
         "credential": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -121,13 +133,14 @@
           "enum": ["hello_ok"]
         },
         "serverVersion": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
     "HelloRejected": {
+      "description": "任何协议版本都必须读得懂：允许未知字段，已有字段以后不能改，reason 的取值也不能增减",
       "type": "object",
-      "description": "任何协议版本都必须读得懂：允许未知字段，已有字段以后不能改",
       "required": ["type", "reason", "message"],
       "properties": {
         "type": {
@@ -238,7 +251,8 @@
           "minLength": 1
         },
         "title": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "options": {
           "$ref": "options.schema.json#/$defs/SessionOptions"
@@ -326,7 +340,16 @@
     "PromptParams": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["sessionId", "turnId", "text", "agent", "cwd", "nativeSessionId", "options"],
+      "required": [
+        "sessionId",
+        "turnId",
+        "text",
+        "agent",
+        "cwd",
+        "nativeSessionId",
+        "options",
+        "lastSeq"
+      ],
       "properties": {
         "sessionId": {
           "type": "string",
@@ -354,6 +377,11 @@
         },
         "options": {
           "$ref": "options.schema.json#/$defs/ChosenOptions"
+        },
+        "lastSeq": {
+          "description": "中心已有的最大 seq，没有则为 0。边缘给新记录编的号，是本机记得的最大号和它两者中较大的那个加一",
+          "type": "integer",
+          "minimum": 0
         }
       }
     },
@@ -382,6 +410,7 @@
           "minLength": 1
         },
         "approvalId": {
+          "description": "由边缘生成，在会话内永不重复，适配器重启后也不重复",
           "type": "string",
           "minLength": 1
         },
@@ -394,11 +423,26 @@
     "SetOptionParams": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["sessionId", "option", "value"],
+      "required": ["sessionId", "agent", "cwd", "nativeSessionId", "options", "option", "value"],
       "properties": {
         "sessionId": {
           "type": "string",
           "minLength": 1
+        },
+        "agent": {
+          "$ref": "options.schema.json#/$defs/AgentKind"
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nativeSessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "options": {
+          "description": "改动之前的选项",
+          "$ref": "options.schema.json#/$defs/ChosenOptions"
         },
         "option": {
           "$ref": "options.schema.json#/$defs/OptionId"
@@ -762,7 +806,7 @@
     "CommandsState": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "seen", "unseen"],
+      "required": ["type", "seen", "running", "unseen"],
       "properties": {
         "type": {
           "type": "string",
@@ -772,6 +816,14 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/SeenCommand"
+          }
+        },
+        "running": {
+          "description": "收到了、正在执行的指令，结果稍后用 command_result 报；中心继续等，不重发",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "unseen": {

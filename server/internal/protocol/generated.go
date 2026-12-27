@@ -45,7 +45,7 @@ type AgentMessageBody struct {
 }
 
 type AgentMessageRecord struct {
-	// At corresponds to the JSON schema field "at".
+	// 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
 	At Timestamp `json:"at"`
 
 	// Body corresponds to the JSON schema field "body".
@@ -54,8 +54,8 @@ type AgentMessageRecord struct {
 	// Kind corresponds to the JSON schema field "kind".
 	Kind AgentMessageRecordKind `json:"kind"`
 
-	// agent 原生的编号，用于重放时去重
-	NativeID *string `json:"nativeId,omitempty,omitzero"`
+	// agent 原生的编号，用于重放时去重；等于实时片段里的 messageId
+	NativeID string `json:"nativeId"`
 
 	// 边缘按会话从 1 递增的编号
 	Seq int `json:"seq"`
@@ -69,7 +69,7 @@ type AgentMessageRecordKind string
 const AgentMessageRecordKindAgentMessage AgentMessageRecordKind = "agent_message"
 
 type AgentMessageTimelineRecord struct {
-	// At corresponds to the JSON schema field "at".
+	// 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
 	At Timestamp `json:"at"`
 
 	// Body corresponds to the JSON schema field "body".
@@ -80,6 +80,9 @@ type AgentMessageTimelineRecord struct {
 
 	// Kind corresponds to the JSON schema field "kind".
 	Kind AgentMessageTimelineRecordKind `json:"kind"`
+
+	// 等于边缘记录的 nativeId，也就是实时片段里的 messageId；网页据此用整段替换实时片段
+	MessageID string `json:"messageId"`
 
 	// TurnID corresponds to the JSON schema field "turnId".
 	TurnID string `json:"turnId"`
@@ -113,7 +116,7 @@ type AgentStatus struct {
 }
 
 type AnswerApprovalParams struct {
-	// ApprovalID corresponds to the JSON schema field "approvalId".
+	// 由边缘生成，在会话内永不重复，适配器重启后也不重复
 	ApprovalID string `json:"approvalId"`
 
 	// OptionID corresponds to the JSON schema field "optionId".
@@ -129,7 +132,7 @@ type AnswerApprovalRequest struct {
 }
 
 type ApprovalBody struct {
-	// ApprovalID corresponds to the JSON schema field "approvalId".
+	// 由边缘生成，在会话内永不重复，适配器重启后也不重复
 	ApprovalID string `json:"approvalId"`
 
 	// Detail corresponds to the JSON schema field "detail".
@@ -199,7 +202,7 @@ type ApprovalPushType string
 const ApprovalPushTypeApproval ApprovalPushType = "approval"
 
 type ApprovalRequestedBody struct {
-	// ApprovalID corresponds to the JSON schema field "approvalId".
+	// 由边缘生成，在会话内永不重复，适配器重启后也不重复
 	ApprovalID string `json:"approvalId"`
 
 	// Detail corresponds to the JSON schema field "detail".
@@ -216,7 +219,7 @@ type ApprovalRequestedBody struct {
 }
 
 type ApprovalRequestedRecord struct {
-	// At corresponds to the JSON schema field "at".
+	// 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
 	At Timestamp `json:"at"`
 
 	// Body corresponds to the JSON schema field "body".
@@ -224,9 +227,6 @@ type ApprovalRequestedRecord struct {
 
 	// Kind corresponds to the JSON schema field "kind".
 	Kind ApprovalRequestedRecordKind `json:"kind"`
-
-	// agent 原生的编号，用于重放时去重
-	NativeID *string `json:"nativeId,omitempty,omitzero"`
 
 	// 边缘按会话从 1 递增的编号
 	Seq int `json:"seq"`
@@ -240,7 +240,7 @@ type ApprovalRequestedRecordKind string
 const ApprovalRequestedRecordKindApprovalRequested ApprovalRequestedRecordKind = "approval_requested"
 
 type ApprovalResolvedBody struct {
-	// ApprovalID corresponds to the JSON schema field "approvalId".
+	// 由边缘生成，在会话内永不重复，适配器重启后也不重复
 	ApprovalID string `json:"approvalId"`
 
 	// OptionID corresponds to the JSON schema field "optionId".
@@ -256,7 +256,7 @@ const ApprovalResolvedBodyOutcomeAnswered ApprovalResolvedBodyOutcome = "answere
 const ApprovalResolvedBodyOutcomeExpired ApprovalResolvedBodyOutcome = "expired"
 
 type ApprovalResolvedRecord struct {
-	// At corresponds to the JSON schema field "at".
+	// 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
 	At Timestamp `json:"at"`
 
 	// Body corresponds to the JSON schema field "body".
@@ -264,9 +264,6 @@ type ApprovalResolvedRecord struct {
 
 	// Kind corresponds to the JSON schema field "kind".
 	Kind ApprovalResolvedRecordKind `json:"kind"`
-
-	// agent 原生的编号，用于重放时去重
-	NativeID *string `json:"nativeId,omitempty,omitzero"`
 
 	// 边缘按会话从 1 递增的编号
 	Seq int `json:"seq"`
@@ -294,7 +291,7 @@ const ApprovalStateStatusExpired ApprovalStateStatus = "expired"
 const ApprovalStateStatusPending ApprovalStateStatus = "pending"
 
 type ApprovalTimelineRecord struct {
-	// At corresponds to the JSON schema field "at".
+	// 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
 	At Timestamp `json:"at"`
 
 	// Body corresponds to the JSON schema field "body".
@@ -366,6 +363,12 @@ type ChosenOptions struct {
 type CloseSessionParams struct {
 	// SessionID corresponds to the JSON schema field "sessionId".
 	SessionID string `json:"sessionId"`
+}
+
+// 取消和回答审批的响应，不等边缘执行完；之后的进展看 command 事件
+type CommandAccepted struct {
+	// CommandID corresponds to the JSON schema field "commandId".
+	CommandID string `json:"commandId"`
 }
 
 type CommandKind string
@@ -450,8 +453,8 @@ const CommandStatusUndelivered CommandStatus = "undelivered"
 const CommandStatusUnknown CommandStatus = "unknown"
 
 type CommandsPending struct {
-	// CommandIds corresponds to the JSON schema field "commandIds".
-	CommandIds []string `json:"commandIds"`
+	// CommandIDs corresponds to the JSON schema field "commandIds".
+	CommandIDs []string `json:"commandIds"`
 
 	// Type corresponds to the JSON schema field "type".
 	Type CommandsPendingType `json:"type"`
@@ -462,6 +465,9 @@ type CommandsPendingType string
 const CommandsPendingTypeCommandsPending CommandsPendingType = "commands_pending"
 
 type CommandsState struct {
+	// 收到了、正在执行的指令，结果稍后用 command_result 报；中心继续等，不重发
+	Running []string `json:"running"`
+
 	// Seen corresponds to the JSON schema field "seen".
 	Seen []SeenCommand `json:"seen"`
 
@@ -566,16 +572,27 @@ const ErrorCodeAgentNotInstalled ErrorCode = "agent_not_installed"
 const ErrorCodeAgentNotSignedIn ErrorCode = "agent_not_signed_in"
 const ErrorCodeAgentVersionTooOld ErrorCode = "agent_version_too_old"
 const ErrorCodeApprovalNotPending ErrorCode = "approval_not_pending"
+const ErrorCodeCommandResultUnknown ErrorCode = "command_result_unknown"
 const ErrorCodeCommandUndelivered ErrorCode = "command_undelivered"
 const ErrorCodeDirDuplicate ErrorCode = "dir_duplicate"
 const ErrorCodeDirNotADirectory ErrorCode = "dir_not_a_directory"
 const ErrorCodeDirNotAllowed ErrorCode = "dir_not_allowed"
 const ErrorCodeDirNotFound ErrorCode = "dir_not_found"
+const ErrorCodeEnrollCodeExpired ErrorCode = "enroll_code_expired"
+const ErrorCodeEnrollCodeInvalid ErrorCode = "enroll_code_invalid"
+const ErrorCodeEnrollCodeRevoked ErrorCode = "enroll_code_revoked"
+const ErrorCodeEnrollCodeUsed ErrorCode = "enroll_code_used"
 const ErrorCodeInternal ErrorCode = "internal"
 const ErrorCodeInvalidRequest ErrorCode = "invalid_request"
+const ErrorCodeMachineNotFound ErrorCode = "machine_not_found"
 const ErrorCodeMachineOffline ErrorCode = "machine_offline"
+const ErrorCodeNativeSessionLost ErrorCode = "native_session_lost"
 const ErrorCodeNoTurnInProgress ErrorCode = "no_turn_in_progress"
 const ErrorCodeOptionInvalid ErrorCode = "option_invalid"
+const ErrorCodeOriginMismatch ErrorCode = "origin_mismatch"
+const ErrorCodePasswordIncorrect ErrorCode = "password_incorrect"
+const ErrorCodePasswordTooWeak ErrorCode = "password_too_weak"
+const ErrorCodeProjectNotFound ErrorCode = "project_not_found"
 const ErrorCodeRateLimited ErrorCode = "rate_limited"
 const ErrorCodeSessionNotFound ErrorCode = "session_not_found"
 const ErrorCodeSpoolFull ErrorCode = "spool_full"
@@ -589,6 +606,9 @@ type ErrorDetail struct {
 
 	// Message corresponds to the JSON schema field "message".
 	Message string `json:"message"`
+
+	// 只在 code 是 option_invalid 时有，指明是哪一项
+	Option *OptionID `json:"option,omitempty,omitzero"`
 }
 
 type FileDiff struct {
@@ -632,7 +652,7 @@ type HelloOKType string
 
 const HelloOKTypeHelloOK HelloOKType = "hello_ok"
 
-// 任何协议版本都必须读得懂：允许未知字段，已有字段以后不能改
+// 任何协议版本都必须读得懂：允许未知字段，已有字段以后不能改，reason 的取值也不能增减
 type HelloRejected struct {
 	// Message corresponds to the JSON schema field "message".
 	Message string `json:"message"`
@@ -660,6 +680,15 @@ const HelloRejectedTypeHelloRejected HelloRejectedType = "hello_rejected"
 type HelloType string
 
 const HelloTypeHello HelloType = "hello"
+
+type KeepalivePush struct {
+	// Type corresponds to the JSON schema field "type".
+	Type KeepalivePushType `json:"type"`
+}
+
+type KeepalivePushType string
+
+const KeepalivePushTypeKeepalive KeepalivePushType = "keepalive"
 
 type ListOptionsParams struct {
 	// Agent corresponds to the JSON schema field "agent".
@@ -766,6 +795,18 @@ type MachinePushType string
 
 const MachinePushTypeMachine MachinePushType = "machine"
 
+type MachineRemovedPush struct {
+	// MachineID corresponds to the JSON schema field "machineId".
+	MachineID string `json:"machineId"`
+
+	// Type corresponds to the JSON schema field "type".
+	Type MachineRemovedPushType `json:"type"`
+}
+
+type MachineRemovedPushType string
+
+const MachineRemovedPushTypeMachineRemoved MachineRemovedPushType = "machine_removed"
+
 type MachineState string
 
 const MachineStateNeedsUpgrade MachineState = "needs_upgrade"
@@ -802,6 +843,9 @@ type MessageDeltaEvent struct {
 	// MessageID corresponds to the JSON schema field "messageId".
 	MessageID string `json:"messageId"`
 
+	// 这段文字在整条消息里的起始位置，按 JavaScript 字符串的长度计。网页从这个位置起覆盖，所以重复收到不会显示两遍
+	Offset int `json:"offset"`
+
 	// Text corresponds to the JSON schema field "text".
 	Text string `json:"text"`
 }
@@ -812,14 +856,17 @@ const MessageDeltaEventKindMessageDelta MessageDeltaEventKind = "message_delta"
 
 type NoticeBody struct {
 	// 提示的种类
-	Code string `json:"code"`
+	Code ErrorCode `json:"code"`
 
 	// Message corresponds to the JSON schema field "message".
 	Message string `json:"message"`
+
+	// 只在 code 是 option_invalid 时有，指明是哪一项
+	Option *OptionID `json:"option,omitempty,omitzero"`
 }
 
 type NoticeRecord struct {
-	// At corresponds to the JSON schema field "at".
+	// 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
 	At Timestamp `json:"at"`
 
 	// Body corresponds to the JSON schema field "body".
@@ -827,9 +874,6 @@ type NoticeRecord struct {
 
 	// Kind corresponds to the JSON schema field "kind".
 	Kind NoticeRecordKind `json:"kind"`
-
-	// agent 原生的编号，用于重放时去重
-	NativeID *string `json:"nativeId,omitempty,omitzero"`
 
 	// 边缘按会话从 1 递增的编号
 	Seq int `json:"seq"`
@@ -843,7 +887,7 @@ type NoticeRecordKind string
 const NoticeRecordKindNotice NoticeRecordKind = "notice"
 
 type NoticeTimelineRecord struct {
-	// At corresponds to the JSON schema field "at".
+	// 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
 	At Timestamp `json:"at"`
 
 	// Body corresponds to the JSON schema field "body".
@@ -902,6 +946,9 @@ type PromptParams struct {
 
 	// Cwd corresponds to the JSON schema field "cwd".
 	Cwd string `json:"cwd"`
+
+	// 中心已有的最大 seq，没有则为 0。边缘给新记录编的号，是本机记得的最大号和它两者中较大的那个加一
+	LastSeq int `json:"lastSeq"`
 
 	// null 表示这是会话的第一条消息
 	NativeSessionID *string `json:"nativeSessionId"`
@@ -1097,9 +1144,33 @@ type SessionPushType string
 
 const SessionPushTypeSession SessionPushType = "session"
 
+type SessionRemovedPush struct {
+	// SessionID corresponds to the JSON schema field "sessionId".
+	SessionID string `json:"sessionId"`
+
+	// Type corresponds to the JSON schema field "type".
+	Type SessionRemovedPushType `json:"type"`
+}
+
+type SessionRemovedPushType string
+
+const SessionRemovedPushTypeSessionRemoved SessionRemovedPushType = "session_removed"
+
 type SetOptionParams struct {
+	// Agent corresponds to the JSON schema field "agent".
+	Agent AgentKind `json:"agent"`
+
+	// Cwd corresponds to the JSON schema field "cwd".
+	Cwd string `json:"cwd"`
+
+	// NativeSessionID corresponds to the JSON schema field "nativeSessionId".
+	NativeSessionID string `json:"nativeSessionId"`
+
 	// Option corresponds to the JSON schema field "option".
 	Option OptionID `json:"option"`
+
+	// 改动之前的选项
+	Options ChosenOptions `json:"options"`
 
 	// SessionID corresponds to the JSON schema field "sessionId".
 	SessionID string `json:"sessionId"`
@@ -1157,6 +1228,9 @@ type Turn struct {
 }
 
 type TurnEndBody struct {
+	// 边缘计时的回合时长；重启后补记的 interrupted 没有这一项
+	DurationMs *int `json:"durationMs,omitempty,omitzero"`
+
 	// Message corresponds to the JSON schema field "message".
 	Message *string `json:"message,omitempty,omitzero"`
 
@@ -1175,7 +1249,7 @@ const TurnEndReasonFailed TurnEndReason = "failed"
 const TurnEndReasonInterrupted TurnEndReason = "interrupted"
 
 type TurnEndRecord struct {
-	// At corresponds to the JSON schema field "at".
+	// 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
 	At Timestamp `json:"at"`
 
 	// Body corresponds to the JSON schema field "body".
@@ -1183,9 +1257,6 @@ type TurnEndRecord struct {
 
 	// Kind corresponds to the JSON schema field "kind".
 	Kind TurnEndRecordKind `json:"kind"`
-
-	// agent 原生的编号，用于重放时去重
-	NativeID *string `json:"nativeId,omitempty,omitzero"`
 
 	// 边缘按会话从 1 递增的编号
 	Seq int `json:"seq"`
@@ -1199,7 +1270,7 @@ type TurnEndRecordKind string
 const TurnEndRecordKindTurnEnd TurnEndRecordKind = "turn_end"
 
 type TurnEndTimelineRecord struct {
-	// At corresponds to the JSON schema field "at".
+	// 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
 	At Timestamp `json:"at"`
 
 	// Body corresponds to the JSON schema field "body".
@@ -1292,7 +1363,7 @@ type UserMessageBody struct {
 }
 
 type UserMessageTimelineRecord struct {
-	// At corresponds to the JSON schema field "at".
+	// 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
 	At Timestamp `json:"at"`
 
 	// Body corresponds to the JSON schema field "body".

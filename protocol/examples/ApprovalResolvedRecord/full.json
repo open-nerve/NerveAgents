@@ -5,7 +5,7 @@
   "kind": "approval_resolved",
   "body": {
     "approvalId": "ap1",
-    "outcome": "expired"
-  },
-  "nativeId": "native-1"
+    "outcome": "answered",
+    "optionId": "allow"
+  }
 }
