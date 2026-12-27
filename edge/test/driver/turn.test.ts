@@ -202,6 +202,25 @@ describe('turns', { timeout: 20_000 }, () => {
     expect(message).not.toContain('@')
   })
 
+  it('shows what Codex reports when a turn fails', async () => {
+    const reason = 'Cannot reach the service.\n\n'
+    const { session, until } = await open({
+      turns: [
+        [
+          { do: 'message', parts: [reason] },
+          { do: 'fail', dataMessage: 'The turn failed for a@b.example.' },
+        ],
+      ],
+    })
+    session.prompt('go')
+    const messageId = expect.stringMatching(/^edge-/) as string
+    expect(await until('turn_end')).toEqual([
+      { type: 'message_delta', messageId, text: reason },
+      { type: 'message_done', messageId },
+      { type: 'turn_end', reason: 'failed', message: 'Internal error: The turn failed for ….' },
+    ])
+  })
+
   it('shows the same when a session cannot be opened', async () => {
     const newSession = { message: 'blocked for a@b.example', details: 'ask admin@b.example.' }
     const f = await fake({ errors: { newSession } })

@@ -28,8 +28,9 @@ const EMAIL = /[^\s@<>()[\]{}"`,;:=/\\]{1,64}@[\p{L}\p{N}_-]{1,63}(?:\.[\p{L}\p{
 export function agentText(error: unknown): string {
   if (!(error instanceof Error)) return 'request failed'
   const data = error instanceof RequestError && isRecord(error.data) ? error.data : {}
-  const full =
-    typeof data.details === 'string' ? `${error.message}: ${data.details}` : error.message
+  // 官方库把原因放在 details，Codex 的适配器在回合失败时放在 message
+  const reason = text(data.details) ?? text(data.message)
+  const full = reason === undefined ? error.message : `${error.message}: ${reason}`
   const cut = full.replace(EMAIL, '…').slice(0, MESSAGE_LIMIT)
   // 不把一个字符切成两半
   return /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut
