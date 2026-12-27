@@ -1,0 +1,10 @@
+{
+  "expect": {
+    "keyword": "minLength",
+    "path": "/sessionId"
+  },
+  "value": {
+    "type": "session_gone",
+    "sessionId": ""
+  }
+}

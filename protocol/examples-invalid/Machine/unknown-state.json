@@ -1,0 +1,24 @@
+{
+  "expect": {
+    "keyword": "enum",
+    "path": "/status"
+  },
+  "value": {
+    "id": "m1",
+    "name": "devbox",
+    "status": "sleeping",
+    "lastSeenAt": "2026-12-28T09:30:00.000Z",
+    "edgeVersion": "0.1.0",
+    "os": {
+      "platform": "linux",
+      "arch": "arm64",
+      "hostname": "devbox"
+    },
+    "agents": [
+      {
+        "kind": "codex",
+        "installed": false
+      }
+    ]
+  }
+}

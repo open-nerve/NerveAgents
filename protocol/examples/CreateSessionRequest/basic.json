@@ -1,8 +1,0 @@
-{
-  "agent": "codex",
-  "options": {
-    "model": "model-a",
-    "effort": "medium",
-    "mode": "ask"
-  }
-}

@@ -13,7 +13,7 @@
       "text": "修一下测试",
       "agent": "codex",
       "cwd": "/home/u/project",
-      "nativeSessionId": null,
+      "nativeSessionId": "native-s1",
       "options": {}
     }
   }

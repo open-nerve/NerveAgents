@@ -1,0 +1,10 @@
+{
+  "items": [
+    {
+      "id": "p1",
+      "machineId": "m1",
+      "path": "/home/u/project",
+      "name": "project"
+    }
+  ]
+}

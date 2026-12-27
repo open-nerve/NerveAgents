@@ -304,7 +304,8 @@
       "required": ["path"],
       "properties": {
         "path": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -317,7 +318,8 @@
           "$ref": "options.schema.json#/$defs/AgentKind"
         },
         "cwd": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -335,13 +337,15 @@
           "minLength": 1
         },
         "text": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "agent": {
           "$ref": "options.schema.json#/$defs/AgentKind"
         },
         "cwd": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "nativeSessionId": {
           "description": "null 表示这是会话的第一条消息",
@@ -602,7 +606,8 @@
       "properties": {
         "resolvedPath": {
           "description": "解析符号链接之后的真实路径",
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },

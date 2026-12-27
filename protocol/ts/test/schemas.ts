@@ -65,6 +65,13 @@ export function validatorFor(name: string): ValidateFunction {
   return ajv.getSchema(entry(name).ref)!
 }
 
+/** 定义本身，`$ref` 只留定义名，方便跨文件比较 */
+export function definition(name: string): Record<string, unknown> {
+  return JSON.parse(JSON.stringify(entry(name).def), (key, value: unknown) =>
+    key === '$ref' ? (value as string).split('/').at(-1) : value,
+  ) as Record<string, unknown>
+}
+
 export function isObject(name: string): boolean {
   return entry(name).def.type === 'object'
 }

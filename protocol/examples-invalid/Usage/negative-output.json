@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "keyword": "minimum",
+    "path": "/outputTokens"
+  },
+  "value": {
+    "inputTokens": 1200,
+    "outputTokens": -1,
+    "totalTokens": 1500
+  }
+}

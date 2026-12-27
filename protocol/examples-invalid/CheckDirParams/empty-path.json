@@ -1,0 +1,9 @@
+{
+  "expect": {
+    "keyword": "minLength",
+    "path": "/path"
+  },
+  "value": {
+    "path": ""
+  }
+}

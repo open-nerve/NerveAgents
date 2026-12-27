@@ -4,8 +4,7 @@
     "choices": [
       {
         "value": "model-a",
-        "label": "Model A",
-        "description": "默认模型"
+        "label": "Model A"
       },
       {
         "value": "model-b",

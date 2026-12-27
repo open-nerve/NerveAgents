@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "keyword": "minimum",
+    "path": "/ackedSeq"
+  },
+  "value": {
+    "type": "records_ack",
+    "sessionId": "s1",
+    "ackedSeq": 0
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "options": {
+    "model": {
+      "current": "model-a",
+      "choices": [
+        {
+          "value": "model-a",
+          "label": "Model A"
+        },
+        {
+          "value": "model-b",
+          "label": "Model B"
+        }
+      ]
+    },
+    "effort": {
+      "current": "medium",
+      "choices": [
+        {
+          "value": "medium",
+          "label": "Medium"
+        }
+      ]
+    },
+    "mode": {
+      "current": "ask",
+      "choices": [
+        {
+          "value": "ask",
+          "label": "Ask"
+        }
+      ]
+    }
+  }
+}

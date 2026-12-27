@@ -137,13 +137,66 @@
         }
       }
     },
+    "EnrollCodeList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EnrollCode"
+          }
+        }
+      }
+    },
+    "MachineList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Machine"
+          }
+        }
+      }
+    },
+    "ProjectList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Project"
+          }
+        }
+      }
+    },
+    "SessionList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Session"
+          }
+        }
+      }
+    },
     "RenameRequest": {
       "type": "object",
       "additionalProperties": false,
       "required": ["name"],
       "properties": {
         "name": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -161,7 +214,8 @@
           "minLength": 1
         },
         "path": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "name": {
           "type": "string"
@@ -174,10 +228,12 @@
       "required": ["path"],
       "properties": {
         "path": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "name": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -260,7 +316,8 @@
       "required": ["title"],
       "properties": {
         "title": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -519,7 +576,8 @@
       "required": ["text"],
       "properties": {
         "text": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         }
       }
     },

@@ -1,0 +1,14 @@
+{
+  "expect": {
+    "keyword": "minimum",
+    "path": "/recordId"
+  },
+  "value": {
+    "type": "approval",
+    "sessionId": "s1",
+    "recordId": 0,
+    "state": {
+      "status": "pending"
+    }
+  }
+}
