@@ -1,4 +1,12 @@
 // 假的编码 agent：经标准输入输出讲 ACP v1，按剧本应答。剧本的类型见 scenario.ts
+//
+// 有几处为了写测试方便，比真实的宽松。客户端在这些地方做错了，回合照样能走完，
+// 所以测试要查 log()，不能只看回合结果：
+// - 待回答的审批一直没人回答，取消时回合照样结束
+// - 审批回答什么 optionId 都接受，拒绝也不会让剧本停下或让工具调用失败
+// - 消息片段先存盘再发，客户端没收到的部分，重放时也有
+// - session/load 和 session/resume 不看 cwd
+// - 两个进程同时用一个会话，会互相覆盖会话文件
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
@@ -7,6 +15,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
   writeSync,
 } from 'node:fs'
@@ -42,8 +51,14 @@ const DEFAULT_OPTIONS = [
 
 // ---- 剧本 ----
 
+/** 剧本写错了。驱动不记录适配器的标准错误，所以原因还要写进状态目录，由 log() 和 cleanup() 抛出 */
 function die(message) {
   writeSync(2, `fake-agent: ${message}\n`)
+  const { FAKE_AGENT_STATE: dir } = process.env
+  if (dir) {
+    mkdirSync(dir, { recursive: true })
+    appendFileSync(join(dir, 'mistakes.log'), `${message}\n`)
+  }
   process.exit(2)
 }
 
@@ -75,7 +90,12 @@ const STEP_FIELDS = {
     command: optional((v) => isObject(v) && isString(v.command) && isString(v.cwd)),
     diffs: optional(listOf(isDiff)),
   },
-  permission: { toolId: isString, title: isString, withCommand: optional((v) => v === !!v) },
+  permission: {
+    toolId: optional(isString),
+    title: isString,
+    withCommand: optional((v) => v === !!v),
+    withdrawOn: optional(isString),
+  },
   gate: { file: isString },
   wait: {},
   ignore_cancel: {},
@@ -202,6 +222,7 @@ function setOption({ sessionId, configId, value }) {
 
 const sentMethods = new Map() // 我们发出的请求：id -> { method, params }
 const receivedMethods = new Map() // 对方发来的请求：id -> method
+const loading = new Map() // 应答发出后还要补发标题和用量的 session/load：id -> 会话
 
 function record(message) {
   const answered = 'method' in message ? undefined : sentMethods.get(message.id)
@@ -213,6 +234,10 @@ function record(message) {
     result: message.result,
     error: message.error,
   }
+  appendLog(entry)
+}
+
+function appendLog(entry) {
   appendFileSync(join(stateDir, 'log.jsonl'), `${JSON.stringify(entry)}\n`)
 }
 
@@ -244,7 +269,7 @@ const outgoing = new WritableStream({
     } finally {
       writer.releaseLock()
     }
-    if (!('method' in message)) afterResponse(receivedMethods.get(message.id))
+    if (!('method' in message)) afterResponse(message.id)
   },
 })
 
@@ -264,12 +289,15 @@ function announceAuth() {
 }
 
 // initialize 之后第一个请求应答完就推送，这样马上查状态一定得到 unknown
-function afterResponse(method) {
+function afterResponse(id) {
+  const method = receivedMethods.get(id)
   if (method === 'initialize') {
     authTimer = setTimeout(announceAuth, AUTH_PUSH_FALLBACK_MS).unref()
   } else if (method) {
     announceAuth()
   }
+  const session = loading.get(id)
+  if (loading.delete(id)) void sendSessionInfo(session)
 }
 
 function requireSignedIn() {
@@ -287,8 +315,13 @@ function send(session, update) {
   })
 }
 
-const findTool = (session, toolCallId) =>
-  session.history.findLast((u) => u.sessionUpdate === 'tool_call' && u.toolCallId === toolCallId)
+const titleUpdate = ({ title }) => ({ sessionUpdate: 'session_info_update', title })
+const usageUpdate = ({ usage }) => ({ sessionUpdate: 'usage_update', ...usage })
+
+async function sendSessionInfo(session) {
+  if (session.title !== undefined) await send(session, titleUpdate(session))
+  if (session.usage) await send(session, usageUpdate(session))
+}
 
 async function updateTool(session, tool, changes) {
   Object.assign(tool, changes)
@@ -328,42 +361,103 @@ async function playTool(session, turn, step) {
   } else if (Object.keys(detail).length > 0) {
     await updateTool(session, tool, detail)
   }
-  for (const title of titles) await updateTool(session, tool, { title })
-  if (step.status) await updateTool(session, tool, { status: step.status })
+  for (const title of titles) {
+    if (turn.abort.signal.aborted) return
+    await updateTool(session, tool, { title })
+  }
+  if (step.status && !turn.abort.signal.aborted) {
+    await updateTool(session, tool, { status: step.status })
+  }
+}
+
+/** 文件出现或 signal 中止时返回 */
+async function untilExists(file, signal) {
+  while (!signal.aborted && !existsSync(file)) {
+    await sleep(GATE_POLL_MS, undefined, { signal }).catch(() => {})
+  }
 }
 
 async function askPermission(session, turn, step) {
-  const tool = findTool(session, step.toolId)
+  const tool = turn.tools.get(step.toolId)
+  if (step.toolId !== undefined && !tool) die(`no tool call "${step.toolId}" in this turn`)
   if (step.withCommand && !tool?.rawInput) die(`no command for tool "${step.toolId}"`)
-  // 没有对应的工具调用，就是只有标题的那种审批（放宽沙箱权限）
+  // 没有 toolId 的是只有标题的那种审批（放宽沙箱权限）
   const toolCall = {
-    toolCallId: step.toolId,
+    toolCallId: step.toolId ?? `fake-permission-${randomUUID()}`,
     title: step.title,
     status: 'pending',
     ...(tool && { kind: tool.kind }),
     ...(tool?.locations && { locations: tool.locations }),
     ...(step.withCommand && { rawInput: tool.rawInput }),
   }
-  const answer = connection.client.request(methods.client.session.requestPermission, {
-    sessionId: session.id,
-    toolCall,
-    options: PERMISSION_OPTIONS,
+  const params = { sessionId: session.id, toolCall, options: PERMISSION_OPTIONS }
+  const withdrawal = new globalThis.AbortController()
+  const answer = connection.client.request(methods.client.session.requestPermission, params, {
+    cancellationSignal: withdrawal.signal,
+    stopWaitingOnCancel: true,
   })
   // 取消时不等回答；回答晚到也照样记进日志
   answer.catch(() => {})
-  await Promise.race([answer, turn.cancelled])
+  const ends = [answer, turn.cancelled]
+  const watching = new globalThis.AbortController()
+  if (step.withdrawOn !== undefined) {
+    const file = resolve(baseDir, step.withdrawOn)
+    ends.push(untilExists(file, watching.signal).then(() => 'withdraw'))
+  }
+  const first = await Promise.race(ends)
+  watching.abort()
+  if (first !== 'withdraw') return
+  withdrawal.abort() // 发 $/cancel_request；回答已经到了的话什么也不做
+  await answer.catch((error) => {
+    if (error.code !== -32800) throw error
+    const method = methods.client.session.requestPermission
+    appendLog({ pid: process.pid, kind: 'withdrawn', method, params })
+  })
 }
 
 /** 子进程留在我们的进程组里，不理 SIGTERM；装好处理之后才写 pidFile */
-async function spawnOrphan(pidFile) {
+async function spawnOrphan(turn, pidFile) {
   const code = `
     const fs = require('node:fs')
     process.on('SIGTERM', () => {})
     fs.writeFileSync(process.argv[1] + '.tmp', String(process.pid))
     fs.renameSync(process.argv[1] + '.tmp', process.argv[1])
     setInterval(() => {}, 60000)`
-  spawn(process.execPath, ['-e', code, pidFile], { stdio: 'ignore' }).unref()
-  while (!existsSync(pidFile)) await sleep(GATE_POLL_MS)
+  const failed = (reason) => die(`spawn_orphan could not write ${pidFile}: ${reason}`)
+  // 上一次留下的 pidFile 会让这一次以为子进程已经就绪
+  try {
+    rmSync(pidFile, { force: true })
+  } catch (error) {
+    failed(error.message)
+  }
+  // token 只出现在这个子进程的命令行里，cleanup() 靠它认人
+  const token = randomUUID()
+  const child = spawn(process.execPath, ['-e', code, pidFile, token], { stdio: 'ignore' })
+  let failure
+  child.on('error', (error) => (failure = error.message))
+  child.on('exit', (status, signal) => (failure = `it exited with ${signal ?? status}`))
+  child.unref()
+  if (child.pid) {
+    const line = JSON.stringify({ pid: child.pid, token })
+    appendFileSync(join(stateDir, 'orphans.jsonl'), `${line}\n`)
+  }
+  while (!existsSync(pidFile) && !turn.abort.signal.aborted) {
+    if (failure) failed(failure)
+    await sleep(GATE_POLL_MS)
+  }
+}
+
+/** 实时一段一段发，存下来的是每条消息的整段文字，和真实适配器重放的一样 */
+function storeChunk(session, turn, update) {
+  const stored = turn.messages.get(update.messageId)
+  if (stored) {
+    stored.content.text += update.content.text
+  } else {
+    const copy = { ...update, content: { ...update.content } }
+    turn.messages.set(update.messageId, copy)
+    session.history.push(copy)
+  }
+  save(session)
 }
 
 async function playStep(session, turn, step) {
@@ -376,8 +470,7 @@ async function playStep(session, turn, step) {
           messageId: step.id,
           content: { type: 'text', text },
         }
-        session.history.push(update)
-        save(session)
+        storeChunk(session, turn, update)
         await send(session, update)
       }
       return
@@ -385,14 +478,8 @@ async function playStep(session, turn, step) {
       return playTool(session, turn, step)
     case 'permission':
       return askPermission(session, turn, step)
-    case 'gate': {
-      const file = resolve(baseDir, step.file)
-      const { signal } = turn.abort
-      while (!signal.aborted && !existsSync(file)) {
-        await sleep(GATE_POLL_MS, undefined, { signal }).catch(() => {})
-      }
-      return
-    }
+    case 'gate':
+      return untilExists(resolve(baseDir, step.file), turn.abort.signal)
     case 'wait':
       return turn.cancelled
     case 'ignore_cancel':
@@ -405,11 +492,15 @@ async function playStep(session, turn, step) {
       process.exit(step.code)
       return
     case 'spawn_orphan':
-      return spawnOrphan(resolve(baseDir, step.pidFile))
+      return spawnOrphan(turn, resolve(baseDir, step.pidFile))
     case 'title':
-      return send(session, { sessionUpdate: 'session_info_update', title: step.title })
+      session.title = step.title
+      save(session)
+      return send(session, titleUpdate(session))
     case 'usage':
-      return send(session, { sessionUpdate: 'usage_update', used: step.used, size: step.size })
+      session.usage = { used: step.used, size: step.size }
+      save(session)
+      return send(session, usageUpdate(session))
     case 'fail':
       throw RequestError.internalError(undefined, step.message)
   }
@@ -418,7 +509,7 @@ async function playStep(session, turn, step) {
 function startTurn() {
   const abort = new globalThis.AbortController()
   const cancelled = new Promise((done) => abort.signal.addEventListener('abort', () => done()))
-  return { abort, cancelled, ignoresCancel: false, tools: new Map() }
+  return { abort, cancelled, ignoresCancel: false, tools: new Map(), messages: new Map() }
 }
 
 async function playTurn({ sessionId, prompt }) {
@@ -485,10 +576,11 @@ const connection = agent()
     requireSignedIn()
     return { sessionId: createSession(params.cwd).id, configOptions: configOptions() }
   })
-  .onRequest(methods.agent.session.load, async ({ params }) => {
+  .onRequest(methods.agent.session.load, async ({ params, requestId }) => {
     requireSignedIn()
     const session = reopenSession(params.sessionId)
     await replay(session)
+    loading.set(requestId, session)
     return { configOptions: configOptions(session.values) }
   })
   .onRequest(methods.agent.session.resume, ({ params }) => {

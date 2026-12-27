@@ -26,8 +26,13 @@ const children: ChildProcess[] = []
 
 afterEach(async () => {
   for (const child of children.splice(0)) await kill(child)
-  for (const fake of fakes.splice(0)) await fake.cleanup()
+  // 一个清理抛错也不能耽误其余的
+  const cleaned = await Promise.allSettled(fakes.splice(0).map((f) => f.cleanup()))
+  for (const result of cleaned) if (result.status === 'rejected') throw result.reason
 })
+
+// 起 Node 进程的等待：机器忙的时候一秒不够
+const slow = { timeout: 10_000 }
 
 async function fake(scenario: Scenario = {}): Promise<Fake> {
   const created = await fakeAgent(scenario)
@@ -60,6 +65,12 @@ function launch(f: Fake) {
   return { child, output }
 }
 
+async function processStat(pid: number) {
+  const text = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => undefined)
+  const [state, , group] = text?.slice(text.lastIndexOf(')') + 2).split(' ') ?? []
+  return { alive: state !== undefined && state !== 'Z', group: Number(group) }
+}
+
 /** 按到达顺序收下东西，并能等某一条出现 */
 function inbox<T>() {
   const items: T[] = []
@@ -80,7 +91,10 @@ function inbox<T>() {
   }
 }
 
-type Answer = (request: RequestPermissionRequest) => Promise<RequestPermissionResponse>
+type Answer = (
+  request: RequestPermissionRequest,
+  signal: AbortSignal,
+) => Promise<RequestPermissionResponse>
 const select =
   (optionId: string): Answer =>
   async () => ({ outcome: { outcome: 'selected', optionId } })
@@ -91,9 +105,9 @@ function connect(f: Fake, answer: Answer = select('yes')) {
   const permissions = inbox<RequestPermissionRequest>()
   const auth = inbox<AuthStatusUpdateNotification>()
   const connection = client()
-    .onRequest(methods.client.session.requestPermission, ({ params }) => {
+    .onRequest(methods.client.session.requestPermission, ({ params, signal }) => {
       permissions.push(params)
-      return answer(params)
+      return answer(params, signal)
     })
     .onNotification(methods.client.session.update, ({ params }) => updates.push(params.update))
     .onNotification(methods.client.auth.statusUpdate, ({ params }) => auth.push(params))
@@ -122,6 +136,16 @@ const chunk = (messageId: string, text: string, who = 'agent') => ({
 })
 const chunks = (updates: SessionUpdate[]) =>
   updates.filter((u) => u.sessionUpdate === 'agent_message_chunk')
+const joined = (updates: SessionUpdate[], messageId: string) =>
+  updates
+    .map((u) =>
+      u.sessionUpdate === 'agent_message_chunk' &&
+      u.messageId === messageId &&
+      u.content.type === 'text'
+        ? u.content.text
+        : '',
+    )
+    .join('')
 const summary = (options: SessionConfigOption[] | null | undefined) =>
   (options ?? []).map((o) => [o.id, o.category, o.currentValue])
 
@@ -137,13 +161,13 @@ const editTurn: Step[] = [
   { do: 'tool', id: 't2', kind: 'execute', titles: ['ls -a'], command },
   { do: 'permission', toolId: 't2', title: 'ls -a', withCommand: true },
   { do: 'tool', id: 't2', kind: 'execute', titles: [], status: 'failed' },
-  { do: 'permission', toolId: 'sandbox', title: 'Allow network access' },
+  { do: 'permission', title: 'Allow network access' },
   { do: 'title', title: 'A new file' },
   { do: 'usage', used: 1200, size: 200000 },
   { do: 'message', id: 'm2', parts: ['Done.'] },
 ]
 
-describe('fake agent', () => {
+describe('fake agent', { timeout: 20_000 }, () => {
   it('holds a whole conversation', async () => {
     const f = await fake({ turns: [editTurn] })
     const c = connect(f)
@@ -211,7 +235,7 @@ describe('fake agent', () => {
       rawInput: command,
     })
     expect(sandbox?.toolCall).toEqual({
-      toolCallId: 'sandbox',
+      toolCallId: expect.stringMatching(/^fake-permission-/),
       title: 'Allow network access',
       status: 'pending',
     })
@@ -232,7 +256,7 @@ describe('fake agent', () => {
     expect(c.output.stderr).toBe('')
   })
 
-  it('replays the same ids and text after the process is killed', async () => {
+  it('replays each message and tool call once, then the title and usage', async () => {
     const f = await fake({ turns: [editTurn, [{ do: 'message', id: 'm3', parts: ['Again.'] }]] })
     const first = await initialized(f)
     const sessionId = await newSession(first.agent)
@@ -242,11 +266,35 @@ describe('fake agent', () => {
     const second = await initialized(f)
     await second.agent.request(methods.agent.session.load, { sessionId, ...where })
     const replayed = second.updates.items.slice()
-    expect(chunks(replayed)).toEqual(chunks(first.updates.items))
-    expect(replayed[0]).toEqual(chunk('user-1', 'make a file', 'user'))
-    expect(replayed.filter((u) => u.sessionUpdate === 'tool_call')).toEqual([
-      expect.objectContaining({ toolCallId: 't1', title: 'Edit a.txt', status: 'completed' }),
-      expect.objectContaining({ toolCallId: 't2', title: 'ls -a', status: 'failed' }),
+    expect(replayed).toEqual([
+      chunk('user-1', 'make a file', 'user'),
+      // 编号和实时收到的相同，文字是各片段拼起来的
+      chunk('m1', joined(first.updates.items, 'm1')),
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 't1',
+        kind: 'edit',
+        title: 'Edit a.txt',
+        status: 'completed',
+        content: diffContent,
+        locations: [{ path: '/work/a.txt' }],
+      },
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 't2',
+        kind: 'execute',
+        title: 'ls -a',
+        status: 'failed',
+        rawInput: command,
+      },
+      chunk('m2', joined(first.updates.items, 'm2')),
+    ])
+    expect(joined(first.updates.items, 'm1')).toBe('I will create a file.')
+    // 标题和用量在 load 的应答之后才到
+    await second.updates.next((u) => u.sessionUpdate === 'usage_update')
+    expect(second.updates.items.slice(replayed.length)).toEqual([
+      { sessionUpdate: 'session_info_update', title: 'A new file' },
+      { sessionUpdate: 'usage_update', used: 1200, size: 200000 },
     ])
     expect(second.permissions.items).toEqual([])
 
@@ -414,6 +462,76 @@ describe('fake agent', () => {
     })
   })
 
+  it('stops in the middle of a tool step when cancelled', async () => {
+    // 这个标题大到要分很多次才写得完，取消一定在它写完之前读到
+    const huge = 'x'.repeat(4 * 1024 * 1024)
+    const f = await fake({
+      turns: [
+        [
+          {
+            do: 'tool',
+            id: 't1',
+            kind: 'execute',
+            titles: ['first', huge, 'never sent'],
+            status: 'completed',
+          },
+        ],
+      ],
+    })
+    const c = await initialized(f)
+    const sessionId = await newSession(c.agent)
+    const turn = prompt(c.agent, sessionId)
+    await c.updates.next((u) => u.sessionUpdate === 'tool_call')
+    await cancel(c.agent, sessionId)
+    expect((await turn).stopReason).toBe('cancelled')
+    expect(c.updates.items.slice(1)).toEqual([
+      { sessionUpdate: 'tool_call_update', toolCallId: 't1', title: huge },
+      { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'failed' },
+    ])
+  })
+
+  const approvalTurn: Step[] = [
+    { do: 'permission', title: 'Allow network access', withdrawOn: 'withdraw' },
+    { do: 'message', id: 'm1', parts: ['moving on'] },
+  ]
+  const approvalEntries = async (f: Fake) =>
+    (await f.log()).filter((e) => e.method === 'session/request_permission')
+
+  it('withdraws an unanswered approval and goes on', async () => {
+    const f = await fake({ turns: [approvalTurn] })
+    let withdrawn = false
+    const c = await initialized(
+      f,
+      (_request, signal) =>
+        new Promise((done) =>
+          signal.addEventListener('abort', () => {
+            withdrawn = true
+            done({ outcome: { outcome: 'cancelled' } })
+          }),
+        ),
+    )
+    const turn = prompt(c.agent, await newSession(c.agent))
+    await c.permissions.next()
+    await writeFile(join(f.dir, 'withdraw'), '')
+    expect((await turn).stopReason).toBe('end_turn')
+    expect(chunks(c.updates.items)).toEqual([chunk('m1', 'moving on')])
+    expect(withdrawn).toBe(true)
+    expect((await approvalEntries(f))[0]).toMatchObject({ kind: 'withdrawn' })
+  })
+
+  it('keeps an answer that came before the withdrawal', async () => {
+    const f = await fake({ turns: [approvalTurn] })
+    let withdrawn = false
+    const c = await initialized(f, async (request, signal) => {
+      signal.addEventListener('abort', () => (withdrawn = true))
+      return select('yes')(request, signal)
+    })
+    expect((await prompt(c.agent, await newSession(c.agent))).stopReason).toBe('end_turn')
+    await writeFile(join(f.dir, 'withdraw'), '')
+    expect((await approvalEntries(f)).map((e) => e.kind)).toEqual(['response'])
+    expect(withdrawn).toBe(false)
+  })
+
   it.each([
     ['wait', { do: 'wait' }],
     ['gate', { do: 'gate', file: 'never' }],
@@ -521,13 +639,9 @@ describe('fake agent', () => {
     const c = await initialized(f)
     void prompt(c.agent, await newSession(c.agent)).catch(() => {})
     const pidFile = join(f.dir, 'orphan.pid')
-    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true))
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), slow)
     const pid = Number(await readFile(pidFile, 'utf8'))
-    const stat = async () => {
-      const text = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => undefined)
-      const [state, , group] = text?.slice(text.lastIndexOf(')') + 2).split(' ') ?? []
-      return { alive: state !== undefined && state !== 'Z', group: Number(group) }
-    }
+    const stat = () => processStat(pid)
     expect(await stat()).toEqual({ alive: true, group: c.child.pid })
 
     process.kill(-c.child.pid!, 'SIGTERM')
@@ -538,6 +652,31 @@ describe('fake agent', () => {
     expect((await stat()).alive).toBe(false)
   })
 
+  it('leaves nothing behind after spawn_orphan has played twice', async () => {
+    const spawnTurn: Step[] = [
+      { do: 'spawn_orphan', pidFile: 'orphan.pid' },
+      { do: 'message', id: 'm1', parts: ['spawned'] },
+    ]
+    const f = await fake({ turns: [spawnTurn, spawnTurn] })
+    const c = await initialized(f)
+    const sessionId = await newSession(c.agent)
+    const spawned = async () => {
+      await prompt(c.agent, sessionId)
+      return Number(await readFile(join(f.dir, 'orphan.pid'), 'utf8'))
+    }
+    const first = await spawned()
+    const second = await spawned()
+    expect(second).not.toBe(first)
+    expect((await processStat(second)).alive).toBe(true)
+
+    // 只结束 agent 自己，子进程留给 cleanup 收
+    c.child.stdin.end()
+    await exited(c.child)
+    await f.cleanup()
+    expect((await processStat(first)).alive).toBe(false)
+    expect((await processStat(second)).alive).toBe(false)
+  })
+
   it('does not answer initialize when told to hang at startup', async () => {
     const f = await fake({ startup: 'hang' })
     const c = connect(f)
@@ -546,7 +685,7 @@ describe('fake agent', () => {
       () => (answered = true),
       () => {},
     )
-    await vi.waitFor(async () => expect(await f.log()).toHaveLength(1))
+    await vi.waitFor(async () => expect(await f.log()).toHaveLength(1), slow)
     c.child.stdin.end()
     expect(await exited(c.child)).toBe(0)
     expect(answered).toBe(false)
@@ -578,20 +717,68 @@ describe('fake agent', () => {
       'scenario has a bad "linkedReset"',
     ],
   ])('rejects a script with %s', async (_name, scenario, message) => {
-    const { child, output } = launch(await fake(scenario as unknown as Scenario))
+    const f = await fake(scenario as unknown as Scenario)
+    const { child, output } = launch(f)
     expect(await exited(child)).toBe(2)
-    await vi.waitFor(() => expect(output.stderr).toContain(`fake-agent: `))
-    expect(output.stderr).toContain(message)
+    await vi.waitFor(() => expect(output.stderr).toContain(message))
+    await expect(f.log()).rejects.toThrow(message)
+    await expect(f.cleanup()).rejects.toThrow(message)
+    expect(existsSync(f.dir)).toBe(false)
   })
 
-  it('fails loudly when an approval needs a command the tool does not have', async () => {
-    const f = await fake({
-      turns: [[{ do: 'permission', toolId: 't9', title: 'x', withCommand: true }]],
-    })
+  it.each<[string, Step[], string]>([
+    [
+      'an approval that needs a command the tool does not have',
+      [
+        { do: 'tool', id: 't1', kind: 'edit', titles: ['x'] },
+        { do: 'permission', toolId: 't1', title: 'x', withCommand: true },
+      ],
+      'no command for tool "t1"',
+    ],
+    [
+      'an approval for a tool call that does not exist',
+      [{ do: 'permission', toolId: 't9', title: 'x' }],
+      'no tool call "t9" in this turn',
+    ],
+    [
+      'a new tool call without a title',
+      [{ do: 'tool', id: 't1', kind: 'edit', titles: [] }],
+      'tool "t1" needs a title',
+    ],
+    [
+      'a child that cannot write its pid',
+      [{ do: 'spawn_orphan', pidFile: 'no-such-dir/orphan.pid' }],
+      'spawn_orphan could not write',
+    ],
+  ])('reports %s to the test', async (_name, turn, message) => {
+    const f = await fake({ turns: [turn] })
     const c = await initialized(f)
     void prompt(c.agent, await newSession(c.agent)).catch(() => {})
     expect(await exited(c.child)).toBe(2)
-    await vi.waitFor(() => expect(c.output.stderr).toContain('no command for tool "t9"'))
+    await expect(f.log()).rejects.toThrow(message)
+    await expect(f.cleanup()).rejects.toThrow(message)
+  })
+
+  it('kills the children before cleanup reports a mistake', async () => {
+    const f = await fake({
+      turns: [
+        [
+          { do: 'spawn_orphan', pidFile: 'orphan.pid' },
+          { do: 'gate', file: 'go' },
+          { do: 'permission', toolId: 't9', title: 'x' },
+        ],
+      ],
+    })
+    const c = await initialized(f)
+    void prompt(c.agent, await newSession(c.agent)).catch(() => {})
+    const pidFile = join(f.dir, 'orphan.pid')
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), slow)
+    const pid = Number(await readFile(pidFile, 'utf8'))
+    await writeFile(join(f.dir, 'go'), '')
+    await exited(c.child)
+    await expect(f.cleanup()).rejects.toThrow('no tool call "t9"')
+    expect((await processStat(pid)).alive).toBe(false)
+    expect(existsSync(f.dir)).toBe(false)
   })
 
   it.each([

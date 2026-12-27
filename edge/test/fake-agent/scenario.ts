@@ -1,7 +1,7 @@
 // 假 agent 的剧本类型和启动准备。真正演剧本的是同目录的 bin.mjs
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
@@ -24,7 +24,7 @@ export type Scenario = {
   startup?: 'hang' | 'exit' // initialize 不应答，或立即退出
 }
 
-// gate 的 file 和 spawn_orphan 的 pidFile 写相对路径时，相对于 fakeAgent() 返回的 dir
+// gate 的 file、permission 的 withdrawOn 和 spawn_orphan 的 pidFile 写相对路径时，相对于 fakeAgent() 返回的 dir
 export type Step =
   | { do: 'message'; id: string; parts: string[] }
   | {
@@ -36,7 +36,13 @@ export type Step =
       command?: { command: string; cwd: string }
       diffs?: Diff[]
     }
-  | { do: 'permission'; toolId: string; title: string; withCommand?: boolean }
+  | {
+      do: 'permission'
+      toolId?: string // 不写是只有标题的那种审批；写了就得是本回合里的工具调用
+      title: string
+      withCommand?: boolean
+      withdrawOn?: string // 回答到来之前这个文件出现了，就撤回审批；路径规则同 gate
+    }
   | { do: 'gate'; file: string } // 等到这个文件出现才往下走，测试靠它控制时机
   | { do: 'wait' } // 等到被取消
   | { do: 'ignore_cancel' }
@@ -50,7 +56,8 @@ export type Step =
 /** 假 agent 收到的一条请求、通知或回答。回答的 method 和 params 是它回答的那个请求的 */
 export type LogEntry = {
   pid: number
-  kind: 'request' | 'notification' | 'response'
+  // withdrawn：agent 撤回了自己发出的审批，method 和 params 是那个审批的
+  kind: 'request' | 'notification' | 'response' | 'withdrawn'
   method: string
   params?: unknown
   result?: unknown
@@ -83,34 +90,48 @@ export async function fakeAgent(scenario: Scenario): Promise<{
     cliPath,
     dir,
     async log() {
-      const text = await readFile(join(stateDir, 'log.jsonl'), 'utf8').catch(ignoreMissing)
-      // 最后一行可能还没写完，不算
-      return text
-        .split('\n')
-        .slice(0, -1)
-        .map((line) => JSON.parse(line) as LogEntry)
+      await throwMistakes(stateDir)
+      return readLines<LogEntry>(join(stateDir, 'log.jsonl'))
     },
     async cleanup() {
-      // 测试失败时兜底：剧本留下的子进程不能活过临时目录
-      for (const step of (scenario.turns ?? []).flat()) {
-        if (step.do === 'spawn_orphan') await killOrphan(resolve(dir, step.pidFile))
+      // 剧本留下的子进程不能活过临时目录；都收拾完了才报剧本的错
+      try {
+        for (const orphan of await readLines<Orphan>(join(stateDir, 'orphans.jsonl'))) {
+          await killOrphan(orphan)
+        }
+        await throwMistakes(stateDir)
+      } finally {
+        await rm(dir, { recursive: true, force: true })
       }
-      await rm(dir, { recursive: true, force: true })
     },
   }
 }
+
+type Orphan = { pid: number; token: string }
 
 function ignoreMissing(error: NodeJS.ErrnoException): string {
   if (error.code === 'ENOENT') return ''
   throw error
 }
 
-async function killOrphan(pidFile: string): Promise<void> {
-  const pid = Number(await readFile(pidFile, 'utf8').catch(ignoreMissing))
-  if (!pid) return
-  // 核对命令行里带着这个 pidFile，避免杀到复用了同一进程号的别人
+async function readLines<T>(path: string): Promise<T[]> {
+  const text = await readFile(path, 'utf8').catch(ignoreMissing)
+  // 最后一行可能还没写完，不算
+  return text
+    .split('\n')
+    .slice(0, -1)
+    .map((line) => JSON.parse(line) as T)
+}
+
+async function throwMistakes(stateDir: string): Promise<void> {
+  const mistakes = await readFile(join(stateDir, 'mistakes.log'), 'utf8').catch(ignoreMissing)
+  if (mistakes) throw new Error(`fake-agent: ${mistakes.trim()}`)
+}
+
+async function killOrphan({ pid, token }: Orphan): Promise<void> {
+  // 核对命令行里带着这个 token，避免杀到复用了同一进程号的别人
   const isOurs = async () =>
-    (await readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '')).split('\0').includes(pidFile)
+    (await readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '')).split('\0').includes(token)
   if (!(await isOurs())) return
   process.kill(pid, 'SIGKILL')
   while (await isOurs()) await sleep(5)
