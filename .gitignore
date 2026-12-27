@@ -1,2 +1,9 @@
 # 只读参考代码（例如 T3 Code 的浅克隆），不进入本仓库
 /refer/
+
+node_modules/
+dist/
+release/
+
+# 本地工作流的临时文件
+.superpowers/

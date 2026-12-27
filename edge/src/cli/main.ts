@@ -1,0 +1,26 @@
+import pkg from '../../package.json' with { type: 'json' }
+
+export type CliIO = {
+  stdout(s: string): void
+  stderr(s: string): void
+}
+
+const usage = `Usage: nerveagents-edge [options]
+
+Options:
+  --version    Print the version and exit
+`
+
+export async function runCli(argv: string[], io: CliIO): Promise<number> {
+  const [command] = argv
+  if (command === undefined) {
+    io.stdout(usage)
+    return 0
+  }
+  if (command === '--version') {
+    io.stdout(`${pkg.version}\n`)
+    return 0
+  }
+  io.stderr(`unknown command: ${command}\n\n${usage}`)
+  return 2
+}
