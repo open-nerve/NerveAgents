@@ -51,6 +51,12 @@ describe('putting the pieces together', () => {
     expect(assemble('a\ud83d').message!.text).toBe('a')
   })
 
+  it('replaces halves without the other one, live too', () => {
+    const { live, message } = assemble('a\ude00', 'b\ud83d', 'c', '\ud83d', '\ude00')
+    expect(message!.text).toBe('a\ufffdb\ufffdc😀')
+    expect(liveText(live)).toBe(message!.text)
+  })
+
   it('tells the unfinished text, and what is left at the end', () => {
     const assembler = new Assembler()
     assembler.add('m1', 'one ')

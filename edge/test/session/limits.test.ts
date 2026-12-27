@@ -36,8 +36,13 @@ describe('limitText', () => {
 })
 
 describe('clean', () => {
-  it('drops U+0000 only', () => {
+  it('drops U+0000', () => {
     expect(clean('\0a\0\u0001b\0')).toBe('a\u0001b')
+  })
+
+  it('replaces halves of a pair', () => {
+    expect(clean('\ud83d x \ude00 😀 \ud83d')).toBe('\ufffd x \ufffd 😀 \ufffd')
+    expect(clean('\ud83d\0\ude00')).toBe('😀')
   })
 })
 
@@ -129,9 +134,49 @@ describe('limitApproval', () => {
       diffs: [{ path: 'a\0', oldText: 'x\0', newText: '\0y' }],
     })
     const noisy = { ...body, title: 'T\0', toolKind: 'edit\0' }
-    noisy.options = [{ optionId: 'yes\0', kind: 'allow_once', label: 'Yes\0' }]
+    noisy.options = [{ optionId: 'yes', kind: 'allow_once', label: 'Yes\0' }]
     expect(limitApproval(noisy)).toEqual({
       ...approval({ command: 'ls', diffs: [{ path: 'a', oldText: 'x', newText: 'y' }] }, 'T'),
     })
+  })
+
+  it('cuts the directory, the kind and the labels to 4 KiB each', () => {
+    const fits = 'x'.repeat(4096 - 2)
+    const option = (label: string) => ({ optionId: 'yes', kind: 'allow_once' as const, label })
+    const make = (text: string, detail: Detail = { cwd: text }): ApprovalRequestedBody => ({
+      ...{ approvalId: 'a1', toolKind: text, title: 'Edit', detail },
+      options: [option(text), option('No')],
+    })
+    expect(limitApproval(make(fits))).toEqual(make(fits))
+    const cut = make(fits, { cwd: fits, truncated: true })
+    expect(limitApproval(make(`${fits}y`))).toEqual(cut)
+    // 只有选项文字太长也要标出来
+    const label = { ...approval({}), options: [option(`${fits}y`)] }
+    expect(limitApproval(label)).toEqual({
+      ...approval({ truncated: true }),
+      options: [option(fits)],
+    })
+    expect(limitApproval(make('😀'.repeat(2000))).toolKind).toBe('😀'.repeat(1023))
+  })
+
+  it('never changes the id of an option', () => {
+    const optionId = 'x'.repeat(10_000)
+    const long = {
+      ...approval({}),
+      options: [{ optionId, kind: 'allow_once' as const, label: '' }],
+    }
+    expect(limitApproval(long)).toEqual(long)
+    // 传不过去的编号，选了也没用：agent 要的是原样
+    const options = ['a\0', 'b\ud83d', 'c'].map((id) => ({ ...long.options[0]!, optionId: id }))
+    expect(limitApproval({ ...long, options }).options).toEqual([options[2]])
+  })
+
+  it('replaces halves of a pair', () => {
+    const half = '\ud83d'
+    const body = approval(
+      { command: half, cwd: half, diffs: [{ path: half, oldText: half, newText: half }] },
+      half,
+    )
+    expect(JSON.stringify(limitApproval(body))).not.toMatch(/\\ud83d/)
   })
 })

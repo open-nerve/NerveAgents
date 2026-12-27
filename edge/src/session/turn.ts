@@ -1,4 +1,4 @@
-// 一个回合，从消息交给 agent 起，到结尾写成、标记清掉为止
+// 一个回合，从消息交给 agent 起，到结尾写成为止
 import type {
   ActivityEvent,
   ApprovalResolvedBody,
@@ -19,7 +19,7 @@ import { Assembler, type Message } from './assembler.js'
 import { clean, limitApproval, limitText } from './limits.js'
 
 /** 磁盘出错后隔这么久再试 */
-const RETRY_MS = 5000
+export const RETRY_MS = 5000
 
 /** 一条记录为什么写不进去，对应提示里的说明 */
 const FAILURES = {
@@ -53,6 +53,19 @@ export const isCount = (value: number) => Number.isSafeInteger(value) && value >
 
 const validUsage = (usage: Usage | undefined) =>
   usage && [usage.inputTokens, usage.outputTokens, usage.totalTokens].every(isCount)
+
+/** 结尾和审批的结果不能没有。去掉可省的内容，只留下一定合协议的；没有可去掉的返回 undefined */
+function bareEnding(record: NewRecord): NewRecord | undefined {
+  const { kind, body } = record
+  if (kind === 'turn_end' && Object.keys(body).length > 1) {
+    return { ...record, body: { reason: body.reason } }
+  }
+  // `answered` 必须带着选项编号，不带编号的只有 `expired`
+  if (kind === 'approval_resolved' && body.outcome === 'answered') {
+    return { ...record, body: { approvalId: body.approvalId, outcome: 'expired' } }
+  }
+  return undefined
+}
 
 export class Turn {
   readonly turnId: string
@@ -164,7 +177,9 @@ export class Turn {
 
   /** 适配器没了，不会再有事件。`error` 是它自己出事时给的原因 */
   adapterGone(error: { code: ErrorCode; message: string } | undefined): void {
-    if (this.forced) return this.end({ reason: this.forced })
+    // 已经要它停了，它停了：怎么停的不重要
+    const reason = this.forced ?? (this.cancelling ? 'cancelled' : undefined)
+    if (reason) return this.end({ reason })
     const { code, message } = error ?? { code: 'adapter_exited', message: 'the adapter is gone' }
     this.end({ reason: 'interrupted' }, { code, message })
   }
@@ -211,8 +226,6 @@ export class Turn {
     const body = limitApproval({ approvalId, toolKind, title, detail, options })
     const record = this.record({ kind: 'approval_requested', body })
     this.queue(async () => {
-      // 先记进标记：写完记录就崩溃的话，重启后要知道有它，才能让它失效
-      await this.note(() => this.deps.runningTurns.addApproval(this.sessionId, approvalId))
       approval.recorded = await this.store(record)
     })
   }
@@ -250,9 +263,7 @@ export class Turn {
     this.log('info', 'turn ended', { reason: body.reason, durationMs })
     this.queue(async () => {
       await this.store(record)
-      if (this.abandoned) return
-      this.deps.ended()
-      await this.clearMark()
+      if (!this.abandoned) this.deps.ended()
     })
     this.finishWriting()
   }
@@ -282,8 +293,9 @@ export class Turn {
     let notice: Failure | undefined
     let failure = await this.append(record)
     while (failure) {
+      let stopped = false
       // 不合协议的只跳过它自己；但审批请求没写进去就没有人能回答，不能让 agent 一直等
-      const stopped = (failure !== 'internal' || isRequest) && this.cancel()
+      if (failure !== 'internal' || isRequest) stopped = this.cancel()
       // 因为它才停下的，或者内容丢了，要说一声
       if (stopped || (failure === 'spool_full' && !this.toldFull)) notice = failure
       // 审批请求不再试：回合已经在取消，写进去也没有人回答得了
@@ -302,6 +314,10 @@ export class Turn {
   private async append(record: NewRecord): Promise<Failure | undefined> {
     if (this.abandoned) return 'storage_error'
     try {
+      // 审批先记进标记：写完记录就崩溃的话，重启后要知道有它，才能让它失效
+      if (record.kind === 'approval_requested') {
+        await this.deps.runningTurns.addApproval(this.sessionId, record.body.approvalId)
+      }
       await this.deps.records.append(this.sessionId, record, this.lastSeq)
       this.stuck = false
       return undefined
@@ -311,7 +327,9 @@ export class Turn {
       const again = this.stuck && code === 'storage_error'
       if (!again) this.log('warn', 'record not stored', { kind: record.kind, code })
       this.stuck = code === 'storage_error'
-      return code === 'storage_error' || code === 'spool_full' ? code : 'internal'
+      if (code === 'storage_error' || code === 'spool_full') return code
+      const bare = bareEnding(record)
+      return bare ? this.append(bare) : 'internal'
     }
   }
 
@@ -322,18 +340,6 @@ export class Turn {
     } catch (error) {
       this.log('warn', 'mark not updated', { code: codeOf(error) })
     }
-  }
-
-  private async clearMark(): Promise<void> {
-    let told = false
-    do {
-      try {
-        return await this.deps.runningTurns.clear(this.sessionId)
-      } catch (error) {
-        if (!told) this.log('warn', 'mark not cleared', { code: codeOf(error) })
-        told = true
-      }
-    } while (await this.pause())
   }
 
   /** 等一会儿再试。返回 false 就不用再试了 */

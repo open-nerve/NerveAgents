@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import type { ErrorCode } from '@nerveagents/protocol'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { AgentDriver } from '../../src/driver/types.js'
 import { EdgeError } from '../../src/errors.js'
 import type { RecordSink } from '../../src/session/session-manager.js'
 import type { NewRecord } from '../../src/store/spool.js'
@@ -13,10 +14,12 @@ import {
   adapterPid,
   cleanup,
   GRACE_MS,
+  IDLE_MS,
   noAdapters,
   RETRY_MS,
   slow,
   start,
+  stubDriver,
   untilLost,
   type Started,
 } from './helpers.js'
@@ -86,13 +89,13 @@ describe('the adapter exits', { timeout: 30_000 }, () => {
     expect((await s.f.log()).map((e) => e.method)).toContain('session/resume')
   })
 
-  it('after a cancel, before it was closed by force', async () => {
+  it('after a cancel, before it was closed by force: the turn is cancelled', async () => {
     const s = await start({ turns: [[{ do: 'ignore_cancel' }, gateOn('go'), exit]] })
     await s.prompt()
     await s.manager.cancel('s1', 't1')
     await touch(s, 'go')
-    // 是它自己退出的，照实记
-    expect(await s.ended()).toEqual([notice('adapter_exited'), end('interrupted')])
+    // 用户要它停，它停了
+    expect(await s.ended()).toEqual([end('cancelled')])
     expect(s.clock.armed(GRACE_MS)).toBe(0)
     await s.expectWorks()
   })
@@ -225,6 +228,16 @@ describe('a cancelled turn', { timeout: 30_000 }, () => {
     expect(s.opened).toHaveLength(1)
   })
 
+  it('stays completed when the agent finishes all the same', async () => {
+    const s = await start({ turns: [[{ do: 'ignore_cancel' }, gateOn('go'), say('m1', 'done')]] })
+    await s.prompt()
+    await s.manager.cancel('s1', 't1')
+    await touch(s, 'go')
+    expect(await s.ended()).toEqual([text('done'), end('completed')])
+    expect(s.clock.armed(GRACE_MS)).toBe(0)
+    await s.expectWorks()
+  })
+
   it('has to be the one that is running', async () => {
     const s = await start({ turns: [[wait]] })
     const none = { code: 'no_turn_in_progress' }
@@ -244,7 +257,8 @@ describe('a cancelled turn', { timeout: 30_000 }, () => {
     await vi.waitFor(async () => expect(await s.f.log()).toHaveLength(1), slow)
     await s.manager.cancel('s1', 't1')
     await prompted
-    await noAdapters(s.f)
+    // 不等进程收拾完
+    await vi.waitFor(() => noAdapters(s.f), slow)
     expect(s.records()).toEqual([])
     expect(s.marks.all()).toEqual([])
     await s.rescript({})
@@ -270,8 +284,15 @@ describe('a cancelled turn', { timeout: 30_000 }, () => {
     const prompted = expect(s.prompt()).rejects.toMatchObject({ code: 'no_turn_in_progress' })
     await reached.opened
     await s.manager.cancel('s1', 't1')
-    marking.open()
     await prompted
+    expect(s.manager.runningTurns()).toEqual([])
+    marking.open()
+    // 排在它后面，做完就说明它收拾好了
+    await s.setOption({
+      nativeSessionId: s.opened[0]!.nativeSessionId,
+      option: 'effort',
+      value: 'low',
+    })
     expect(s.marks.all()).toEqual([])
     expect(await s.sent()).toBe(0)
     // 打开着的会话接着用，这次带来的选项照样生效
@@ -280,6 +301,208 @@ describe('a cancelled turn', { timeout: 30_000 }, () => {
     expect(s.info.at(-1)!.options!.model!.current).toBe('fake-small')
     expect(s.opened).toHaveLength(1)
     await s.expectWorks()
+  })
+})
+
+// 驱动自己的时限是 60 秒，比测试的长：要等它的话，测试就超时了
+describe('an option change without an answer', { timeout: 30_000 }, () => {
+  const silent = { silentOn: 'setOption' } as const
+  const none = { code: 'no_turn_in_progress' }
+
+  const asked = (s: Started) =>
+    vi.waitFor(async () => {
+      expect((await s.f.log()).map((e) => e.method)).toContain('session/set_config_option')
+    }, slow)
+
+  /** 打开着的会话，消息带来的选项不一样，先要改 */
+  async function changeOfMessage() {
+    const s = await start(silent)
+    await s.prompt()
+    await s.ended()
+    const prompted = expect(s.prompt({ options: { model: 'fake-small' } })).rejects.toMatchObject(
+      none,
+    )
+    await asked(s)
+    await s.rescript({})
+    return { s, prompted }
+  }
+
+  /** 会话关着，改选项卡在重开里，消息排在它后面 */
+  async function messageBehindChange() {
+    const s = await start()
+    await s.prompt()
+    await s.ended()
+    await s.clock.untilArmed(IDLE_MS)
+    s.clock.advance(IDLE_MS)
+    await vi.waitFor(() => noAdapters(s.f), slow)
+    await s.rescript(silent)
+    const changed = s.setOption({})
+    const prompted = expect(s.prompt()).rejects.toMatchObject(none)
+    await asked(s)
+    await s.rescript({})
+    return { s, prompted, changed }
+  }
+
+  it('does not hold up the cancel of its message, nor the next one', async () => {
+    const { s, prompted } = await changeOfMessage()
+    await s.manager.cancel('s1', 't2')
+    expect(s.manager.runningTurns()).toEqual([])
+    // 取消返回之后就能发下一条，用的是新的适配器
+    const next = s.prompt()
+    await prompted
+    expect(s.manager.runningTurns()).toEqual([{ sessionId: 's1', turnId: 't3' }])
+    await next
+    await s.ended()
+    expect(s.opened).toHaveLength(2)
+    expect(s.records('t2')).toEqual([])
+    await s.expectWorks()
+  })
+
+  it('does not hold up closing the session: its own message', async () => {
+    const { s, prompted } = await changeOfMessage()
+    await s.manager.closeSession('s1')
+    await noAdapters(s.f)
+    await prompted
+    expect(s.records('t2')).toEqual([])
+    expect(s.marks.all()).toEqual([])
+    await s.expectWorks()
+  })
+
+  it('does not hold up the cancel of a message behind it, and ends after a while', async () => {
+    const { s, prompted, changed } = await messageBehindChange()
+    await s.manager.cancel('s1', 't2')
+    await prompted
+    expect(s.manager.runningTurns()).toEqual([])
+    // 改选项是另一件事，还在等。没有人能取消它，所以有时限
+    s.clock.advance(60_000)
+    await expect(changed).rejects.toMatchObject({ code: 'adapter_exited' })
+    await vi.waitFor(() => noAdapters(s.f), slow)
+    expect(s.records('t2')).toEqual([])
+    await s.expectWorks()
+  })
+
+  it('does not hold up closing the session: a message behind it', async () => {
+    const { s, prompted, changed } = await messageBehindChange()
+    const refused = expect(changed).rejects.toMatchObject({ code: 'session_not_found' })
+    await s.manager.closeSession('s1')
+    await noAdapters(s.f)
+    await Promise.all([prompted, refused])
+    expect(s.records('t2')).toEqual([])
+    expect(s.marks.all()).toEqual([])
+    await s.expectWorks()
+  })
+
+  it('does not hold up stopping', async () => {
+    const s = await start(silent)
+    await s.prompt()
+    await s.ended()
+    const calls = [s.setOption({}), s.prompt()].map((call) =>
+      expect(call).rejects.toMatchObject({ code: 'command_undelivered' }),
+    )
+    await asked(s)
+    await s.manager.stop()
+    await noAdapters(s.f)
+    await Promise.all(calls)
+    expect(s.records('t2')).toEqual([])
+    expect(s.marks.all()).toEqual([])
+  })
+
+  it('is not affected by the cancel of a message behind it while the agent works', async () => {
+    const s = await start()
+    await s.prompt()
+    await s.ended()
+    const changed = s.setOption({})
+    const prompted = expect(s.prompt()).rejects.toMatchObject(none)
+    await s.manager.cancel('s1', 't2')
+    await prompted
+    expect((await changed).options.model!.current).toBe('fake-small')
+    await s.expectWorks()
+    expect(s.opened).toHaveLength(1)
+    expect(await s.sent()).toBe(2)
+  })
+
+  /** 驱动等到时限了：第一个适配器改什么都这样 */
+  const timesOut = () => {
+    let first = true
+    return (driver: AgentDriver): AgentDriver => ({
+      ...driver,
+      async open(input) {
+        const session = await driver.open(input)
+        if (first) {
+          session.setOption = () => Promise.reject(new EdgeError('internal', 'no answer'))
+        }
+        first = false
+        return session
+      },
+    })
+  }
+
+  it('closes the adapter when the time is up', async () => {
+    const s = await start({}, { driver: timesOut() })
+    await s.prompt()
+    await s.ended()
+    await expect(s.setOption({})).rejects.toMatchObject({ code: 'internal' })
+    await vi.waitFor(() => noAdapters(s.f), slow)
+    expect((await s.setOption({})).options.model!.current).toBe('fake-small')
+    expect(s.opened).toHaveLength(2)
+    await s.expectWorks()
+  })
+
+  it('lets a running turn go on when the time is up', async () => {
+    const s = await start({ turns: [[gateOn('go'), say('m1', 'x')]] }, { driver: timesOut() })
+    await s.prompt()
+    await expect(s.setOption({})).rejects.toMatchObject({ code: 'internal' })
+    await touch(s, 'go')
+    expect(await s.ended()).toEqual([text('x'), end('completed')])
+    await s.expectWorks()
+    expect(s.opened).toHaveLength(1)
+  })
+})
+
+describe('an adapter that cannot be closed', { timeout: 30_000 }, () => {
+  /** 第一个会话关不掉，事件流也不会断 */
+  const stubborn = (turn: Parameters<typeof stubDriver>[0]) => () => {
+    const driver = stubDriver(turn)
+    let first = true
+    return {
+      ...driver,
+      async open(input) {
+        const session = await driver.open(input)
+        if (first) session.close = () => Promise.reject(new Error('secret'))
+        first = false
+        return session
+      },
+    } satisfies AgentDriver
+  }
+  const failure = {
+    level: 'warn',
+    message: 'adapter not closed',
+    fields: { sessionId: 's1', code: 'internal' },
+  }
+
+  it('does not keep a cancelled turn from ending', async () => {
+    // 不理会取消
+    const s = await start({}, { driver: stubborn((session) => (session.cancel = () => {})) })
+    await s.prompt()
+    await s.manager.cancel('s1', 't1')
+    s.clock.advance(GRACE_MS)
+    expect(await s.ended()).toEqual([end('cancelled')])
+    expect(s.logs).toContainEqual(failure)
+    expect(JSON.stringify(s.logs)).not.toContain('secret')
+    // 不再管它，换一个新的
+    await s.prompt()
+    expect(s.opened).toHaveLength(2)
+  })
+
+  it('does not keep the others from stopping', async () => {
+    const s = await start({}, { driver: stubborn(() => {}) })
+    await s.prompt()
+    await s.manager.prompt(s.params({ sessionId: 's2', turnId: 'o1', nativeSessionId: null }))
+    await s.manager.stop()
+    expect(await s.ended('t1')).toEqual([end('interrupted')])
+    expect(s.spool.pending('s2')).toMatchObject([{ body: { reason: 'interrupted' } }])
+    expect(s.logs.filter(({ message }) => message === failure.message)).toEqual([failure])
+    expect(s.marks.all()).toEqual([])
   })
 })
 
@@ -403,6 +626,60 @@ describe('a record that cannot be stored', { timeout: 30_000 }, () => {
     await s.expectWorks()
   })
 
+  it('and is an approval that the mark does not know: the turn does not wait either', async () => {
+    let broken = true
+    const s = await start(
+      { turns: [[say('m1', 'x'), ask, say('m2', 'never')]] },
+      {
+        marks: (marks) => ({
+          ...marks,
+          addApproval: (...args) =>
+            broken
+              ? Promise.reject(new EdgeError('storage_error', 'no'))
+              : marks.addApproval(...args),
+        }),
+      },
+    )
+    await s.prompt()
+    // 恢复时不会知道有这个审批，所以不能让人看到它
+    expect(await s.ended()).toEqual([text('x'), notice('storage_error'), end('cancelled')])
+    broken = false
+    await s.expectWorks()
+  })
+
+  it('and is the end of the turn: is written again with the reason only', async () => {
+    const s = await start(
+      {},
+      {
+        records: failing((r) =>
+          r.kind === 'turn_end' && Object.keys(r.body).length > 1 ? 'internal' : undefined,
+        ),
+      },
+    )
+    await s.prompt()
+    expect(await s.ended()).toEqual([
+      text('Done.'),
+      { kind: 'turn_end', body: { reason: 'completed' } },
+    ])
+    await s.expectWorks()
+  })
+
+  it('and is an answer that breaks the protocol: the approval expires', async () => {
+    const s = await start(
+      { turns: [[ask]] },
+      {
+        records: failing((r) =>
+          r.kind === 'approval_resolved' && r.body.optionId !== undefined ? 'internal' : undefined,
+        ),
+      },
+    )
+    await s.prompt()
+    const { approvalId } = (await s.recorded('approval_requested')).body
+    await s.manager.answerApproval('s1', approvalId, 'yes')
+    expect(await s.ended()).toEqual([requested, expired, end('completed')])
+    await s.expectWorks()
+  })
+
   it('and breaks the protocol: is left out, the turn goes on', async () => {
     const s = await start(
       { turns: [[say('m1', 'secret'), ls, say('m2', 'fine')]] },
@@ -484,6 +761,70 @@ describe('a mark that cannot be cleared', { timeout: 30_000 }, () => {
     expect(s.clock.armed(RETRY_MS)).toBe(0)
     await s.ended()
     await s.expectWorks()
+  })
+})
+
+describe('a mark on a broken disk', { timeout: 30_000 }, () => {
+  /** 标记的目录坏了：`broken` 时写和清都失败 */
+  async function withMarks() {
+    const disk = { broken: false }
+    const check = () =>
+      disk.broken ? Promise.reject(new EdgeError('storage_error', 'no')) : Promise.resolve()
+    const s = await start(
+      {},
+      {
+        marks: (marks) => ({
+          ...marks,
+          mark: (...args) => check().then(() => marks.mark(...args)),
+          clear: (...args) => check().then(() => marks.clear(...args)),
+        }),
+      },
+    )
+    return { s, disk }
+  }
+  const broken = { code: 'storage_error' }
+
+  it('is still cleared once the disk works again', async () => {
+    const { s, disk } = await withMarks()
+    await s.prompt()
+    disk.broken = true
+    await s.ended()
+    await s.clock.untilArmed(RETRY_MS)
+    await expect(s.prompt()).rejects.toMatchObject(broken)
+    await s.clock.untilArmed(RETRY_MS)
+    expect(s.marks.all()).toHaveLength(1)
+    disk.broken = false
+    s.clock.advance(RETRY_MS)
+    await vi.waitFor(() => expect(s.marks.all()).toEqual([]), slow)
+    expect(s.clock.armed(RETRY_MS)).toBe(0)
+    await s.expectWorks()
+  })
+
+  it('is still cleared after the session was closed', async () => {
+    const { s, disk } = await withMarks()
+    await s.prompt()
+    await s.ended()
+    await s.prompt()
+    disk.broken = true
+    await expect(s.manager.closeSession('s1')).rejects.toMatchObject(broken)
+    await noAdapters(s.f)
+    await s.clock.untilArmed(RETRY_MS)
+    disk.broken = false
+    s.clock.advance(RETRY_MS)
+    await vi.waitFor(() => expect(s.marks.all()).toEqual([]), slow)
+    await s.manager.closeSession('s1')
+  })
+
+  it.each([true, false])('is tried once more when stopping (disk broken: %s)', async (still) => {
+    const { s, disk } = await withMarks()
+    await s.prompt()
+    disk.broken = true
+    await s.ended()
+    await s.clock.untilArmed(RETRY_MS)
+    disk.broken = still
+    await s.manager.stop()
+    expect(s.marks.all()).toHaveLength(still ? 1 : 0)
+    expect(s.clock.armed(RETRY_MS)).toBe(0)
   })
 })
 

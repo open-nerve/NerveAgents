@@ -1,13 +1,19 @@
 // 记录里的内容有多大、怎么截短。大小都是编码成 JSON 之后的 UTF-8 字节数
+/// <reference lib="es2024.string" />
 import type { ApprovalRequestedBody } from '@nerveagents/protocol'
 
 const MAX_BODY_BYTES = 1024 * 1024
 /** 一段文字的上限。它编码后两头的引号也算在 1 MiB 里 */
 export const MAX_TEXT_BYTES = MAX_BODY_BYTES - 2
+/** 审批里的目录、工具种类、选项文字的上限，同样算上引号 */
+const MAX_LABEL_BYTES = 4096 - 2
 const MAX_FILES = 1000
 
 /** 中心的数据库存不了 U+0000 */
-export const clean = (text: string) => text.replaceAll('\0', '')
+export const dropNul = (text: string) => text.replaceAll('\0', '')
+
+/** 也存不了落单的半个字符，换成 U+FFFD。只能用在完整的文字上：半个字符可能在等下一段 */
+export const clean = (text: string) => dropNul(text).toWellFormed()
 
 /** 由两个代码单元组成的字符，前一半和后一半 */
 export const isHigh = (code: number) => code >= 0xd800 && code <= 0xdbff
@@ -39,7 +45,8 @@ export function fit(text: string, room: number): { length: number; bytes: number
   return { length, bytes }
 }
 
-export const limitText = (text: string) => text.slice(0, fit(text, MAX_TEXT_BYTES).length)
+export const limitText = (text: string, room = MAX_TEXT_BYTES) =>
+  text.slice(0, fit(text, room).length)
 
 const sizeOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
 
@@ -49,10 +56,22 @@ const shorten = (text: string, excess: number) =>
 
 function cleanApproval(body: ApprovalRequestedBody): ApprovalRequestedBody {
   const { command, cwd, diffs, ...rest } = body.detail
-  const dir = cwd && clean(cwd)
+  let cut = false
+  const label = (text: string) => {
+    const whole = clean(text)
+    const kept = limitText(whole, MAX_LABEL_BYTES)
+    cut ||= kept !== whole
+    return kept
+  }
+  const toolKind = label(body.toolKind)
+  const dir = cwd && label(cwd)
+  const options = body.options
+    // 编号要原样还给 agent，不能改也不能截。中心存不了的编号选了也没用，不给人看
+    .filter(({ optionId }) => optionId === clean(optionId))
+    .map((option) => ({ ...option, label: label(option.label) }))
   return {
     approvalId: body.approvalId,
-    toolKind: clean(body.toolKind),
+    toolKind,
     title: clean(body.title),
     detail: {
       ...rest,
@@ -65,16 +84,13 @@ function cleanApproval(body: ApprovalRequestedBody): ApprovalRequestedBody {
           newText: clean(newText),
         })),
       }),
+      ...(cut ? { truncated: true as const } : {}),
     },
-    options: body.options.map(({ optionId, kind, label }) => ({
-      optionId: clean(optionId),
-      kind,
-      label: clean(label),
-    })),
+    options,
   }
 }
 
-/** 去掉 U+0000，太大时先从后往前去掉文件，还大就截命令，最后截标题 */
+/** 去掉存不了的字符，太大时先从后往前去掉文件，还大就截命令，最后截标题 */
 export function limitApproval(input: ApprovalRequestedBody): ApprovalRequestedBody {
   const whole = cleanApproval(input)
   const { diffs = [], ...detail } = whole.detail

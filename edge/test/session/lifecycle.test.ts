@@ -1,7 +1,12 @@
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import process from 'node:process'
+import { queryObjects } from 'node:v8'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { LiveEvent } from '@nerveagents/protocol'
+import { codeOf } from '../../src/errors.js'
+import { Session } from '../../src/session/session-manager.js'
+import { Turn } from '../../src/session/turn.js'
 import type { Step } from '../fake-agent/scenario.js'
 import {
   adapterPid,
@@ -223,7 +228,7 @@ describe('closing a session', { timeout: 30_000 }, () => {
     await s.manager.closeSession('unknown')
   })
 
-  it('comes after what arrived before it', async () => {
+  it('gives up a change that waits, after everything else was done in order', async () => {
     const s = await start({ turns: [[], [gateOn('never')]] })
     await s.prompt()
     await s.ended()
@@ -242,9 +247,52 @@ describe('closing a session', { timeout: 30_000 }, () => {
       undefined,
     ])
     const late = s.setOption({ option: 'effort', value: 'high' })
+    const refused = expect(late).rejects.toMatchObject({ code: 'session_not_found' })
     await s.manager.closeSession('s1')
-    expect((await late).options.effort!.current).toBe('high')
+    await refused
     await noAdapters(s.f)
+  })
+})
+
+describe('memory', { timeout: 60_000 }, () => {
+  const count = (type: typeof Session | typeof Turn) => queryObjects(type, { format: 'count' })
+
+  it('keeps no turn that has ended, and no session that nobody uses', async () => {
+    // queryObjects 还是实验性的，第一次用会往输出里写一条警告
+    vi.spyOn(process, 'emitWarning').mockImplementation(() => {})
+    const s = await start()
+    const before = { turns: count(Turn), sessions: count(Session) }
+    await s.prompt()
+    await s.ended()
+    await vi.waitFor(() => expect(s.marks.all()).toEqual([]), slow)
+    expect(count(Turn)).toBe(before.turns)
+    // 适配器还开着
+    expect(count(Session)).toBe(before.sessions + 1)
+    s.manager.setWatching('s1', true)
+    s.manager.setWatching('s1', false)
+    expect(count(Session)).toBe(before.sessions + 1)
+    s.manager.setWatching('s1', true)
+    s.clock.advance(IDLE_MS)
+    await vi.waitFor(() => noAdapters(s.f), slow)
+    // 还有人看
+    expect(count(Session)).toBe(before.sessions + 1)
+    s.manager.setWatching('s1', false)
+    // 进程没了以后，会话管理可能还差一步才知道
+    await vi.waitFor(() => expect(count(Session)).toBe(before.sessions), slow)
+
+    // 从来没有打开过的
+    s.manager.setWatching('s2', true)
+    s.manager.setWatching('s2', false)
+    await s.rescript({ startup: 'exit' })
+    // 只留下代码：错误对象的调用栈会牵住会话
+    const code = async (call: Promise<unknown>) =>
+      codeOf(await call.catch((error: unknown) => error))
+    expect(await code(s.prompt())).toBe('adapter_exited')
+    expect(await code(s.setOption({}))).toBe('adapter_exited')
+    // 会话删掉以后，不会再有人来说不看了
+    s.manager.setWatching('s3', true)
+    await s.manager.closeSession('s3')
+    expect(count(Session)).toBe(before.sessions)
   })
 })
 

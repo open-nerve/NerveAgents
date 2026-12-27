@@ -1,6 +1,6 @@
 // 把一段一段来的文字拼成整条消息。实时内容和最后的记录出自同一份文字，所以一定对得上
 import type { MessageDeltaEvent } from '@nerveagents/protocol'
-import { clean, fit, isHigh, MAX_TEXT_BYTES } from './limits.js'
+import { dropNul, fit, isHigh, MAX_TEXT_BYTES } from './limits.js'
 
 export interface Message {
   messageId: string
@@ -35,9 +35,11 @@ export class Assembler {
       this.messages.set(messageId, message)
     }
     if (message.truncated) return undefined
-    const text = message.half + clean(piece)
-    const whole = isHigh(text.charCodeAt(text.length - 1)) ? text.slice(0, -1) : text
-    message.half = text.slice(whole.length)
+    const text = message.half + dropNul(piece)
+    const end = isHigh(text.charCodeAt(text.length - 1)) ? text.length - 1 : text.length
+    message.half = text.slice(end)
+    // 到这里还落单的，另一半不会来了。换掉以后长度不变
+    const whole = text.slice(0, end).toWellFormed()
 
     const { length, bytes } = fit(whole, message.room)
     message.truncated = length < whole.length

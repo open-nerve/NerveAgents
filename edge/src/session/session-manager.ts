@@ -20,11 +20,13 @@ import { codeOf, EdgeError } from '../errors.js'
 import type { Logger } from '../log.js'
 import type { RunningTurns } from '../store/running-turns.js'
 import { clean, limitText } from './limits.js'
-import { isCount, Turn, type RecordSink } from './turn.js'
+import { isCount, RETRY_MS, Turn, type RecordSink } from './turn.js'
 
 export type { RecordSink }
 
 const CANCEL_GRACE_MS = 10_000
+/** 改选项要重开会话时，这么久还没打开就放弃。发消息没有这个时限，用户可以取消 */
+const REOPEN_MS = 60_000
 /** 前一项可能改变后面几项的可选值 */
 const OPTION_ORDER: OptionId[] = ['model', 'effort', 'mode']
 
@@ -71,14 +73,18 @@ type OpenInput = {
   nativeSessionId: string | null
   options: ChosenOptions
   skipRefusedOptions?: boolean
-  signal: AbortSignal
+  /** 最多打开这么久 */
+  limitMs?: number
+  operation: AbortController
 }
 
 interface Adapter {
   readonly driver: DriverSession
-  /** 进程没了，它的事件也都处理完了 */
+  /** 进程没了，它的事件也都处理完了；或者关不掉，不再管它了 */
   readonly gone: Promise<void>
-  closing: boolean
+  leave(): void
+  /** 我们在关它 */
+  closing?: Promise<void>
 }
 
 function driverFor(deps: SessionManagerDeps, agent: AgentKind): AgentDriver {
@@ -87,15 +93,34 @@ function driverFor(deps: SessionManagerDeps, agent: AgentKind): AgentDriver {
   return driver
 }
 
-class Session {
+/** 等 `work` 的结果，但 `signal` 一中止就抛出它的 `reason`，不再等 */
+async function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let leave = () => {}
+  const aborted = new Promise<never>((_, reject) => {
+    leave = () => reject(signal.reason)
+    signal.addEventListener('abort', leave)
+  })
+  try {
+    return await Promise.race([work, aborted])
+  } finally {
+    signal.removeEventListener('abort', leave)
+  }
+}
+
+export class Session {
   private adapter: Adapter | undefined
   /** 占着会话的回合：从收到消息起，到结尾写成（或者没能开始）为止 */
-  private current: { turnId: string; opening: AbortController } | undefined
-  /** 最近一个交出去了的回合。它写完结尾之后可能还在清标记 */
+  private current: { turnId: string; operation: AbortController } | undefined
+  /** 交出去了、结尾还没写成的回合 */
   private turn: Turn | undefined
   private operations: Promise<unknown> = Promise.resolve()
   private waiting = 0
+  /** 还能叫停的操作：在排队的，和正在做的。消息交出去以后就归 `turn` 管 */
+  private readonly stoppable = new Set<AbortController>()
   private stopIdle: () => void = () => {}
+  /** 最近一次清标记。有值就是还没清掉 */
+  private clearing: Promise<void> | undefined
+  private stopRetry: () => void = () => {}
 
   private watching = false
   private lastTurnId: string | undefined
@@ -106,17 +131,12 @@ class Session {
   constructor(
     private readonly id: string,
     private readonly deps: SessionManagerDeps,
-    /** 程序要退出了 */
-    private readonly stopping: AbortSignal,
+    /** 没人用它了。忘掉的只是最近一次用量 */
+    private readonly forget: () => void,
   ) {}
 
   get runningTurnId(): string | undefined {
     return this.current?.turnId
-  }
-
-  /** 忘掉它也不会丢东西 */
-  get unused(): boolean {
-    return !this.adapter && !this.current && this.waiting === 0
   }
 
   // ---- 外面来的操作 ----
@@ -127,16 +147,19 @@ class Session {
         ? new EdgeError('storage_error', 'the last turn could not be recorded yet')
         : new EdgeError('turn_in_progress', 'a turn is running')
     }
-    const current = { turnId: p.turnId, opening: new AbortController() }
+    const operation = new AbortController()
+    const current = { turnId: p.turnId, operation }
     this.current = current
     this.lastTurnId = p.turnId
-    const signal = AbortSignal.any([this.stopping, current.opening.signal])
     try {
-      return await this.enqueue(() =>
-        this.withAdapter({ ...p, signal }, (driver) => this.handOver(driver, p, signal)),
+      return await this.enqueue(
+        () =>
+          this.withAdapter({ ...p, operation }, (driver) => this.handOver(driver, p, operation)),
+        operation,
       )
     } catch (error) {
-      this.release()
+      // 取消时已经让出来了，现在占着的可能是下一条消息
+      if (this.current === current) this.release()
       throw error
     }
   }
@@ -145,8 +168,14 @@ class Session {
     if (this.current?.turnId !== turnId) {
       throw new EdgeError('no_turn_in_progress', 'this turn is not running')
     }
-    if (this.turn?.turnId === turnId) this.turn.cancel()
-    else this.giveUpOpening('cancelled before the message was handed over')
+    if (this.turn?.turnId === turnId) {
+      this.turn.cancel()
+      return
+    }
+    const { operation } = this.current
+    // 马上让出来，不等它收拾完
+    this.current = undefined
+    operation.abort(new EdgeError('no_turn_in_progress', 'cancelled before it was handed over'))
   }
 
   answer(approvalId: string, optionId: string): void {
@@ -156,61 +185,78 @@ class Session {
 
   async setOption(p: SetOptionParams): Promise<SetOptionResult> {
     const { option, value } = p
+    const operation = new AbortController()
     const input = {
       ...p,
       options: { ...p.options, [option]: value },
       skipRefusedOptions: true,
-      signal: this.stopping,
+      limitMs: REOPEN_MS,
+      operation,
     }
-    return this.enqueue(() =>
-      this.withAdapter(input, async (driver) => {
-        // 重开时已经用上新值的，不用再设
-        if (driver.options[option]?.current !== value) await driver.setOption(option, value)
-        this.reportChange({ options: driver.options })
-        return { options: driver.options }
-      }),
-    )
+    const change = async (driver: DriverSession) => {
+      await this.change(driver, option, value, operation.signal)
+      this.reportChange({ options: driver.options })
+      return { options: driver.options }
+    }
+    return this.enqueue(() => this.withAdapter(input, change), operation)
   }
 
   async close(): Promise<void> {
-    this.giveUpOpening('the session was closed')
     const { turn } = this
     turn?.abandon()
-    if (turn && this.current?.turnId === turn.turnId) this.release()
+    this.current?.operation.abort(new EdgeError('no_turn_in_progress', 'the session was closed'))
+    this.stopOperations(new EdgeError('session_not_found', 'the session was closed'))
+    this.current = undefined
+    // 会话已经删掉了，不会再有人来说不看了
+    this.watching = false
     await this.enqueue(async () => {
       await this.closeAdapter()
       await turn?.settled
       this.turn = undefined
-      await this.deps.runningTurns.clear(this.id)
+      await this.clearing
+      this.stopRetry()
+      await this.clearMark()
+      if (this.clearing) throw new EdgeError('storage_error', 'the mark could not be cleared')
     })
   }
 
-  /** 打开中的由 `stopping` 叫停 */
-  async stop(): Promise<void> {
+  async stop(reason: unknown): Promise<void> {
     this.turn?.forceEnd('interrupted')
     this.turn?.hurry()
+    this.stopOperations(reason)
     void this.closeAdapter()
     await this.enqueue(async () => {
       await this.closeAdapter()
       await this.turn?.settled
+      await this.clearing
+      if (!this.clearing) return
+      // 最后再试一次，还不行就把标记留给下次启动
+      this.stopRetry()
+      await this.clearMark(true)
+      this.stopRetry()
     })
   }
 
   setWatching(on: boolean): void {
     this.watching = on
-    if (!on) return
+    if (!on) return this.forgetIfUnused()
     for (const event of this.turn?.unfinished() ?? []) this.live(event)
     if (this.usage) this.live(this.usage)
   }
 
   // ---- 打开、交出消息、关掉 ----
 
-  /** 同一个会话的操作按到达的顺序一个接一个做 */
-  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+  /**
+   * 同一个会话的操作按到达的顺序一个接一个做。`operation` 中止时，不管在排队还是做到了哪一步，
+   * 都马上抛出它的 `reason`；还没轮到的不做了，正在做的收拾好了才轮到下一个
+   */
+  private enqueue<T>(task: () => Promise<T>, operation?: AbortController): Promise<T> {
     this.waiting++
+    if (operation) this.stoppable.add(operation)
     const done = this.operations.then(async () => {
       this.stopIdle()
       try {
+        operation?.signal.throwIfAborted()
         return await task()
       } catch (error) {
         if (error instanceof EdgeError && error.code === 'option_invalid' && error.available) {
@@ -218,12 +264,17 @@ class Session {
         }
         throw error
       } finally {
+        if (operation) this.stoppable.delete(operation)
         this.waiting--
         this.watchIdle()
       }
     })
     this.operations = done.catch(() => {})
-    return done
+    return operation ? unlessAborted(done, operation.signal) : done
+  }
+
+  private stopOperations(reason: unknown): void {
+    for (const operation of this.stoppable) operation.abort(reason)
   }
 
   /** 用适配器做一件事。它刚好已经退出了的话，等它收拾完，重开一次再做 */
@@ -242,44 +293,76 @@ class Session {
   }
 
   private async open(input: OpenInput): Promise<Adapter> {
-    const { agent, cwd, nativeSessionId, options, skipRefusedOptions, signal } = input
+    const { agent, cwd, nativeSessionId, options, skipRefusedOptions, limitMs, operation } = input
+    const { signal } = operation
     // 旧的进程没了才能开新的
     if (this.adapter?.closing) await this.adapter.gone
     signal.throwIfAborted()
     if (this.adapter) return this.adapter
-    const driver = await driverFor(this.deps, agent).open({
-      cwd,
-      ...(nativeSessionId !== null && { nativeSessionId }),
-      options,
-      ...(skipRefusedOptions && { skipRefusedOptions }),
-      signal,
-    })
-    const adapter = { driver, closing: false, gone: Promise.resolve() }
+    // 适配器一直有动静却不应答的话，驱动不会放弃
+    const tooLong = () =>
+      operation.abort(new EdgeError('adapter_exited', 'the adapter took too long to open'))
+    const stopLimit = limitMs === undefined ? () => {} : this.deps.clock.after(limitMs, tooLong)
+    let driver: DriverSession
+    try {
+      driver = await driverFor(this.deps, agent).open({
+        cwd,
+        ...(nativeSessionId !== null && { nativeSessionId }),
+        options,
+        ...(skipRefusedOptions && { skipRefusedOptions }),
+        signal,
+      })
+    } finally {
+      stopLimit()
+    }
+    let leave = () => {}
+    const gone = new Promise<void>((resolve) => (leave = resolve))
+    const adapter: Adapter = { driver, gone, leave }
     this.adapter = adapter
-    adapter.gone = this.listen(adapter)
+    void this.listen(adapter)
     this.deps.log.info('session opened', { sessionId: this.id })
     this.report({ options: driver.options })
     signal.throwIfAborted()
     return adapter
   }
 
+  /**
+   * 改一项，已经是这个值就不用改。没有应答的适配器不能接着用：被叫停了，或者驱动等到了时限，
+   * 都关掉它，下次重开。有回合在进行时例外，等回合做完
+   */
+  private async change(
+    driver: DriverSession,
+    option: OptionId,
+    value: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    signal.throwIfAborted()
+    if (driver.options[option]?.current === value) return
+    try {
+      await unlessAborted(driver.setOption(option, value), signal)
+    } catch (error) {
+      const timedOut = codeOf(error) === 'internal' && !this.turn
+      if (signal.aborted || timedOut) void this.closeAdapter()
+      throw error
+    }
+  }
+
   private async handOver(
     driver: DriverSession,
     p: PromptParams,
-    signal: AbortSignal,
+    operation: AbortController,
   ): Promise<PromptResult> {
+    const { signal } = operation
     // 刚打开的已经设好了；本来就开着的，这条消息带的选项可能不一样
     for (const id of OPTION_ORDER) {
       const value = p.options[id]
-      if (value !== undefined && driver.options[id]?.current !== value) {
-        await driver.setOption(id, value)
-      }
+      if (value !== undefined) await this.change(driver, id, value, signal)
     }
     this.reportChange({ options: driver.options })
+    await this.clearing
     signal.throwIfAborted()
-    // 上一个回合还在清标记的话，不用它清了：新的标记会盖掉旧的
-    this.turn?.abandon()
-    await this.turn?.settled
+    // 上一个标记还没清掉的话，新的会盖掉它。要先停下重试，不然会清掉新的
+    this.stopRetry()
 
     const { nativeSessionId } = driver
     const { turnId, agent, cwd, options, lastSeq } = p
@@ -290,11 +373,11 @@ class Session {
       const turn = this.newTurn(driver, p)
       driver.prompt(p.text)
       this.turn = turn
+      this.clearing = undefined
+      // 从这里起不能再说没有执行
+      this.stoppable.delete(operation)
     } catch (error) {
-      // 清不掉也不要紧：下一个标记会盖掉它，恢复时中心也认得出这个回合早就结束了
-      await runningTurns.clear(this.id).catch((failure: unknown) => {
-        this.log('mark not cleared', { turnId, code: codeOf(failure) })
-      })
+      await this.clearMark()
       throw error
     }
     this.deps.log.info('turn started', { sessionId: this.id, turnId })
@@ -308,16 +391,15 @@ class Session {
         ...{ records, runningTurns, clock, log, cancelGraceMs },
         live: (event) => this.live(event),
         closeAdapter: () => void this.closeAdapter(),
-        ended: () => this.release(),
+        ended: () => {
+          this.turn = undefined
+          void this.clearMark()
+          this.release()
+        },
       },
       driver,
       p,
     )
-  }
-
-  /** 回合还没交出去时才有用 */
-  private giveUpOpening(why: string): void {
-    this.current?.opening.abort(new EdgeError('no_turn_in_progress', why))
   }
 
   private release(): void {
@@ -325,19 +407,46 @@ class Session {
     this.watchIdle()
   }
 
-  /** 返回时进程没了，事件也处理完了 */
+  /** 清掉标记。清不掉就隔一会儿再试，直到清掉，或者写了新的 */
+  private clearMark(again = false): Promise<void> {
+    this.clearing = this.deps.runningTurns.clear(this.id).then(
+      () => {
+        this.clearing = undefined
+        this.forgetIfUnused()
+      },
+      (error: unknown) => {
+        // 重试期间不反复记
+        if (!again) this.log('mark not cleared', { code: codeOf(error) })
+        this.stopRetry = this.deps.clock.after(RETRY_MS, () => void this.clearMark(true))
+      },
+    )
+    return this.clearing
+  }
+
+  /** 返回时进程没了，事件也处理完了。不会抛出错误 */
   private async closeAdapter(): Promise<void> {
     const { adapter } = this
     if (!adapter) return
-    adapter.closing = true
-    await adapter.driver.close()
+    adapter.closing ??= adapter.driver.close().catch((error: unknown) => {
+      this.log('adapter not closed', { code: codeOf(error) })
+      // 回合和排着的操作不能一直等它
+      this.lose(adapter)
+    })
     await adapter.gone
   }
 
-  /** 没有回合、也没有操作在做的时候开始计时 */
+  private lose(adapter: Adapter, error?: { code: ErrorCode; message: string }): void {
+    if (this.adapter !== adapter) return
+    this.adapter = undefined
+    this.turn?.adapterGone(error)
+    adapter.leave()
+    this.watchIdle()
+  }
+
+  /** 没有回合、也没有操作在做的时候：适配器开着就开始计时，没开着就不用留着这个会话 */
   private watchIdle(): void {
     this.stopIdle()
-    if (!this.adapter || this.current || this.waiting > 0) return
+    if (!this.adapter || this.current || this.waiting > 0) return this.forgetIfUnused()
     this.stopIdle = this.deps.clock.after(this.deps.idleMs, () => {
       void this.enqueue(async () => {
         if (!this.current) await this.closeAdapter()
@@ -345,19 +454,24 @@ class Session {
     })
   }
 
+  private forgetIfUnused(): void {
+    const busy = this.adapter || this.current || this.turn || this.waiting > 0 || this.clearing
+    if (!busy && !this.watching) this.forget()
+  }
+
   // ---- 驱动来的事件 ----
 
   private async listen(adapter: Adapter): Promise<void> {
     let error: { code: ErrorCode; message: string } | undefined
     for await (const event of adapter.driver.events) {
+      // 关不掉，已经不管它了
+      if (this.adapter !== adapter) return
       if (event.type === 'error') error = event
       else this.handle(event, adapter.driver)
     }
-    this.adapter = undefined
-    this.stopIdle()
     const { code, message: reason } = error ?? {}
     if (!adapter.closing) this.log('adapter exited', { code, reason })
-    this.turn?.adapterGone(error)
+    this.lose(adapter, error)
   }
 
   private handle(event: DriverEvent, driver: DriverSession): void {
@@ -417,7 +531,7 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
   function sessionOf(sessionId: string): Session {
     let session = sessions.get(sessionId)
     if (!session) {
-      session = new Session(sessionId, deps, signal)
+      session = new Session(sessionId, deps, () => sessions.delete(sessionId))
       sessions.set(sessionId, session)
     }
     return session
@@ -448,10 +562,7 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
     },
 
     async closeSession(sessionId) {
-      const session = sessions.get(sessionId)
-      if (!session) return
-      await session.close()
-      if (session.unused) sessions.delete(sessionId)
+      await sessions.get(sessionId)?.close()
     },
 
     setWatching(sessionId, on) {
@@ -479,7 +590,7 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
       stopped ??= (async () => {
         stopping.abort(new EdgeError('command_undelivered', 'the edge program is stopping'))
         await Promise.all([
-          ...[...sessions.values()].map((session) => session.stop()),
+          ...[...sessions.values()].map((session) => session.stop(signal.reason)),
           Promise.allSettled(listing),
         ])
       })()
