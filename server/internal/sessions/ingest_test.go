@@ -630,6 +630,26 @@ func TestRecords_StoredOneByOne_EachHasTheFullLimit(t *testing.T) {
 	}
 }
 
+// The machine keeps what is not confirmed, and reports it again.
+func TestRecords_NobodyKnowsWhetherTheyAreStored_AreNotConfirmed(t *testing.T) {
+	for name, carriedOut := range map[string]bool{"they are": true, "they are not": false} {
+		t.Run(name, func(t *testing.T) {
+			var line testutil.DatabaseLine
+			pool := testutil.NewDB(t)
+			s := newSiteOn(t, pool, line.Pool(t, pool, 2), sessions.Options{})
+			s.store.SetEndTimeout(100 * time.Millisecond)
+			turn := s.startTurn()
+
+			line.BreakAtCommit(carriedOut, true)
+			_, err := s.records(s.machine.id, s.session, message(1, turn, "n1"), message(2, turn, "n2"))
+			require.ErrorIs(t, err, store.ErrOutcomeUnknown) // and there is no answer then
+			line.Repair()
+			s.report(message(1, turn, "n1"), message(2, turn, "n2"))
+			assert.Len(t, s.stored(), 2)
+		})
+	}
+}
+
 // Whoever holds a connection must not wait for another one.
 func TestSessions_OneConnectionToTheDatabase_IsEnough(t *testing.T) {
 	pool := testutil.NewDB(t)

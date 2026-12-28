@@ -48,6 +48,29 @@ func TestResult_IsStoredFollowedUpAndConfirmed(t *testing.T) {
 	assert.NotContains(t, s.log.String(), "n1")
 }
 
+// The machine keeps what is not confirmed, and reports it again.
+func TestResult_NobodyKnowsWhetherItIsStored_IsNotConfirmed(t *testing.T) {
+	for name, carriedOut := range map[string]bool{"it is": true, "it is not": false} {
+		t.Run(name, func(t *testing.T) {
+			s := newSite(t, commands.Options{})
+			id := s.createPrompt()
+			var line testutil.DatabaseLine
+			s.store = store.New(line.Pool(t, s.pool, 2), s.recorder)
+			s.store.SetEndTimeout(100 * time.Millisecond)
+			s.commands = commands.New(s.store, s.machine, s.clock, commands.Options{})
+
+			line.BreakAtCommit(carriedOut, true)
+			result := ok(id, `{"nativeSessionId":"n1"}`)
+			require.ErrorIs(t, s.commands.HandleResult(t.Context(), s.machine.id, result), store.ErrOutcomeUnknown)
+			assert.Empty(t, s.machine.acks())
+			line.Repair()
+			s.result(result)
+			assert.Equal(t, []string{id}, s.machine.acks())
+			assert.Equal(t, protocol.CommandStatusDone, s.status(id))
+		})
+	}
+}
+
 func TestResult_FailureOfTheMachine_KeepsItsReason(t *testing.T) {
 	s := newSite(t, commands.Options{})
 	calls := s.finishes(protocol.CommandKindSetOption)
