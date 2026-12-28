@@ -682,6 +682,7 @@ var goTypes = map[string]any{
 	"SetOptionRequest":           protocol.SetOptionRequest{},
 	"SetOptionResult":            protocol.SetOptionResult{},
 	"Subscribe":                  protocol.Subscribe{},
+	"SubscribedPush":             protocol.SubscribedPush{},
 	"Turn":                       protocol.Turn{},
 	"TurnEndBody":                protocol.TurnEndBody{},
 	"TurnEndRecord":              protocol.DurableRecord{},

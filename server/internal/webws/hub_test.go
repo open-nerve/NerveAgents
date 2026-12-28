@@ -18,12 +18,12 @@ import (
 
 // What is pushed as soon as the session is free again comes after the answer, and
 // is not missed.
-func TestSubscribe_TheAnswerIsTheSession_AndThenComesWhatHappens(t *testing.T) {
+func TestSubscribe_TheAnswerHasTheSession_AndThenComesWhatHappens(t *testing.T) {
 	s := newSite(t, webws.Options{})
 	s.add("s1", m1).answered = func() { s.hub.Publish(approval("s1", 1)) }
 	page := s.page()
 	page.Subscribe("s1")
-	assert.Equal(t, sessionPush("s1", 0), testutil.Pushed[any](page))
+	assert.Equal(t, subscribed("s1", 0), testutil.Pushed[any](page))
 	assert.Equal(t, approval("s1", 1).Message, testutil.Pushed[any](page))
 	assert.Equal(t, []watch{{m1, "s1", true}}, s.watched())
 }
@@ -44,11 +44,11 @@ func TestSubscribe_Twice_AnswersAgainAndCountsOnce(t *testing.T) {
 	s.add("s1", m1)
 	page := s.page()
 	page.Subscribe("s1")
-	assert.Equal(t, sessionPush("s1", 0), testutil.Pushed[any](page))
+	assert.Equal(t, subscribed("s1", 0), testutil.Pushed[any](page))
 	s.approve("s1")
 	page.Subscribe("s1")
 	assert.Equal(t, approval("s1", 1).Message, testutil.Pushed[any](page))
-	assert.Equal(t, sessionPush("s1", 1), testutil.Pushed[any](page))
+	assert.Equal(t, subscribed("s1", 1), testutil.Pushed[any](page))
 	s.approve("s1")
 	assert.Equal(t, approval("s1", 2).Message, testutil.Pushed[any](page), "once")
 
@@ -67,9 +67,9 @@ func TestPublish_ReachesThePagesThatItIsFor_InOrder(t *testing.T) {
 	s.add("s2", m1)
 	first, second, none := s.page(), s.page(), s.page()
 	first.Subscribe("s1")
-	testutil.Pushed[protocol.SessionPush](first)
+	testutil.Pushed[protocol.SubscribedPush](first)
 	second.Subscribe("s2")
-	testutil.Pushed[protocol.SessionPush](second)
+	testutil.Pushed[protocol.SubscribedPush](second)
 
 	var forFirst, forSecond, forNone []any
 	for i := 1; i <= 50; i++ {
@@ -107,7 +107,7 @@ func TestPublish_TwoLargeBatches_ReachAPageThatReads(t *testing.T) {
 	for i := range pages {
 		pages[i] = s.page()
 		pages[i].Subscribe("s1")
-		testutil.Pushed[protocol.SessionPush](pages[i])
+		testutil.Pushed[protocol.SubscribedPush](pages[i])
 	}
 	text := strings.Repeat("a secret text ", 70) // about 1 KiB
 	var batches [2][]push.Event
@@ -132,7 +132,7 @@ func TestSessionRemoved_EndsTheSubscriptions(t *testing.T) {
 	s.add("s1", m1)
 	page, other := s.page(), s.page()
 	page.Subscribe("s1")
-	testutil.Pushed[protocol.SessionPush](page)
+	testutil.Pushed[protocol.SubscribedPush](page)
 	s.watched()
 
 	s.remove("s1")
@@ -157,10 +157,10 @@ func TestMachineRemoved_EndsTheSubscriptionsOfItsSessions(t *testing.T) {
 	first, second, none := s.page(), s.page(), s.page()
 	for _, id := range []string{"s1", "s2", "s3"} {
 		first.Subscribe(id)
-		testutil.Pushed[protocol.SessionPush](first)
+		testutil.Pushed[protocol.SubscribedPush](first)
 	}
 	second.Subscribe("s1")
-	testutil.Pushed[protocol.SessionPush](second)
+	testutil.Pushed[protocol.SubscribedPush](second)
 	s.watched()
 
 	s.hub.Publish(push.Event{Message: machineRemoved(m1)})
@@ -183,7 +183,7 @@ func TestWatch_OnForEveryPage_OffAfterTheLast(t *testing.T) {
 	first, second, third := s.page(), s.page(), s.page()
 	for _, page := range []*testutil.WebClient{first, second, third} {
 		page.Subscribe("s1")
-		testutil.Pushed[protocol.SessionPush](page)
+		testutil.Pushed[protocol.SubscribedPush](page)
 		assert.Equal(t, []watch{{m1, "s1", true}}, s.watched())
 	}
 	first.Unsubscribe("s1")
@@ -209,7 +209,7 @@ func TestWatch_TwoPagesComeAndGo200Times_TheLastCallIsHowItIs(t *testing.T) {
 		}
 		comes.Subscribe("s1")
 		goes.Unsubscribe("s1")
-		testutil.Pushed[protocol.SessionPush](comes)
+		testutil.Pushed[protocol.SubscribedPush](comes)
 		if i%3 == 0 {
 			comes.Unsubscribe("s1")
 		}
@@ -243,7 +243,7 @@ func TestWatched_OfOneMachine(t *testing.T) {
 	page := s.page()
 	for _, id := range []string{"s1", "s2", "s3"} {
 		page.Subscribe(id)
-		testutil.Pushed[protocol.SessionPush](page)
+		testutil.Pushed[protocol.SubscribedPush](page)
 	}
 	s.watched()
 	assert.ElementsMatch(t, []string{"s1", "s2"}, s.hub.Watched(m1))
@@ -266,7 +266,7 @@ func TestCloseWebSessions_EndsItsPagesOnly(t *testing.T) {
 	s.add("s2", m1)
 	idle, watching, waiting, other := s.pageOf("a"), s.pageOf("b"), s.pageOf("b"), s.pageOf("c")
 	watching.Subscribe("s1")
-	testutil.Pushed[protocol.SessionPush](watching)
+	testutil.Pushed[protocol.SubscribedPush](watching)
 	s.write("s2", func(*session) {
 		waiting.Subscribe("s2")
 		s.hub.CloseWebSessions([]string{"a", "b", "z"})

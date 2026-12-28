@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,20 @@ func NothingRunning(t testing.TB, prefix string) {
 			return
 		}
 	}
+}
+
+// WaitRunning returns once a goroutine is in all of these functions, such as
+// "internal/name.(*Type).method": one that has got there and waits.
+func WaitRunning(t testing.TB, functions ...string) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		for _, stack := range running(functions[0]) {
+			if !slices.ContainsFunc(functions, func(name string) bool { return !strings.Contains(stack, "/"+name+"(") }) {
+				return
+			}
+		}
+	}
+	t.Fatalf("no goroutine is in %s", strings.Join(functions, " and "))
 }
 
 func running(prefix string) (found []string) {

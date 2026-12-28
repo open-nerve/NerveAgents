@@ -260,6 +260,10 @@ func sessionPush(id string, version int) protocol.SessionPush {
 	return protocol.SessionPush{Type: protocol.SessionPushTypeSession, Session: view(id, version)}
 }
 
+func subscribed(id string, version int) protocol.SubscribedPush {
+	return protocol.SubscribedPush{Type: protocol.SubscribedPushTypeSubscribed, Session: view(id, version)}
+}
+
 func sessionRemoved(id string) protocol.SessionRemovedPush {
 	return protocol.SessionRemovedPush{Type: protocol.SessionRemovedPushTypeSessionRemoved, SessionID: id}
 }

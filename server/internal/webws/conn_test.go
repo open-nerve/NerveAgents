@@ -129,14 +129,14 @@ func TestPage_WatchesAtMost100Sessions(t *testing.T) {
 		s.add(ids[i], m1)
 		if i < 100 {
 			page.Subscribe(ids[i])
-			testutil.Pushed[protocol.SessionPush](page)
+			testutil.Pushed[protocol.SubscribedPush](page)
 		}
 	}
 	page.Subscribe(ids[0]) // counts once
-	testutil.Pushed[protocol.SessionPush](page)
+	testutil.Pushed[protocol.SubscribedPush](page)
 	page.Unsubscribe(ids[0])
 	page.Subscribe(ids[100])
-	testutil.Pushed[protocol.SessionPush](page)
+	testutil.Pushed[protocol.SubscribedPush](page)
 	assert.Len(t, s.hub.Watched(m1), 100)
 
 	page.Subscribe(ids[101])
@@ -174,7 +174,7 @@ func TestSubscribe_WaitsForTheSession_TheRestGoesOn(t *testing.T) {
 		s.hub.Publish(push.Event{Message: machineRemoved("m3")})
 		testutil.Pushed[protocol.MachineRemovedPush](page)
 	})
-	testutil.Pushed[protocol.SessionPush](page)
+	testutil.Pushed[protocol.SubscribedPush](page)
 }
 
 func TestSlowPage_IsClosed_AndNobodyWaitsForIt(t *testing.T) {
@@ -191,9 +191,9 @@ func TestSlowPage_IsClosed_AndNobodyWaitsForIt(t *testing.T) {
 			s.add("s2", m1)
 			slow, other := s.slowPage(), s.page()
 			slow.Subscribe("s1")
-			testutil.Pushed[protocol.SessionPush](slow)
+			testutil.Pushed[protocol.SubscribedPush](slow)
 			other.Subscribe("s2")
-			testutil.Pushed[protocol.SessionPush](other)
+			testutil.Pushed[protocol.SubscribedPush](other)
 			publish := func(count int) {
 				t.Helper()
 				published := make(chan struct{})
@@ -239,7 +239,7 @@ func TestSlowPage_LiveContentLeavesHalfOfTheQueue(t *testing.T) {
 			s.add("s1", m1)
 			page := s.slowPage()
 			page.Subscribe("s1")
-			testutil.Pushed[protocol.SessionPush](page)
+			testutil.Pushed[protocol.SubscribedPush](page)
 			s.network.Lock()
 			for range tc.most + 10 {
 				s.hub.PublishLive(delta("s1", tc.text))
@@ -269,7 +269,7 @@ func TestPage_TakesNothing_IsNoticed(t *testing.T) {
 	s.add("s1", m1)
 	page := s.slowPage()
 	page.Subscribe("s1")
-	testutil.Pushed[protocol.SessionPush](page)
+	testutil.Pushed[protocol.SubscribedPush](page)
 	s.watched()
 	s.network.Lock() // nobody publishes anything, the keepalive is enough
 	page.ExpectClosed()

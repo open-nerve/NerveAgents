@@ -168,7 +168,7 @@ func (c *center) watch(b *testutil.Browser, sessionID string) *testutil.WebClien
 	c.t.Helper()
 	page := b.Connect()
 	page.Subscribe(sessionID)
-	require.Equal(c.t, sessionID, testutil.Pushed[protocol.SessionPush](page).Session.ID)
+	require.Equal(c.t, sessionID, testutil.Pushed[protocol.SubscribedPush](page).Session.ID)
 	return page
 }
 

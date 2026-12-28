@@ -1217,6 +1217,19 @@ type SubscribeType string
 
 const SubscribeTypeSubscribe SubscribeType = "subscribe"
 
+// 对 subscribe 的答复：从这里开始，这个会话的事件都会推过来。网页每收到一次，就取一次记录
+type SubscribedPush struct {
+	// Session corresponds to the JSON schema field "session".
+	Session Session `json:"session"`
+
+	// Type corresponds to the JSON schema field "type".
+	Type SubscribedPushType `json:"type"`
+}
+
+type SubscribedPushType string
+
+const SubscribedPushTypeSubscribed SubscribedPushType = "subscribed"
+
 // UTC、带毫秒的 ISO 时间
 type Timestamp string
 

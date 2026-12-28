@@ -47,7 +47,7 @@ func TestConnect_WhileTheLoginEnds_NeverStays(t *testing.T) {
 }
 
 // Pages come and go, watch and stop watching, while sessions change and disappear and
-// a machine connects again. Whatever a page watches, it must get the session first,
+// a machine connects again. Whatever a page watches, it must get the answer first,
 // then every change of it, in order; and what the machine was told last must be right.
 func TestHub_EverythingAtOnce(t *testing.T) {
 	seed := rand.Uint64()
@@ -178,13 +178,15 @@ func (s *site) requireInOrder(received []any) map[string]int {
 	known := map[string]int{}
 	for _, m := range received {
 		switch m := m.(type) {
-		case protocol.SessionPush:
+		case protocol.SubscribedPush:
 			id, now := m.Session.ID, version(m.Session.Title)
 			before, again := known[id]
 			assert.True(s.t, !again || now >= before, "%s goes back from %d to %d", id, before, now)
-			if id == "everybody" && again {
-				assert.Equal(s.t, before+1, now, "one is missing")
-			}
+			known[id] = now
+		case protocol.SessionPush: // only of everybody
+			id, now := m.Session.ID, version(m.Session.Title)
+			before, again := known[id]
+			assert.True(s.t, !again || now == before+1, "%s goes from %d to %d", id, before, now)
 			known[id] = now
 		case protocol.ApprovalPush:
 			before, ok := known[m.SessionID]

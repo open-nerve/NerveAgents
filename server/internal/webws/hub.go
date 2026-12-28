@@ -249,9 +249,11 @@ func (h *Hub) Close(ctx context.Context) error {
 }
 
 // watch makes c watch the session, and answers with it. The session must be locked,
-// so that nothing about it is pushed between the two.
+// so that nothing about it is pushed between the two. The page fetches the records when
+// it gets the answer. So the answer has a type of its own: any page can get a "session"
+// at any time, also while its subscription still waits for the lock.
 func (h *Hub) watch(c *conn, view protocol.Session, machineID string) {
-	answer := encode(protocol.SessionPush{Type: protocol.SessionPushTypeSession, Session: view})
+	answer := encode(protocol.SubscribedPush{Type: protocol.SubscribedPushTypeSubscribed, Session: view})
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if answer == nil {

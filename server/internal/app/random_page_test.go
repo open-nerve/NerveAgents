@@ -14,7 +14,6 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
@@ -22,8 +21,8 @@ import (
 // tab is a page that shows all sessions of the project. What it knows it has from the
 // interface, by the rules of the contract and by nothing else:
 //
-//   - It subscribes to a session, waits for the answer, and only then fetches the
-//     records. What is pushed for the session before that waits until they are there.
+//   - It subscribes to a session, and fetches the records each time it gets the answer,
+//     which is "subscribed". A "session" that comes before tells nothing about that.
 //   - After any end of the connection it asks who is signed in, connects again, and
 //     fetches the records from the one before the oldest approval that is pending, or
 //     from the last one.
@@ -41,7 +40,7 @@ type tab struct {
 	machines map[string]protocol.Machine
 	sessions map[string]protocol.Session // the list
 	shown    map[string]*shown
-	asked    map[string]*shown // the subscriptions without an answer, by the id that marks it, see open
+	asked    map[string]int // how many subscriptions have no answer yet, by session
 
 	// Anybody may set these:
 	cutAnswer atomic.Bool // the connection breaks before the answer to the next subscription has arrived
@@ -50,20 +49,20 @@ type tab struct {
 
 // shown is a session that the tab shows.
 type shown struct {
-	id      string
-	gone    bool
-	settled bool  // the records are there, and everything that is pushed applies to them
-	early   []any // what was pushed before that
-	records []protocol.TimelineRecord
-	turns   map[string]protocol.Turn                // since the subscription
-	live    map[string][]protocol.MessageDeltaEvent // by message, until its record comes
+	id       string
+	gone     bool
+	answered bool // the server has answered the subscription
+	settled  bool // the records are there, and everything that is pushed applies to them
+	records  []protocol.TimelineRecord
+	turns    map[string]protocol.Turn                // since the subscription
+	live     map[string][]protocol.MessageDeltaEvent // by message, until its record comes
 }
 
 func (r *round) newTab(name string, stream uint64) *tab {
 	p := &tab{
 		r: r, name: name, rnd: r.chance(stream), wire: &testutil.BreakingNetwork{},
 		b:     testutil.NewBrowser(r.t, origin, func() string { return r.server.url("") }),
-		shown: map[string]*shown{}, asked: map[string]*shown{},
+		shown: map[string]*shown{}, asked: map[string]int{},
 	}
 	p.b.Use(p.wire)
 	p.b.SignIn(testutil.Password)
@@ -108,7 +107,7 @@ func (p *tab) connect() bool {
 		return false
 	}
 	p.ws = ws
-	p.asked = map[string]*shown{}
+	p.asked = map[string]int{}
 	// The connection counts from here on, so whatever changes now is pushed.
 	var machines protocol.MachineList
 	p.get("/machines", &machines)
@@ -152,28 +151,24 @@ func (p *tab) show(id string) (s *shown, isNew bool) {
 	return s, true
 }
 
-// open subscribes to the session.
-//
-// The answer is a "session" message, like those that all pages get whenever a session
-// changes. If one of these arrives now, a page takes it for the answer, although it is
-// not subscribed yet. That is a gap in the contract, which the test is not to hide, but
-// which would hide other faults. So it asks for a session that does not exist, too: the
-// server answers one after the other, so when it has said that this one is gone, the
-// answer before that has come.
+// open subscribes to the session. Now and then the user leaves it at once and comes back:
+// the page has left again when the first answer comes, so what it fetches then can lack
+// what happens before the second one.
 func (p *tab) open(s *shown) {
 	if s.gone || p.ws.Closed() {
 		return
 	}
-	s.settled, s.early = false, nil
-	s.turns = map[string]protocol.Turn{}
-	s.live = map[string][]protocol.MessageDeltaEvent{}
-	marker := ids.New()
-	p.asked[marker] = s
+	s.answered, s.settled = false, false
 	if p.cutAnswer.Swap(false) {
 		p.wire.Cut(1+p.rnd.IntN(300), testutil.Unbroken)
 	}
+	if p.rnd.IntN(4) == 0 {
+		p.asked[s.id]++
+		p.ws.Subscribe(s.id)
+		p.ws.Unsubscribe(s.id)
+	}
+	p.asked[s.id]++
 	p.ws.Subscribe(s.id)
-	p.ws.Subscribe(marker)
 }
 
 // take applies a message.
@@ -185,12 +180,14 @@ func (p *tab) take(m any) {
 		delete(p.machines, m.MachineID)
 	case protocol.CommandPush:
 		p.r.told(p.name, m.Command)
-	case protocol.SessionRemovedPush:
-		if s := p.asked[m.SessionID]; s != nil {
-			delete(p.asked, m.SessionID)
-			p.settle(s)
-			return
+	case protocol.SubscribedPush:
+		p.sessions[m.Session.ID] = m.Session
+		if p.asked[m.Session.ID]--; p.asked[m.Session.ID] == 0 {
+			delete(p.asked, m.Session.ID)
 		}
+		p.settle(p.shown[m.Session.ID], m.Session)
+	case protocol.SessionRemovedPush: // which is the answer, too, if there is no such session
+		delete(p.asked, m.SessionID)
 		delete(p.sessions, m.SessionID)
 		s, _ := p.show(m.SessionID)
 		s.gone = true
@@ -212,22 +209,32 @@ func (p *tab) take(m any) {
 	}
 }
 
-// give applies what concerns a session that the tab shows, once it can.
+// give applies what concerns a session that the tab shows. The state of the session and of
+// its turns goes to all pages. So it can come before the answer to the subscription, which
+// will tell the same or something newer. The rest is only for those who have subscribed.
 func (p *tab) give(s *shown, m any) {
-	switch {
-	case s == nil || s.gone:
-	case s.settled:
-		p.r.wrong(s.take(m))
+	if s == nil || s.gone {
+		return
+	}
+	switch m.(type) {
+	case protocol.SessionPush, protocol.TurnPush:
 	default:
-		s.early = append(s.early, m)
+		if !s.answered {
+			p.r.wrong(fmt.Sprintf("%s has got a %T of %s before the answer to its subscription", p.name, m, p.r.short(s.id)))
+		}
+	}
+	if s.settled {
+		p.r.wrong(s.take(m))
 	}
 }
 
-// settle fetches the records when the subscription is there.
-func (p *tab) settle(s *shown) {
-	if s.gone {
-		return
-	}
+// settle fetches the records when the server has answered a subscription. That it has
+// some already makes no difference: it may have missed others.
+func (p *tab) settle(s *shown, now protocol.Session) {
+	s.answered = true
+	s.turns = map[string]protocol.Turn{}
+	s.live = map[string][]protocol.MessageDeltaEvent{}
+	s.begins(now)
 	path := "/sessions/" + s.id + "/records"
 	from := s.position()
 	onlyNewer := from > 0
@@ -249,10 +256,6 @@ func (p *tab) settle(s *shown) {
 		more = page.HasMore
 	}
 	s.settled = true
-	for _, m := range s.early {
-		p.r.wrong(s.take(m))
-	}
-	s.early = nil
 }
 
 // position is where to go on: the record before the oldest approval that is pending, or
@@ -277,13 +280,18 @@ func (s *shown) put(r protocol.TimelineRecord) {
 	}
 }
 
+// begins notes the turn that is in progress.
+func (s *shown) begins(now protocol.Session) {
+	if turn := now.CurrentTurn; turn != nil {
+		s.turns[turn.ID] = *turn
+	}
+}
+
 // take returns what is wrong with a message.
 func (s *shown) take(m any) (wrong string) {
 	switch m := m.(type) {
 	case protocol.SessionPush:
-		if turn := m.Session.CurrentTurn; turn != nil {
-			s.turns[turn.ID] = *turn
-		}
+		s.begins(m.Session)
 	case protocol.TurnPush:
 		s.turns[m.Turn.ID] = m.Turn
 	case protocol.RecordPush:

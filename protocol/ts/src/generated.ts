@@ -867,6 +867,13 @@ export interface Unsubscribe {
   type: 'unsubscribe'
   sessionId: string
 }
+/**
+ * 对 subscribe 的答复：从这里开始，这个会话的事件都会推过来。网页每收到一次，就取一次记录
+ */
+export interface SubscribedPush {
+  type: 'subscribed'
+  session: Session
+}
 export interface RecordPush {
   type: 'record'
   sessionId: string
@@ -1055,6 +1062,7 @@ export type WebToCenter =
   | Unsubscribe
 
 export type CenterToWeb =
+  | SubscribedPush
   | RecordPush
   | TurnPush
   | ApprovalPush

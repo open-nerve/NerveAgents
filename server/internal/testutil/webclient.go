@@ -15,7 +15,8 @@ type WebClient struct{ *client }
 
 // The Go type of each "type" of message.
 var pushes = map[string]func([]byte) (any, error){
-	"record": into[protocol.RecordPush], "turn": into[protocol.TurnPush], "approval": into[protocol.ApprovalPush],
+	"subscribed": into[protocol.SubscribedPush],
+	"record":     into[protocol.RecordPush], "turn": into[protocol.TurnPush], "approval": into[protocol.ApprovalPush],
 	"live": into[protocol.LivePush], "session": into[protocol.SessionPush], "command": into[protocol.CommandPush],
 	"machine": into[protocol.MachinePush], "session_removed": into[protocol.SessionRemovedPush],
 	"machine_removed": into[protocol.MachineRemovedPush], "keepalive": into[protocol.KeepalivePush],
@@ -71,7 +72,7 @@ func decodePush(data []byte) (any, error) {
 }
 
 // Subscribe asks for what happens in the session. The answer is for Pushed: a
-// protocol.SessionPush, or a protocol.SessionRemovedPush if there is no such session.
+// protocol.SubscribedPush, or a protocol.SessionRemovedPush if there is no such session.
 func (c *WebClient) Subscribe(sessionID string) {
 	c.t.Helper()
 	c.send(protocol.Subscribe{Type: protocol.SubscribeTypeSubscribe, SessionID: sessionID})

@@ -88,6 +88,63 @@ func (m *machine) stream(page *testutil.WebClient, live *protocol.Live) protocol
 	return testutil.Pushed[protocol.LivePush](page)
 }
 
+// Two others write to the session before the subscription has its turn. What the first one
+// causes goes to all pages, and looks as if the subscription were in effect. What the
+// second one stores is not pushed to this page. So a page that fetched the records now
+// would never get it.
+func TestCenter_ASessionPushComesBeforeTheSubscriptionIsInEffect_ThePageStillGetsEveryRecord(t *testing.T) {
+	c := newCenter(t)
+	b := c.signIn()
+	m := c.addMachine(b)
+	m.connect()
+	session := m.addSession(b)
+	turn, prompted := m.prompt(b, session)
+	m.done(prompted, protocol.PromptResult{NativeSessionID: "native"})
+	fetch := func() []protocol.TimelineRecord {
+		return testutil.Decode[protocol.RecordPage](t, b.Send("GET", "/sessions/"+session+"/records", "")).Records
+	}
+	page := b.Connect()
+	known := map[int64]protocol.TimelineRecord{}
+	take := func() any { // by the rule: it fetches when it gets the answer, and only then
+		got := testutil.Pushed[any](page)
+		switch m := got.(type) {
+		case protocol.SubscribedPush:
+			for _, r := range fetch() {
+				known[r.ID] = r
+			}
+		case protocol.RecordPush:
+			known[m.Record.ID] = m.Record
+		}
+		return got
+	}
+
+	first := c.Lock(`LOCK TABLE record`)
+	m.report(session, turnEnd(t, 1, turn)) // has the session, and waits for the table
+	c.WaitForBlocked(1)
+	second := c.Lock(`LOCK TABLE command`)
+	answer := b.Sending("POST", "/sessions/"+session+"/prompt", `{"text":"a secret question"}`) // is the next one
+	testutil.WaitRunning(t, "internal/idempotency.(*Service).carryOut", "internal/store.(*sessionLocks).lock")
+	page.Subscribe(session) // is the third
+	testutil.WaitRunning(t, "internal/webws.(*conn).subscribe", "internal/store.(*sessionLocks).lock")
+
+	first()
+	for early := false; !early; {
+		_, early = take().(protocol.SessionPush)
+	}
+	second()
+	testutil.Decode[protocol.PromptResponse](t, testutil.Receive(t, "the answer to the prompt", answer))
+	page.Subscribe("none") // is answered last
+	for last := false; !last; {
+		_, last = take().(protocol.SessionRemovedPush)
+	}
+	stored := map[int64]protocol.TimelineRecord{}
+	for _, r := range fetch() {
+		stored[r.ID] = r
+	}
+	assert.Len(t, stored, 3)
+	assert.Equal(t, stored, known)
+}
+
 // Nobody would show it, and the user of another machine must not see it.
 func TestCenter_LiveContentThatNobodyWatches_IsNotPassedOn(t *testing.T) {
 	c := newCenter(t)
