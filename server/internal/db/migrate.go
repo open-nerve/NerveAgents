@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/lock"
 )
 
 //go:embed migrations/*.sql
@@ -76,7 +77,13 @@ func withProvider(pool *pgxpool.Pool, use func(*goose.Provider) error) (err erro
 	conn := stdlib.OpenDBFromPool(pool)
 	defer func() { err = errors.Join(err, conn.Close()) }()
 
-	provider, err := goose.NewProvider(goose.DialectPostgres, conn, files)
+	// Of several servers that start at the same time, one migrates and the others
+	// wait for it, for up to five minutes.
+	locker, err := lock.NewPostgresSessionLocker(lock.WithLockTimeout(1, 300))
+	if err != nil {
+		return fmt.Errorf("prepare the lock for migrations: %w", err)
+	}
+	provider, err := goose.NewProvider(goose.DialectPostgres, conn, files, goose.WithSessionLocker(locker))
 	if err != nil {
 		return fmt.Errorf("prepare migrations: %w", err)
 	}

@@ -39,6 +39,20 @@ func TestMigrate_FromEmpty_ReachesLatest_AndIsRepeatable(t *testing.T) {
 	assert.Equal(t, applied, count(t, pool, "goose_db_version"))
 }
 
+func TestMigrate_ServersThatStartTogether_TakeTurns(t *testing.T) {
+	ctx, pool := context.Background(), open(t)
+	errs := make(chan error, 3)
+	for range cap(errs) {
+		go func() { errs <- db.Migrate(ctx, pool) }()
+	}
+	for range cap(errs) {
+		assert.NoError(t, <-errs)
+	}
+	v, err := db.CurrentVersion(ctx, pool)
+	require.NoError(t, err)
+	assert.Equal(t, db.LatestVersion(), v)
+}
+
 func TestMigrate_DatabaseNewerThanBinary_Refuses(t *testing.T) {
 	ctx, pool := context.Background(), open(t)
 	require.NoError(t, db.Migrate(ctx, pool))
