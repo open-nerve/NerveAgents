@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -25,9 +24,6 @@ import (
 const (
 	codeLifetime = 10 * time.Minute
 	listed       = 24 * time.Hour // how long a code is shown, and kept
-	// maxSystem is the length of the longest name of a platform or an
-	// architecture, in Unicode code points.
-	maxSystem = 200
 )
 
 // Service is the codes for enrolment.
@@ -69,8 +65,9 @@ func (s *Service) Create(ctx context.Context) (protocol.CreatedEnrollCode, error
 
 // installCommand is what the user runs on the new machine. Nothing in it needs
 // escaping inside single quotes: see what a public URL and a secret consist of.
+// A code may begin with "-", so it is joined to its option with "=".
 func (s *Service) installCommand(code string) string {
-	return fmt.Sprintf("curl -fsSL '%[1]s/edge/install.sh' | sh -s -- --server '%[1]s' --code '%[2]s'", s.publicURL, code)
+	return fmt.Sprintf("curl -fsSL '%[1]s/edge/install.sh' | sh -s -- --server='%[1]s' --code='%[2]s'", s.publicURL, code)
 }
 
 // List returns the codes of the last 24 hours, the newest first.
@@ -123,10 +120,6 @@ func (s *Service) Redeem(ctx context.Context, req protocol.EnrollRequest) (proto
 }
 
 func (s *Service) redeem(ctx context.Context, req protocol.EnrollRequest) (protocol.EnrollResponse, error) {
-	if utf8.RuneCountInString(req.Platform) > maxSystem || utf8.RuneCountInString(req.Arch) > maxSystem {
-		message := fmt.Sprintf("platform and arch have at most %d characters", maxSystem)
-		return protocol.EnrollResponse{}, apierr.New(protocol.ErrorCodeInvalidRequest, message)
-	}
 	hash, now := ids.Hash(req.Code), s.now()
 	var response protocol.EnrollResponse
 	err := s.store.Tx(ctx, func(tx *store.Tx) error {

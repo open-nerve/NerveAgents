@@ -176,15 +176,15 @@ func TestApp_MachineJoinsWithACodeFromThePage(t *testing.T) {
 	cookie := "Cookie: " + name
 
 	res := send(h, "POST", "/nerve/api/enroll-codes", "", cookie, origin)
-	require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+	require.Equal(t, http.StatusCreated, res.Code, res.Body.String())
 	created, err := protocol.Decode[protocol.CreatedEnrollCode]("CreatedEnrollCode", res.Body.Bytes())
 	require.NoError(t, err)
-	assert.Contains(t, created.InstallCommand, "--server 'https://example.com/nerve' ")
+	assert.Contains(t, created.InstallCommand, "--server='https://example.com/nerve' ")
 
 	// The edge program sends neither a cookie nor an origin.
 	res = send(h, "POST", "/nerve/api/edge/enroll",
 		`{"code":"`+created.Code+`","hostname":"build-box","platform":"linux","arch":"x64"}`)
-	require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+	require.Equal(t, http.StatusCreated, res.Code, res.Body.String())
 	require.NoError(t, protocol.Validate("EnrollResponse", res.Body.Bytes()))
 
 	res = send(h, "GET", "/nerve/api/machines", "", cookie)

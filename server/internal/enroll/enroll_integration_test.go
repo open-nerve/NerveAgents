@@ -107,7 +107,7 @@ func (s *site) send(method, path, body string) *httptest.ResponseRecorder {
 func (s *site) create() protocol.CreatedEnrollCode {
 	s.t.Helper()
 	res := s.send("POST", "/enroll-codes", "")
-	require.Equal(s.t, http.StatusOK, res.Code, res.Body.String())
+	require.Equal(s.t, http.StatusCreated, res.Code, res.Body.String())
 	var created protocol.CreatedEnrollCode
 	require.NoError(s.t, json.Unmarshal(res.Body.Bytes(), &created))
 	return created
@@ -147,7 +147,7 @@ func (s *site) redeem(code string) *httptest.ResponseRecorder {
 func (s *site) enrolled(req protocol.EnrollRequest) protocol.EnrollResponse {
 	s.t.Helper()
 	res := s.redeemAs(req)
-	require.Equal(s.t, http.StatusOK, res.Code, res.Body.String())
+	require.Equal(s.t, http.StatusCreated, res.Code, res.Body.String())
 	var response protocol.EnrollResponse
 	require.NoError(s.t, json.Unmarshal(res.Body.Bytes(), &response))
 	return response
@@ -189,28 +189,40 @@ func TestCreate_InstallCommand_PassesTheRightArguments(t *testing.T) {
 	for _, url := range []string{publicURL, "http://192.168.1.5:8080/nerve/a_b~c", "http://[::1]:8080"} {
 		s := newSite(t, url)
 		created := s.create()
-		bin, out := t.TempDir(), t.TempDir()
-		fake := func(name, script string) {
-			require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script), 0o700)) //nolint:gosec // it is run
+		// Some codes begin with "-", which must not look like another option.
+		dashed := "-" + strings.Repeat("a", 42)
+		for _, tc := range []struct{ command, code string }{
+			{created.InstallCommand, created.Code},
+			{s.enroll.InstallCommand(dashed), dashed},
+		} {
+			runInstallCommand(t, url, tc.command, tc.code)
 		}
-		fake("curl", `printf '%s\n' "$@" >"$OUT/curl"; echo the-script`)
-		fake("sh", `printf '%s\n' "$@" >"$OUT/sh"; cat >"$OUT/stdin"`)
-		ctx, cancel := context.WithTimeout(t.Context(), timeout)
-		defer cancel()
-		command := exec.CommandContext(ctx, "/bin/sh", "-c", created.InstallCommand) //nolint:gosec // that is what is tested
-		command.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "OUT=" + out}
-		output, err := command.CombinedOutput()
-		require.NoError(t, err, "%s", output)
-
-		read := func(name string) []string {
-			data, err := os.ReadFile(filepath.Join(out, name)) //nolint:gosec // our own directory
-			require.NoError(t, err)
-			return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
-		}
-		assert.Equal(t, []string{"-fsSL", url + "/edge/install.sh"}, read("curl"))
-		assert.Equal(t, []string{"-s", "--", "--server", url, "--code", created.Code}, read("sh"))
-		assert.Equal(t, []string{"the-script"}, read("stdin"))
 	}
+}
+
+func runInstallCommand(t *testing.T, url, installCommand, code string) {
+	t.Helper()
+	bin, out := t.TempDir(), t.TempDir()
+	fake := func(name, script string) {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script), 0o700)) //nolint:gosec // it is run
+	}
+	fake("curl", `printf '%s\n' "$@" >"$OUT/curl"; echo the-script`)
+	fake("sh", `printf '%s\n' "$@" >"$OUT/sh"; cat >"$OUT/stdin"`)
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	command := exec.CommandContext(ctx, "/bin/sh", "-c", installCommand) //nolint:gosec // that is what is tested
+	command.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "OUT=" + out}
+	output, err := command.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+
+	read := func(name string) []string {
+		data, err := os.ReadFile(filepath.Join(out, name)) //nolint:gosec // our own directory
+		require.NoError(t, err)
+		return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	}
+	assert.Equal(t, []string{"-fsSL", url + "/edge/install.sh"}, read("curl"))
+	assert.Equal(t, []string{"-s", "--", "--server=" + url, "--code=" + code}, read("sh"))
+	assert.Equal(t, []string{"the-script"}, read("stdin"))
 }
 
 func TestRedeem_MakesAMachineWithACredentialThatWorks(t *testing.T) {
@@ -314,39 +326,52 @@ func TestList_TheCodesOfTheLastDay_NewestFirst(t *testing.T) {
 	assert.ElementsMatch(t, []string{recent.ID, newest.ID}, stored())
 }
 
+// lockCodes keeps whoever wants to change a code waiting until tx ends. Its
+// connection is not from the pool, which the requests may use up.
+func (s *site) lockCodes() (*pgx.Conn, pgx.Tx) {
+	s.t.Helper()
+	conn, err := pgx.Connect(s.t.Context(), s.pool.Config().ConnString())
+	require.NoError(s.t, err)
+	tx, err := conn.Begin(s.t.Context())
+	require.NoError(s.t, err)
+	_, err = tx.Exec(s.t.Context(), `SELECT FROM enroll_code FOR UPDATE`)
+	require.NoError(s.t, err)
+	return conn, tx
+}
+
+// waitForBlocked returns once at least n statements wait for a lock.
+func waitForBlocked(t *testing.T, tx pgx.Tx, n int) {
+	t.Helper()
+	require.Eventually(t, func() (enough bool) {
+		// Within a transaction the statistics stand still unless cleared.
+		_, err := tx.Exec(t.Context(), `SELECT pg_stat_clear_snapshot()`)
+		require.NoError(t, err)
+		require.NoError(t, tx.QueryRow(t.Context(), `SELECT count(*) >= $1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock'`, n).Scan(&enough))
+		return enough
+	}, timeout, time.Millisecond)
+}
+
 // The code is held by a lock until several requests have got as far as they can,
 // so that they really meet.
 func TestRedeem_ManyAtTheSameTime_OnlyOneSucceeds(t *testing.T) {
 	s := newSite(t, publicURL)
 	created := s.create()
-	// Not from the pool, which the requests may use up.
-	watcher, err := pgx.Connect(t.Context(), s.pool.Config().ConnString())
-	require.NoError(t, err)
+	watcher, tx := s.lockCodes()
 	defer func() { _ = watcher.Close(context.Background()) }()
-	tx, err := watcher.Begin(t.Context())
-	require.NoError(t, err)
-	_, err = tx.Exec(t.Context(), `SELECT FROM enroll_code FOR UPDATE`)
-	require.NoError(t, err)
 
 	const requests = 20
 	answers := make(chan *httptest.ResponseRecorder, requests)
 	for range requests {
 		go func() { answers <- s.redeem(created.Code) }()
 	}
-	require.Eventually(t, func() (several bool) {
-		// Within a transaction the statistics stand still unless cleared.
-		_, err := tx.Exec(t.Context(), `SELECT pg_stat_clear_snapshot()`)
-		require.NoError(t, err)
-		require.NoError(t, tx.QueryRow(t.Context(), `SELECT count(*) > 1 FROM pg_stat_activity
-			WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&several))
-		return several
-	}, timeout, time.Millisecond)
+	waitForBlocked(t, tx, 2)
 	require.NoError(t, tx.Commit(t.Context()))
 
 	succeeded := 0
 	for range requests {
 		res := <-answers
-		if res.Code == http.StatusOK {
+		if res.Code == http.StatusCreated {
 			succeeded++
 			continue
 		}
@@ -413,12 +438,11 @@ func TestSecrets_AreNeitherStoredNorLoggedNorPushed(t *testing.T) {
 	assert.Contains(t, s.log.String(), string(protocol.ErrorCodeEnrollCodeInvalid))
 }
 
-func TestRedeem_ChecksWhatTheMachineSaysAboutItself(t *testing.T) {
+// What the machine says about itself is cut, not refused.
+func TestRedeem_ChecksTheRequestAndCutsWhatTheMachineSays(t *testing.T) {
 	s := newSite(t, publicURL)
 	created := s.create()
 	for _, spoil := range []func(*protocol.EnrollRequest){
-		func(r *protocol.EnrollRequest) { r.Platform = strings.Repeat("a", 201) },
-		func(r *protocol.EnrollRequest) { r.Arch = strings.Repeat("a", 201) },
 		func(r *protocol.EnrollRequest) { r.Platform = "" },
 		func(r *protocol.EnrollRequest) { r.Hostname = "" },
 	} {
@@ -430,10 +454,50 @@ func TestRedeem_ChecksWhatTheMachineSaysAboutItself(t *testing.T) {
 	assert.Zero(t, s.countMachines())
 
 	req := request(created.Code)
-	req.Platform, req.Arch = strings.Repeat("机", 200), strings.Repeat("a", 200)
+	req.Platform, req.Arch = strings.Repeat("机", 201), "\n"
 	req.Hostname = "box\n" + strings.Repeat("a", 300)
 	machine, err := s.machines.Get(t.Context(), s.enrolled(req).MachineID)
 	require.NoError(t, err)
 	assert.Equal(t, "box"+strings.Repeat("a", 197), machine.Name)
-	assert.Equal(t, req.Platform, machine.OS.Platform)
+	assert.Equal(t, &protocol.MachineOS{
+		Hostname: machine.Name, Platform: strings.Repeat("机", 200), Arch: "unknown",
+	}, machine.OS)
+}
+
+// Both change the same code at the same time: the one that the database serves
+// first wins, and the other learns why it did not.
+func TestRedeem_AndRevoke_ExactlyOneWins(t *testing.T) {
+	for name, redeemFirst := range map[string]bool{"redeeming first": true, "revoking first": false} {
+		t.Run(name, func(t *testing.T) {
+			s := newSite(t, publicURL)
+			created := s.create()
+			watcher, tx := s.lockCodes()
+			defer func() { _ = watcher.Close(context.Background()) }()
+
+			redeemed, revoked := make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)
+			redeem := func() { redeemed <- s.redeem(created.Code) }
+			revoke := func() { revoked <- s.revoke(created.ID) }
+			first, second := redeem, revoke
+			if !redeemFirst {
+				first, second = revoke, redeem
+			}
+			go first()
+			waitForBlocked(t, tx, 1)
+			go second()
+			waitForBlocked(t, tx, 2)
+			require.NoError(t, tx.Commit(t.Context()))
+
+			redemption, revocation := <-redeemed, <-revoked
+			if redemption.Code == http.StatusCreated {
+				requireError(t, revocation, 409, protocol.ErrorCodeEnrollCodeUsed)
+				assert.Equal(t, 1, s.countMachines())
+				assert.Equal(t, protocol.EnrollCodeStatusUsed, s.list()[0].Status)
+			} else {
+				require.Equal(t, http.StatusNoContent, revocation.Code, revocation.Body.String())
+				requireError(t, redemption, 409, protocol.ErrorCodeEnrollCodeRevoked)
+				assert.Zero(t, s.countMachines())
+				assert.Equal(t, protocol.EnrollCodeStatusRevoked, s.list()[0].Status)
+			}
+		})
+	}
 }

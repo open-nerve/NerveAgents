@@ -26,8 +26,8 @@ func Check(name string) (string, error) {
 	return name, nil
 }
 
-// Fit makes a name out of a text that cannot be refused, such as the host name
-// of a machine: without control characters, and cut to MaxLength. It returns ""
+// Fit makes a text that cannot be refused, such as what a machine reports about
+// itself, fit to be shown as a name is: without control characters, and cut to MaxLength. It returns ""
 // if nothing is left.
 func Fit(text string) string {
 	text = strings.TrimSpace(strings.Map(func(r rune) rune {

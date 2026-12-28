@@ -38,21 +38,32 @@ func (s *Service) Hello(ctx context.Context, h *protocol.Hello) (*protocol.Hello
 	if subtle.ConstantTimeCompare(ids.Hash(h.Credential), row.CredentialHash) != 1 {
 		return credentialInvalid(), nil
 	}
-	n, err := s.store.Read().SetMachineVersions(ctx, dbgen.SetMachineVersionsParams{
-		ID: h.MachineID, EdgeVersion: h.EdgeVersion,
-		// The protocol sets no upper limit, the column has one.
-		ProtocolVersion: int32(min(h.ProtocolVersion, math.MaxInt32)), //nolint:gosec // at least 1
+	current := h.ProtocolVersion == protocol.Version
+	found := false
+	err = s.store.TxToEnd(ctx, s.timeout, func(ctx context.Context, tx *store.Tx) error {
+		n, err := tx.SetMachineVersions(ctx, dbgen.SetMachineVersionsParams{
+			ID: h.MachineID, CredentialHash: row.CredentialHash, EdgeVersion: reportedVersion(h.EdgeVersion),
+			// The protocol sets no upper limit, the column has one.
+			ProtocolVersion: int32(min(h.ProtocolVersion, math.MaxInt32)), //nolint:gosec // at least 1
+		})
+		if err != nil {
+			return fmt.Errorf("store the versions of the machine: %w", err)
+		}
+		found = n > 0
+		if found && !current {
+			tx.AfterCommit(func() { s.announce(ctx, h.MachineID) }) // it needs an upgrade now
+		}
+		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("store the versions of the machine: %w", err)
+		return nil, err
 	}
-	if n == 0 {
+	if !found {
 		return credentialInvalid(), nil // removed in the meantime
 	}
-	if h.ProtocolVersion == protocol.Version {
+	if current {
 		return nil, nil
 	}
-	s.announce(ctx, h.MachineID) // it needs an upgrade now
 	required := protocol.Version
 	return &protocol.HelloRejected{
 		Type: protocol.HelloRejectedTypeHelloRejected, Reason: protocol.HelloRejectedReasonProtocolMismatch,
@@ -73,27 +84,25 @@ func (s *Service) UpdateStatus(ctx context.Context, machineID string, status *pr
 	if !ids.Valid(machineID) {
 		return store.ErrNotFound
 	}
-	system, err := json.Marshal(fitted(status.OS))
+	system, err := json.Marshal(reportedOS(status.OS))
 	if err != nil {
 		return fmt.Errorf("encode the system of the machine: %w", err)
 	}
-	agents := status.Agents
-	if agents == nil {
-		agents = []protocol.AgentStatus{} // the column takes no null, nor do the pages
-	}
-	list, err := json.Marshal(agents)
+	list, err := json.Marshal(reportedAgents(status.Agents))
 	if err != nil {
 		return fmt.Errorf("encode the agents of the machine: %w", err)
 	}
-	n, err := s.store.Read().SetMachineStatus(ctx, dbgen.SetMachineStatusParams{ID: machineID, OS: system, Agents: list})
-	if err != nil {
-		return fmt.Errorf("store the status of the machine: %w", err)
-	}
-	if n == 0 {
-		return store.ErrNotFound
-	}
-	s.announce(ctx, machineID)
-	return nil
+	return s.store.TxToEnd(ctx, s.timeout, func(ctx context.Context, tx *store.Tx) error {
+		n, err := tx.SetMachineStatus(ctx, dbgen.SetMachineStatusParams{ID: machineID, OS: system, Agents: list})
+		if err != nil {
+			return fmt.Errorf("store the status of the machine: %w", err)
+		}
+		if n == 0 {
+			return store.ErrNotFound
+		}
+		tx.AfterCommit(func() { s.announce(ctx, machineID) })
+		return nil
+	})
 }
 
 // Seen notes that the machine has just been heard from. It returns

@@ -48,6 +48,7 @@ type site struct {
 	online   map[string]bool
 	onOnline func() // called once, by the next question whether a machine is online
 	removed  []string
+	onRemove func() // called by OnRemoved
 }
 
 func newSite(t *testing.T) *site {
@@ -60,8 +61,12 @@ func newSite(t *testing.T) *site {
 	s.machines = machines.New(s.store, s.isOnline, s.clock)
 	s.machines.OnRemoved(func(id string) {
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		s.removed = append(s.removed, id)
+		hook := s.onRemove
+		s.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 	})
 	r := chi.NewRouter()
 	s.machines.Routes(r)
@@ -382,6 +387,107 @@ func TestUpdateStatus_IsStoredListedAndAnnounced(t *testing.T) {
 	assert.Empty(t, s.events(n))
 }
 
+func TestUpdateStatus_TextsAreCutAndNeverRefused(t *testing.T) {
+	s := newSite(t)
+	id, _ := s.add(linux)
+	long, cut := "\n"+strings.Repeat("机", 300), strings.Repeat("机", 200)
+	empty := "\x1b \n"
+	require.NoError(t, s.machines.UpdateStatus(t.Context(), id, &protocol.MachineStatus{
+		OS: protocol.MachineOS{Platform: long, Arch: long, Hostname: long},
+		Agents: []protocol.AgentStatus{
+			{Kind: protocol.AgentKindCodex, Version: &long, MinVersion: &long, VerifiedVersion: &long, Plan: &long},
+			{Kind: protocol.AgentKindCodex, Version: &empty, MinVersion: &empty, VerifiedVersion: &empty, Plan: &empty},
+		},
+	}))
+	machine := s.get(id)
+	assert.Equal(t, &protocol.MachineOS{Platform: cut, Arch: cut, Hostname: cut}, machine.OS)
+	assert.Equal(t, []protocol.AgentStatus{
+		{Kind: protocol.AgentKindCodex, Version: &cut, MinVersion: &cut, VerifiedVersion: &cut, Plan: &cut},
+		{Kind: protocol.AgentKindCodex},
+	}, machine.Agents)
+
+	require.NoError(t, s.machines.UpdateStatus(t.Context(), id, &protocol.MachineStatus{
+		OS: protocol.MachineOS{Platform: empty, Arch: empty, Hostname: empty},
+	}))
+	assert.Equal(t, &protocol.MachineOS{Platform: "unknown", Arch: "unknown", Hostname: "machine"}, s.get(id).OS)
+}
+
+func TestHello_EdgeVersionIsCut(t *testing.T) {
+	s := newSite(t)
+	id, credential := s.add(linux)
+	for given, want := range map[string]string{strings.Repeat("1", 300): strings.Repeat("1", 200), "\n": "unknown"} {
+		rejected, err := s.machines.Hello(t.Context(), &protocol.Hello{
+			MachineID: id, Credential: credential, ProtocolVersion: protocol.Version, EdgeVersion: given,
+		})
+		require.NoError(t, err)
+		require.Nil(t, rejected)
+		assert.Equal(t, want, *s.get(id).EdgeVersion)
+	}
+}
+
+// The removal comes after the credential has been checked, and before the
+// versions are stored.
+func TestHello_RemovedWhileItIsChecked_IsRejected(t *testing.T) {
+	for name, removal := range map[string]string{
+		"the credential is gone": `UPDATE machine SET credential_hash = ''`,
+		"all of it is gone":      `DELETE FROM machine`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSite(t)
+			id, credential := s.add(linux)
+			tx, err := s.pool.Begin(t.Context())
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback(context.Background()) }()
+			_, err = tx.Exec(t.Context(), `SELECT FROM machine FOR UPDATE`)
+			require.NoError(t, err)
+
+			answer := make(chan *protocol.HelloRejected, 1)
+			go func() { answer <- s.hello(id, credential, protocol.Version) }()
+			s.waitFor(blocked)
+			_, err = tx.Exec(t.Context(), removal)
+			require.NoError(t, err)
+			require.NoError(t, tx.Commit(t.Context()))
+
+			rejected := <-answer
+			require.NotNil(t, rejected)
+			assert.Equal(t, protocol.HelloRejectedReasonCredentialInvalid, rejected.Reason)
+		})
+	}
+}
+
+// What a machine reports is stored and announced even if its connection ends
+// meanwhile: the database could carry it out, and nobody would be told.
+func TestEdgeUpdates_ConnectionEndsMeanwhile_AreFinishedAndAnnounced(t *testing.T) {
+	for name, report := range map[string]func(s *site, ctx context.Context, id, credential string) error{
+		"status": func(s *site, ctx context.Context, id, _ string) error {
+			return s.machines.UpdateStatus(ctx, id, &protocol.MachineStatus{OS: linux})
+		},
+		"versions": func(s *site, ctx context.Context, id, credential string) error {
+			_, err := s.machines.Hello(ctx, &protocol.Hello{
+				MachineID: id, Credential: credential, ProtocolVersion: protocol.Version + 1, EdgeVersion: "2",
+			})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSite(t)
+			id, credential := s.add(linux)
+			n := s.count()
+			release := s.lockRow()
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- report(s, ctx, id, credential) }()
+			s.waitFor(blocked)
+			cancel()
+			mustWait(t, done)
+			release()
+
+			require.NoError(t, <-done)
+			assert.Equal(t, []push.Event{pushed(s.get(id))}, s.events(n))
+		})
+	}
+}
+
 func TestSeen_StoresTheTime(t *testing.T) {
 	s := newSite(t)
 	id, _ := s.add(linux)
@@ -455,6 +561,26 @@ func TestAnnounce_WhileTheMachineIsRenamed_TheLastEventIsTheNewest(t *testing.T)
 	events := s.events(n)
 	require.Len(t, events, 2)
 	assert.Equal(t, pushed(s.get(id)), events[1])
+}
+
+func TestRename_ChangedAgainBeforeItIsAnnounced_AnswersWithTheNewest(t *testing.T) {
+	s := newSite(t)
+	id, _ := s.add(linux)
+	release := s.holdAnnouncement(id)
+
+	renamed := make(chan *httptest.ResponseRecorder, 1)
+	go func() { renamed <- s.rename(id, "new name") }()
+	s.waitFor(`SELECT EXISTS (SELECT FROM machine WHERE name = 'new name')`)
+	s.execute(`UPDATE machine SET name = 'newer name'`)
+	release()
+
+	res := <-renamed
+	require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+	var answer protocol.Machine
+	require.NoError(t, json.Unmarshal(res.Body.Bytes(), &answer))
+	assert.Equal(t, "newer name", answer.Name)
+	events := s.recorder.Events()
+	assert.Equal(t, pushed(answer), events[len(events)-1])
 }
 
 func TestAnnounce_WhileTheMachineIsRemoved_TheRemovalComesLast(t *testing.T) {
@@ -583,18 +709,125 @@ func TestRemove_DatabaseThatDoesNotAnswer_IsGivenUp(t *testing.T) {
 	assert.Empty(t, s.allRemoved())
 }
 
-// Whether it has been carried out is not known then: the connection is closed,
-// but the pages are not told something that may be untrue.
-func TestRemove_CommitFails_ClosesTheConnectionOnly(t *testing.T) {
+// holdDeletion keeps the deletion of a machine, and nothing else, from going on
+// until release.
+func (s *site) holdDeletion() (release func()) {
+	s.t.Helper()
+	s.execute(`CREATE FUNCTION held() RETURNS trigger LANGUAGE plpgsql AS
+		$$ BEGIN PERFORM pg_advisory_xact_lock(1); RETURN OLD; END $$`)
+	s.execute(`CREATE TRIGGER held BEFORE DELETE ON machine FOR EACH ROW EXECUTE FUNCTION held()`)
+	tx, err := s.pool.Begin(s.t.Context())
+	require.NoError(s.t, err)
+	s.t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	_, err = tx.Exec(s.t.Context(), `SELECT pg_advisory_xact_lock(1)`)
+	require.NoError(s.t, err)
+	return func() { require.NoError(s.t, tx.Commit(s.t.Context())) }
+}
+
+func (s *site) requireRefused(id, credential string) {
+	s.t.Helper()
+	rejected := s.hello(id, credential, protocol.Version)
+	require.NotNil(s.t, rejected)
+	assert.Equal(s.t, protocol.HelloRejectedReasonCredentialInvalid, rejected.Reason)
+}
+
+// Deleting a long history takes long. The machine is out before that.
+func TestRemove_WhileTheDataIsDeleted_TheCredentialIsAlreadyRefused(t *testing.T) {
+	s := newSite(t)
+	id, credential := s.add(linux)
+	n := s.count()
+	release := s.holdDeletion()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- s.send("DELETE", "/machines/"+id, "") }()
+	s.waitFor(blocked)
+
+	s.requireRefused(id, credential)
+	assert.Equal(t, []string{id}, s.allRemoved())
+	assert.Empty(t, s.events(n), "not gone yet")
+
+	release()
+	assert.Equal(t, http.StatusNoContent, (<-done).Code)
+	assert.Equal(t, []push.Event{removedPush(id)}, s.events(n))
+}
+
+func TestRemove_DataCannotBeDeletedInTime_TheMachineStaysOutAndCanBeRemovedAgain(t *testing.T) {
+	s := newSite(t)
+	id, credential := s.add(linux)
+	n := s.count()
+	release := s.holdDeletion()
+	s.machines.SetDeleteTimeout(100 * time.Millisecond)
+
+	requireError(t, s.send("DELETE", "/machines/"+id, ""), 500, protocol.ErrorCodeInternal)
+	s.requireRefused(id, credential)
+	assert.Equal(t, []string{id}, s.allRemoved())
+	assert.Equal(t, protocol.MachineStateOffline, s.get(id).Status)
+	assert.Equal(t, []push.Event{pushed(s.get(id))}, s.events(n), "still listed")
+
+	release()
+	s.machines.SetDeleteTimeout(timeout)
+	n = s.count()
+	require.Equal(t, http.StatusNoContent, s.send("DELETE", "/machines/"+id, "").Code)
+	assert.Equal(t, []push.Event{removedPush(id)}, s.events(n))
+	s.waitFor(`SELECT NOT EXISTS (SELECT FROM machine)`)
+}
+
+// The browser leaves between the two steps: the second one is still carried out.
+func TestRemove_ClientGoesAwayBetweenTheSteps_IsFinished(t *testing.T) {
 	s := newSite(t)
 	id, _ := s.add(linux)
 	n := s.count()
-	s.execute(`CREATE FUNCTION broken() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'broken'; END $$`)
+	ctx, cancel := context.WithCancel(t.Context())
+	s.onRemove = cancel
+
+	assert.Equal(t, http.StatusNoContent, s.send("DELETE", "/machines/"+id, "", until(ctx)).Code)
+	assert.Error(t, ctx.Err())
+	assert.Equal(t, []push.Event{removedPush(id)}, s.events(n))
+}
+
+// failCommit makes the transaction that deletes a machine fail when it commits.
+// The sequence tells, although the transaction is rolled back, that it has got
+// there.
+func (s *site) failCommit() {
+	s.execute(`CREATE SEQUENCE commits`)
+	s.execute(`CREATE FUNCTION broken() RETURNS trigger LANGUAGE plpgsql AS
+		$$ BEGIN PERFORM nextval('commits'); RAISE EXCEPTION 'broken'; END $$`)
 	s.execute(`CREATE CONSTRAINT TRIGGER broken AFTER DELETE ON machine DEFERRABLE INITIALLY DEFERRED
 		FOR EACH ROW EXECUTE FUNCTION broken()`)
+}
+
+func TestRemove_CommitFails_TheMachineIsStillThere(t *testing.T) {
+	s := newSite(t)
+	id, credential := s.add(linux)
+	n := s.count()
+	s.failCommit()
 	requireError(t, s.send("DELETE", "/machines/"+id, ""), 500, protocol.ErrorCodeInternal)
+	s.requireRefused(id, credential)
 	assert.Equal(t, []string{id}, s.allRemoved())
-	assert.Empty(t, s.events(n))
+	assert.Equal(t, []push.Event{pushed(s.get(id))}, s.events(n))
+}
+
+// A commit that reports an error may have been carried out. That cannot be
+// brought about here, so the row is deleted behind the back of the service
+// before it looks.
+func TestRemove_CommitReportsAnErrorButTheMachineIsGone_IsAnnounced(t *testing.T) {
+	s := newSite(t)
+	id, _ := s.add(linux)
+	other, _ := s.add(linux)
+	n := s.count()
+	s.failCommit()
+	release := s.holdAnnouncement(other) // so that it cannot look yet
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- s.send("DELETE", "/machines/"+id, "") }()
+	s.waitFor(`SELECT is_called FROM commits`)
+	s.execute(`ALTER TABLE machine DISABLE TRIGGER broken`) // waits for the rollback
+	s.execute(`DELETE FROM machine WHERE id = $1`, id)
+	release()
+
+	requireError(t, <-done, 500, protocol.ErrorCodeInternal)
+	events := s.events(n)
+	require.Len(t, events, 2)
+	assert.Equal(t, removedPush(id), events[1])
 }
 
 func TestRoutes_DatabaseFails_IsNotMachineNotFound(t *testing.T) {

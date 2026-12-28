@@ -128,6 +128,19 @@ func (q *Queries) RenameMachine(ctx context.Context, arg RenameMachineParams) (M
 	return i, err
 }
 
+const revokeMachineCredential = `-- name: RevokeMachineCredential :execrows
+UPDATE machine SET credential_hash = ''::bytea WHERE id = $1
+`
+
+// No credential has an empty hash, so none is accepted any more.
+func (q *Queries) RevokeMachineCredential(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, revokeMachineCredential, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const setMachineSeen = `-- name: SetMachineSeen :execrows
 UPDATE machine SET last_seen_at = $1::timestamptz WHERE id = $2
 `
@@ -165,17 +178,24 @@ func (q *Queries) SetMachineStatus(ctx context.Context, arg SetMachineStatusPara
 
 const setMachineVersions = `-- name: SetMachineVersions :execrows
 UPDATE machine SET edge_version = $1::text, protocol_version = $2::integer
-WHERE id = $3
+WHERE id = $3 AND credential_hash = $4
 `
 
 type SetMachineVersionsParams struct {
 	EdgeVersion     string
 	ProtocolVersion int32
 	ID              string
+	CredentialHash  []byte
 }
 
+// Changes nothing if the credential has been revoked since it was checked.
 func (q *Queries) SetMachineVersions(ctx context.Context, arg SetMachineVersionsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, setMachineVersions, arg.EdgeVersion, arg.ProtocolVersion, arg.ID)
+	result, err := q.db.Exec(ctx, setMachineVersions,
+		arg.EdgeVersion,
+		arg.ProtocolVersion,
+		arg.ID,
+		arg.CredentialHash,
+	)
 	if err != nil {
 		return 0, err
 	}
