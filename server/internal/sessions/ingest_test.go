@@ -634,7 +634,7 @@ func TestRecords_StoredOneByOne_EachHasTheFullLimit(t *testing.T) {
 func TestRecords_NobodyKnowsWhetherTheyAreStored_AreNotConfirmed(t *testing.T) {
 	for name, carriedOut := range map[string]bool{"they are": true, "they are not": false} {
 		t.Run(name, func(t *testing.T) {
-			var line testutil.DatabaseLine
+			var line testutil.Line
 			pool := testutil.NewDB(t)
 			s := newSiteOn(t, pool, line.Pool(t, pool, 2), sessions.Options{})
 			s.store.SetEndTimeout(100 * time.Millisecond)

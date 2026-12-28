@@ -51,8 +51,8 @@ type life struct {
 	process
 	server *restless
 	number int
-	plug   *plug // of all connections but those to the database
-	db     *plug
+	line   *testutil.Line // of all connections but those to the database
+	db     *testutil.Line
 
 	mu        sync.Mutex
 	over      *ending // once it is ending
@@ -150,8 +150,8 @@ func (s *restless) endLife(e ending) (begun bool) {
 	}
 	l.over, l.overSince = &e, time.Now()
 	if e.crash {
-		l.plug.pull(nil)
-		l.db.pull(nil)
+		l.line.Cut(nil)
+		l.db.Cut(nil)
 	}
 	s.round.note("server %d: %s", l.number, e)
 	s.endings <- e // there is room, as each has one end
@@ -257,7 +257,7 @@ func (l *life) close(t *testing.T) {
 // start returns false if the server does not start for a reason that the test does not know.
 func (s *restless) start() bool {
 	for {
-		l := &life{server: s, plug: newPlug(), db: newPlug(), prompted: map[*pgx.Conn]bool{}}
+		l := &life{server: s, line: &testutil.Line{}, db: &testutil.Line{}, prompted: map[*pgx.Conn]bool{}}
 		s.mu.Lock()
 		s.all = append(s.all, l)
 		l.number = len(s.all)
@@ -284,10 +284,7 @@ func (s *restless) start() bool {
 
 func (l *life) start(ctx context.Context) error {
 	c := l.server.pool.Config()
-	dial := c.ConnConfig.DialFunc
-	c.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return l.db.in(dial(ctx, network, addr))
-	}
+	l.db.Carry(c)
 	c.ConnConfig.RuntimeParams["application_name"] = l.name()
 	c.ConnConfig.Tracer = l
 	var err error
@@ -296,7 +293,7 @@ func (l *life) start(ctx context.Context) error {
 	}
 	l.redis = testutil.SharedRedis(l.server.t, func(o *redis.Options) {
 		o.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return l.plug.in((&net.Dialer{}).DialContext(ctx, network, addr))
+			return l.line.Through((&net.Dialer{}).DialContext(ctx, network, addr))
 		}
 	})
 	l.app, err = start(ctx, Deps{
@@ -311,7 +308,7 @@ func (l *life) start(ctx context.Context) error {
 		l.server.t.Errorf("server %d has started and says of %d commands that they wait or are sent, when no machine is connected", l.number, n)
 	}
 	l.http = httptest.NewUnstartedServer(l.app.Handler())
-	l.http.Listener = pluggedListener{l.http.Listener, l.plug}
+	l.http.Listener = listenerOver{l.http.Listener, l.line}
 	l.http.Start()
 	return nil
 }
@@ -368,14 +365,14 @@ func (l *life) statement(conn *pgx.Conn, sql string, answered bool) {
 		l.broken = append(l.broken, time.Now())
 		l.mu.Unlock()
 		s.round.note("server %d: a connection to the database breaks at: %s, carried out: %v, in a transaction: %v", l.number, firstLine(sql), hit.answered, inTx)
-		line := conn.PgConn().Conn().(*plugged)
+		broken := conn.PgConn().Conn().(*testutil.LineConn)
 		if hit.answered {
-			line.deaf.Store(true)
+			broken.LoseAnswer()
 		} else {
-			_ = line.Close()
+			_ = broken.Close()
 		}
 		if hit.outage > 0 {
-			l.loseDatabase(hit.outage, line)
+			l.loseDatabase(hit.outage, broken)
 		}
 		s.round.databaseBroke(*hit)
 		return
@@ -390,19 +387,19 @@ func (l *life) statement(conn *pgx.Conn, sql string, answered bool) {
 
 // loseDatabase ends all connections to the database but one, on which something may still be
 // on its way, and lets no new ones through for so long.
-func (l *life) loseDatabase(outage time.Duration, spared *plugged) {
+func (l *life) loseDatabase(outage time.Duration, spared *testutil.LineConn) {
 	l.server.round.note("server %d: there is no database for %v", l.number, outage)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.back = time.Now().Add(time.Hour)
-	l.db.pull(spared.Conn)
+	l.db.Cut(spared)
 	time.AfterFunc(outage, func() {
 		l.pool.Reset() // or it would only find out one after the other which connections are dead
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		l.back = time.Now()
 		if l.over == nil || !l.over.crash {
-			l.db.mend()
+			l.db.Repair()
 		}
 	})
 }
@@ -419,87 +416,17 @@ func firstLine(sql string) string {
 	return line
 }
 
-// plug is what connects a server with the rest of the world. When it is pulled, all
-// connections end at once and there are no new ones. That is what the operating system
-// does when a program is killed: what was sent still arrives, and nothing comes after it.
-type plug struct {
-	mu     sync.Mutex
-	pulled bool
-	conns  map[net.Conn]struct{}
-}
-
-func newPlug() *plug { return &plug{conns: map[net.Conn]struct{}{}} }
-
-// pull spares one connection, or none if that is nil.
-func (p *plug) pull(spared net.Conn) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.pulled = true
-	for conn := range p.conns {
-		if conn != spared {
-			_ = conn.Close()
-			delete(p.conns, conn)
-		}
-	}
-}
-
-// mend lets new connections through again.
-func (p *plug) mend() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.pulled = false
-}
-
-func (p *plug) in(conn net.Conn, err error) (net.Conn, error) {
-	if err != nil {
-		return nil, err
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.pulled {
-		_ = conn.Close()
-		return nil, net.ErrClosed
-	}
-	p.conns[conn] = struct{}{}
-	return &plugged{Conn: conn, plug: p}, nil
-}
-
-type plugged struct {
-	net.Conn
-	plug *plug
-	deaf atomic.Bool // it breaks when the next answer comes, which is lost
-}
-
-func (c *plugged) Read(b []byte) (int, error) {
-	n, err := c.Conn.Read(b)
-	if err == nil && c.deaf.Load() {
-		_ = c.Close()
-		return 0, net.ErrClosed
-	}
-	return n, err
-}
-
-func (c *plugged) Close() error {
-	c.plug.mu.Lock()
-	defer c.plug.mu.Unlock()
-	if _, open := c.plug.conns[c.Conn]; !open {
-		return nil
-	}
-	delete(c.plug.conns, c.Conn)
-	return c.Conn.Close()
-}
-
-type pluggedListener struct {
+type listenerOver struct {
 	net.Listener
-	plug *plug
+	line *testutil.Line
 }
 
-func (l pluggedListener) Accept() (net.Conn, error) {
+func (l listenerOver) Accept() (net.Conn, error) {
 	conn, err := l.Listener.Accept()
 	if err != nil {
 		return nil, err
 	}
-	if in, err := l.plug.in(conn, nil); err == nil {
+	if in, err := l.line.Through(conn, nil); err == nil {
 		return in, nil
 	}
 	return conn, nil // which is closed

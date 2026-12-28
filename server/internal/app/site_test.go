@@ -44,7 +44,7 @@ type center struct {
 	pool    *pgxpool.Pool // of the test, not of the server
 	limits  limits        // of the next start
 	network *testutil.HeldNetwork
-	line    testutil.DatabaseLine
+	line    testutil.Line
 
 	mu      sync.Mutex
 	current *process

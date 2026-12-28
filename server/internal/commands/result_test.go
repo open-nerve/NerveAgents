@@ -54,7 +54,7 @@ func TestResult_NobodyKnowsWhetherItIsStored_IsNotConfirmed(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := newSite(t, commands.Options{})
 			id := s.createPrompt()
-			var line testutil.DatabaseLine
+			var line testutil.Line
 			s.store = store.New(line.Pool(t, s.pool, 2), s.recorder)
 			s.store.SetEndTimeout(100 * time.Millisecond)
 			s.commands = commands.New(s.store, s.machine, s.clock, commands.Options{})

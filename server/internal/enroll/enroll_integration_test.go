@@ -297,7 +297,7 @@ func TestRevoke(t *testing.T) {
 // when it is not, nor the other way round.
 func TestRevoke_TheDatabaseIsLostDuringTheCommit(t *testing.T) {
 	s := newSite(t, publicURL)
-	var line testutil.DatabaseLine
+	var line testutil.Line
 	st := store.New(line.Pool(t, s.pool, 2), s.recorder)
 	st.SetEndTimeout(100 * time.Millisecond)
 	service := enroll.New(st, publicURL, s.clock, s.machines)

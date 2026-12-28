@@ -22,7 +22,7 @@ import (
 type unsure struct {
 	t         *testing.T
 	pool      *pgxpool.Pool // which does not break
-	line      testutil.DatabaseLine
+	line      testutil.Line
 	store     *store.Store
 	published messages
 	unknown   int // how often OnOutcomeUnknown was called
