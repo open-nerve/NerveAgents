@@ -1,5 +1,6 @@
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { ApprovalDetail } from '@nerveagents/protocol'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Diff, Step } from '../fake-agent/scenario.js'
 import { cleanup, slow, start, type Started } from './helpers.js'
@@ -163,9 +164,255 @@ describe('an approval', { timeout: 30_000 }, () => {
       turns: [[edit, { do: 'permission', toolId: 'c1', title: 'Edit files' }]],
     })
     const { approvalId, detail } = await asked(s)
-    expect(detail).toEqual({ diffs: diffs.slice(0, 1000), truncated: true })
+    expect(detail).toEqual({
+      diffs: diffs.slice(0, 1000),
+      paths: ['/work/1000'],
+      truncated: true,
+    })
     await s.manager.answerApproval('s1', approvalId, 'yes')
     await s.ended()
     await s.expectWorks()
+  })
+})
+
+// 每一种都照 codex-acp 2.18.0 真正发出来的样子写：用它自己的代码生成，再抄到这里
+describe('an approval shows everything it grants', { timeout: 30_000 }, () => {
+  const wrapped = (text: string) => ({ command: `/bin/bash -lc '${text}'`, cwd: '/work' })
+  const running = (text: string, wire = {}): Step => ({
+    ...{ do: 'tool', id: 'c1', kind: 'execute', titles: [text], command: wrapped(text) },
+    wire: { content: [{ type: 'terminal', terminalId: 'c1' }], ...wire },
+  })
+  const request = (title: string | undefined, wire: object, toolId?: string): Step => ({
+    ...{ do: 'permission', wire: { kind: 'execute', ...wire } },
+    ...(title !== undefined && { title }),
+    ...(toolId !== undefined && { toolId }),
+  })
+  const text = (value: string) => ({ type: 'content', content: { type: 'text', text: value } })
+  const json = (value: unknown) => JSON.stringify(value, null, 2)
+  const locations = (...paths: string[]) => paths.map((path) => ({ path }))
+
+  const url = 'https://registry.example.com'
+  const permissions = {
+    network: { enabled: true },
+    fileSystem: {
+      read: ['/data/in'],
+      write: ['/data/out'],
+      entries: [
+        { access: 'write', path: { type: 'path', path: '/data/more' } },
+        { access: 'read', path: { type: 'glob_pattern', pattern: '/logs/**' } },
+        { access: 'write', path: { type: 'special', value: { kind: 'tmpdir' } } },
+      ],
+    },
+  }
+  const granted = {
+    paths: ['/data/in', '/data/out', '/data/more'],
+    notes: [
+      'Enable network access\nread filesystem pattern /logs/**\n' +
+        'write Codex filesystem scope {"kind":"tmpdir"}',
+    ],
+  }
+  const grantedOnWire = {
+    locations: locations(...granted.paths),
+    content: granted.notes.map(text),
+  }
+  const onlyPath = { network: null, fileSystem: { read: null, write: ['/data/out'] } }
+  const tool = { server: 'files', tool: 'write', arguments: { path: '/etc/x', text: 'hi' } }
+  const question = 'Allow the files MCP server to run tool "write"?'
+  const form = {
+    serverName: 'files',
+    description: question,
+    schema: { type: 'object', properties: {} },
+  }
+  const link = { serverName: 'files', description: 'Sign in', url: 'https://files.example.com/a' }
+  const plan = { plan: '1. first\n2. second' }
+  const diff = (path: string, oldText: string | null, newText: string) => ({
+    path,
+    oldText,
+    newText,
+  })
+  const shown = [
+    diff('/work/new.txt', 'a\n', 'b\n'),
+    diff('/work/moved.txt', '', ''),
+    diff('/work/gone.txt', 'bye\n', ''),
+    diff('/work/two.txt', 'a\n', 'b\n'),
+    diff('/work/two.txt', 'c\n', 'd\n'),
+  ]
+  const touched = locations(
+    ...['/work/old.txt', '/work/new.txt', '/work/same.txt', '/work/moved.txt'],
+    ...['/work/huge.txt', '/work/broken.txt', '/work/gone.txt', '/work/two.txt'],
+  )
+  const image = {
+    type: 'content',
+    content: { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+  }
+  const noNewText = { type: 'diff', path: '/work/a.txt', oldText: 'a' }
+
+  const cases: [string, Step[], ApprovalDetail][] = [
+    [
+      'nothing but a command',
+      [running('make'), request('make', { rawInput: wrapped('make') }, 'c1')],
+      wrapped('make'),
+    ],
+    [
+      'a command that reads a file',
+      [
+        running('cat /etc/x', { locations: locations('/etc/x') }),
+        request(
+          "Read file '/etc/x'",
+          { rawInput: wrapped('cat /etc/x'), locations: locations('/etc/x') },
+          'c1',
+        ),
+      ],
+      { ...wrapped('cat /etc/x'), paths: ['/etc/x'] },
+    ],
+    [
+      'a command that wants a host',
+      [
+        running('npm i'),
+        request(
+          'https network access to registry.example.com',
+          {
+            rawInput: { ...wrapped('npm i'), url },
+            content: [text('https access to registry.example.com')],
+          },
+          'c1',
+        ),
+      ],
+      {
+        ...wrapped('npm i'),
+        notes: ['https access to registry.example.com'],
+        otherInput: json({ url }),
+      },
+    ],
+    [
+      'a host only, not over http',
+      [
+        running('npm i'),
+        request(
+          'socks5Tcp network access to example.com',
+          { content: [text('socks5Tcp access to example.com')] },
+          'c1',
+        ),
+      ],
+      { ...wrapped('npm i'), notes: ['socks5Tcp access to example.com'] },
+    ],
+    [
+      'a command with extra permissions',
+      [
+        running('make'),
+        request(
+          'make',
+          {
+            rawInput: { ...wrapped('make'), additionalPermissions: permissions },
+            ...grantedOnWire,
+          },
+          'c1',
+        ),
+      ],
+      {
+        ...wrapped('make'),
+        ...granted,
+        otherInput: json({ additionalPermissions: permissions }),
+      },
+    ],
+    [
+      'permissions of the sandbox',
+      [
+        request('Additional sandbox permissions', {
+          ...{ name: 'request_permissions', kind: 'other', ...grantedOnWire },
+          rawInput: { permissions, cwd: '/work', environmentId: null },
+        }),
+      ],
+      { cwd: '/work', ...granted, otherInput: json({ permissions, environmentId: null }) },
+    ],
+    [
+      'permissions of the sandbox for one path, without any text',
+      [
+        request('Additional sandbox permissions', {
+          ...{ name: 'request_permissions', kind: 'other', locations: locations('/data/out') },
+          rawInput: { permissions: onlyPath, cwd: '/work', environmentId: null },
+        }),
+      ],
+      {
+        cwd: '/work',
+        paths: ['/data/out'],
+        otherInput: json({ permissions: onlyPath, environmentId: null }),
+      },
+    ],
+    [
+      // 请求里只有工具调用的编号，工具和参数都在前面的 tool_call 里
+      'a tool of an MCP server',
+      [
+        {
+          ...{ do: 'tool', id: 'c1', kind: 'execute', titles: ['files: write'] },
+          wire: { rawInput: tool },
+        },
+        request(undefined, {}, 'c1'),
+      ],
+      { otherInput: json(tool) },
+    ],
+    [
+      // 同时有几个的时候，适配器分不清是哪一个
+      'a tool of an MCP server that the adapter cannot tell',
+      [request('MCP tool call approval', { rawInput: form, content: [text(question)] })],
+      { notes: [question], otherInput: json(form) },
+    ],
+    [
+      'a link of an MCP server',
+      [
+        request('MCP server requests to open a URL', {
+          ...{ kind: 'fetch', rawInput: link, content: [text('Sign in')] },
+        }),
+      ],
+      { notes: ['Sign in'], otherInput: json(link) },
+    ],
+    [
+      'a plan',
+      [request('Implement this plan?', { kind: 'switch_mode', rawInput: plan })],
+      { otherInput: json(plan) },
+    ],
+    [
+      // 改名的旧路径、太大的和解析不了的改动，都只在 locations 里
+      'files, some of them without their change',
+      [
+        {
+          ...{ do: 'tool', id: 'c1', kind: 'edit', titles: ['Editing files'], diffs: shown },
+          wire: { locations: touched },
+        },
+        request('Edit files', { kind: 'edit', locations: touched }, 'c1'),
+      ],
+      {
+        diffs: shown,
+        paths: ['/work/old.txt', '/work/same.txt', '/work/huge.txt', '/work/broken.txt'],
+      },
+    ],
+    [
+      'what a later adapter may send',
+      [
+        running('make'),
+        request(
+          'make',
+          {
+            rawInput: { command: ['make'], cwd: 7, sudo: true },
+            content: [text('first'), image, noNewText, { type: 'hologram' }, text('last')],
+            grants: ['root'],
+          },
+          'c1',
+        ),
+      ],
+      {
+        ...wrapped('make'),
+        notes: [
+          ...['first', json(image), json(noNewText), json({ type: 'hologram' }), 'last'],
+          json({ grants: ['root'] }),
+        ],
+        otherInput: json({ command: ['make'], cwd: 7, sudo: true }),
+      },
+    ],
+  ]
+
+  it.each(cases)('%s', async (_, turn, detail) => {
+    const s = await start({ turns: [turn] })
+    expect((await asked(s)).detail).toEqual(detail)
   })
 })

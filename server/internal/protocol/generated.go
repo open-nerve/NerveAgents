@@ -161,6 +161,15 @@ type ApprovalDetail struct {
 	// Diffs corresponds to the JSON schema field "diffs".
 	Diffs []FileDiff `json:"diffs,omitempty,omitzero"`
 
+	// 请求附带的文字，按顺序。认不出来的内容整项写成 JSON
+	Notes []string `json:"notes,omitempty,omitzero"`
+
+	// 请求的参数里除了 command 和 cwd 以外的字段，写成 JSON 文字，只用来显示
+	OtherInput *string `json:"otherInput,omitempty,omitzero"`
+
+	// 也会碰到、但 diffs 里没有或者没有给全的路径
+	Paths []string `json:"paths,omitempty,omitzero"`
+
 	// 内容超过单条上限，已截断
 	Truncated *bool `json:"truncated,omitempty,omitzero"`
 }

@@ -5,13 +5,18 @@ import { RequestError } from '@agentclientprotocol/sdk'
 import type { ApprovalDetail, ApprovalOption, Usage } from '@nerveagents/protocol'
 import type { ActivityStatus, DriverEvent } from '../types.js'
 
+type Diff = NonNullable<ApprovalDetail['diffs']>[number]
+
 type ToolState = {
   kind: string
   title: string
   status: ActivityStatus
   command?: string
   cwd?: string
-  diffs?: NonNullable<ApprovalDetail['diffs']>
+  /** 最近一次的 `rawInput`，原样 */
+  input?: unknown
+  diffs?: Diff[]
+  paths?: string[]
 }
 
 export type TurnResult = { response: unknown } | { error: string }
@@ -59,13 +64,57 @@ export function approvalOptions(options: unknown): ApprovalOption[] {
   })
 }
 
-function diffsOf(content: unknown[]): NonNullable<ApprovalDetail['diffs']> {
-  return content.flatMap((item) => {
-    if (!isRecord(item) || item.type !== 'diff') return []
-    const { path, oldText, newText } = item
-    if (typeof path !== 'string' || path === '' || typeof newText !== 'string') return []
-    return [{ path, oldText: text(oldText) ?? null, newText }]
+/** 列表原样，单独一项当作只有一项的列表，没有就是空的 */
+const listOf = (value: unknown): unknown[] =>
+  Array.isArray(value) ? value : value === undefined || value === null ? [] : [value]
+
+const isGiven = (value: unknown) => value !== undefined && value !== null
+
+/** 看得懂的改动。缺了路径或内容、内容不是文字的都不算 */
+function diffOf(item: unknown): Diff | undefined {
+  if (!isRecord(item) || item.type !== 'diff') return undefined
+  const { path, oldText, newText } = item
+  if (typeof path !== 'string' || path === '' || typeof newText !== 'string') return undefined
+  if (isGiven(oldText) && typeof oldText !== 'string') return undefined
+  return { path, oldText: text(oldText) ?? null, newText }
+}
+
+const diffsOf = (content: unknown) => listOf(content).flatMap((item) => diffOf(item) ?? [])
+
+const pathOf = (location: unknown) => (isRecord(location) && text(location.path)) || undefined
+
+const json = (value: unknown) => JSON.stringify(value, null, 2)
+
+/** 审批请求里认识的字段。`name` 是工具在 agent 内部的名字，标题已经说清楚了 */
+const REQUEST_FIELDS = new Set([
+  ...['toolCallId', 'name', 'title', 'kind', 'status'],
+  ...['content', 'locations', 'rawInput'],
+])
+
+/** 审批请求里的文字。改动和路径另外显示；别的看不懂的都写成 JSON，不能让人不知道 */
+function notesOf(request: Record<string, unknown>): string[] {
+  const notes = listOf(request.content).flatMap((item) => {
+    // 终端只是输出要显示在哪里
+    if (diffOf(item) || (isRecord(item) && item.type === 'terminal')) return []
+    const block = isRecord(item) && item.type === 'content' ? item.content : undefined
+    const plain = isRecord(block) && block.type === 'text' ? text(block.text) : undefined
+    return plain ?? json(item)
   })
+  const odd = listOf(request.locations).filter((location) => pathOf(location) === undefined)
+  const unknown = Object.entries(request).filter(([key]) => !REQUEST_FIELDS.has(key))
+  if (unknown.length > 0) odd.push(Object.fromEntries(unknown))
+  return [...notes, ...odd.map(json)].filter((note) => note !== '')
+}
+
+/** 参数里除了已经单独显示的命令和目录，剩下的全部。不挑认识的字段 */
+function otherInputOf(input: unknown): string | undefined {
+  if (!isGiven(input)) return undefined
+  if (!isRecord(input)) return json(input)
+  const rest = Object.entries(input).filter(
+    ([key, value]) =>
+      !(key === 'command' && typeof value === 'string') && !(key === 'cwd' && text(value)),
+  )
+  return rest.length > 0 ? json(Object.fromEntries(rest)) : undefined
 }
 
 /** 更新里有的字段才覆盖 */
@@ -74,13 +123,17 @@ function merge(before: ToolState | undefined, update: Record<string, unknown>): 
   state.kind = text(update.kind) ?? state.kind
   state.title = text(update.title) ?? state.title
   if (isStatus(update.status)) state.status = update.status
+  if (isGiven(update.rawInput)) state.input = update.rawInput
   if (isRecord(update.rawInput)) {
     const command = text(update.rawInput.command)
     const cwd = text(update.rawInput.cwd)
     if (command !== undefined) state.command = command
     if (cwd) state.cwd = cwd
   }
-  if (Array.isArray(update.content)) state.diffs = diffsOf(update.content)
+  if (isGiven(update.content)) state.diffs = diffsOf(update.content)
+  if (isGiven(update.locations)) {
+    state.paths = listOf(update.locations).flatMap((location) => pathOf(location) ?? [])
+  }
   return state
 }
 
@@ -124,7 +177,10 @@ export class Translator {
     }
   }
 
-  /** 审批请求里的 toolCall 和攒下的内容合起来。请求本身不改攒下的内容 */
+  /**
+   * 审批请求里的 toolCall 和攒下的内容合起来。用户同意的每一样东西都要在这里面，
+   * 请求本身不改攒下的内容
+   */
   approval(toolCall: unknown): {
     events: DriverEvent[]
     toolKind: string
@@ -138,6 +194,14 @@ export class Translator {
     const { command, cwd } = state
     // 请求带了别的内容（比如一段说明）时，改动仍然用攒下的
     const diffs = state.diffs?.length ? state.diffs : known?.diffs
+    // 改名的旧路径、适配器没有给出改动的文件，都只在这里看得到
+    const shown = new Set(diffs?.map(({ path }) => path))
+    const touched = new Set([...(known?.paths ?? []), ...(state.paths ?? [])])
+    const paths = [...touched].filter((path) => !shown.has(path))
+    // 文字只取请求自己的，攒下的是工具的输出
+    const notes = notesOf(request)
+    // MCP 工具的审批只带工具调用的编号，参数在攒下的那一份里
+    const otherInput = otherInputOf(state.input)
     return {
       events: this.endMessage(),
       toolKind: state.kind,
@@ -146,6 +210,9 @@ export class Translator {
         ...(command !== undefined && { command }),
         ...(cwd !== undefined && { cwd }),
         ...(diffs?.length && { diffs }),
+        ...(paths.length > 0 && { paths }),
+        ...(notes.length > 0 && { notes }),
+        ...(otherInput !== undefined && { otherInput }),
       },
     }
   }

@@ -1,6 +1,6 @@
 // 记录里的内容有多大、怎么截短。大小都是编码成 JSON 之后的 UTF-8 字节数
 /// <reference lib="es2024.string" />
-import type { ApprovalRequestedBody } from '@nerveagents/protocol'
+import type { ApprovalDetail, ApprovalRequestedBody } from '@nerveagents/protocol'
 
 const MAX_BODY_BYTES = 1024 * 1024
 /** 一段文字的上限。它编码后两头的引号也算在 1 MiB 里 */
@@ -8,6 +8,8 @@ export const MAX_TEXT_BYTES = MAX_BODY_BYTES - 2
 /** 审批里的目录、工具种类、选项文字的上限，同样算上引号 */
 const MAX_LABEL_BYTES = 4096 - 2
 const MAX_FILES = 1000
+/** 审批里的路径和文字各最多这么多条：中心收的一条消息，里面的列表加起来有上限 */
+const MAX_ITEMS = 1000
 
 /** 中心的数据库存不了 U+0000 */
 export const dropNul = (text: string) => text.replaceAll('\0', '')
@@ -54,8 +56,48 @@ const sizeOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
 const shorten = (text: string, excess: number) =>
   excess <= 0 ? text : text.slice(0, fit(text, sizeOf(text) - 2 - excess).length)
 
+/** 从末尾去掉，让编码后至少少 `excess` 个字节。`part` 决定碰到的那一条能不能只留一截 */
+function shortenList(
+  list: string[],
+  excess: number,
+  part: (text: string, excess: number) => string,
+): string[] {
+  const kept = [...list]
+  while (excess > 0 && kept.length > 0) {
+    const last = kept.pop()!
+    const rest = part(last, excess)
+    if (rest !== '') return [...kept, rest]
+    excess -= sizeOf(last) + 1
+  }
+  return kept
+}
+
+const cleanAll = (texts: string[]) => texts.map(clean).filter((text) => text !== '')
+
+/** 0 到 `count` 里放得下的最大的数。放得下一个数，就放得下更小的 */
+function most(count: number, fits: (n: number) => boolean): number {
+  let low = 0
+  while (low < count) {
+    const middle = Math.ceil((low + count) / 2)
+    if (fits(middle)) low = middle
+    else count = middle - 1
+  }
+  return low
+}
+
+/** 没有内容的字段不带 */
+function compact({ diffs, paths, notes, otherInput, ...rest }: ApprovalDetail): ApprovalDetail {
+  return {
+    ...rest,
+    ...(diffs?.length && { diffs }),
+    ...(paths?.length && { paths }),
+    ...(notes?.length && { notes }),
+    ...(otherInput && { otherInput }),
+  }
+}
+
 function cleanApproval(body: ApprovalRequestedBody): ApprovalRequestedBody {
-  const { command, cwd, diffs, ...rest } = body.detail
+  const { command, cwd, diffs, paths = [], notes = [], otherInput = '', ...rest } = body.detail
   let cut = false
   const label = (text: string) => {
     const whole = clean(text)
@@ -73,7 +115,7 @@ function cleanApproval(body: ApprovalRequestedBody): ApprovalRequestedBody {
     approvalId: body.approvalId,
     toolKind,
     title: clean(body.title),
-    detail: {
+    detail: compact({
       ...rest,
       ...(command !== undefined && { command: clean(command) }),
       ...(dir && { cwd: dir }),
@@ -84,34 +126,49 @@ function cleanApproval(body: ApprovalRequestedBody): ApprovalRequestedBody {
           newText: clean(newText),
         })),
       }),
+      paths: [...new Set(cleanAll(paths))],
+      notes: cleanAll(notes),
+      otherInput: clean(otherInput),
       ...(cut ? { truncated: true as const } : {}),
-    },
+    }),
     options,
   }
 }
 
-/** 去掉存不了的字符，太大时先从后往前去掉文件，还大就截命令，最后截标题 */
+/**
+ * 去掉存不了的字符。太大时依次截到放得下为止：先从后往前去掉文件，它们的路径补进 `paths`；
+ * 再截别的参数和文字；再去掉路径；再截命令；最后截标题
+ */
 export function limitApproval(input: ApprovalRequestedBody): ApprovalRequestedBody {
   const whole = cleanApproval(input)
-  const { diffs = [], ...detail } = whole.detail
-  if (diffs.length <= MAX_FILES && sizeOf(whole) <= MAX_BODY_BYTES) return whole
+  const { diffs = [], paths = [], notes = [] } = whole.detail
+  const excessOf = (body: ApprovalRequestedBody) => sizeOf(body) - MAX_BODY_BYTES
+  const tooMany = diffs.length > MAX_FILES || paths.length > MAX_ITEMS || notes.length > MAX_ITEMS
+  if (!tooMany && excessOf(whole) <= 0) return whole
 
-  const body = { ...whole, detail: { ...detail, truncated: true as const } }
-  const withFiles = (files: typeof diffs) => ({
-    ...body,
-    detail: { ...body.detail, diffs: files },
-  })
-  let room = MAX_BODY_BYTES - sizeOf(withFiles([]))
-  let kept = 0
-  for (const file of diffs.slice(0, MAX_FILES)) {
-    room -= sizeOf(file) + (kept > 0 ? 1 : 0)
-    if (room < 0) break
-    kept++
+  const withFiles = (kept: number): ApprovalRequestedBody => {
+    const dropped = diffs.slice(kept).map(({ path }) => path)
+    const detail = {
+      ...whole.detail,
+      diffs: diffs.slice(0, kept),
+      paths: [...new Set([...paths, ...dropped])].slice(0, MAX_ITEMS),
+      notes: notes.slice(0, MAX_ITEMS),
+      truncated: true as const,
+    }
+    return { ...whole, detail: compact(detail) }
   }
-  if (kept > 0) return withFiles(diffs.slice(0, kept))
-
-  const excess = () => sizeOf(body) - MAX_BODY_BYTES
-  if (body.detail.command) body.detail.command = shorten(body.detail.command, excess())
-  body.title = shorten(body.title, excess())
+  // 路径只是文件的一部分，所以少留一个文件一定更短
+  const kept = most(Math.min(diffs.length, MAX_FILES), (n) => excessOf(withFiles(n)) <= 0)
+  const body = withFiles(kept)
+  const change = (part: (detail: ApprovalDetail, excess: number) => ApprovalDetail) => {
+    const excess = excessOf(body)
+    if (excess > 0) body.detail = compact({ ...body.detail, ...part(body.detail, excess) })
+  }
+  change(({ otherInput = '' }, excess) => ({ otherInput: shorten(otherInput, excess) }))
+  change(({ notes = [] }, excess) => ({ notes: shortenList(notes, excess, shorten) }))
+  // 半截的路径是另一个地方
+  change(({ paths = [] }, excess) => ({ paths: shortenList(paths, excess, () => '') }))
+  change(({ command }, excess) => (command ? { command: shorten(command, excess) } : {}))
+  body.title = shorten(body.title, excessOf(body))
   return body
 }

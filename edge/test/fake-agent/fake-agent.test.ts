@@ -218,7 +218,7 @@ describe('fake agent', { timeout: 20_000 }, () => {
       chunk('m2', 'Done.'),
     ])
 
-    // 改文件的审批不带内容；执行命令的审批重复 rawInput；放宽权限的审批只有标题
+    // 改文件的审批不带内容；执行命令的审批重复 rawInput；别的内容靠 wire 写，不写就只有标题
     const [edit, run, sandbox] = c.permissions.items
     expect(edit?.toolCall).toEqual({
       toolCallId: 't1',

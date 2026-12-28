@@ -101,13 +101,15 @@ const STEP_FIELDS = {
     status: optional((v) => v === 'completed' || v === 'failed'),
     command: optional((v) => isObject(v) && isString(v.command) && isString(v.cwd)),
     diffs: optional(listOf(isDiff)),
+    wire: optional(isObject),
   },
   permission: {
     toolId: optional(isString),
-    title: isString,
+    title: optional(isString),
     withCommand: optional((v) => v === !!v),
     withdrawOn: optional(isString),
     noWait: optional((v) => v === !!v),
+    wire: optional(isObject),
   },
   gate: { file: isString },
   wait: {},
@@ -391,6 +393,7 @@ async function playTool(session, turn, step) {
       content: step.diffs.map((diff) => ({ type: 'diff', ...diff })),
       locations: step.diffs.map((diff) => ({ path: diff.path })),
     }),
+    ...step.wire,
   }
   let tool = turn.tools.get(step.id)
   let titles = step.titles
@@ -432,7 +435,6 @@ async function askPermission(session, turn, step) {
   const tool = turn.tools.get(step.toolId)
   if (step.toolId !== undefined && !tool) die(`no tool call "${step.toolId}" in this turn`)
   if (step.withCommand && !tool?.rawInput) die(`no command for tool "${step.toolId}"`)
-  // 没有 toolId 的是只有标题的那种审批（放宽沙箱权限）
   const toolCall = {
     toolCallId: step.toolId ?? `fake-permission-${randomUUID()}`,
     title: step.title,
@@ -440,6 +442,7 @@ async function askPermission(session, turn, step) {
     ...(tool && { kind: tool.kind }),
     ...(tool?.locations && { locations: tool.locations }),
     ...(step.withCommand && { rawInput: tool.rawInput }),
+    ...step.wire,
   }
   const params = { sessionId: session.id, toolCall, options: PERMISSION_OPTIONS }
   const withdrawal = new globalThis.AbortController()

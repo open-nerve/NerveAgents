@@ -8,5 +8,8 @@
       "newText": "new\n"
     }
   ],
+  "paths": ["/home/u/project/old-name.txt"],
+  "notes": ["https access to registry.example.com"],
+  "otherInput": "{\n  \"url\": \"https://registry.example.com\"\n}",
   "truncated": true
 }

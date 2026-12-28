@@ -43,6 +43,7 @@ export type Scenario = {
   replayExitAfter?: number // 重放发出这么多条之后退出
 }
 
+// wire：照线路上的原样并进这一条的字段，盖住别的写法给出的同名字段。真实适配器各种审批的样子见 approvals.test.ts
 // gate 的 file、permission 的 withdrawOn 和 spawn_orphan 的 pidFile 写相对路径时，相对于 fakeAgent() 返回的 dir
 export type Step =
   // 不写 id 是适配器自己说的话（警告、出错的原因），重放时没有
@@ -55,14 +56,16 @@ export type Step =
       status?: 'completed' | 'failed' // 不写就一直在进行中；同一回合里再写一次同一个 id 只发更新
       command?: { command: string; cwd: string }
       diffs?: Diff[]
+      wire?: Record<string, unknown>
     }
   | {
       do: 'permission'
-      toolId?: string // 不写是只有标题的那种审批；写了就得是本回合里的工具调用
-      title: string
+      toolId?: string // 写了就得是本回合里的工具调用；不写是另起的，之前没有出现过
+      title?: string // MCP 工具的审批不带标题
       withCommand?: boolean
       withdrawOn?: string // 回答到来之前这个文件出现了，就撤回审批；路径规则同 gate
       noWait?: boolean // 发出审批后不等回答，接着演
+      wire?: Record<string, unknown>
     }
   | { do: 'gate'; file: string } // 等到这个文件出现才往下走，测试靠它控制时机
   | { do: 'wait' } // 等到被取消

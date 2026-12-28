@@ -104,6 +104,81 @@ describe('tool calls', () => {
     })
   })
 
+  it('shows the files of the call and of the request that no change is shown for, once', () => {
+    const t = new Translator()
+    const diff = (path: string) => ({ type: 'diff', path, oldText: null, newText: 'x' })
+    const at = (...paths: string[]) => ({ locations: paths.map((path) => ({ path })) })
+    t.update({ ...tool, content: [diff('/a')], ...at('/a', '/b', '/b') })
+    expect(t.approval({ toolCallId: 't1' }).detail.paths).toEqual(['/b'])
+    expect(t.approval({ toolCallId: 't1', ...at('/c', '/b', '/a') }).detail.paths).toEqual([
+      '/b',
+      '/c',
+    ])
+    // 请求自己带了改动，就只显示它的
+    const own = t.approval({ toolCallId: 't1', content: [diff('/c')], ...at('/c') }).detail
+    expect(own).toMatchObject({ diffs: [{ path: '/c' }], paths: ['/a', '/b'] })
+    // 请求不改攒下的
+    expect(t.approval({ toolCallId: 't1' }).detail.paths).toEqual(['/b'])
+    // 后来的更新换掉整份
+    t.update({ sessionUpdate: 'tool_call_update', toolCallId: 't1', ...at('/d') })
+    expect(t.approval({ toolCallId: 't1' }).detail.paths).toEqual(['/d'])
+    // 这一份里没有路径可显示
+    expect(t.approval({ toolCallId: 't2', ...at() }).detail).toEqual({})
+  })
+
+  it('does not show the output of a tool as part of the request', () => {
+    const t = new Translator()
+    t.update({ ...tool, rawInput: { command: 'ls' } })
+    const output = { type: 'content', content: { type: 'text', text: 'the output' } }
+    const more = { rawOutput: { exit_code: 0 }, content: [output] }
+    t.update({ sessionUpdate: 'tool_call_update', toolCallId: 't1', ...more })
+    expect(t.approval({ toolCallId: 't1' }).detail).toEqual({ command: 'ls' })
+  })
+
+  it('shows the input of the call unless the request has its own', () => {
+    const t = new Translator()
+    t.update({ ...tool, rawInput: { command: 'ls', cwd: '/w', first: 1 } })
+    const other = (rawInput?: unknown) =>
+      t.approval({ toolCallId: 't1', ...(rawInput !== undefined && { rawInput }) }).detail
+    expect(other()).toEqual({ command: 'ls', cwd: '/w', otherInput: '{\n  "first": 1\n}' })
+    expect(other(null)).toEqual(other())
+    expect(other({ second: 2 }).otherInput).toBe('{\n  "second": 2\n}')
+    expect(other({})).toEqual({ command: 'ls', cwd: '/w' })
+    expect(other()).toEqual(other(null))
+  })
+
+  it.each<[string, object, object]>([
+    ['input that is not an object', { rawInput: ['rm', 1] }, { otherInput: '[\n  "rm",\n  1\n]' }],
+    ['an empty directory', { rawInput: { cwd: '' } }, { otherInput: '{\n  "cwd": ""\n}' }],
+    ['a single item of content', { content: { type: 'x' } }, { notes: ['{\n  "type": "x"\n}'] }],
+    [
+      'a change whose old content is not a text',
+      { content: [{ type: 'diff', path: '/a', oldText: 5, newText: '' }] },
+      { notes: [expect.stringContaining('"oldText": 5') as string] },
+    ],
+    [
+      'a change without a path',
+      { content: [{ type: 'diff', path: '', oldText: null, newText: 'n' }] },
+      { notes: [expect.stringContaining('"newText": "n"') as string] },
+    ],
+    [
+      'a place that is not a path',
+      { locations: [{ uri: 'file:///a' }, '/b', { path: '/c' }] },
+      { paths: ['/c'], notes: ['{\n  "uri": "file:///a"\n}', '"/b"'] },
+    ],
+  ])('does not drop what it cannot read: %s', (_name, request, detail) => {
+    expect(new Translator().approval({ toolCallId: 't1', ...request }).detail).toEqual(detail)
+  })
+
+  it('leaves out an empty text, the place of a terminal and the name of the tool', () => {
+    const content = [
+      { type: 'terminal', terminalId: 'c1' },
+      { type: 'content', content: { type: 'text', text: '' } },
+    ]
+    const request = { toolCallId: 't1', name: 'shell', status: 'pending', content }
+    expect(new Translator().approval(request).detail).toEqual({})
+  })
+
   it('leaves out options it does not understand', () => {
     expect(
       approvalOptions([

@@ -153,13 +153,17 @@ function isInside(dir: string, path: string): boolean {
 /** Codex 把命令包在用户的 shell 里：/bin/bash -lc 'touch a.txt'。别的包法都不认 */
 const IN_SHELL = /^(?:\/usr)?\/bin\/(?:bash|zsh|sh) -l?c '([^']*)'$/
 
-/** 这个审批为什么不能同意；没有问题返回 undefined。命令差一个字、多带一处改动、改到外面，都不行 */
+/**
+ * 这个审批为什么不能同意；没有问题返回 undefined。命令差一个字、多带一处改动、改到外面都不行，
+ * 附带了网站、额外权限、别的路径或者以后才有的东西也不行：没有哪一项检查要它们
+ */
 function objection(
   { toolKind, detail }: RecordOf<'approval_requested'>['body'],
   asked: Asked,
   dir: string,
 ): NotDone | Unexpected | undefined {
-  const { command, cwd, diffs = [], truncated } = detail
+  const { command, cwd, diffs = [], truncated, ...more } = detail
+  const extra = Object.keys(more).join(', ')
   if (truncated) return new NotDone('the approval does not show everything')
   if ('command' in asked) {
     if (toolKind === 'execute' && command === undefined)
@@ -167,6 +171,7 @@ function objection(
     if (command === undefined || (IN_SHELL.exec(command)?.[1] ?? command) !== asked.command)
       return new NotDone('the agent asked for something other than the command')
     if (diffs.length > 0) return new NotDone('the agent asked for changes along with the command')
+    if (extra) return new NotDone(`the approval of the command also has ${extra}`)
     // 命令对了，其余的缺了或者不对就是我们的驱动的事
     if (toolKind !== 'execute') return new Unexpected('a command is of the kind "execute"')
     if (cwd === undefined) return new Unexpected('the approval has the directory of the command')
@@ -177,6 +182,7 @@ function objection(
     return new Unexpected('the approval of an edit shows the changes')
   if (diffs.length === 0 || command !== undefined)
     return new NotDone('the agent asked for something other than an edit')
+  if (extra) return new NotDone(`the approval of the edit also has ${extra}`)
   if (toolKind !== 'edit') return new Unexpected('a change of files is of the kind "edit"')
   // `..` 前面有链接的话，两种读法不是同一个地方，都要在里面
   const inside = ({ path }: { path: string }) =>

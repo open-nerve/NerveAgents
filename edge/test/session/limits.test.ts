@@ -1,6 +1,7 @@
 import type { ApprovalRequestedBody } from '@nerveagents/protocol'
+import { parseEdgeToCenter } from '@nerveagents/protocol/validate'
 import { describe, expect, it } from 'vitest'
-import { clean, fit, limitApproval, limitText } from '../../src/session/limits.js'
+import { clean, fit, limitApproval as limit, limitText } from '../../src/session/limits.js'
 
 const MIB = 1024 * 1024
 const sizeOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
@@ -56,6 +57,15 @@ const approval = (detail: Detail, title = 'Edit'): ApprovalRequestedBody => ({
 })
 const files = (count: number, newText = 'new') =>
   Array.from({ length: count }, (_, i) => ({ path: `f${i}`, oldText: null, newText }))
+/** 截过之后还得是中心收得下的记录 */
+function limitApproval(body: ApprovalRequestedBody): ApprovalRequestedBody {
+  const limited = limit(body)
+  expect(sizeOf(limited)).toBeLessThanOrEqual(MIB)
+  const record = { seq: 1, turnId: 't1', at: '2026-01-01T00:00:00.000Z', body: limited }
+  const records = [{ ...record, kind: 'approval_requested' }]
+  parseEdgeToCenter(JSON.stringify({ type: 'records', sessionId: 's1', records }))
+  return limited
+}
 /** 把 `make` 造出来的审批补到正好 `size` 个字节 */
 const padded = (size: number, make: (padding: string) => ApprovalRequestedBody) =>
   make('x'.repeat(size - sizeOf(make(''))))
@@ -68,7 +78,18 @@ describe('limitApproval', () => {
 
   it('keeps the first 1,000 files', () => {
     const limited = limitApproval(approval({ diffs: files(1001) }))
-    expect(limited.detail).toEqual({ diffs: files(1000), truncated: true })
+    expect(limited.detail).toEqual({ diffs: files(1000), paths: ['f1000'], truncated: true })
+  })
+
+  it('keeps the first 1,000 paths and notes', () => {
+    // 中心一条消息里的列表加起来最多 10,000 项
+    const many = (count: number) => Array.from({ length: count }, (_, i) => `n${i}`)
+    const all = { paths: many(1000), notes: many(1000) }
+    expect(limitApproval(approval(all))).toEqual(approval(all))
+    const cut = approval({ ...all, truncated: true })
+    expect(limitApproval(approval({ ...all, paths: many(1001) }))).toEqual(cut)
+    expect(limitApproval(approval({ ...all, notes: many(1001) }))).toEqual(cut)
+    expect(limitApproval(approval({ diffs: files(3000) })).detail.paths).toHaveLength(1000)
   })
 
   it('keeps exactly 1 MiB', () => {
@@ -82,25 +103,78 @@ describe('limitApproval', () => {
       approval({ command: 'patch', diffs: [...files(3), ...files(1, padding)] }),
     )
     const limited = limitApproval(body)
-    expect(limited).toEqual(approval({ command: 'patch', diffs: files(3), truncated: true }))
+    // 去掉的那一处和留下的第一处是同一个文件：这个文件的改动没有显示全
+    const detail = { command: 'patch', diffs: files(3), paths: ['f0'], truncated: true as const }
+    expect(limited).toEqual(approval(detail))
   })
 
   it('keeps as many files as fit, and no smaller one after a gap', () => {
     const third = 'x'.repeat(MIB / 3)
     const body = approval({ diffs: [...files(4, third), { path: 'z', oldText: '', newText: '' }] })
     const limited = limitApproval(body)
-    expect(limited.detail.diffs).toEqual(files(2, third))
+    expect(limited.detail).toEqual({
+      diffs: files(2, third),
+      paths: ['f2', 'f3', 'z'],
+      truncated: true,
+    })
     expect(sizeOf(limited)).toBeLessThanOrEqual(MIB)
   })
 
   it('fills the room to the last byte', () => {
-    // 去掉第二个文件之后，标记和第一个文件正好占满
-    const first = padded(MIB, (padding) => approval({ diffs: files(1, padding), truncated: true }))
+    // 去掉第二个文件之后，标记、它的路径和第一个文件正好占满
+    const paths = ['f0']
+    const first = padded(MIB, (padding) =>
+      approval({ diffs: files(1, padding), paths, truncated: true }),
+    )
     const [kept] = first.detail.diffs!
     const body = approval({ diffs: [kept!, ...files(1)] })
     expect(limitApproval(body)).toEqual(first)
     const over = approval({ diffs: [{ ...kept!, newText: `${kept!.newText}y` }, ...files(1)] })
-    expect(limitApproval(over).detail).toEqual({ truncated: true })
+    expect(limitApproval(over).detail).toEqual({ paths, truncated: true })
+  })
+
+  it('cuts the files, the input, the notes, the paths and the command in this order', () => {
+    const quarter = MIB / 4
+    const text = (length: number) => 'x'.repeat(length)
+    const detail = {
+      ...{ command: text(quarter), cwd: '/work', diffs: files(1, text(quarter)) },
+      ...{ paths: ['/a', '/b'], notes: ['first', text(quarter)], otherInput: text(quarter) },
+    }
+    const { diffs, otherInput, notes, ...rest } = detail
+    const dropped = { ...rest, paths: ['/a', '/b', 'f0'], truncated: true }
+    const cut = (more: Detail) => limitApproval(approval({ ...detail, ...more }))
+    const x = expect.stringMatching(/^x+$/) as string
+    expect(diffs).toHaveLength(1)
+
+    expect(cut({}).detail).toEqual({ ...dropped, notes, otherInput })
+
+    // 不是整项去掉的时候，正好占满
+    const input = cut({ command: text(2 * quarter) })
+    expect(input.detail).toEqual({ ...dropped, command: x, notes, otherInput: x })
+    expect(input.detail.command).toHaveLength(2 * quarter)
+    expect(sizeOf(input)).toBe(MIB)
+
+    const note = cut({ command: text(3 * quarter) })
+    expect(note.detail).toEqual({ ...dropped, command: x, notes: ['first', x] })
+    expect(note.detail.command).toHaveLength(3 * quarter)
+    expect(sizeOf(note)).toBe(MIB)
+
+    // 路径要么整条留下，要么去掉
+    const long = `/${text(quarter)}`
+    const path = cut({ command: text(3 * quarter), paths: ['/a', long, '/b'] })
+    expect(path.detail).toEqual({ command: x, cwd: '/work', paths: ['/a'], truncated: true })
+    expect(path.detail.command).toHaveLength(3 * quarter)
+
+    const command = cut({ command: text(MIB) })
+    expect(command.detail).toEqual({ command: x, cwd: '/work', truncated: true })
+    expect(sizeOf(command)).toBe(MIB)
+  })
+
+  it('does not cut a pair in two in the input and the notes', () => {
+    const { detail } = limitApproval(approval({ otherInput: 'x' + '😀'.repeat(MIB / 4) }))
+    expect(detail.otherInput).toMatch(/^x(😀)+$/u)
+    const notes = limitApproval(approval({ notes: ['x' + '😀'.repeat(MIB / 4)] })).detail.notes
+    expect(notes).toEqual([expect.stringMatching(/^x(😀)+$/u)])
   })
 
   it('cuts the command after the files, then the title', () => {
@@ -132,12 +206,26 @@ describe('limitApproval', () => {
       command: '\0'.repeat(MIB) + 'ls',
       cwd: '\0',
       diffs: [{ path: 'a\0', oldText: 'x\0', newText: '\0y' }],
+      paths: ['\0', '/b\0', '/b'],
+      notes: ['\0', 'n\0', 'n'],
+      otherInput: '{\0}',
     })
     const noisy = { ...body, title: 'T\0', toolKind: 'edit\0' }
     noisy.options = [{ optionId: 'yes', kind: 'allow_once', label: 'Yes\0' }]
     expect(limitApproval(noisy)).toEqual({
-      ...approval({ command: 'ls', diffs: [{ path: 'a', oldText: 'x', newText: 'y' }] }, 'T'),
+      ...approval(
+        {
+          command: 'ls',
+          diffs: [{ path: 'a', oldText: 'x', newText: 'y' }],
+          paths: ['/b'],
+          notes: ['n', 'n'],
+          otherInput: '{}',
+        },
+        'T',
+      ),
     })
+    const empty = approval({ paths: ['\0'], notes: ['\0'], otherInput: '\0' })
+    expect(limitApproval(empty)).toEqual(approval({}))
   })
 
   it('cuts the directory, the kind and the labels to 4 KiB each', () => {
@@ -174,7 +262,10 @@ describe('limitApproval', () => {
   it('replaces halves of a pair', () => {
     const half = '\ud83d'
     const body = approval(
-      { command: half, cwd: half, diffs: [{ path: half, oldText: half, newText: half }] },
+      {
+        ...{ command: half, cwd: half, diffs: [{ path: half, oldText: half, newText: half }] },
+        ...{ paths: [half], notes: [half], otherInput: half },
+      },
       half,
     )
     expect(JSON.stringify(limitApproval(body))).not.toMatch(/\\ud83d/)

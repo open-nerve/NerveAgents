@@ -1,0 +1,29 @@
+{
+  "seq": 4,
+  "turnId": "t1",
+  "at": "2026-12-28T09:30:00.000Z",
+  "kind": "approval_requested",
+  "body": {
+    "approvalId": "ap4",
+    "toolKind": "other",
+    "title": "Additional sandbox permissions",
+    "detail": {
+      "cwd": "/home/u/project",
+      "paths": ["/home/u/data"],
+      "notes": ["Enable network access"],
+      "otherInput": "{\n  \"permissions\": {\n    \"network\": {\n      \"enabled\": true\n    },\n    \"fileSystem\": {\n      \"write\": [\n        \"/home/u/data\"\n      ]\n    }\n  }\n}"
+    },
+    "options": [
+      {
+        "optionId": "allow",
+        "kind": "allow_once",
+        "label": "Allow"
+      },
+      {
+        "optionId": "no",
+        "kind": "reject_once",
+        "label": "Reject"
+      }
+    ]
+  }
+}
