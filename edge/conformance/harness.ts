@@ -153,7 +153,7 @@ function isInside(dir: string, path: string): boolean {
 /** Codex 把命令包在用户的 shell 里：/bin/bash -lc 'touch a.txt'。别的包法都不认 */
 const IN_SHELL = /^(?:\/usr)?\/bin\/(?:bash|zsh|sh) -l?c '([^']*)'$/
 
-/** 这个审批为什么不能同意；没有问题返回 undefined。命令差一个字、改动有一处在外面，都不行 */
+/** 这个审批为什么不能同意；没有问题返回 undefined。命令差一个字、多带一处改动、改到外面，都不行 */
 function objection(
   { toolKind, detail }: RecordOf<'approval_requested'>['body'],
   asked: Asked,
@@ -166,6 +166,7 @@ function objection(
       return new Unexpected('the approval of a command shows the command')
     if (command === undefined || (IN_SHELL.exec(command)?.[1] ?? command) !== asked.command)
       return new NotDone('the agent asked for something other than the command')
+    if (diffs.length > 0) return new NotDone('the agent asked for changes along with the command')
     // 命令对了，其余的缺了或者不对就是我们的驱动的事
     if (toolKind !== 'execute') return new Unexpected('a command is of the kind "execute"')
     if (cwd === undefined) return new Unexpected('the approval has the directory of the command')

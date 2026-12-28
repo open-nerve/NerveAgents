@@ -306,17 +306,22 @@ async function replayedHistory(bench: Bench): Promise<void> {
     JSON.stringify(messages.slice(-recorded.length)) === JSON.stringify(recorded),
     'the replayed messages have the same ids, texts and order as the records',
   )
+  // 只看照做了的那个回合：重试之前被拒绝的工具调用，重放出来可能不一样
   const shown = new Map(
-    chat.live.flatMap(({ event }) =>
-      event.kind === 'activity' ? [[event.toolCallId, event.status]] : [],
+    chat.live.flatMap(({ turnId: id, event }) =>
+      id === turnId && event.kind === 'activity' ? [[event.toolCallId, event.status]] : [],
     ),
   )
-  expect(tools.size > 0, 'the tool calls are replayed')
+  const replayed = [...tools].filter(([id]) => shown.has(id))
+  expect(replayed.length > 0, 'the tool calls are replayed')
   expect(
-    JSON.stringify([...tools].sort()) === JSON.stringify([...shown].sort()),
+    JSON.stringify(replayed.sort()) === JSON.stringify([...shown].sort()),
     'the replayed tool calls have the same ids and results as the live ones',
   )
-  expect([...tools.values()].includes('completed'), 'a finished tool call is completed')
+  expect(
+    replayed.some(([, status]) => status === 'completed'),
+    'a finished tool call is completed',
+  )
 }
 
 async function idleAndResume(bench: Bench): Promise<void> {
