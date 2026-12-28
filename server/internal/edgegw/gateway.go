@@ -80,7 +80,7 @@ type Handler interface {
 // Options are the limits of the connections. Zero values stand for the defaults.
 type Options struct {
 	PingInterval time.Duration // 10 seconds
-	PongTimeout  time.Duration // without a sign of life while no message is being written, 30 seconds
+	PongTimeout  time.Duration // without a sign of life, not counting the time that messages take to be written, 30 seconds
 	HelloTimeout time.Duration // for the hello to arrive, then again for checking it, 10 seconds
 	SeenInterval time.Duration // 1 minute
 	WriteTimeout time.Duration // for one message, 30 seconds

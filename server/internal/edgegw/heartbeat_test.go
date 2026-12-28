@@ -140,25 +140,43 @@ func TestHeartbeat_LongMessageToTheMachine_StaysConnected(t *testing.T) {
 	assert.Equal(t, []string{"hello", "connected", "online"}, s.of("m1"))
 }
 
-// After a message the machine has the whole limit again: it could not answer
-// before, and the end of the message can still be on its way.
-func TestHeartbeat_NoAnswerAfterALongMessage_DisconnectsAfterTheWholeLimit(t *testing.T) {
-	const limit = time.Second
+// What arrives during a message counts from when it arrives. The time that the
+// message takes is not given to the machine on top of that.
+func TestHeartbeat_NoAnswerAfterALongMessage_Disconnects(t *testing.T) {
+	const limit, message = time.Second, 2500 * time.Millisecond
 	s := newSite(t, beating(10*time.Millisecond, limit))
 	s.network.free = onlyMessages
-	s.deaf("m1")
+	conn := s.deaf("m1")
 
 	s.network.Lock()
 	unlock := sync.OnceFunc(s.network.Unlock)
 	defer unlock() // also if the test fails before
 	require.NoError(t, s.gateway.Send("m1", prompt(8<<10)))
-	time.Sleep(limit + limit/2) // the network, not the test, takes this time
-	assert.Equal(t, []string{"hello", "connected", "online"}, s.of("m1"))
+	time.Sleep(message) // the network, not the test, takes this time
+	require.NoError(t, conn.Write(t.Context(), websocket.MessageText, encode(report(1))))
+	s.wait("m1", "handle", 1)
+	assert.Equal(t, []string{"hello", "connected", "online", "handle"}, s.of("m1"))
 
 	written := time.Now()
 	unlock()
 	s.wait("m1", "offline", 1)
-	assert.GreaterOrEqual(t, time.Since(written), limit)
+	assert.Less(t, time.Since(written), message)
+	assert.Equal(t, []any{"no sign of life from the machine"}, s.disconnections(1))
+}
+
+// What the network takes says nothing about the machine. A dead one must not stay
+// online because somebody goes on sending prompts to it.
+func TestHeartbeat_NoAnswerWhileMessagesAreSent_Disconnects(t *testing.T) {
+	const limit = 500 * time.Millisecond
+	s := newSite(t, beating(10*time.Millisecond, limit))
+	s.deaf("m1")
+	began := time.Now()
+	for s.gateway.Send("m1", ack("s", 1)) == nil {
+		require.Less(t, time.Since(began), 10*limit, "the machine is still online")
+		time.Sleep(limit / 100)
+	}
+	s.wait("m1", "offline", 1)
+	assert.Equal(t, []string{"hello", "connected", "online", "disconnected", "offline"}, s.of("m1"))
 	assert.Equal(t, []any{"no sign of life from the machine"}, s.disconnections(1))
 }
 

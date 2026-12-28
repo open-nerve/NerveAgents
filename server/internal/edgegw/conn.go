@@ -42,7 +42,7 @@ type conn struct {
 
 	began   time.Time
 	heard   atomic.Int64 // the latest sign of life, as the time since began
-	writing atomic.Bool  // a message, for which the machine is given time
+	writing sync.Mutex   // held while a message is being written, for which the clock of heard stands still
 }
 
 func newConn(g *Gateway) *conn {
@@ -312,9 +312,9 @@ func (c *conn) ignore(data []byte, size int64, reason string) {
 // write does all the writing once the machine is accepted.
 //
 // Pings wait behind a message, and a slow machine has nothing to answer until a
-// long one is through. So watch does not count that time. It starts anew
-// afterwards, as buffers on the way can still hold a part of the message. The
-// write has a limit of its own.
+// long one is through. So the time that a message takes does not count as
+// silence; it has a limit of its own. The silence before it still counts:
+// otherwise a dead machine would stay online as long as something is sent to it.
 func (c *conn) write() {
 	ping := time.NewTicker(c.options.PingInterval)
 	defer ping.Stop()
@@ -324,10 +324,11 @@ func (c *conn) write() {
 		case <-c.ctx.Done():
 			return
 		case data := <-c.queue:
-			c.writing.Store(true)
+			c.writing.Lock()
+			start := time.Now()
 			err = c.writeText(data)
-			c.hear()
-			c.writing.Store(false)
+			c.pause(time.Since(start))
+			c.writing.Unlock()
 		case <-ping.C:
 			err = c.writeControl(opPing, nil)
 		case payload := <-c.pongs:
@@ -349,11 +350,9 @@ func (c *conn) watch() {
 		case <-c.ctx.Done():
 			return
 		case <-timer.C:
-			if c.writing.Load() {
-				timer.Reset(c.options.PongTimeout)
-				continue
-			}
+			c.writing.Lock() // at the end of a message heard is moved
 			silence := time.Since(c.began) - time.Duration(c.heard.Load())
+			c.writing.Unlock()
 			if silence >= c.options.PongTimeout {
 				c.end(errSilent)
 				return
@@ -363,8 +362,19 @@ func (c *conn) watch() {
 	}
 }
 
-// hear notes a sign of life, or that the time without one starts anew.
+// hear notes a sign of life.
 func (c *conn) hear() { c.heard.Store(int64(time.Since(c.began))) }
+
+// pause takes the time d, which ends now, out of the silence: it moves the latest
+// sign of life forward, but not beyond now, as it can have come during that time.
+func (c *conn) pause(d time.Duration) {
+	for {
+		heard := c.heard.Load()
+		if c.heard.CompareAndSwap(heard, min(heard+int64(d), int64(time.Since(c.began)))) {
+			return
+		}
+	}
+}
 
 // closedByPeer replaces the error of a machine that has closed the connection
 // itself: it quotes the reason, a text of the machine.
