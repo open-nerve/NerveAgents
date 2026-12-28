@@ -71,9 +71,10 @@ func (tx *Tx) AfterCommit(fn func()) { tx.afterCommit = append(tx.afterCommit, f
 // is rolled back and Tx returns the error of fn. Whatever changes a session, its
 // turns, records or approvals belongs in InSession instead.
 //
-// Once fn has returned nil, cancelling ctx no longer stops anything. When Tx
-// reports that the commit failed, it is unknown whether the database has carried
-// it out; nothing is published then.
+// Once fn has returned nil, cancelling ctx no longer stops anything. If the
+// connection breaks during the commit, Tx asks the database what has become of it.
+// So an error means that nothing has changed, unless the database cannot be asked
+// either: then it is unknown, and nothing is published.
 func (s *Store) Tx(ctx context.Context, fn func(*Tx) error) error {
 	tx, err := s.commit(ctx, fn)
 	if err != nil {
@@ -109,7 +110,7 @@ func (s *Store) commit(ctx context.Context, fn func(*Tx) error) (*Tx, error) {
 	if err != nil {
 		return nil, fmt.Errorf("begin a transaction: %w", err)
 	}
-	// If ctx were cancelled during the commit, nobody would know its outcome,
+	// If ctx were cancelled during the commit, its outcome would have to be asked for,
 	// and rolling back would cost the connection. So not even a stop of the server ends
 	// this.
 	end := func(how func(context.Context) error) error {
