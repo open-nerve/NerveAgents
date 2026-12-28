@@ -4,12 +4,72 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/open-nerve/nerveagents/server/internal/apierr"
+	"github.com/open-nerve/nerveagents/server/internal/commands"
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
+	"github.com/open-nerve/nerveagents/server/internal/names"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
 
 // This file is what the user changes in a session itself. What becomes of turns
 // and approvals is in turns.go.
+
+// rename gives the session a title by the rule of names.Check, and returns it as it
+// is then.
+func (s *Service) rename(ctx context.Context, sessionID, title string) (protocol.Session, error) {
+	title, err := names.Check(title)
+	if err != nil {
+		return protocol.Session{}, err
+	}
+	var changed *change
+	err = s.writeForUser(ctx, sessionID, func(ctx context.Context, c *change, _ dbgen.Session) error {
+		changed = c
+		return c.setTitle(ctx, title)
+	})
+	if err != nil {
+		return protocol.Session{}, err
+	}
+	return *changed.shown, nil
+}
+
+// changeOption changes one of the options of the session, and returns the session as
+// it is then. The machine changes it, as others can change with it, and says whether
+// there is such a value. It can do so once the agent has the session. Until then the
+// choice is only stored, for the first prompt; if that is on its way, the error is
+// turn_in_progress.
+func (s *Service) changeOption(ctx context.Context, sessionID string, option protocol.OptionID, value string) (protocol.Session, error) {
+	var running *commands.Running
+	err := s.writeForUser(ctx, sessionID, func(ctx context.Context, c *change, before dbgen.Session) error {
+		if before.NativeSessionID == nil {
+			active, err := c.activeTurn(ctx)
+			if err != nil {
+				return err
+			}
+			if active != nil {
+				return apierr.New(protocol.ErrorCodeTurnInProgress, "the first turn is starting")
+			}
+			return c.chooseOption(ctx, option, value)
+		}
+		to, err := c.target(ctx, before)
+		if err != nil {
+			return err
+		}
+		running, err = s.commands.Start(ctx, c.tx, to.machineID, &sessionID, protocol.CommandKindSetOption, protocol.SetOptionParams{
+			SessionID: sessionID, Agent: protocol.AgentKind(before.Agent), Cwd: to.cwd, NativeSessionID: *before.NativeSessionID,
+			Options: to.chosen, Option: option, Value: value,
+		})
+		return err
+	})
+	if err != nil {
+		return protocol.Session{}, err
+	}
+	if running != nil {
+		if _, err := running.Wait(ctx); err != nil { // setOptionEnded has stored the result
+			return protocol.Session{}, err
+		}
+	}
+	return s.Get(ctx, sessionID)
+}
 
 // setTitle stores a title that the user has chosen. From then on, the agent does
 // not change it any more.

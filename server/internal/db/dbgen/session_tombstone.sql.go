@@ -7,7 +7,30 @@ package dbgen
 
 import (
 	"context"
+	"time"
 )
+
+const createTombstone = `-- name: CreateTombstone :execrows
+INSERT INTO session_tombstone (session_id, machine_id, created_at)
+SELECT $1, m.id, $2::timestamptz FROM machine m
+WHERE m.id = $3 AND m.credential_hash <> ''::bytea FOR KEY SHARE SKIP LOCKED
+`
+
+type CreateTombstoneParams struct {
+	SessionID string
+	Now       time.Time
+	MachineID string
+}
+
+// Returns 0 for a machine that is being removed, whose tombstones go with it. Then
+// it does not wait for the row of the machine either, which the deletion holds.
+func (q *Queries) CreateTombstone(ctx context.Context, arg CreateTombstoneParams) (int64, error) {
+	result, err := q.db.Exec(ctx, createTombstone, arg.SessionID, arg.Now, arg.MachineID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
 
 const deleteTombstone = `-- name: DeleteTombstone :exec
 DELETE FROM session_tombstone WHERE session_id = $1 AND machine_id = $2

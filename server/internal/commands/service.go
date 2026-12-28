@@ -61,7 +61,7 @@ type Service struct {
 
 	mu      sync.Mutex // only for the two maps, never held for long
 	lines   map[string]*line
-	waiters map[string]*waiter // by the id of the command
+	running map[string]*Running // those that somebody waits for, by the ids of the commands
 }
 
 // New returns a Service that sends through sender.
@@ -72,7 +72,7 @@ func New(st *store.Store, sender Sender, now func() time.Time, o Options) *Servi
 	return &Service{
 		store: st, sender: sender, now: now, after: time.After, options: o,
 		finished: map[protocol.CommandKind]finishedFunc{}, beforeResend: map[protocol.CommandKind]resendFunc{},
-		lines: map[string]*line{}, waiters: map[string]*waiter{},
+		lines: map[string]*line{}, running: map[string]*Running{},
 	}
 }
 
@@ -124,10 +124,15 @@ func (s *Service) Create(ctx context.Context, tx *store.Tx, machineID string, se
 		return "", fmt.Errorf("a command is too long: %s of %d bytes", kind, len(message))
 	}
 
-	// Looked up first, as inserting would wait for as long as a machine is being
-	// deleted.
-	if err := s.checkMachine(ctx, tx.Queries, machineID); err != nil {
-		return "", err
+	// Before anything is inserted, which would wait for as long as a machine is being
+	// deleted, while the deletion waits for the session of the command.
+	if !ids.Valid(machineID) {
+		return "", machineNotFound()
+	}
+	if _, err := tx.KeepMachine(ctx, machineID); errors.Is(err, pgx.ErrNoRows) {
+		return "", machineNotFound()
+	} else if err != nil {
+		return "", fmt.Errorf("keep the machine: %w", err)
 	}
 	looks := s.line(machineID).looks.Load()
 	if !s.sender.Online(machineID) {
@@ -144,16 +149,16 @@ func (s *Service) Create(ctx context.Context, tx *store.Tx, machineID string, se
 	return c.ID, nil
 }
 
+func machineNotFound() error {
+	return apierr.New(protocol.ErrorCodeMachineNotFound, "machine not found")
+}
+
 // checkMachine returns machine_not_found for a machine that does not exist or is
 // being removed.
-func (s *Service) checkMachine(ctx context.Context, q *dbgen.Queries, id string) error {
-	notFound := apierr.New(protocol.ErrorCodeMachineNotFound, "machine not found")
-	if !ids.Valid(id) {
-		return notFound
-	}
-	row, err := q.GetMachine(ctx, id)
+func (s *Service) checkMachine(ctx context.Context, id string) error {
+	row, err := s.store.Read().GetMachine(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && len(row.CredentialHash) == 0 {
-		return notFound
+		return machineNotFound()
 	}
 	if err != nil {
 		return fmt.Errorf("read the machine: %w", err)

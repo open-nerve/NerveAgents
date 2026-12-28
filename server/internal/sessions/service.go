@@ -1,6 +1,7 @@
-// Package sessions turns what the machines report into the content and the state
-// of the sessions: records into the timeline, the turns and the approvals, the
-// outcomes of commands into what follows from them.
+// Package sessions keeps the sessions. It turns what the machines report into their
+// content and state: records into the timeline, the turns and the approvals, the
+// outcomes of commands into what follows from them. And it carries out what the user
+// does in them.
 package sessions
 
 import (
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -26,6 +28,9 @@ import (
 // Options are the limits of the sessions. Zero values stand for the defaults.
 type Options struct {
 	Timeout time.Duration // for each access to the database, 10 seconds
+	// For deleting the data of a removed session, 10 minutes: with a long history it
+	// takes long.
+	DeleteTimeout time.Duration
 }
 
 // Service is the sessions.
@@ -34,15 +39,35 @@ type Service struct {
 	commands *commands.Service
 	now      func() time.Time
 	options  Options
+
+	mu     sync.Mutex      // only for the map, never held for long
+	closed map[string]bool // the projects that get no new sessions, see CloseProject
 }
 
 // New returns a Service, and has cmds tell it what becomes of the commands that
 // concern sessions.
 func New(st *store.Store, cmds *commands.Service, now func() time.Time, o Options) *Service {
 	o.Timeout = cmp.Or(o.Timeout, 10*time.Second)
-	s := &Service{store: st, commands: cmds, now: now, options: o}
+	o.DeleteTimeout = cmp.Or(o.DeleteTimeout, 10*time.Minute)
+	s := &Service{store: st, commands: cmds, now: now, options: o, closed: map[string]bool{}}
 	s.followCommands()
 	return s
+}
+
+// Get returns one session. If there is none with this id, the error is
+// session_not_found.
+func (s *Service) Get(ctx context.Context, id string) (protocol.Session, error) {
+	if !ids.Valid(id) {
+		return protocol.Session{}, sessionNotFound()
+	}
+	row, err := s.store.Read().GetSessionWithTurn(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return protocol.Session{}, sessionNotFound()
+	}
+	if err != nil {
+		return protocol.Session{}, fmt.Errorf("read the session: %w", err)
+	}
+	return sessionWithTurnView(row)
 }
 
 // change is what one transaction does to a session, which is locked meanwhile. It
@@ -57,6 +82,8 @@ type change struct {
 	records   []int64          // the new ones
 	approvals []int64          // the records of those whose state has changed
 	session   bool             // whether something has changed that the pages see of the session itself
+
+	shown *protocol.Session // the session as the pages are told, if they are
 }
 
 func (s *Service) change(tx *store.Tx, sessionID string) *change {
@@ -103,9 +130,13 @@ func (s *Service) writeForUser(ctx context.Context, sessionID string, fn writeFu
 		})
 	}
 	if errors.Is(err, store.ErrNotFound) {
-		return apierr.New(protocol.ErrorCodeSessionNotFound, "session not found")
+		return sessionNotFound()
 	}
 	return err
+}
+
+func sessionNotFound() error {
+	return apierr.New(protocol.ErrorCodeSessionNotFound, "session not found")
 }
 
 // run is what write and writeForUser have in common.
@@ -184,6 +215,7 @@ func (c *change) publish(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	c.shown = &view
 	c.tx.Publish(push.Event{Message: protocol.SessionPush{Type: protocol.SessionPushTypeSession, Session: view}})
 	return nil
 }

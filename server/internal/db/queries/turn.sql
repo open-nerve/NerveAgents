@@ -7,6 +7,9 @@ FROM turn WHERE turn.id = @id;
 -- name: GetActiveTurn :one
 SELECT * FROM turn WHERE session_id = @session_id AND ended_at IS NULL;
 
+-- name: HasTurns :one
+SELECT EXISTS (SELECT 1 FROM turn WHERE session_id = @session_id);
+
 -- The turn gets the next number of its session, which has to be locked.
 -- name: CreateTurn :one
 INSERT INTO turn (id, session_id, number, status, started_at, ended_at)

@@ -126,6 +126,17 @@ func (q *Queries) GetTurn(ctx context.Context, id string) (GetTurnRow, error) {
 	return i, err
 }
 
+const hasTurns = `-- name: HasTurns :one
+SELECT EXISTS (SELECT 1 FROM turn WHERE session_id = $1)
+`
+
+func (q *Queries) HasTurns(ctx context.Context, sessionID string) (bool, error) {
+	row := q.db.QueryRow(ctx, hasTurns, sessionID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const setTurnStatus = `-- name: SetTurnStatus :one
 UPDATE turn SET status = $1 WHERE id = $2 RETURNING id, session_id, number, status, started_at, ended_at, usage
 `

@@ -6,8 +6,10 @@
 INSERT INTO command (id, machine_id, session_id, kind, params, status, created_at, deadline_at)
 VALUES (@id, @machine_id, @session_id, @kind, @params, 'pending', @created_at, @deadline_at);
 
+-- The commands of a removed session are gone with it.
 -- name: GetCommand :one
-SELECT * FROM command WHERE id = @id;
+SELECT c.* FROM command c WHERE c.id = @id
+    AND NOT EXISTS (SELECT 1 FROM session s WHERE s.id = c.session_id AND s.removed_at IS NOT NULL);
 
 -- name: GetOpenCommand :one
 SELECT * FROM command WHERE id = @id AND machine_id = @machine_id AND finished_at IS NULL;

@@ -11,12 +11,18 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/open-nerve/nerveagents/server/internal/auth"
+	"github.com/open-nerve/nerveagents/server/internal/commands"
 	"github.com/open-nerve/nerveagents/server/internal/config"
+	"github.com/open-nerve/nerveagents/server/internal/edgegw"
 	"github.com/open-nerve/nerveagents/server/internal/enroll"
 	"github.com/open-nerve/nerveagents/server/internal/httpapi"
 	"github.com/open-nerve/nerveagents/server/internal/httpx"
+	"github.com/open-nerve/nerveagents/server/internal/idempotency"
 	"github.com/open-nerve/nerveagents/server/internal/machines"
+	"github.com/open-nerve/nerveagents/server/internal/projects"
+	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/push"
+	"github.com/open-nerve/nerveagents/server/internal/sessions"
 	"github.com/open-nerve/nerveagents/server/internal/store"
 )
 
@@ -49,10 +55,12 @@ func New(ctx context.Context, d Deps) (*App, error) {
 		return nil, err
 	}
 
-	// Until machines can connect, none of them is online.
-	offline := func(string) bool { return false }
-	workers := machines.New(st, offline, d.Now)
+	workers := machines.New(st, noMachines{}.Online, d.Now)
 	enrolment := enroll.New(st, d.Config.PublicURL, d.Now, workers)
+	cmds := commands.New(st, noMachines{}, d.Now, commands.Options{})
+	conversations := sessions.New(st, cmds, d.Now, sessions.Options{})
+	directories := projects.New(st, cmds, conversations, d.Now)
+	once := idempotency.New(st, d.Now).Wrap
 
 	health := httpapi.Health(d.Version, map[string]httpapi.Check{
 		"database": d.Pool.Ping,
@@ -67,6 +75,8 @@ func New(ctx context.Context, d Deps) (*App, error) {
 			webRoutes: func(r chi.Router) {
 				enrolment.Routes(r)
 				workers.Routes(r)
+				directories.Routes(r, once)
+				conversations.Routes(r, once)
 			},
 			edgeRoutes:  enrolment.EdgeRoutes,
 			bodyTimeout: bodyTimeout,
@@ -119,6 +129,14 @@ func newRouter(to routing) http.Handler {
 	})
 	return r
 }
+
+// noMachines stands for the connections of the machines. Until they can connect,
+// none of them is online.
+type noMachines struct{}
+
+func (noMachines) Send(string, protocol.CenterToEdge) error { return edgegw.ErrOffline }
+
+func (noMachines) Online(string) bool { return false }
 
 // noPages drops the events for the web pages, which cannot connect yet.
 type noPages struct{}

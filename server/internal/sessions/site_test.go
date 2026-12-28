@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,6 +21,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/commands"
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/edgegw"
+	"github.com/open-nerve/nerveagents/server/internal/idempotency"
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/push"
@@ -41,6 +44,7 @@ type machine struct {
 	mu        sync.Mutex
 	connected bool
 	sent      []*protocol.Command
+	onOnline  func() // called once, after the next question whether the machine is online has been answered
 }
 
 func (m *machine) Send(machineID string, message protocol.CenterToEdge) error {
@@ -60,8 +64,26 @@ func (m *machine) Send(machineID string, message protocol.CenterToEdge) error {
 
 func (m *machine) Online(machineID string) bool {
 	m.mu.Lock()
+	online, hook := machineID == m.id && m.connected, m.onOnline
+	m.onOnline = nil
+	m.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return online
+}
+
+// commands returns the commands of this kind that the machine has got.
+func (m *machine) commands(kind protocol.CommandKind) []*protocol.Command {
+	m.mu.Lock()
 	defer m.mu.Unlock()
-	return machineID == m.id && m.connected
+	list := []*protocol.Command{}
+	for _, c := range m.sent {
+		if c.Kind == kind {
+			list = append(list, c)
+		}
+	}
+	return list
 }
 
 func (m *machine) setConnected(connected bool) {
@@ -126,6 +148,9 @@ func (p *pages) Publish(events ...push.Event) {
 			stored, args = `SELECT title IS NOT DISTINCT FROM $2 AND (SELECT id FROM turn WHERE session_id = s.id AND ended_at IS NULL)
 				IS NOT DISTINCT FROM $3 AND updated_at = $4 FROM session s WHERE id = $1`,
 				[]any{m.Session.ID, m.Session.Title, current, m.Session.UpdatedAt}
+		case protocol.SessionRemovedPush:
+			object = "removal " + m.SessionID
+			stored, args = `SELECT count(*) = 1 FROM session WHERE id = $1 AND removed_at IS NOT NULL`, []any{m.SessionID}
 		default:
 			continue
 		}
@@ -153,6 +178,7 @@ type site struct {
 	machine  *machine
 	commands *commands.Service
 	sessions *sessions.Service
+	handler  http.Handler // the routes for the page
 	session  string
 
 	mu  sync.Mutex
@@ -167,8 +193,8 @@ func newSite(t *testing.T, o sessions.Options) *site {
 	return newSiteOn(t, pool, pool, o)
 }
 
-// newSiteOn gives the server a pool of its own.
-func newSiteOn(t *testing.T, pool, server *pgxpool.Pool, o sessions.Options) *site {
+// newSiteOn gives the server a pool of its own, and other limits for the commands.
+func newSiteOn(t *testing.T, pool, server *pgxpool.Pool, o sessions.Options, limits ...commands.Options) *site {
 	t.Helper()
 	s := &site{
 		t: t, pool: pool, log: testutil.CaptureLog(t), machine: &machine{id: ids.New(), connected: true},
@@ -176,8 +202,11 @@ func newSiteOn(t *testing.T, pool, server *pgxpool.Pool, o sessions.Options) *si
 	}
 	s.recorder = &pages{Recorder: testutil.NewRecorder(t), s: s}
 	s.store = store.New(server, s.recorder)
-	s.commands = commands.New(s.store, s.machine, s.clock, commands.Options{})
+	s.commands = commands.New(s.store, s.machine, s.clock, append(limits, commands.Options{})[0])
 	s.sessions = sessions.New(s.store, s.commands, s.clock, o)
+	r := chi.NewRouter()
+	s.sessions.Routes(r, idempotency.New(s.store, s.clock).Wrap)
+	s.handler = r
 	s.addMachine(s.machine.id)
 	s.session = s.addSession(s.machine.id)
 	t.Cleanup(s.check)
@@ -553,6 +582,8 @@ func (s *site) pushes(fn func()) []string {
 				text = "session " + string(m.Session.CurrentTurn.Status)
 			}
 			list = append(list, text)
+		case protocol.SessionRemovedPush:
+			list = append(list, "session removed")
 		}
 	}
 	return list

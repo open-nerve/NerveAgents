@@ -127,7 +127,8 @@ func (s *Store) commit(ctx context.Context, fn func(*Tx) error) (*Tx, error) {
 // session, the ids of its records and its events all have the same order, and a
 // page that asks for the records after a certain id misses none.
 //
-// It returns ErrNotFound if there is no such session. fn may delete the session.
+// It returns ErrNotFound if there is no such session, or it is removed, even if its
+// data is still being deleted; it does not wait for that. fn may delete the session.
 // Neither fn nor whoever else is in a transaction may call InSession: it would
 // wait for a session while holding a connection. For AfterCommit functions see
 // there.
@@ -163,6 +164,18 @@ func (s *Store) InSessionToEnd(ctx context.Context, limit time.Duration, session
 		defer cancel()
 		return fn(ctx, tx, session)
 	})
+}
+
+// NewSessionToEnd runs fn, which stores a new session with this id, as TxToEnd does.
+// As in InSession, nobody else writes to the session before its events are
+// published, although others can see it as soon as it is committed.
+func (s *Store) NewSessionToEnd(ctx context.Context, limit time.Duration, sessionID string, fn func(context.Context, *Tx) error) error {
+	unlock, err := s.sessions.lock(ctx, sessionID) // nobody else knows the id yet
+	if err != nil {
+		return fmt.Errorf("lock the new session: %w", err)
+	}
+	defer unlock()
+	return s.TxToEnd(ctx, limit, fn)
 }
 
 // IsContentError reports whether the database refused what it was given, so that

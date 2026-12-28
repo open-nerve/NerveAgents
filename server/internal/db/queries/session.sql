@@ -1,19 +1,63 @@
--- name: GetSession :one
-SELECT * FROM session WHERE id = $1;
+-- A session with a removed_at is gone, although its data is still being deleted:
+-- only the statements that see to that find it.
 
--- Later changes to the session wait until the transaction has ended.
+-- name: GetSession :one
+SELECT * FROM session WHERE id = $1 AND removed_at IS NULL;
+
+-- Later changes to the session wait until the transaction has ended. The deletion
+-- of a removed session holds its row too, which can take minutes; the condition
+-- keeps everybody from waiting for that.
 -- name: LockSession :one
-SELECT * FROM session WHERE id = $1 FOR UPDATE;
+SELECT * FROM session WHERE id = $1 AND removed_at IS NULL FOR UPDATE;
+
+-- name: CreateSession :exec
+INSERT INTO session (id, project_id, agent, chosen_options, created_at, updated_at)
+VALUES (@id, @project_id, @agent, @chosen_options, @now, @now);
+
+-- The columns of the turn are those of the one in progress; they are NULL if there
+-- is none.
+-- name: GetSessionWithTurn :one
+SELECT sqlc.embed(s), t.id AS turn_id, t.number AS turn_number, t.status AS turn_status, t.started_at AS turn_started_at
+FROM session s LEFT JOIN turn t ON t.session_id = s.id AND t.ended_at IS NULL
+WHERE s.id = @id AND s.removed_at IS NULL;
+
+-- name: ListSessionsWithTurn :many
+SELECT sqlc.embed(s), t.id AS turn_id, t.number AS turn_number, t.status AS turn_status, t.started_at AS turn_started_at
+FROM session s LEFT JOIN turn t ON t.session_id = s.id AND t.ended_at IS NULL
+WHERE s.project_id = @project_id AND s.removed_at IS NULL ORDER BY s.updated_at DESC, s.id DESC;
+
+-- name: ListSessionIDs :many
+SELECT id FROM session WHERE project_id = @project_id AND removed_at IS NULL ORDER BY created_at, id;
+
+-- Where the session is worked on.
+-- name: GetSessionPlace :one
+SELECT p.machine_id, p.path FROM session s JOIN project p ON p.id = s.project_id WHERE s.id = @id AND s.removed_at IS NULL;
 
 -- For a title that the user has chosen, which the agent does not replace.
 -- name: SetSessionTitle :exec
 UPDATE session SET title = $2, title_by_user = true WHERE id = $1;
 
+-- name: MarkSessionRemoved :exec
+UPDATE session SET removed_at = @now::timestamptz WHERE id = @id;
+
+-- name: ListRemovedSessions :many
+SELECT id FROM session WHERE removed_at IS NOT NULL ORDER BY removed_at, id;
+
+-- Deletes the session with all of its data. Does nothing if somebody else is
+-- deleting it already, or its machine, with which it goes too. The deletion of the
+-- machine waits for this one: it deletes the commands first and then the sessions,
+-- so that each could otherwise wait for what the other has.
 -- name: DeleteSession :exec
-DELETE FROM session WHERE id = $1;
+DELETE FROM session WHERE id IN (
+    SELECT s.id FROM session s JOIN project p ON p.id = s.project_id JOIN machine m ON m.id = p.machine_id
+    WHERE s.id = $1 FOR UPDATE OF s SKIP LOCKED FOR KEY SHARE OF m SKIP LOCKED
+);
 
 -- name: IsSessionOfMachine :one
-SELECT EXISTS (SELECT 1 FROM session s JOIN project p ON p.id = s.project_id WHERE s.id = @id AND p.machine_id = @machine_id);
+SELECT EXISTS (
+    SELECT 1 FROM session s JOIN project p ON p.id = s.project_id
+    WHERE s.id = @id AND p.machine_id = @machine_id AND s.removed_at IS NULL
+);
 
 -- The next two change nothing, and return 0, if there is nothing new.
 -- A title that the user has chosen stays.

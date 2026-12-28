@@ -44,3 +44,6 @@ func (c *Change) SetTitle(ctx context.Context, title string) error {
 func (c *Change) ChooseOption(ctx context.Context, option protocol.OptionID, value string) error {
 	return (*change)(c).chooseOption(ctx, option, value)
 }
+
+// IsOlder is isOlder.
+func IsOlder(version, minimum string) bool { return isOlder(version, minimum) }

@@ -47,6 +47,17 @@ func sessionView(row dbgen.Session, active *dbgen.Turn) (protocol.Session, error
 	return view, nil
 }
 
+// sessionWithTurnView is sessionView for a row that has both.
+func sessionWithTurnView(row dbgen.GetSessionWithTurnRow) (protocol.Session, error) {
+	var active *dbgen.Turn
+	if row.TurnID != nil {
+		active = &dbgen.Turn{
+			ID: *row.TurnID, SessionID: row.Session.ID, Number: *row.TurnNumber, Status: *row.TurnStatus, StartedAt: *row.TurnStartedAt,
+		}
+	}
+	return sessionView(row.Session, active)
+}
+
 func turnView(row dbgen.Turn) (protocol.Turn, error) {
 	view := protocol.Turn{
 		ID: row.ID, Index: int(row.Number), Status: protocol.TurnStatus(row.Status),

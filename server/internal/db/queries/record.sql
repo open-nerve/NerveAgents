@@ -13,3 +13,13 @@ RETURNING id;
 SELECT r.id, r.turn_id, r.native_id, r.kind, r.body, r.at, a.status AS approval_status, a.option_id AS approval_option_id
 FROM record r LEFT JOIN approval a ON a.record_id = r.id
 WHERE r.id = ANY(@ids::bigint[]) AND r.kind <> 'approval_resolved' ORDER BY r.id;
+
+-- The next two find those of the records nearest to a certain one that the timeline
+-- shows, in the order of their distance from it, without their content.
+-- name: ListRecordSizesBefore :many
+SELECT id, body_size FROM record
+WHERE session_id = @session_id AND id < @id AND kind <> 'approval_resolved' ORDER BY id DESC LIMIT @max;
+
+-- name: ListRecordSizesAfter :many
+SELECT id, body_size FROM record
+WHERE session_id = @session_id AND id > @id AND kind <> 'approval_resolved' ORDER BY id LIMIT @max;

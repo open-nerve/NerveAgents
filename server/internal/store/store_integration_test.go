@@ -369,6 +369,53 @@ func TestInSession_NoSuchSession(t *testing.T) {
 	assert.ErrorIs(t, err, store.ErrNotFound)
 }
 
+// Deleting a removed session can take minutes, and keeps its row locked.
+func TestInSession_RemovedSession_IsNotThere_AndNobodyWaitsForItsDeletion(t *testing.T) {
+	ctx, pool := testContext(t), testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	st := store.New(pool, publisherFunc(ignore))
+	require.NoError(t, st.InSession(ctx, "s", func(tx *store.Tx, _ dbgen.Session) error {
+		return tx.MarkSessionRemoved(ctx, dbgen.MarkSessionRemovedParams{ID: "s", Now: time.Now()})
+	}))
+	require.NoError(t, st.Tx(ctx, func(tx *store.Tx) error {
+		err := tx.DeleteSession(ctx, "s")
+		assert.ErrorIs(t, st.InSession(ctx, "s", func(*store.Tx, dbgen.Session) error {
+			t.Error("called for a removed session")
+			return nil
+		}), store.ErrNotFound)
+		return err
+	}))
+}
+
+func TestNewSessionToEnd_OthersWaitUntilItIsAnnounced(t *testing.T) {
+	ctx, pool := testContext(t), testutil.NewDB(t)
+	newSessions(t, pool)
+	var st *store.Store
+	var published messages
+	written := make(chan error, 1)
+	st = store.New(pool, publisherFunc(func(message any) {
+		if message == "created" { // others can see it already
+			go func() {
+				written <- st.InSession(ctx, "s", func(tx *store.Tx, _ dbgen.Session) error {
+					tx.Publish(push.Event{Message: "changed"})
+					return nil
+				})
+			}()
+			assert.Eventually(t, func() bool { return st.Writers("s") == 2 || len(written) > 0 }, timeout, time.Millisecond)
+		}
+		published.add(message)
+	}))
+	leaving, leave := context.WithCancel(ctx)
+	require.NoError(t, st.NewSessionToEnd(leaving, time.Minute, "s", func(ctx context.Context, tx *store.Tx) error {
+		leave() // once begun, it goes on
+		tx.Publish(push.Event{Message: "created"})
+		return tx.CreateSession(ctx, dbgen.CreateSessionParams{ID: "s", ProjectID: "p", Agent: "codex", ChosenOptions: []byte("{}"), Now: time.Now()})
+	}))
+	require.NoError(t, testutil.Receive(t, "the other writer", written))
+	assert.Equal(t, []any{"created", "changed"}, published.list)
+	assertUsable(t, st, "s")
+}
+
 func TestInSession_MayDeleteTheSession(t *testing.T) {
 	ctx, pool := testContext(t), testutil.NewDB(t)
 	newSessions(t, pool, "s")

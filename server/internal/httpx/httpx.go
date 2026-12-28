@@ -143,6 +143,12 @@ func ReadBody[T any](w http.ResponseWriter, r *http.Request, definition string) 
 	if err != nil {
 		return none, err
 	}
+	return DecodeBody[T](definition, data)
+}
+
+// DecodeBody is ReadBody for a body that has been read already.
+func DecodeBody[T any](definition string, data []byte) (T, error) {
+	var none T
 	body, err := protocol.Decode[T](definition, data)
 	var invalid *protocol.Error
 	if errors.As(err, &invalid) {
@@ -159,6 +165,28 @@ func PathID(r *http.Request, name string, notFound protocol.ErrorCode) (string, 
 		return "", apierr.New(notFound, strings.ReplaceAll(string(notFound), "_", " "))
 	}
 	return id, nil
+}
+
+// WithID returns the handler for a path with an {id}, which it hands to fn; see
+// PathID. The answer is what fn returns, with status, or nothing with 204, or the
+// error. fn has the ResponseWriter only to read the body.
+func WithID(status int, notFound protocol.ErrorCode, fn func(w http.ResponseWriter, r *http.Request, id string) (any, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, err := PathID(r, "id", notFound)
+		if err != nil {
+			WriteError(w, r, err)
+			return
+		}
+		body, err := fn(w, r, id)
+		switch {
+		case err != nil:
+			WriteError(w, r, err)
+		case status == http.StatusNoContent:
+			w.WriteHeader(status)
+		default:
+			WriteJSON(w, status, body)
+		}
+	}
 }
 
 // NotFound answers a request for a path that does not exist.

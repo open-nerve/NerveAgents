@@ -68,6 +68,29 @@ func (q *Queries) GetMachine(ctx context.Context, id string) (Machine, error) {
 	return i, err
 }
 
+const keepMachine = `-- name: KeepMachine :one
+SELECT id, name, credential_hash, edge_version, protocol_version, os, agents, created_at, last_seen_at FROM machine WHERE id = $1 AND credential_hash <> ''::bytea FOR KEY SHARE SKIP LOCKED
+`
+
+// Keeps the machine from being deleted until the transaction has ended. Finds
+// nothing if it is being removed, and does not wait for that.
+func (q *Queries) KeepMachine(ctx context.Context, id string) (Machine, error) {
+	row := q.db.QueryRow(ctx, keepMachine, id)
+	var i Machine
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.CredentialHash,
+		&i.EdgeVersion,
+		&i.ProtocolVersion,
+		&i.OS,
+		&i.Agents,
+		&i.CreatedAt,
+		&i.LastSeenAt,
+	)
+	return i, err
+}
+
 const listMachines = `-- name: ListMachines :many
 SELECT id, name, credential_hash, edge_version, protocol_version, os, agents, created_at, last_seen_at FROM machine ORDER BY created_at, id
 `

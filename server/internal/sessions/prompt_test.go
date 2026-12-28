@@ -1,0 +1,310 @@
+//go:build integration
+
+package sessions_test
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/open-nerve/nerveagents/server/internal/commands"
+	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/sessions"
+	"github.com/open-nerve/nerveagents/server/internal/testutil"
+)
+
+func ptr[T any](v T) *T { return &v }
+
+func TestPrompt_StartsATurnAndTellsTheMachine(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.pass(time.Minute)
+	const text = "  a secret <question>\n\U0001F642 "
+	var response protocol.PromptResponse
+	pushed := s.pushes(func() {
+		response, _ = s.said(text)
+	})
+	assert.Equal(t, []string{"record user_message", "turn running", "session running"}, pushed)
+	assert.Equal(t, protocol.PromptParams{
+		SessionID: s.session, TurnID: response.TurnID, Text: text, Agent: "codex", Cwd: "/secret/place",
+	}, paramsOf[protocol.PromptParams](s, response.CommandID))
+	assert.Contains(t, string(s.machine.commands(protocol.CommandKindPrompt)[0].Params), `"nativeSessionId":null`)
+
+	assert.Equal(t, []string{"- user_message"}, s.stored())
+	assert.Equal(t, text, s.text(`SELECT body->>'text' FROM record`))
+	session := s.get()
+	require.NotNil(t, session.CurrentTurn)
+	assert.Equal(t, response.TurnID, session.CurrentTurn.ID)
+	assert.Equal(t, protocol.TurnStatusRunning, session.CurrentTurn.Status)
+	assert.EqualValues(t, "2026-01-02T03:05:05.000Z", session.UpdatedAt)
+
+	s.changesNothing(func() { requireError(t, s.say("more"), 409, protocol.ErrorCodeTurnInProgress) })
+	s.report(ended(1, response.TurnID, "completed"))
+	assert.Nil(t, s.get().CurrentTurn)
+	second, _ := s.said("more")
+	assert.Equal(t, 2, s.get().CurrentTurn.Index)
+	assert.NotEqual(t, response.TurnID, second.TurnID)
+}
+
+func TestPrompt_CarriesWhatIsKnownOfTheSessionByThen(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.execute(`UPDATE session SET chosen_options = '{"model":"a","mode":"m"}'`)
+	first, params := s.said("one")
+	assert.Nil(t, params.NativeSessionID)
+	assert.Zero(t, params.LastSeq)
+	assert.Equal(t, protocol.ChosenOptions{Model: ptr("a"), Mode: ptr("m")}, params.Options)
+
+	s.done(first.CommandID, `{"nativeSessionId":"native"}`)
+	s.report(message(1, first.TurnID, "n1"), ended(2, first.TurnID, "completed"))
+	offered := options("b", "", "")
+	require.NoError(t, s.info(protocol.SessionInfo{SessionID: s.session, Options: &offered}))
+
+	_, params = s.said("two")
+	assert.Equal(t, ptr("native"), params.NativeSessionID)
+	assert.Equal(t, 2, params.LastSeq)
+	assert.Equal(t, protocol.ChosenOptions{Model: ptr("b")}, params.Options)
+}
+
+func TestPrompt_MachineOffline_StoresNothing(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.machine.setConnected(false)
+	s.changesNothing(func() { requireError(t, s.say("a secret question"), 409, protocol.ErrorCodeMachineOffline) })
+	s.machine.setConnected(true)
+	s.said("a secret question")
+}
+
+func TestPrompt_ManyAtOnce_OnlyOneStartsATurn(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	all := make([]*httptest.ResponseRecorder, 20)
+	atOnce(len(all), func(i int) { all[i] = s.say("a secret question") })
+	assert.Equal(t, 1, count(all, http.StatusAccepted))
+	for _, res := range all {
+		if res.Code != http.StatusAccepted {
+			requireError(t, res, 409, protocol.ErrorCodeTurnInProgress)
+		}
+	}
+	assert.Equal(t, 1, s.number(`SELECT count(*) FROM turn`))
+	assert.Equal(t, []string{"- user_message"}, s.stored())
+	assert.Len(t, s.machine.commands(protocol.CommandKindPrompt), 1)
+	assert.Equal(t, 1, s.number(`SELECT count(*) FROM command`))
+}
+
+func TestCancel(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	cancel := func() *httptest.ResponseRecorder { return s.send("POST", s.path("/cancel"), "") }
+	s.changesNothing(func() { requireError(t, cancel(), 409, protocol.ErrorCodeNoTurnInProgress) })
+
+	prompt, _ := s.said("a secret question")
+	for range 2 { // again is no error
+		id := decode[protocol.CommandAccepted](t, cancel()).CommandID
+		assert.Equal(t, protocol.CancelParams{SessionID: s.session, TurnID: prompt.TurnID}, paramsOf[protocol.CancelParams](s, id))
+	}
+	assert.Len(t, s.machine.commands(protocol.CommandKindCancel), 2)
+	assert.Equal(t, protocol.TurnStatusRunning, s.get().CurrentTurn.Status, "until the machine has ended it")
+
+	s.machine.setConnected(false)
+	s.changesNothing(func() { requireError(t, cancel(), 409, protocol.ErrorCodeMachineOffline) })
+	s.machine.setConnected(true)
+	s.report(ended(1, prompt.TurnID, "cancelled"))
+	s.changesNothing(func() { requireError(t, cancel(), 409, protocol.ErrorCodeNoTurnInProgress) })
+}
+
+func (s *site) reply(approvalID, optionID string) *httptest.ResponseRecorder {
+	s.t.Helper()
+	return s.send("POST", s.path("/approvals/"+url.PathEscape(approvalID)+"/answer"), encoded(protocol.AnswerApprovalRequest{OptionID: optionID}))
+}
+
+func TestAnswer_IsGivenToTheMachine_AndTheApprovalStaysPendingUntilItSaysSo(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	s.report(requested(1, turn, "a1"))
+
+	var accepted protocol.CommandAccepted
+	assert.Empty(t, s.pushes(func() { accepted = decode[protocol.CommandAccepted](t, s.reply("a1", "no")) }))
+	assert.Equal(t, protocol.AnswerApprovalParams{SessionID: s.session, ApprovalID: "a1", OptionID: "no"},
+		paramsOf[protocol.AnswerApprovalParams](s, accepted.CommandID))
+	assert.Equal(t, "pending", s.approval("a1").Status)
+	s.changesNothing(func() { requireError(t, s.reply("a1", "yes"), 409, protocol.ErrorCodeApprovalNotPending) })
+
+	s.report(answered(2, turn, "a1", "no"))
+	s.changesNothing(func() { requireError(t, s.reply("a1", "yes"), 409, protocol.ErrorCodeApprovalNotPending) })
+}
+
+func TestAnswer_Refused(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	s.report(requested(1, turn, "a1"), requested(2, turn, "a2"), expired(3, turn, "a2"))
+	other := s.addSession(s.machine.id)
+	s.changesNothing(func() {
+		requireError(t, s.reply("a1", "maybe"), 400, protocol.ErrorCodeInvalidRequest)
+		requireError(t, s.reply("a2", "yes"), 409, protocol.ErrorCodeApprovalNotPending)
+		for _, id := range []string{"a3", "\x00", "a1\x00", "\xff"} {
+			requireError(t, s.reply(id, "yes"), 409, protocol.ErrorCodeApprovalNotPending)
+		}
+		requireError(t, s.send("POST", "/sessions/"+other+"/approvals/a1/answer", `{"optionId":"yes"}`), 409, protocol.ErrorCodeApprovalNotPending)
+		s.machine.setConnected(false)
+		requireError(t, s.reply("a1", "yes"), 409, protocol.ErrorCodeMachineOffline)
+	})
+
+	// Neither the wrong option nor the offline machine has taken it.
+	s.machine.setConnected(true)
+	accepted := decode[protocol.CommandAccepted](t, s.reply("a1", "yes"))
+	// If the answer is not given after all, the user can try again.
+	s.fail(accepted.CommandID, because(protocol.ErrorCodeInternal))
+	assert.Equal(t, http.StatusAccepted, s.reply("a1", "no").Code)
+}
+
+func TestAnswer_ManyAtOnce_OnlyOneIsGiven(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.report(requested(1, s.startTurn(), "a1"))
+	all := make([]*httptest.ResponseRecorder, 20)
+	atOnce(len(all), func(i int) { all[i] = s.reply("a1", []string{"yes", "no"}[i%2]) })
+	assert.Equal(t, 1, count(all, http.StatusAccepted))
+	for _, res := range all {
+		if res.Code != http.StatusAccepted {
+			requireError(t, res, 409, protocol.ErrorCodeApprovalNotPending)
+		}
+	}
+	assert.Len(t, s.machine.commands(protocol.CommandKindAnswerApproval), 1)
+	assert.Equal(t, 1, s.number(`SELECT count(*) FROM command`))
+}
+
+// The machine makes the ids up.
+func TestAnswer_AnyCharacterInTheIDOfTheApproval(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	for i, id := range []string{"a/b", "a b", "a%2Fb", "a?b#c", "审批", "..", "a+b", "%"} {
+		s.report(requested(i+1, turn, id))
+		accepted := decode[protocol.CommandAccepted](t, s.reply(id, "yes"))
+		assert.Equal(t, id, paramsOf[protocol.AnswerApprovalParams](s, accepted.CommandID).ApprovalID)
+	}
+}
+
+func (s *site) choose(option protocol.OptionID, value string) *httptest.ResponseRecorder {
+	s.t.Helper()
+	return s.send("POST", s.path("/options"), encoded(protocol.SetOptionRequest{Option: option, Value: value}))
+}
+
+func TestOptions_BeforeTheFirstPrompt_AreOnlyStored(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.machine.setConnected(false)
+	assert.Equal(t, []string{"session idle"}, s.pushes(func() {
+		session := decode[protocol.Session](t, s.choose("model", "a"))
+		assert.Equal(t, protocol.ChosenOptions{Model: ptr("a")}, session.ChosenOptions)
+	}))
+	session := decode[protocol.Session](t, s.choose("effort", "high"))
+	assert.Equal(t, protocol.ChosenOptions{Model: ptr("a"), Effort: ptr("high")}, session.ChosenOptions)
+	assert.Equal(t, s.get(), session)
+	assert.Zero(t, s.number(`SELECT count(*) FROM command`))
+
+	s.machine.setConnected(true)
+	_, params := s.said("a secret question")
+	assert.Equal(t, session.ChosenOptions, params.Options)
+	s.changesNothing(func() { requireError(t, s.choose("model", "b"), 409, protocol.ErrorCodeTurnInProgress) })
+}
+
+// Either the choice is there before the first prompt, which takes it along, or it is
+// refused.
+func TestOptions_WithTheFirstPromptAtOnce_NoChoiceGetsLost(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	for range 20 {
+		s.session = s.addSession(s.machine.id)
+		var chosen, prompted *httptest.ResponseRecorder
+		atOnce(2, func(i int) {
+			if i == 0 {
+				chosen = s.choose("model", "a")
+			} else {
+				prompted = s.say("a secret question")
+			}
+		})
+		sent := paramsOf[protocol.PromptParams](s, decode[protocol.PromptResponse](t, prompted).CommandID)
+		if chosen.Code == http.StatusOK {
+			assert.Equal(t, ptr("a"), sent.Options.Model)
+		} else {
+			requireError(t, chosen, 409, protocol.ErrorCodeTurnInProgress)
+			assert.Nil(t, sent.Options.Model)
+		}
+	}
+}
+
+// begun gives the session a native id, as the first prompt does.
+func (s *site) begun() {
+	s.t.Helper()
+	s.execute(`UPDATE session SET native_session_id = 'native', chosen_options = '{"model":"a","mode":"m"}' WHERE id = $1`, s.session)
+}
+
+// choosing starts to change the model, and returns once the machine has been told.
+func (s *site) choosing(value string) (commandID string, answered <-chan *httptest.ResponseRecorder) {
+	s.t.Helper()
+	before := len(s.machine.commands(protocol.CommandKindSetOption))
+	answered = s.sending("POST", s.path("/options"), encoded(protocol.SetOptionRequest{Option: "model", Value: value}))
+	require.Eventually(s.t, func() bool { return len(s.machine.commands(protocol.CommandKindSetOption)) > before }, timeout, time.Millisecond)
+	return s.machine.commands(protocol.CommandKindSetOption)[before].CommandID, answered
+}
+
+func TestOptions_OnceTheAgentHasTheSession_TheMachineChangesThem(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.begun()
+	id, answered := s.choosing("b")
+	assert.Equal(t, protocol.SetOptionParams{
+		SessionID: s.session, Agent: "codex", Cwd: "/secret/place", NativeSessionID: "native",
+		Options: protocol.ChosenOptions{Model: ptr("a"), Mode: ptr("m")}, Option: "model", Value: "b",
+	}, paramsOf[protocol.SetOptionParams](s, id))
+	testutil.MustWait(t, answered)
+	assert.Equal(t, ptr("a"), s.get().ChosenOptions.Model, "not before the machine has done it")
+
+	s.done(id, encoded(protocol.SetOptionResult{Options: options("b", "", "")}))
+	session := decode[protocol.Session](t, testutil.Receive(t, "the answer", answered))
+	assert.Equal(t, protocol.ChosenOptions{Model: ptr("b")}, session.ChosenOptions)
+	assert.Equal(t, ptr(options("b", "", "")), session.Options)
+	assert.Equal(t, s.get(), session)
+}
+
+func TestOptions_TheMachineDoesNotChangeThem_TheAnswerSaysWhy(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.begun()
+	s.machine.setConnected(false)
+	s.changesNothing(func() { requireError(t, s.choose("model", "b"), 409, protocol.ErrorCodeMachineOffline) })
+	s.machine.setConnected(true)
+
+	id, answered := s.choosing("b")
+	s.fail(id, because(protocol.ErrorCodeOptionInvalid))
+	requireError(t, testutil.Receive(t, "the answer", answered), 422, protocol.ErrorCodeOptionInvalid)
+
+	id, answered = s.choosing("b")
+	s.reconnect()
+	s.pass(time.Hour)
+	s.unseen(id)
+	requireError(t, testutil.Receive(t, "the answer", answered), 504, protocol.ErrorCodeCommandUndelivered)
+	assert.Equal(t, ptr("a"), s.get().ChosenOptions.Model)
+}
+
+func TestOptions_NoResult_IsUnknownInTheEnd(t *testing.T) {
+	pool := testutil.NewDB(t)
+	s := newSiteOn(t, pool, pool, sessions.Options{}, commands.Options{RunLimit: time.Millisecond})
+	s.begun()
+	_, answered := s.choosing("b")
+	requireError(t, testutil.Receive(t, "the answer", answered), 504, protocol.ErrorCodeCommandResultUnknown)
+}
+
+func TestTitle_IsThatOfTheUserFromThenOn(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	rename := func(title string) *httptest.ResponseRecorder {
+		return s.send("PATCH", s.path(""), encoded(protocol.UpdateSessionRequest{Title: title}))
+	}
+	assert.Equal(t, []string{"session idle"}, s.pushes(func() {
+		assert.Equal(t, ptr("secret 标题"), decode[protocol.Session](t, rename("  secret 标题 ")).Title)
+	}))
+	require.NoError(t, s.info(protocol.SessionInfo{SessionID: s.session, Title: ptr("from the agent")}))
+	assert.Equal(t, ptr("secret 标题"), s.get().Title)
+
+	turn := s.startTurn()
+	session := decode[protocol.Session](t, rename("while it works"))
+	require.NotNil(t, session.CurrentTurn)
+	assert.Equal(t, turn, session.CurrentTurn.ID)
+	assert.Equal(t, s.get(), session)
+}

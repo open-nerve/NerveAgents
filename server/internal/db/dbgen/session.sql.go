@@ -27,19 +27,53 @@ func (q *Queries) ChooseSessionOption(ctx context.Context, arg ChooseSessionOpti
 	return err
 }
 
-const deleteSession = `-- name: DeleteSession :exec
-DELETE FROM session WHERE id = $1
+const createSession = `-- name: CreateSession :exec
+INSERT INTO session (id, project_id, agent, chosen_options, created_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $5)
 `
 
+type CreateSessionParams struct {
+	ID            string
+	ProjectID     string
+	Agent         string
+	ChosenOptions json.RawMessage
+	Now           time.Time
+}
+
+func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) error {
+	_, err := q.db.Exec(ctx, createSession,
+		arg.ID,
+		arg.ProjectID,
+		arg.Agent,
+		arg.ChosenOptions,
+		arg.Now,
+	)
+	return err
+}
+
+const deleteSession = `-- name: DeleteSession :exec
+DELETE FROM session WHERE id IN (
+    SELECT s.id FROM session s JOIN project p ON p.id = s.project_id JOIN machine m ON m.id = p.machine_id
+    WHERE s.id = $1 FOR UPDATE OF s SKIP LOCKED FOR KEY SHARE OF m SKIP LOCKED
+)
+`
+
+// Deletes the session with all of its data. Does nothing if somebody else is
+// deleting it already, or its machine, with which it goes too. The deletion of the
+// machine waits for this one: it deletes the commands first and then the sessions,
+// so that each could otherwise wait for what the other has.
 func (q *Queries) DeleteSession(ctx context.Context, id string) error {
 	_, err := q.db.Exec(ctx, deleteSession, id)
 	return err
 }
 
 const getSession = `-- name: GetSession :one
-SELECT id, project_id, agent, title, title_by_user, chosen_options, options, native_session_id, last_seq, created_at, updated_at FROM session WHERE id = $1
+
+SELECT id, project_id, agent, title, title_by_user, chosen_options, options, native_session_id, last_seq, created_at, updated_at, removed_at FROM session WHERE id = $1 AND removed_at IS NULL
 `
 
+// A session with a removed_at is gone, although its data is still being deleted:
+// only the statements that see to that find it.
 func (q *Queries) GetSession(ctx context.Context, id string) (Session, error) {
 	row := q.db.QueryRow(ctx, getSession, id)
 	var i Session
@@ -55,12 +89,73 @@ func (q *Queries) GetSession(ctx context.Context, id string) (Session, error) {
 		&i.LastSeq,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RemovedAt,
+	)
+	return i, err
+}
+
+const getSessionPlace = `-- name: GetSessionPlace :one
+SELECT p.machine_id, p.path FROM session s JOIN project p ON p.id = s.project_id WHERE s.id = $1 AND s.removed_at IS NULL
+`
+
+type GetSessionPlaceRow struct {
+	MachineID string
+	Path      string
+}
+
+// Where the session is worked on.
+func (q *Queries) GetSessionPlace(ctx context.Context, id string) (GetSessionPlaceRow, error) {
+	row := q.db.QueryRow(ctx, getSessionPlace, id)
+	var i GetSessionPlaceRow
+	err := row.Scan(&i.MachineID, &i.Path)
+	return i, err
+}
+
+const getSessionWithTurn = `-- name: GetSessionWithTurn :one
+SELECT s.id, s.project_id, s.agent, s.title, s.title_by_user, s.chosen_options, s.options, s.native_session_id, s.last_seq, s.created_at, s.updated_at, s.removed_at, t.id AS turn_id, t.number AS turn_number, t.status AS turn_status, t.started_at AS turn_started_at
+FROM session s LEFT JOIN turn t ON t.session_id = s.id AND t.ended_at IS NULL
+WHERE s.id = $1 AND s.removed_at IS NULL
+`
+
+type GetSessionWithTurnRow struct {
+	Session       Session
+	TurnID        *string
+	TurnNumber    *int32
+	TurnStatus    *string
+	TurnStartedAt *time.Time
+}
+
+// The columns of the turn are those of the one in progress; they are NULL if there
+// is none.
+func (q *Queries) GetSessionWithTurn(ctx context.Context, id string) (GetSessionWithTurnRow, error) {
+	row := q.db.QueryRow(ctx, getSessionWithTurn, id)
+	var i GetSessionWithTurnRow
+	err := row.Scan(
+		&i.Session.ID,
+		&i.Session.ProjectID,
+		&i.Session.Agent,
+		&i.Session.Title,
+		&i.Session.TitleByUser,
+		&i.Session.ChosenOptions,
+		&i.Session.Options,
+		&i.Session.NativeSessionID,
+		&i.Session.LastSeq,
+		&i.Session.CreatedAt,
+		&i.Session.UpdatedAt,
+		&i.Session.RemovedAt,
+		&i.TurnID,
+		&i.TurnNumber,
+		&i.TurnStatus,
+		&i.TurnStartedAt,
 	)
 	return i, err
 }
 
 const isSessionOfMachine = `-- name: IsSessionOfMachine :one
-SELECT EXISTS (SELECT 1 FROM session s JOIN project p ON p.id = s.project_id WHERE s.id = $1 AND p.machine_id = $2)
+SELECT EXISTS (
+    SELECT 1 FROM session s JOIN project p ON p.id = s.project_id
+    WHERE s.id = $1 AND p.machine_id = $2 AND s.removed_at IS NULL
+)
 `
 
 type IsSessionOfMachineParams struct {
@@ -75,11 +170,112 @@ func (q *Queries) IsSessionOfMachine(ctx context.Context, arg IsSessionOfMachine
 	return exists, err
 }
 
-const lockSession = `-- name: LockSession :one
-SELECT id, project_id, agent, title, title_by_user, chosen_options, options, native_session_id, last_seq, created_at, updated_at FROM session WHERE id = $1 FOR UPDATE
+const listRemovedSessions = `-- name: ListRemovedSessions :many
+SELECT id FROM session WHERE removed_at IS NOT NULL ORDER BY removed_at, id
 `
 
-// Later changes to the session wait until the transaction has ended.
+func (q *Queries) ListRemovedSessions(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listRemovedSessions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSessionIDs = `-- name: ListSessionIDs :many
+SELECT id FROM session WHERE project_id = $1 AND removed_at IS NULL ORDER BY created_at, id
+`
+
+func (q *Queries) ListSessionIDs(ctx context.Context, projectID string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listSessionIDs, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSessionsWithTurn = `-- name: ListSessionsWithTurn :many
+SELECT s.id, s.project_id, s.agent, s.title, s.title_by_user, s.chosen_options, s.options, s.native_session_id, s.last_seq, s.created_at, s.updated_at, s.removed_at, t.id AS turn_id, t.number AS turn_number, t.status AS turn_status, t.started_at AS turn_started_at
+FROM session s LEFT JOIN turn t ON t.session_id = s.id AND t.ended_at IS NULL
+WHERE s.project_id = $1 AND s.removed_at IS NULL ORDER BY s.updated_at DESC, s.id DESC
+`
+
+type ListSessionsWithTurnRow struct {
+	Session       Session
+	TurnID        *string
+	TurnNumber    *int32
+	TurnStatus    *string
+	TurnStartedAt *time.Time
+}
+
+func (q *Queries) ListSessionsWithTurn(ctx context.Context, projectID string) ([]ListSessionsWithTurnRow, error) {
+	rows, err := q.db.Query(ctx, listSessionsWithTurn, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSessionsWithTurnRow
+	for rows.Next() {
+		var i ListSessionsWithTurnRow
+		if err := rows.Scan(
+			&i.Session.ID,
+			&i.Session.ProjectID,
+			&i.Session.Agent,
+			&i.Session.Title,
+			&i.Session.TitleByUser,
+			&i.Session.ChosenOptions,
+			&i.Session.Options,
+			&i.Session.NativeSessionID,
+			&i.Session.LastSeq,
+			&i.Session.CreatedAt,
+			&i.Session.UpdatedAt,
+			&i.Session.RemovedAt,
+			&i.TurnID,
+			&i.TurnNumber,
+			&i.TurnStatus,
+			&i.TurnStartedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockSession = `-- name: LockSession :one
+SELECT id, project_id, agent, title, title_by_user, chosen_options, options, native_session_id, last_seq, created_at, updated_at, removed_at FROM session WHERE id = $1 AND removed_at IS NULL FOR UPDATE
+`
+
+// Later changes to the session wait until the transaction has ended. The deletion
+// of a removed session holds its row too, which can take minutes; the condition
+// keeps everybody from waiting for that.
 func (q *Queries) LockSession(ctx context.Context, id string) (Session, error) {
 	row := q.db.QueryRow(ctx, lockSession, id)
 	var i Session
@@ -95,8 +291,23 @@ func (q *Queries) LockSession(ctx context.Context, id string) (Session, error) {
 		&i.LastSeq,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RemovedAt,
 	)
 	return i, err
+}
+
+const markSessionRemoved = `-- name: MarkSessionRemoved :exec
+UPDATE session SET removed_at = $1::timestamptz WHERE id = $2
+`
+
+type MarkSessionRemovedParams struct {
+	Now time.Time
+	ID  string
+}
+
+func (q *Queries) MarkSessionRemoved(ctx context.Context, arg MarkSessionRemovedParams) error {
+	_, err := q.db.Exec(ctx, markSessionRemoved, arg.Now, arg.ID)
+	return err
 }
 
 const setLastSeq = `-- name: SetLastSeq :exec

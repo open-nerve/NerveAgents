@@ -262,6 +262,30 @@ func TestPathID(t *testing.T) {
 	}
 }
 
+func TestWithID(t *testing.T) {
+	testutil.CaptureLog(t)
+	id := ids.New()
+	handle := func(status int, body any, err error) http.Handler {
+		r := chi.NewRouter()
+		r.Get("/things/{id}", httpx.WithID(status, protocol.ErrorCodeMachineNotFound,
+			func(_ http.ResponseWriter, _ *http.Request, got string) (any, error) {
+				assert.Equal(t, id, got)
+				return body, err
+			}))
+		return r
+	}
+	res := serve(handle(201, []int{1}, nil), "GET", "/things/"+id, "")
+	assert.Equal(t, 201, res.Code)
+	assert.JSONEq(t, `[1]`, res.Body.String())
+	res = serve(handle(204, nil, nil), "GET", "/things/"+id, "")
+	assert.Equal(t, 204, res.Code)
+	assert.Empty(t, res.Body.String())
+	refused := apierr.New(protocol.ErrorCodeDirDuplicate, "again")
+	requireError(t, serve(handle(204, nil, refused), "GET", "/things/"+id, ""), 409, protocol.ErrorCodeDirDuplicate)
+	requireError(t, serve(handle(200, nil, assert.AnError), "GET", "/things/"+id, ""), 500, protocol.ErrorCodeInternal)
+	requireError(t, serve(handle(200, nil, nil), "GET", "/things/x", ""), 404, protocol.ErrorCodeMachineNotFound)
+}
+
 func TestNotFoundAndMethodNotAllowed_UseTheCommonFormat(t *testing.T) {
 	r := chi.NewRouter()
 	r.NotFound(httpx.NotFound)

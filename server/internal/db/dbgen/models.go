@@ -106,6 +106,7 @@ type Session struct {
 	LastSeq         int64
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+	RemovedAt       *time.Time
 }
 
 type SessionTombstone struct {

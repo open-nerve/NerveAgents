@@ -15,6 +15,11 @@ SELECT * FROM machine ORDER BY created_at, id;
 -- name: RenameMachine :one
 UPDATE machine SET name = @name WHERE id = @id AND credential_hash <> ''::bytea RETURNING *;
 
+-- Keeps the machine from being deleted until the transaction has ended. Finds
+-- nothing if it is being removed, and does not wait for that.
+-- name: KeepMachine :one
+SELECT * FROM machine WHERE id = @id AND credential_hash <> ''::bytea FOR KEY SHARE SKIP LOCKED;
+
 -- No credential has an empty hash, so none is accepted any more.
 -- name: RevokeMachineCredential :execrows
 UPDATE machine SET credential_hash = ''::bytea WHERE id = @id;

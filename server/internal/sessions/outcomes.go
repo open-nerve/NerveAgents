@@ -220,8 +220,8 @@ func closeEnded(ctx context.Context, tx *store.Tx, cmd dbgen.Command, o commands
 // ClearTombstones tells the machine to close the sessions that were deleted without
 // it having done so, except for those that it is about to close. It has to be
 // called when the open commands are settled with the machine after a connection has
-// begun, and not in a transaction. That the machine is offline again, or removed,
-// is no error. After an error the connection has to be closed.
+// begun, and not in a transaction; Remove calls it too. That the machine is offline
+// again, or removed, is no error. After an error the connection has to be closed.
 func (s *Service) ClearTombstones(ctx context.Context, machineID string) error {
 	reading, cancel := context.WithTimeout(ctx, s.options.Timeout)
 	defer cancel()

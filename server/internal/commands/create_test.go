@@ -15,9 +15,11 @@ import (
 
 	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/commands"
+	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/store"
+	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
 
 func requireCode(t *testing.T, err error, code protocol.ErrorCode) {
@@ -112,6 +114,38 @@ func TestCreate_MachineRemovedOrUnknown_WritesNothingAndDoesNotWait(t *testing.T
 	for _, id := range []string{s.machine.id, ids.New(), "no id\x00"} {
 		requireCode(t, s.refusal(id, protocol.CommandKindCheckDir, checkDir), protocol.ErrorCodeMachineNotFound)
 	}
+}
+
+// The deletion of the machine takes its row first, then waits for the session. If the
+// command waited for the machine in turn, neither would ever end.
+func TestCreate_MachineIsDeletedMeanwhile_TheDeletionWaits(t *testing.T) {
+	s := newSite(t, commands.Options{})
+	s.execute(`CREATE FUNCTION held() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(1); RETURN NEW; END $$`)
+	s.execute(`CREATE TRIGGER held BEFORE INSERT ON command FOR EACH ROW EXECUTE FUNCTION held()`)
+	hold, err := s.pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = hold.Rollback(context.Background()) }()
+	_, err = hold.Exec(t.Context(), `SELECT pg_advisory_xact_lock(1)`)
+	require.NoError(t, err)
+	const waiting = `SELECT count(*) = $1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`
+
+	created, deleted := make(chan error, 1), make(chan error, 1)
+	go func() {
+		created <- s.store.InSession(context.Background(), s.session, func(tx *store.Tx, _ dbgen.Session) error {
+			_, err := s.commands.Create(context.Background(), tx, s.machine.id, &s.session, protocol.CommandKindPrompt, s.prompt())
+			return err
+		})
+	}()
+	s.waitFor(waiting, 1)
+	go func() {
+		_, err := s.pool.Exec(context.Background(), `DELETE FROM machine`)
+		deleted <- err
+	}()
+	s.waitFor(waiting, 2)
+	require.NoError(t, hold.Commit(t.Context()))
+	assert.NoError(t, testutil.Receive(t, "the command", created))
+	assert.NoError(t, testutil.Receive(t, "the deletion", deleted))
+	assert.Zero(t, s.count("command"))
 }
 
 // The parameters come from this server, so it is no mistake of the user if they

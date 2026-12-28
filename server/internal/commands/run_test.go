@@ -260,3 +260,41 @@ func TestRun_SessionIsDeleted_ReturnsThat(t *testing.T) {
 		requireCode(t, testutil.Receive(t, "the answer", answered).err, protocol.ErrorCodeSessionNotFound)
 	})
 }
+
+// Its data is still being deleted then.
+func TestRun_SessionIsRemoved_ReturnsThatAtOnce(t *testing.T) {
+	s := newSite(t, patient)
+	_, answered := s.run(t.Context(), &s.session, protocol.CommandKindCancel, protocol.CancelParams{SessionID: s.session, TurnID: "t"})
+	s.commands.SessionRemoved(s.session) // but that is not true
+	testutil.MustWait(t, answered)
+	s.execute(`UPDATE session SET removed_at = now()`)
+	s.commands.SessionRemoved(ids.New())
+	testutil.MustWait(t, answered)
+	s.commands.SessionRemoved(s.session)
+	requireCode(t, testutil.Receive(t, "the answer", answered).err, protocol.ErrorCodeSessionNotFound)
+}
+
+func TestStart_TheResultComesBeforeAnybodyWaits_IsNotMissed(t *testing.T) {
+	s := newSite(t, patient)
+	var running *commands.Running
+	require.NoError(t, s.store.Tx(t.Context(), func(tx *store.Tx) (err error) {
+		running, err = s.commands.Start(t.Context(), tx, s.machine.id, nil, protocol.CommandKindCheckDir, checkDir)
+		return err
+	}))
+	s.result(ok(s.machine.commands()[0], resolved))
+	result, err := running.Wait(t.Context())
+	require.NoError(t, err)
+	assert.JSONEq(t, resolved, string(result))
+	assert.Zero(t, s.commands.Waiting())
+}
+
+func TestStart_RolledBack_LeavesNothingBehind(t *testing.T) {
+	s := newSite(t, patient)
+	require.ErrorIs(t, s.store.Tx(t.Context(), func(tx *store.Tx) error {
+		_, err := s.commands.Start(t.Context(), tx, s.machine.id, nil, protocol.CommandKindCheckDir, checkDir)
+		require.NoError(t, err)
+		return assert.AnError
+	}), assert.AnError)
+	assert.Empty(t, s.machine.commands())
+	assert.Zero(t, s.commands.Waiting())
+}

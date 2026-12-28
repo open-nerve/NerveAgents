@@ -48,7 +48,8 @@ CREATE TABLE session (
     native_session_id text,
     last_seq          bigint NOT NULL DEFAULT 0,  -- the largest seq that was handled, whether the record is stored or not
     created_at        timestamptz NOT NULL,
-    updated_at        timestamptz NOT NULL
+    updated_at        timestamptz NOT NULL,
+    removed_at        timestamptz                 -- set as soon as it is removed, which takes a while for the rest of its data
 );
 CREATE INDEX session_by_project ON session (project_id, updated_at DESC);
 CREATE TABLE turn (

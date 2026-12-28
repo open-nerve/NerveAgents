@@ -46,6 +46,80 @@ func (q *Queries) CreateRecord(ctx context.Context, arg CreateRecordParams) (int
 	return id, err
 }
 
+const listRecordSizesAfter = `-- name: ListRecordSizesAfter :many
+SELECT id, body_size FROM record
+WHERE session_id = $1 AND id > $2 AND kind <> 'approval_resolved' ORDER BY id LIMIT $3
+`
+
+type ListRecordSizesAfterParams struct {
+	SessionID string
+	ID        int64
+	Max       int32
+}
+
+type ListRecordSizesAfterRow struct {
+	ID       int64
+	BodySize int32
+}
+
+func (q *Queries) ListRecordSizesAfter(ctx context.Context, arg ListRecordSizesAfterParams) ([]ListRecordSizesAfterRow, error) {
+	rows, err := q.db.Query(ctx, listRecordSizesAfter, arg.SessionID, arg.ID, arg.Max)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListRecordSizesAfterRow
+	for rows.Next() {
+		var i ListRecordSizesAfterRow
+		if err := rows.Scan(&i.ID, &i.BodySize); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRecordSizesBefore = `-- name: ListRecordSizesBefore :many
+SELECT id, body_size FROM record
+WHERE session_id = $1 AND id < $2 AND kind <> 'approval_resolved' ORDER BY id DESC LIMIT $3
+`
+
+type ListRecordSizesBeforeParams struct {
+	SessionID string
+	ID        int64
+	Max       int32
+}
+
+type ListRecordSizesBeforeRow struct {
+	ID       int64
+	BodySize int32
+}
+
+// The next two find those of the records nearest to a certain one that the timeline
+// shows, in the order of their distance from it, without their content.
+func (q *Queries) ListRecordSizesBefore(ctx context.Context, arg ListRecordSizesBeforeParams) ([]ListRecordSizesBeforeRow, error) {
+	rows, err := q.db.Query(ctx, listRecordSizesBefore, arg.SessionID, arg.ID, arg.Max)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListRecordSizesBeforeRow
+	for rows.Next() {
+		var i ListRecordSizesBeforeRow
+		if err := rows.Scan(&i.ID, &i.BodySize); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listStoredSeqs = `-- name: ListStoredSeqs :many
 SELECT seq::bigint FROM record WHERE session_id = $1 AND seq = ANY($2::bigint[])
 `

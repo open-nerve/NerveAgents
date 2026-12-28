@@ -83,9 +83,11 @@ func (q *Queries) FinishCommand(ctx context.Context, arg FinishCommandParams) (C
 }
 
 const getCommand = `-- name: GetCommand :one
-SELECT id, machine_id, session_id, kind, params, status, result, error, created_at, deadline_at, finished_at FROM command WHERE id = $1
+SELECT c.id, c.machine_id, c.session_id, c.kind, c.params, c.status, c.result, c.error, c.created_at, c.deadline_at, c.finished_at FROM command c WHERE c.id = $1
+    AND NOT EXISTS (SELECT 1 FROM session s WHERE s.id = c.session_id AND s.removed_at IS NOT NULL)
 `
 
+// The commands of a removed session are gone with it.
 func (q *Queries) GetCommand(ctx context.Context, id string) (Command, error) {
 	row := q.db.QueryRow(ctx, getCommand, id)
 	var i Command

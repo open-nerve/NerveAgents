@@ -163,6 +163,12 @@ func TestApp_EveryRouteOfTheWebPageNeedsALogin(t *testing.T) {
 		"POST /api/login", "POST /api/logout", "GET /api/me", "POST /api/password",
 		"GET /api/enroll-codes", "POST /api/enroll-codes", "DELETE /api/enroll-codes/{id}",
 		"GET /api/machines", "GET /api/machines/{id}", "PATCH /api/machines/{id}", "DELETE /api/machines/{id}",
+		"GET /api/machines/{id}/projects", "POST /api/machines/{id}/projects",
+		"GET /api/projects/{id}", "PATCH /api/projects/{id}", "DELETE /api/projects/{id}", "GET /api/projects/{id}/options",
+		"GET /api/projects/{id}/sessions", "POST /api/projects/{id}/sessions",
+		"GET /api/sessions/{id}", "PATCH /api/sessions/{id}", "DELETE /api/sessions/{id}", "GET /api/sessions/{id}/records",
+		"POST /api/sessions/{id}/prompt", "POST /api/sessions/{id}/cancel", "POST /api/sessions/{id}/options",
+		"POST /api/sessions/{id}/approvals/{approvalId}/answer",
 	})
 }
 
@@ -194,6 +200,15 @@ func TestApp_MachineJoinsWithACodeFromThePage(t *testing.T) {
 	require.Len(t, list.Items, 1)
 	assert.Equal(t, "build-box", list.Items[0].Name)
 	assert.Equal(t, protocol.MachineStateOffline, list.Items[0].Status)
+
+	// A project needs a machine that is online, which none is yet.
+	projects := "/nerve/api/machines/" + list.Items[0].ID + "/projects"
+	res = send(h, "GET", projects, "", cookie)
+	require.Equal(t, http.StatusOK, res.Code)
+	assert.JSONEq(t, `{"items":[]}`, res.Body.String())
+	requireError(t, send(h, "POST", projects, `{"path":"/a"}`, cookie, origin), 400, protocol.ErrorCodeInvalidRequest)
+	requireError(t, send(h, "POST", projects, `{"path":"/a"}`, cookie, origin, "Idempotency-Key: k"), 409, protocol.ErrorCodeMachineOffline)
+	requireError(t, send(h, "GET", "/nerve/api/sessions/x/records", "", cookie), 404, protocol.ErrorCodeSessionNotFound)
 }
 
 func TestApp_SlowBody_IsCutOff(t *testing.T) {

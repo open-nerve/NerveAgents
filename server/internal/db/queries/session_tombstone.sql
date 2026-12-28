@@ -1,3 +1,10 @@
+-- Returns 0 for a machine that is being removed, whose tombstones go with it. Then
+-- it does not wait for the row of the machine either, which the deletion holds.
+-- name: CreateTombstone :execrows
+INSERT INTO session_tombstone (session_id, machine_id, created_at)
+SELECT @session_id, m.id, @now::timestamptz FROM machine m
+WHERE m.id = @machine_id AND m.credential_hash <> ''::bytea FOR KEY SHARE SKIP LOCKED;
+
 -- The deleted sessions that the machine still has to close, without those that it
 -- has been told to and that are not settled yet.
 -- name: ListSessionsToClose :many
