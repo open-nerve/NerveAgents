@@ -158,8 +158,12 @@ func newGate(then http.HandlerFunc) *gate {
 
 func (g *gate) serve(w http.ResponseWriter, r *http.Request) {
 	g.entered <- r.Context()
-	<-g.open
-	g.then(w, r)
+	select {
+	case <-g.open:
+		g.then(w, r)
+	case <-time.After(timeout): // so that a request that should not have come here fails, rather than hangs
+		http.Error(w, "the gate was not opened", http.StatusGatewayTimeout)
+	}
 }
 
 func status(code int, body any) http.HandlerFunc {
