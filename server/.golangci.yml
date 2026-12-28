@@ -18,7 +18,8 @@ linters:
   exclusions:
     rules:
       # Tests use made-up passwords to prove that real ones are never printed,
-      # and send them and the cookie as a browser does.
+      # and send them and the cookie as a browser does. Chance in a test needs no
+      # secure source.
       - path: _test\.go
         linters: [gosec]
-        text: G101|G117|G124
+        text: G101|G117|G124|G404

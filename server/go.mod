@@ -3,6 +3,7 @@ module github.com/open-nerve/nerveagents/server
 go 1.27
 
 require (
+	github.com/coder/websocket v1.8.17
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.14.1

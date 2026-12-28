@@ -5,6 +5,7 @@ package logsafe
 import (
 	"fmt"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -61,4 +62,13 @@ func quoting(err error) []quotation {
 		return found
 	}
 	return nil
+}
+
+// Panic describes the value of a panic. It may be content, so only its type is
+// given, unless the fault was found by the Go runtime.
+func Panic(value any) string {
+	if found, ok := value.(runtime.Error); ok {
+		return found.Error()
+	}
+	return fmt.Sprintf("%T", value)
 }

@@ -100,3 +100,11 @@ func TestError_OtherErrors_StayAsTheyAre(t *testing.T) {
 	assert.Equal(t, "commit: closed pool", logsafe.Error(fmt.Errorf("commit: %w", errors.New("closed pool"))))
 	assert.Empty(t, logsafe.Error(nil))
 }
+
+func TestPanic_NamesOnlyFaultsOfTheRuntime(t *testing.T) {
+	assert.Equal(t, "string", logsafe.Panic(secret))
+	assert.Equal(t, "*errors.errorString", logsafe.Panic(errors.New(secret)))
+	defer func() { assert.Contains(t, logsafe.Panic(recover()), "is string, not int") }()
+	var value any = secret
+	_ = value.(int)
+}
