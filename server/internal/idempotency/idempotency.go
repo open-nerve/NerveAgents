@@ -69,14 +69,14 @@ func New(st *store.Store, now func() time.Time) *Service {
 // kept for a day.
 //
 // The context of next does not end when the client goes away, as the answer is for the
-// client that comes back. An answer with the status 500 is not kept, nor is a panic, so
-// that the client can try again. next has to answer with JSON, or nothing.
+// client that comes back. An answer with the status 500 is not kept, so that the client
+// can try again. next has to answer with JSON, or nothing.
 //
-// The context does end when the server stops, see package stopping. What next has made
-// of that is not known: a command can be on its way to a machine. So instead of a 500
-// the answer is command_result_unknown then, now and whenever the request comes again.
-// It is the same if the database is lost during a commit, see store.ErrOutcomeUnknown:
-// a 500 says that nothing has changed.
+// So a 500 says that nothing has changed. Where that is not certain, the answer is
+// command_result_unknown, now and whenever the request comes again: if next panics; if the
+// server stops, with which the context does end, see package stopping, as a command can be
+// on its way to a machine; and if the database is lost during a commit, see
+// store.ErrOutcomeUnknown.
 func (s *Service) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key, err := keyOf(r)
@@ -190,23 +190,18 @@ func (s *Service) carryOut(response *recorder, r *http.Request, key string, curr
 		httpx.WriteEncoded(response, earlier.status, earlier.body)
 		return
 	}
-	panicked := true
 	defer func() {
-		var instead error
-		switch {
-		case stopping.Now(r.Context()) && (panicked || response.status == http.StatusInternalServerError):
-			instead = apierr.OutcomeUnknown()
-		case panicked: // which goes on after this, and is answered further out
-			instead = errors.New("the handler has panicked")
+		panicked := recover()
+		if panicked != nil {
+			httpx.LogPanic(r, panicked)
 		}
-		if instead != nil {
+		if panicked != nil || stopping.Now(r.Context()) && response.status == http.StatusInternalServerError {
 			*response = recorder{header: response.header}
-			httpx.WriteError(response, r, instead)
+			httpx.WriteError(response, r, apierr.OutcomeUnknown())
 		}
 		s.end(r.Context(), key, response.answer())
 	}()
 	next.ServeHTTP(response, r)
-	panicked = false
 }
 
 // begin stores the key, or returns the answer that is stored with it.
@@ -240,27 +235,44 @@ func (s *Service) begin(ctx context.Context, key string, request []byte) (*answe
 	return nil, nil
 }
 
+// lastAttempts is how long end goes on once the server stops.
+const lastAttempts = 500 * time.Millisecond
+
 // end stores the answer with the key. If that fails, the request counts as one
-// whose outcome is unknown. A stop of the server does not end it, as the answer is
-// known now.
+// whose outcome is unknown.
 //
-// It tries several times. If the database has started again while the request was
-// waiting for a machine, all connections that were open are dead, which is only noticed
-// one after the other. The client waits meanwhile, so half a second has to be enough.
+// The client waits meanwhile, and as long as the database is not there it could not do
+// anything with its answer. So end tries again until its time is over. If the database has
+// started again while the request was waiting for a machine, all connections that were open
+// are dead, which is only noticed one after the other. Even when the server stops there is
+// some time for that, as the answer is known now.
 func (s *Service) end(ctx context.Context, key string, a answer) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.timeout)
+	untilItStops, cancel := context.WithTimeout(stopping.Detach(ctx), s.timeout)
 	defer cancel()
-	const attempts, pause = 25, 20 * time.Millisecond // more than a pool has connections
-	var err error
-	for i := range attempts {
-		if i > 0 {
-			time.Sleep(pause)
+	err := s.keepTrying(untilItStops, key, a)
+	if err != nil && stopping.Now(ctx) {
+		last, cancel := context.WithTimeout(context.WithoutCancel(ctx), lastAttempts)
+		defer cancel()
+		err = s.keepTrying(last, key, a)
+	}
+	if err != nil {
+		slog.Error("cannot keep the answer to a request", "status", a.status, "error", logsafe.Error(err))
+	}
+}
+
+// keepTrying returns the last error when ctx has ended.
+func (s *Service) keepTrying(ctx context.Context, key string, a answer) error {
+	for {
+		err := s.keep(ctx, key, a)
+		if err == nil {
+			return nil
 		}
-		if err = s.keep(ctx, key, a); err == nil {
-			return
+		select {
+		case <-time.After(20 * time.Millisecond):
+		case <-ctx.Done():
+			return err
 		}
 	}
-	slog.Error("cannot keep the answer to a request", "status", a.status, "error", logsafe.Error(err))
 }
 
 // keep can be repeated, even if nobody knows whether the database has carried it out.

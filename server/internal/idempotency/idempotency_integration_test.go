@@ -284,27 +284,51 @@ func TestWrap_EveryAnswerBut500_IsKept(t *testing.T) {
 
 func TestWrap_After500_CanBeTriedAgain(t *testing.T) {
 	s := newEcho(t)
-	for name, fails := range map[string]http.HandlerFunc{
-		"answer": status(http.StatusInternalServerError, protocol.ErrorBody{Error: protocol.ErrorDetail{Code: "internal"}}),
-		"panic":  func(http.ResponseWriter, *http.Request) { panic("oops") },
-	} {
-		g := newGate(fails)
-		s.does(g.serve)
-		calls := s.called()
-		first := s.begin(t.Context(), name, "x")
-		testutil.Receive(t, "the first", g.entered)
-		second := s.begin(t.Context(), name, "x")
-		testutil.MustWait(t, second)
-		close(g.open)
-		testutil.RequireError(t, testutil.Receive(t, "the first answer", first), http.StatusInternalServerError, protocol.ErrorCodeInternal)
-		testutil.RequireError(t, testutil.Receive(t, "the second answer", second), http.StatusInternalServerError, protocol.ErrorCodeInternal)
-		assert.Equal(t, calls+1, s.called(), "it was repeated before it had failed")
+	fails := status(http.StatusInternalServerError, protocol.ErrorBody{Error: protocol.ErrorDetail{Code: "internal"}})
+	g := newGate(fails)
+	s.does(g.serve)
+	first := s.begin(t.Context(), "k", "x")
+	testutil.Receive(t, "the first", g.entered)
+	second := s.begin(t.Context(), "k", "x")
+	testutil.MustWait(t, second)
+	close(g.open)
+	testutil.RequireError(t, testutil.Receive(t, "the first answer", first), http.StatusInternalServerError, protocol.ErrorCodeInternal)
+	testutil.RequireError(t, testutil.Receive(t, "the second answer", second), http.StatusInternalServerError, protocol.ErrorCodeInternal)
+	assert.Equal(t, 1, s.called(), "it was repeated before it had failed")
 
-		s.does(status(http.StatusOK, "good"))
-		assert.Equal(t, http.StatusOK, s.post(name, "x").Code, name)
-		s.does(fails)
-		assert.Equal(t, http.StatusOK, s.post(name, "x").Code, name)
+	s.does(status(http.StatusOK, "good"))
+	assert.Equal(t, http.StatusOK, s.post("k", "x").Code)
+	s.does(fails)
+	assert.Equal(t, http.StatusOK, s.post("k", "x").Code)
+}
+
+// It can have changed something before that.
+func TestWrap_Panics_IsUnknownForEver(t *testing.T) {
+	s := newEcho(t)
+	g := newGate(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		panic("my secret")
+	})
+	s.does(g.serve)
+	first := s.begin(t.Context(), "k", "x")
+	testutil.Receive(t, "the first", g.entered)
+	second := s.begin(t.Context(), "k", "x")
+	testutil.MustWait(t, second)
+	close(g.open)
+	answers := []*httptest.ResponseRecorder{
+		testutil.Receive(t, "the first answer", first), testutil.Receive(t, "the second answer", second),
 	}
+	s.does(status(http.StatusCreated, "carried out twice"))
+	answers = append(answers, s.post("k", "x"))
+	s.restart()
+	for _, answer := range append(answers, s.post("k", "x")) {
+		testutil.RequireError(t, answer, http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
+		assert.Equal(t, answers[0].Body.String(), answer.Body.String())
+	}
+	assert.Equal(t, 1, s.called())
+	assert.Contains(t, s.log.String(), "a request handler panicked")
+	assert.Contains(t, s.log.String(), "TestWrap_Panics_IsUnknownForEver", "the stack")
+	assert.NotContains(t, s.log.String(), "my secret")
 }
 
 func TestWrap_ClientGoesAway_IsFinishedAndAnsweredLater(t *testing.T) {
@@ -399,6 +423,7 @@ func TestWrap_KeyCannotBeStored_NothingIsCarriedOut(t *testing.T) {
 
 func TestWrap_AnswerCannotBeStored_IsGivenButNotRepeated(t *testing.T) {
 	s := newEcho(t)
+	s.service.SetTimeout(100 * time.Millisecond)
 	s.Execute(fault + `UPDATE ON idempotency_key FOR EACH ROW EXECUTE FUNCTION broken()`)
 	assert.Equal(t, http.StatusCreated, s.post("k", "x").Code)
 	testutil.RequireError(t, s.post("k", "x"), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
@@ -446,6 +471,48 @@ func TestWrap_AllConnectionsToTheDatabaseAreGone_TheAnswerIsKeptAllTheSame(t *te
 	assert.NotContains(t, s.log.String(), "cannot keep the answer")
 }
 
+// away has the server lose its database while it answers.
+func (s *site) away(line *testutil.Line) {
+	s.pool = line.Pool(s.t, s.pool, 2)
+	s.restart()
+	s.does(func(w http.ResponseWriter, _ *http.Request) {
+		line.Cut(nil)
+		httpx.WriteJSON(w, http.StatusCreated, "made")
+	})
+}
+
+func TestWrap_TheDatabaseIsAwayForAWhile_TheAnswerIsKeptAllTheSame(t *testing.T) {
+	s := newEcho(t)
+	var line testutil.Line
+	s.away(&line)
+	s.service.SetTimeout(time.Minute)
+	first := s.begin(t.Context(), "k", "x")
+	require.Eventually(t, func() bool { return line.Refused() > 50 }, timeout, time.Millisecond, "it has given up")
+	testutil.MustWait(t, first)
+	line.Repair()
+	answer := testutil.Receive(t, "the answer", first)
+	assert.Equal(t, http.StatusCreated, answer.Code)
+	assert.Equal(t, answer.Body.String(), s.post("k", "x").Body.String())
+	assert.Equal(t, 1, s.called())
+	assert.NotContains(t, s.log.String(), "cannot keep the answer")
+}
+
+func TestWrap_TheServerStopsWhileTheDatabaseIsAway_DoesNotWaitForIt(t *testing.T) {
+	s := newEcho(t)
+	var line testutil.Line
+	s.away(&line)
+	s.service.SetTimeout(time.Minute)
+	ctx, stop := testutil.Stoppable(t)
+	first := s.begin(ctx, "k", "x")
+	require.Eventually(t, func() bool { return line.Refused() > 0 }, timeout, time.Millisecond, "it does not try")
+	stop()
+	assert.Equal(t, http.StatusCreated, testutil.Receive(t, "the answer", first).Code) // for which it waits no minute
+	assert.Contains(t, s.log.String(), "cannot keep the answer")
+	line.Repair()
+	testutil.RequireError(t, s.post("k", "x"), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
+	assert.Equal(t, 1, s.called())
+}
+
 // It may have taken effect, so it must not be carried out again.
 func TestWrap_NobodyKnowsWhetherItWasCarriedOut_IsUnknownForEver(t *testing.T) {
 	s := newEcho(t)
@@ -486,12 +553,7 @@ func TestWrap_CutOffWhenTheServerStops_IsUnknownForEver(t *testing.T) {
 			testutil.MustWait(t, second)
 			stop()
 			unknown(t, testutil.Receive(t, "the second answer", second))
-			answer := testutil.Receive(t, "the first answer", first)
-			if name == "panics" { // which is a fault, whatever else happens
-				testutil.RequireError(t, answer, http.StatusInternalServerError, protocol.ErrorCodeInternal)
-			} else {
-				unknown(t, answer)
-			}
+			unknown(t, testutil.Receive(t, "the first answer", first))
 
 			s.restart()
 			s.does(status(http.StatusCreated, "carried out twice"))

@@ -12,6 +12,12 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
 
+// LogPanic logs what recover has returned, and where that happened. It is for the deferred
+// function that has called recover.
+func LogPanic(r *http.Request, value any) {
+	slog.Error("a request handler panicked", "method", r.Method, "fault", logsafe.Panic(value), "stack", string(debug.Stack()))
+}
+
 // Recover answers with an internal error when next panics, and logs where that
 // happened.
 func Recover(next http.Handler) http.Handler {
@@ -27,7 +33,7 @@ func Recover(next http.Handler) http.Handler {
 			if err, ok := value.(error); ok && errors.Is(err, http.ErrAbortHandler) {
 				panic(http.ErrAbortHandler) // the handler wants the connection to break, silently
 			}
-			slog.Error("a request handler panicked", "method", r.Method, "fault", logsafe.Panic(value), "stack", string(debug.Stack()))
+			LogPanic(r, value)
 			if answer.Status() != 0 {
 				// Too late for another answer. Without this the client would
 				// take what it has got for the whole.
