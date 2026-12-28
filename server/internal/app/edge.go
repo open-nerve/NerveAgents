@@ -112,9 +112,12 @@ func (e *edge) Disconnected(machineID string) {
 	}
 }
 
-// PresenceChanged is machines.Announce, which has a limit of its own once it has begun.
+// PresenceChanged is machines.Announce. It has no limit here: that would only count while
+// it waits for the announcements before it, and if it were skipped then, the pages would
+// go on showing the old state. Each has a limit of its own once it has begun, so the wait
+// ends too.
 func (e *edge) PresenceChanged(machineID string) {
-	ctx, done := e.limited(context.Background(), e.limits.callback)
+	ctx, done := stopping.With(context.Background(), e.stop)
 	defer done()
 	if err := e.machines.Announce(ctx, machineID); err != nil {
 		e.logFault("cannot tell the pages whether a machine is online", machineID, err)

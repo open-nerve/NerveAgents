@@ -45,7 +45,7 @@ type Deps struct {
 type limits struct {
 	sweeps    time.Duration // between two sweeps
 	connected time.Duration // for a machine that has just connected to be put in order, less than edgegw.Options.PongTimeout
-	callback  time.Duration // for those callbacks of the gateway that have no limit
+	callback  time.Duration // for those callbacks of the gateway that have no limit of their own
 	grace     time.Duration // for what is going on when the server stops, before it is cut off
 	answer    time.Duration // after that, for a client to take its answer
 
