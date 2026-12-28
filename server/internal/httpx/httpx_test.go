@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -134,6 +135,15 @@ func TestWriteError_RefusalByTheDatabase_IsLoggedWithoutItsMessage(t *testing.T)
 	requireError(t, serve(failWith(err), "GET", "/", ""), 500, protocol.ErrorCodeInternal)
 	assert.Contains(t, logged.String(), "store the title")
 	assert.Contains(t, logged.String(), "22P02")
+	assert.NotContains(t, logged.String(), "my secret")
+}
+
+func TestWriteError_ValueThatCannotBeEncoded_IsNotLogged(t *testing.T) {
+	logged := testutil.CaptureLog(t)
+	_, err := pgtype.NewMap().Encode(pgtype.UUIDOID, pgtype.BinaryFormatCode, "my secret", nil)
+	require.ErrorContains(t, err, "my secret")
+	requireError(t, serve(failWith(fmt.Errorf("find it: %w", err)), "GET", "/", ""), 500, protocol.ErrorCodeInternal)
+	assert.Contains(t, logged.String(), "find it")
 	assert.NotContains(t, logged.String(), "my secret")
 }
 

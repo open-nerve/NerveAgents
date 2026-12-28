@@ -3,7 +3,9 @@ package auth
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/config"
@@ -11,38 +13,47 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
 
-const cookieName = "nerveagents_session"
+const loginCookieName = "nerveagents_session"
 
-// cookieScope is which requests browsers send the cookie with.
+// cookieScope is which requests browsers send our cookies with.
 type cookieScope struct {
 	path   string
 	secure bool // only over https
 }
 
-// setCookie gives the browser the token of its login. An empty token takes the
+// setLogin gives the browser the token of its login. An empty token takes the
 // cookie away.
-func (s *Service) setCookie(w http.ResponseWriter, token string) {
+func (s *Service) setLogin(w http.ResponseWriter, token string) {
+	s.setCookie(w, loginCookieName, token, loginLifetime)
+}
+
+// setCookie sets a cookie, or removes it if value is empty.
+func (s *Service) setCookie(w http.ResponseWriter, name, value string, lifetime time.Duration) {
 	cookie := http.Cookie{ //nolint:gosec // Secure depends on the public URL, see below
-		Name:     cookieName,
-		Value:    token,
+		Name:     name,
+		Value:    value,
 		Path:     s.cookie.path,
-		MaxAge:   int(loginLifetime.Seconds()),
+		MaxAge:   int(lifetime.Seconds()),
 		HttpOnly: true,
 		// Without https, browsers would refuse a cookie that is marked as secure,
 		// and nobody could sign in on a local network.
 		Secure:   s.cookie.secure,
 		SameSite: http.SameSiteStrictMode,
 	}
-	if token == "" {
+	if value == "" {
 		cookie.MaxAge = -1
 	}
 	// In place of the one that RequireLogin may have set.
-	w.Header().Set("Set-Cookie", cookie.String())
+	const header = "Set-Cookie"
+	w.Header()[header] = slices.DeleteFunc(w.Header()[header], func(set string) bool {
+		return strings.HasPrefix(set, name+"=")
+	})
+	http.SetCookie(w, &cookie)
 }
 
 // tokenOf returns the token in the cookie of the request, or "".
 func tokenOf(r *http.Request) string {
-	cookie, err := r.Cookie(cookieName)
+	cookie, err := r.Cookie(loginCookieName)
 	if err != nil {
 		return ""
 	}
@@ -73,7 +84,7 @@ func (s *Service) RequireLogin(next http.Handler) http.Handler {
 			return
 		}
 		if renewed {
-			s.setCookie(w, token)
+			s.setLogin(w, token)
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), webSessionKey{}, id)))
 	})

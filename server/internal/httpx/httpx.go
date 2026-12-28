@@ -15,10 +15,10 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/ids"
+	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
 
@@ -63,7 +63,7 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 			level = slog.LevelDebug // the client did not wait for the answer
 		}
 		// The pattern of the path, as the path itself is content.
-		slog.Log(r.Context(), level, "a request failed", "method", r.Method, "route", r.Pattern, "error", withoutContent(err))
+		slog.Log(r.Context(), level, "a request failed", "method", r.Method, "route", r.Pattern, "error", logsafe.Error(err))
 		forUser = internalError()
 	}
 	status := statusOf(forUser.Code)
@@ -75,17 +75,6 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 
 func internalError() *apierr.Error {
 	return apierr.New(protocol.ErrorCodeInternal, "the server failed; its log says why")
-}
-
-// withoutContent returns the text of err. PostgreSQL quotes the value that it
-// refuses, so its message is replaced by its code.
-func withoutContent(err error) string {
-	text := err.Error()
-	var refused *pgconn.PgError
-	if errors.As(err, &refused) {
-		text = strings.ReplaceAll(text, refused.Error(), "refused by the database (SQLSTATE "+refused.Code+")")
-	}
-	return text
 }
 
 func statusOf(code protocol.ErrorCode) int {

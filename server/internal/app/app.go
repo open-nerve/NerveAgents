@@ -18,6 +18,9 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/store"
 )
 
+// bodyTimeout is how long clients may take to send the body of a request.
+const bodyTimeout = 60 * time.Second
+
 // Deps is what the server is made from. Whoever opened the connections closes
 // them, after Close.
 type Deps struct {
@@ -48,11 +51,16 @@ func New(ctx context.Context, d Deps) (*App, error) {
 		"database": d.Pool.Ping,
 		"redis":    func(ctx context.Context) error { return d.Redis.Ping(ctx).Err() },
 	})
-	webRoutes := func(chi.Router) {}
-	edgeRoutes := func(chi.Router) {}
 	return &App{
-		auth:    account,
-		handler: newRouter(config.BasePath(d.Config.PublicURL), health, account, webRoutes, edgeRoutes),
+		auth: account,
+		handler: newRouter(routing{
+			base:        config.BasePath(d.Config.PublicURL),
+			health:      health,
+			account:     account,
+			webRoutes:   func(chi.Router) {},
+			edgeRoutes:  func(chi.Router) {},
+			bodyTimeout: bodyTimeout,
+		}),
 	}, nil
 }
 
@@ -62,28 +70,40 @@ func (a *App) Handler() http.Handler { return a.handler }
 // Close stops what New has started. No requests may be in progress.
 func (a *App) Close(context.Context) error { return nil }
 
-// newRouter puts all paths below base, the path of the public URL. Whatever
-// webRoutes adds needs a login and, except for GET and HEAD, our own origin.
-// What edgeRoutes adds is open: edge programs have credentials of their own.
-func newRouter(base string, health http.HandlerFunc, account *auth.Service, webRoutes, edgeRoutes func(chi.Router)) http.Handler {
+// routing is what the paths of the server lead to.
+type routing struct {
+	base    string // the path of the public URL; everything is below it
+	health  http.HandlerFunc
+	account *auth.Service
+	// Whatever webRoutes adds needs a login and, except for GET and HEAD, our own
+	// origin.
+	webRoutes func(chi.Router)
+	// What edgeRoutes adds is open: edge programs have credentials of their own.
+	// All of it has to be below /edge/.
+	edgeRoutes  func(chi.Router)
+	bodyTimeout time.Duration
+}
+
+func newRouter(to routing) http.Handler {
 	r := chi.NewRouter()
 	r.Use(httpx.Recover)
+	r.Use(httpx.LimitBodyTime(to.bodyTimeout))
 	r.NotFound(httpx.NotFound)
 	r.MethodNotAllowed(httpx.MethodNotAllowed)
 
 	// Containers are probed without knowing the public URL.
-	r.Get("/healthz", health)
-	if base != "" {
-		r.Get(base+"/healthz", health)
+	r.Get("/healthz", to.health)
+	if to.base != "" {
+		r.Get(to.base+"/healthz", to.health)
 	}
-	r.Route(base+"/api", func(r chi.Router) {
-		r.Group(edgeRoutes)
+	r.Route(to.base+"/api", func(r chi.Router) {
+		r.Group(to.edgeRoutes)
 		r.Group(func(r chi.Router) {
-			r.Use(account.RequireSameOrigin)
-			account.Routes(r)
+			r.Use(to.account.RequireSameOrigin)
+			to.account.Routes(r)
 			r.Group(func(r chi.Router) {
-				r.Use(account.RequireLogin)
-				webRoutes(r)
+				r.Use(to.account.RequireLogin)
+				to.webRoutes(r)
 			})
 		})
 	})

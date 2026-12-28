@@ -126,11 +126,12 @@ func TestRun_SignInWithTheInitialPassword_WhichStaysOutOfTheLog(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, login("wrong-secret").StatusCode)
 	res := login("initial-secret")
 	require.Equal(t, http.StatusOK, res.StatusCode)
-	require.Len(t, res.Cookies(), 1)
+	cookies := res.Cookies()
+	require.Len(t, cookies, 2) // of the login, and of the browser
 
 	cancel()
 	assert.Equal(t, 0, <-exited)
-	for _, secret := range []string{"initial-secret", "wrong-secret", res.Cookies()[0].Value} {
+	for _, secret := range []string{"initial-secret", "wrong-secret", cookies[0].Value, cookies[1].Value} {
 		assert.NotContains(t, log.String(), secret)
 	}
 }

@@ -21,6 +21,7 @@ const (
 // source is where wrong passwords come from. Of an IPv6 address only the first
 // half counts, as one customer usually has all of the second half.
 type source struct {
+	device string       // a browser that has signed in before; then nothing else is set
 	client netip.Prefix // not set: everybody behind the proxy together
 	proxy  netip.Prefix // who says that it is this client; not set: the client itself
 }
@@ -32,27 +33,28 @@ func (s source) limit() int {
 	return maxFailures
 }
 
-// sourcesOf returns what a wrong password in the request counts for: the client
-// and, if there may be a proxy between us, that proxy.
+// sourcesOf returns what a wrong password in the request counts for, judging by
+// addresses: the client and, if there may be a proxy between us, that proxy.
 func sourcesOf(r *http.Request) []source {
 	peer := parseAddr(r.RemoteAddr)
 	if !peer.IsLoopback() && !peer.IsPrivate() && !peer.IsLinkLocalUnicast() {
 		return []source{{client: networkOf(peer)}}
 	}
-	proxy := source{proxy: networkOf(peer)}
+	everybody := source{proxy: networkOf(peer)}
 	// Only the last entry is from the proxy next to us; whoever sent the
 	// request can put anything before it. Somebody in the local network can
 	// pretend to be a proxy. Because of the limit for proxies this does not help
 	// to guess, and because clients are told apart by who names them it does not
-	// lock out anybody else.
+	// lock out the same client behind the real proxy. For that the whole address
+	// counts: with IPv6, all of a local network has the same first half.
 	if values := r.Header.Values("X-Forwarded-For"); len(values) > 0 {
 		last := values[len(values)-1]
 		last = last[strings.LastIndexByte(last, ',')+1:]
 		if client := parseAddr(strings.TrimSpace(last)); client.IsValid() {
-			return []source{{client: networkOf(client), proxy: proxy.proxy}, proxy}
+			return []source{{client: networkOf(client), proxy: netip.PrefixFrom(peer, peer.BitLen())}, everybody}
 		}
 	}
-	return []source{{client: networkOf(peer)}, proxy}
+	return []source{{client: networkOf(peer)}, everybody}
 }
 
 // parseAddr reads an address with or without a port. The result is not valid if

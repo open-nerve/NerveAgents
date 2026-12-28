@@ -140,6 +140,23 @@ func TestLimiter_ForgedHeader_LocksOutNobodyElse(t *testing.T) {
 	assertAllowed(t, l, client("192.168.1.1:5000", "192.168.1.5"))
 }
 
+// In a local network with IPv6 everybody has the same first half.
+func TestLimiter_ForgedHeaderFromTheNetworkOfTheProxy_LocksOutNobodyElse(t *testing.T) {
+	l, _ := limiterAt()
+	forger, proxy := "[fd00::bad]:5000", "[fd00::2]:5000"
+	for range 5 {
+		assertAllowed(t, l, client(forger, "203.0.113.1"))
+	}
+	assertLocked(t, l, client(forger, "203.0.113.1"), time.Minute)
+	assertAllowed(t, l, client(proxy, "203.0.113.1"))
+
+	// All the addresses that one machine can take there have one limit.
+	for i := range 54 {
+		assertAllowed(t, l, client(fmt.Sprintf("[fd00::%x]:5000", 0x1000+i), fmt.Sprintf("198.51.100.%d", i)))
+	}
+	assertLocked(t, l, client("[fd00::1]:5000", "198.51.100.99"), time.Minute)
+}
+
 func TestLimiter_KeepsAtMost10000Sources(t *testing.T) {
 	l, now := limiterAt()
 	number := func(i int) []source { return client(fmt.Sprintf("[2001:db8:%x:%x::1]:5000", i>>16, i&0xffff)) }
@@ -198,11 +215,12 @@ func TestSourcesOf(t *testing.T) {
 		"empty":                             {"127.0.0.1:5000", []string{"203.0.113.7,"}, local},
 	} {
 		t.Run(name, func(t *testing.T) {
-			peer := networkOf(parseAddr(tc.peer))
+			addr := parseAddr(tc.peer)
+			peer := networkOf(addr)
 			want := map[int][]source{
 				direct:  {{client: peer}},
 				local:   {{client: peer}, {proxy: peer}},
-				proxied: {{client: netip.MustParsePrefix("203.0.113.7/32"), proxy: peer}, {proxy: peer}},
+				proxied: {{client: netip.MustParsePrefix("203.0.113.7/32"), proxy: netip.PrefixFrom(addr, addr.BitLen())}, {proxy: peer}},
 			}[tc.want]
 			assert.Equal(t, want, client(tc.peer, tc.forwardedFor...))
 		})

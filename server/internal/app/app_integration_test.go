@@ -3,9 +3,12 @@
 package app
 
 import (
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -106,13 +109,15 @@ func TestRouter_GuardsTheRoutesOfTheWebPageOnly(t *testing.T) {
 	logged := testutil.CaptureLog(t)
 	a := newApp(t, "https://na.example")
 	ok := func(w http.ResponseWriter, r *http.Request) { httpx.WriteJSON(w, 200, auth.WebSessionID(r.Context())) }
-	h := newRouter("", http.NotFound, a.auth,
-		func(r chi.Router) {
+	h := newRouter(routing{
+		health: http.NotFound, account: a.auth, bodyTimeout: bodyTimeout,
+		webRoutes: func(r chi.Router) {
 			r.Get("/things", ok)
 			r.Post("/things", ok)
 			r.Get("/broken", func(http.ResponseWriter, *http.Request) { panic("my secret") })
 		},
-		func(r chi.Router) { r.Post("/edge/things", ok) })
+		edgeRoutes: func(r chi.Router) { r.Post("/edge/things", ok) },
+	})
 
 	const origin = "https://na.example"
 	assert.Equal(t, http.StatusOK, send(h, "POST", "/api/edge/things", "").Code)
@@ -132,6 +137,49 @@ func TestRouter_GuardsTheRoutesOfTheWebPageOnly(t *testing.T) {
 	requireError(t, send(h, "GET", "/api/broken", "", "Cookie: "+cookie), 500, protocol.ErrorCodeInternal)
 	assert.Contains(t, logged.String(), "app_integration_test.go")
 	assert.NotContains(t, logged.String(), "my secret")
+}
+
+// A route that somebody adds in the wrong place would be open to everybody.
+func TestApp_EveryRouteOfTheWebPageNeedsALogin(t *testing.T) {
+	testutil.CaptureLog(t)
+	h := newApp(t, "https://na.example").Handler()
+	var checked []string
+	err := chi.Walk(h.(chi.Routes), func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		if !strings.HasPrefix(route, "/api/") || strings.HasPrefix(route, "/api/edge/") {
+			return nil
+		}
+		path := regexp.MustCompile(`\{[^}]*\}|\*`).ReplaceAllString(route, "x")
+		res := send(h, method, path, "", "Origin: https://na.example")
+		if method+" "+route == "POST /api/login" {
+			assert.Equal(t, http.StatusBadRequest, res.Code)
+		} else {
+			assert.Equal(t, http.StatusUnauthorized, res.Code, "%s %s", method, route)
+		}
+		checked = append(checked, method+" "+route)
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Subset(t, checked, []string{"POST /api/login", "POST /api/logout", "GET /api/me", "POST /api/password"})
+}
+
+func TestApp_SlowBody_IsCutOff(t *testing.T) {
+	testutil.CaptureLog(t)
+	a := newApp(t, "https://na.example")
+	server := httptest.NewServer(newRouter(routing{
+		health: http.NotFound, account: a.auth,
+		webRoutes: func(chi.Router) {}, edgeRoutes: func(chi.Router) {},
+		bodyTimeout: 50 * time.Millisecond,
+	}))
+	defer server.Close()
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	_, err = io.WriteString(conn, "POST /api/login HTTP/1.1\r\nHost: na.example\r\nOrigin: https://na.example\r\nContent-Length: 100\r\n\r\n{")
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(20*time.Second)))
+	answer, err := io.ReadAll(conn) // until the server closes the connection
+	require.NoError(t, err)
+	assert.Contains(t, string(answer), "400 Bad Request")
 }
 
 func TestNew_WeakInitialPassword_IsReportedAsSuch(t *testing.T) {

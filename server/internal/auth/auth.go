@@ -35,6 +35,8 @@ type Service struct {
 	passwords *hasher
 	failures  *limiter
 	onRevoked []func(webSessionIDs []string)
+
+	writeTimeout time.Duration // see endLogins
 }
 
 // New returns a Service for the server that browsers reach at publicURL, a valid
@@ -53,12 +55,16 @@ func New(st *store.Store, publicURL, version string, now func() time.Time) *Serv
 		cookie:    cookieScope{path: path, secure: strings.HasPrefix(origin, "https:")},
 		passwords: newHasher(),
 		failures:  newLimiter(now),
+
+		writeTimeout: 10 * time.Second,
 	}
 }
 
 // OnRevoked has fn called with the ids of logins that have just ended before
 // their time or were found to be over, so that what they have open can be
-// closed. It is not safe to call once requests are being served.
+// closed. If the database does not say whether it has ended them, fn is called
+// all the same: a page whose login goes on only has to connect again. It is not
+// safe to call OnRevoked once requests are being served.
 func (s *Service) OnRevoked(fn func(webSessionIDs []string)) {
 	s.onRevoked = append(s.onRevoked, fn)
 }
@@ -98,6 +104,26 @@ func (s *Service) EnsureInitialAccount(ctx context.Context, initialPassword stri
 	return nil
 }
 
+// endLogins runs change in a transaction and reports the logins that it has
+// ended. Once it has begun, it does not stop when the client goes away: the
+// database could have carried it out, and nobody would be told. Instead it has a
+// time limit.
+func (s *Service) endLogins(ctx context.Context, change func(context.Context, *store.Tx) (ended []string, err error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.writeTimeout)
+	defer cancel()
+	var ended []string
+	err := s.store.Tx(ctx, func(tx *store.Tx) (err error) {
+		ended, err = change(ctx, tx)
+		return err
+	})
+	// Also if the commit failed, as its outcome is unknown then.
+	s.revoked(ended)
+	return err
+}
+
 func passwordIncorrect() error {
 	return apierr.New(protocol.ErrorCodePasswordIncorrect, "the password is wrong")
 }
@@ -108,76 +134,75 @@ func passwordIncorrect() error {
 func (s *Service) signIn(ctx context.Context, passwordHash, previousToken string) (token string, err error) {
 	token, tokenHash := ids.Secret()
 	now := s.now()
-	var ended []string
-	err = s.store.Tx(ctx, func(tx *store.Tx) error {
+	err = s.endLogins(ctx, func(ctx context.Context, tx *store.Tx) (ended []string, err error) {
 		// The password may have been changed since it was checked. From here on
 		// a change waits for this login, and then ends it.
 		current, err := tx.LockPasswordHash(ctx)
 		if err != nil {
-			return fmt.Errorf("read the account: %w", err)
+			return nil, fmt.Errorf("read the account: %w", err)
 		}
 		if current != passwordHash {
-			return passwordIncorrect()
+			return nil, passwordIncorrect()
 		}
 		ended, err = tx.DeletePreviousWebSessions(ctx, dbgen.DeletePreviousWebSessionsParams{
 			TokenHash: ids.Hash(previousToken), Now: now,
 		})
 		if err != nil {
-			return fmt.Errorf("remove previous logins: %w", err)
+			return nil, fmt.Errorf("remove previous logins: %w", err)
 		}
 		err = tx.CreateWebSession(ctx, dbgen.CreateWebSessionParams{
 			ID: ids.New(), TokenHash: tokenHash, CreatedAt: now, ExpiresAt: now.Add(loginLifetime),
 		})
 		if err != nil {
-			return fmt.Errorf("store the login: %w", err)
+			return nil, fmt.Errorf("store the login: %w", err)
 		}
-		return nil
+		return ended, nil
 	})
 	if err != nil {
 		return "", err
 	}
-	s.revoked(ended)
 	return token, nil
 }
 
 // signOut ends one login.
 func (s *Service) signOut(ctx context.Context, webSessionID string) error {
-	n, err := s.store.Read().DeleteWebSession(ctx, webSessionID)
-	if err != nil {
-		return fmt.Errorf("remove the login: %w", err)
-	}
-	if n > 0 {
-		s.revoked([]string{webSessionID})
-	}
-	return nil
+	return s.endLogins(ctx, func(ctx context.Context, tx *store.Tx) (ended []string, err error) {
+		n, err := tx.DeleteWebSession(ctx, webSessionID)
+		if err != nil {
+			return nil, fmt.Errorf("remove the login: %w", err)
+		}
+		if n > 0 {
+			ended = []string{webSessionID}
+		}
+		return ended, nil
+	})
 }
 
 // replacePassword makes password the new one, provided that oldHash is still the
-// hash of the current one, and ends all logins except keepWebSessionID.
-func (s *Service) replacePassword(ctx context.Context, oldHash, password, keepWebSessionID string) error {
-	newHash, err := s.passwords.hash(ctx, password)
+// hash of the current one, and ends all logins except keepWebSessionID. It
+// returns the new hash.
+func (s *Service) replacePassword(ctx context.Context, oldHash, password, keepWebSessionID string) (newHash string, err error) {
+	newHash, err = s.passwords.hash(ctx, password)
 	if err != nil {
-		return err
+		return "", err
 	}
-	var ended []string
-	err = s.store.Tx(ctx, func(tx *store.Tx) error {
+	err = s.endLogins(ctx, func(ctx context.Context, tx *store.Tx) (ended []string, err error) {
 		n, err := tx.ReplacePasswordHash(ctx, dbgen.ReplacePasswordHashParams{NewHash: newHash, OldHash: oldHash, Now: s.now()})
 		if err != nil {
-			return fmt.Errorf("store the password: %w", err)
+			return nil, fmt.Errorf("store the password: %w", err)
 		}
 		if n == 0 {
-			return passwordIncorrect() // changed since it was checked
+			return nil, passwordIncorrect() // changed since it was checked
 		}
 		if ended, err = tx.DeleteOtherWebSessions(ctx, keepWebSessionID); err != nil {
-			return fmt.Errorf("remove the other logins: %w", err)
+			return nil, fmt.Errorf("remove the other logins: %w", err)
 		}
-		return nil
+		return ended, nil
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
-	s.revoked(ended)
-	return nil
+	return newHash, nil
 }
 
 // findLogin returns the id of the login with this token, or "" if there is none

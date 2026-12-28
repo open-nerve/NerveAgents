@@ -41,7 +41,10 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, err)
 		return
 	}
-	s.setCookie(w, token)
+	s.setLogin(w, token)
+	if deviceOf(r, passwordHash) == "" {
+		s.newDevice(w, passwordHash)
+	}
 	httpx.WriteJSON(w, http.StatusOK, s.me())
 }
 
@@ -50,7 +53,7 @@ func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, err)
 		return
 	}
-	s.setCookie(w, "")
+	s.setLogin(w, "")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -73,10 +76,12 @@ func (s *Service) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, err)
 		return
 	}
-	if err := s.replacePassword(r.Context(), oldHash, req.NewPassword, WebSessionID(r.Context())); err != nil {
+	newHash, err := s.replacePassword(r.Context(), oldHash, req.NewPassword, WebSessionID(r.Context()))
+	if err != nil {
 		httpx.WriteError(w, r, err)
 		return
 	}
+	s.newDevice(w, newHash)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -88,16 +93,23 @@ func (s *Service) me() protocol.Me {
 // checkPassword returns the stored hash if it is the one of password. Every way
 // to try a password has to go through here, as it limits the guessing.
 func (s *Service) checkPassword(w http.ResponseWriter, r *http.Request, password string) (hash string, err error) {
-	takeBack, retryAfter := s.failures.count(sourcesOf(r))
+	// Needed first: it is the key that tells valid device cookies from made up ones.
+	hash, err = s.store.Read().GetPasswordHash(r.Context())
+	if err != nil {
+		return "", fmt.Errorf("read the account: %w", err)
+	}
+	sources := sourcesOf(r)
+	if device := deviceOf(r, hash); device != "" {
+		sources = []source{{device: device}}
+	}
+	takeBack, retryAfter := s.failures.count(sources)
 	if retryAfter > 0 {
 		seconds := (retryAfter + time.Second - 1) / time.Second // rounded up
 		w.Header().Set("Retry-After", strconv.Itoa(int(seconds)))
 		return "", apierr.New(protocol.ErrorCodeRateLimited, "too many wrong passwords; try again later")
 	}
-	hash, err = s.store.Read().GetPasswordHash(r.Context())
-	if err != nil {
-		takeBack()
-		return "", fmt.Errorf("read the account: %w", err)
+	if len(password) > maxPasswordBytes {
+		return "", passwordIncorrect() // no need to wait for a hash, holding all of it
 	}
 	right, err := s.passwords.matches(r.Context(), hash, password)
 	if err != nil {

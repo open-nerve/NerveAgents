@@ -4,6 +4,8 @@ package auth_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -101,6 +103,10 @@ func with(name, value string) option {
 
 func signedInWith(cookie *http.Cookie) option { return func(r *http.Request) { r.AddCookie(cookie) } }
 
+func device(cookie *http.Cookie) option { return signedInWith(cookie) }
+
+func until(ctx context.Context) option { return func(r *http.Request) { *r = *r.WithContext(ctx) } }
+
 // send makes a request as the web page would, and checks that the answer has
 // the format of the protocol.
 func (s *site) send(method, path, body string, options ...option) *httptest.ResponseRecorder {
@@ -138,12 +144,36 @@ func (s *site) changePassword(current, next string, options ...option) *httptest
 	return s.send("POST", "/password", string(body), options...)
 }
 
-// cookieOf returns the one cookie that the answer sets.
+const (
+	loginCookie  = "nerveagents_session"
+	deviceCookie = "nerveagents_device"
+)
+
+// cookiesOf returns the cookies that the answer sets, by name.
+func cookiesOf(t *testing.T, res *httptest.ResponseRecorder) map[string]*http.Cookie {
+	t.Helper()
+	cookies := map[string]*http.Cookie{}
+	for _, cookie := range res.Result().Cookies() {
+		assert.NotContains(t, cookies, cookie.Name, "set twice")
+		cookies[cookie.Name] = cookie
+	}
+	return cookies
+}
+
+// cookieOf returns the cookie of the login that the answer sets.
 func cookieOf(t *testing.T, res *httptest.ResponseRecorder) *http.Cookie {
 	t.Helper()
-	cookies := res.Result().Cookies()
-	require.Len(t, cookies, 1)
-	return cookies[0]
+	cookie := cookiesOf(t, res)[loginCookie]
+	require.NotNil(t, cookie)
+	return cookie
+}
+
+// deviceOf returns the cookie that the answer sets to recognise the browser.
+func deviceOf(t *testing.T, res *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	cookie := cookiesOf(t, res)[deviceCookie]
+	require.NotNil(t, cookie)
+	return cookie
 }
 
 // signIn returns the cookie of a new login, and its id.
@@ -262,6 +292,26 @@ func TestLogin_WrongPassword(t *testing.T) {
 	assert.Zero(t, s.countWebSessions())
 }
 
+// It cannot be the right one, and must not take up memory and a place in the
+// queue.
+func TestLogin_PasswordThatIsTooLong_IsWrongWithoutAHash(t *testing.T) {
+	s := newSite(t, publicURL)
+	owner, _ := s.signIn()
+	s.auth.AroundHashes(func(compute func()) { t.Error("computes a hash"); compute() })
+	long := strings.Repeat("ab", 512) + "c"
+	requireError(t, s.login(long), 403, protocol.ErrorCodePasswordIncorrect)
+	requireError(t, s.changePassword(long, "a-new-password", signedInWith(owner)), 403, protocol.ErrorCodePasswordIncorrect)
+	assert.Equal(t, 2, s.auth.CountedFailures())
+}
+
+func TestLogin_LongestPassword_IsAccepted(t *testing.T) {
+	s := newSite(t, publicURL)
+	owner, _ := s.signIn()
+	longest := strings.Repeat("ab", 512)
+	require.Equal(t, http.StatusNoContent, s.changePassword(password, longest, signedInWith(owner)).Code)
+	assert.Equal(t, http.StatusOK, s.login(longest).Code)
+}
+
 func TestLogin_InvalidBody_IsNotAFailure(t *testing.T) {
 	s := newSite(t, publicURL)
 	requireError(t, s.send("POST", "/login", `{"password":1}`), 400, protocol.ErrorCodeInvalidRequest)
@@ -298,15 +348,18 @@ func TestCookie_Attributes(t *testing.T) {
 			origin := with("Origin", strings.Join(strings.SplitN(tc.publicURL, "/", 4)[:3], "/"))
 			res := s.login(password, origin)
 			require.Equal(t, http.StatusOK, res.Code)
-			cookie := cookieOf(t, res)
-			assert.Equal(t, "nerveagents_session", cookie.Name)
+			require.Len(t, cookiesOf(t, res), 2)
+			cookie, known := cookieOf(t, res), deviceOf(t, res)
 			assert.Len(t, cookie.Value, 43)
-			assert.Equal(t, tc.path, cookie.Path)
 			assert.Equal(t, 30*24*60*60, cookie.MaxAge)
-			assert.True(t, cookie.HttpOnly)
-			assert.Equal(t, http.SameSiteStrictMode, cookie.SameSite)
-			assert.Equal(t, tc.secure, cookie.Secure)
-			assert.Empty(t, cookie.Domain, "other hosts must not get it")
+			assert.Equal(t, 365*24*60*60, known.MaxAge)
+			for _, cookie := range []*http.Cookie{cookie, known} {
+				assert.Equal(t, tc.path, cookie.Path)
+				assert.True(t, cookie.HttpOnly)
+				assert.Equal(t, http.SameSiteStrictMode, cookie.SameSite)
+				assert.Equal(t, tc.secure, cookie.Secure)
+				assert.Empty(t, cookie.Domain, "other hosts must not get it")
+			}
 
 			// Browsers only remove a cookie if it is described the same way.
 			removed := cookieOf(t, s.send("POST", "/logout", "", origin, signedInWith(cookie)))
@@ -367,11 +420,7 @@ func TestLogin_EndedWhileItIsRenewed_IsNotValid(t *testing.T) {
 
 	answer := make(chan *httptest.ResponseRecorder, 1)
 	go func() { answer <- s.send("GET", "/me", "", signedInWith(cookie)) }()
-	require.Eventually(t, func() (waits bool) {
-		err := s.pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_stat_activity
-			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waits)
-		return err == nil && waits
-	}, timeout, time.Millisecond)
+	s.waitUntilBlocked()
 	require.NoError(t, tx.Commit(t.Context()))
 
 	res := <-answer
@@ -670,6 +719,234 @@ func TestLogin_ClientGoesAwayWhileWaiting_LeavesTheQueue(t *testing.T) {
 	assert.Equal(t, 2, s.auth.CountedFailures(), "its password was not checked")
 }
 
+// Strangers with twelve networks fill the limit of the proxy minute after
+// minute. Whoever has signed in before must not notice.
+func TestFailures_BehindAProxy_StrangersCannotLockOutAKnownBrowser(t *testing.T) { // 重点检查 5
+	s := newSite(t, publicURL)
+	proxied := func(client string, more ...option) []option {
+		return append([]option{from("172.18.0.2"), with("X-Forwarded-For", client)}, more...)
+	}
+	res := s.login(password, proxied("203.0.113.1")...)
+	require.Equal(t, http.StatusOK, res.Code)
+	owner, known, current := cookieOf(t, res), deviceOf(t, res), password
+
+	for minute := range 10 {
+		for network := range 12 {
+			for range 5 {
+				res := s.login("wrong", proxied(fmt.Sprintf("2001:db8:0:%x::1", network))...)
+				requireError(t, res, 403, protocol.ErrorCodePasswordIncorrect)
+			}
+		}
+		requireError(t, s.login(current, proxied("203.0.113.1")...), 429, protocol.ErrorCodeRateLimited) // a new browser
+
+		require.Equal(t, http.StatusOK, s.login(current, proxied("203.0.113.1", device(known))...).Code)
+		next := fmt.Sprintf("password-number-%d", minute)
+		res := s.changePassword(current, next, proxied("203.0.113.1", signedInWith(owner), device(known))...)
+		require.Equal(t, http.StatusNoContent, res.Code, res.Body.String())
+		known, current = deviceOf(t, res), next
+		s.wait(time.Minute)
+	}
+}
+
+func TestFailures_OfAKnownBrowser_LockThatBrowserOnly(t *testing.T) {
+	s := newSite(t, publicURL)
+	first, second := deviceOf(t, s.login(password)), deviceOf(t, s.login(password))
+	for range 5 {
+		requireError(t, s.login("wrong", device(first)), 403, protocol.ErrorCodePasswordIncorrect)
+	}
+	requireError(t, s.login(password, device(first)), 429, protocol.ErrorCodeRateLimited)
+	requireError(t, s.login(password, device(first), from("203.0.113.8")), 429, protocol.ErrorCodeRateLimited)
+	assert.Equal(t, http.StatusOK, s.login(password, device(second)).Code)
+	assert.Equal(t, 5, s.auth.CountedFailures(), "none of them counts for the address")
+	assert.Equal(t, http.StatusOK, s.login(password).Code)
+
+	s.wait(time.Minute)
+	assert.Equal(t, http.StatusOK, s.login(password, device(first)).Code)
+}
+
+func TestDevice_MadeUpOrOutdated_DoesNotCount(t *testing.T) {
+	s := newSite(t, publicURL)
+	res := s.login(password)
+	owner, outdated := cookieOf(t, res), deviceOf(t, res)
+	res = s.changePassword(password, "a-new-password", signedInWith(owner), device(outdated))
+	require.Equal(t, http.StatusNoContent, res.Code)
+	valid := deviceOf(t, res)
+	other := deviceOf(t, s.login("a-new-password"))
+
+	for range 5 {
+		requireError(t, s.login("wrong"), 403, protocol.ErrorCodePasswordIncorrect)
+	}
+	// This address is locked: whoever gets through has been recognised.
+	id, mac, _ := strings.Cut(valid.Value, ".")
+	_, otherMAC, _ := strings.Cut(other.Value, ".")
+	unkeyed := sha256.Sum256([]byte(id))
+	for name, value := range map[string]string{
+		"before the change":  outdated.Value,
+		"empty":              "",
+		"id only":            id,
+		"no code":            id + ".",
+		"no id":              "." + mac,
+		"another id":         ids.New() + "." + mac,
+		"code of another":    id + "." + otherMAC,
+		"code altered":       id + "." + strings.ToUpper(mac),
+		"code shortened":     id + "." + mac[:len(mac)-1],
+		"more behind it":     valid.Value + "A",
+		"id in upper case":   strings.ToUpper(id) + "." + mac,
+		"hash without a key": id + "." + base64.RawURLEncoding.EncodeToString(unkeyed[:]),
+		"token of the login": owner.Value,
+	} {
+		res := s.login("a-new-password", device(&http.Cookie{Name: deviceCookie, Value: value}))
+		assert.Equal(t, http.StatusTooManyRequests, res.Code, name)
+	}
+	assert.Equal(t, http.StatusOK, s.login("a-new-password", device(valid)).Code)
+}
+
+func TestDevice_IsGivenToWhoeverHasNoValidOne(t *testing.T) {
+	s := newSite(t, publicURL)
+	known := deviceOf(t, s.login(password))
+	assert.NotContains(t, cookiesOf(t, s.login(password, device(known))), deviceCookie)
+
+	invalid := &http.Cookie{Name: deviceCookie, Value: known.Value + "x"}
+	replaced := deviceOf(t, s.login(password, device(invalid)))
+	assert.NotContains(t, cookiesOf(t, s.login(password, device(replaced))), deviceCookie)
+
+	assert.Empty(t, s.login("wrong").Result().Cookies())
+	owner, _ := s.signIn()
+	assert.NotContains(t, cookiesOf(t, s.send("POST", "/logout", "", signedInWith(owner), device(known))), deviceCookie)
+
+	// The renewed cookie of the login must not get lost beside it.
+	owner, _ = s.signIn()
+	s.wait(2 * time.Hour)
+	assert.Len(t, cookiesOf(t, s.changePassword(password, "a-new-password", signedInWith(owner))), 2)
+}
+
+func TestDevice_IsNoReplacementForTheLoginOrThePassword(t *testing.T) {
+	s := newSite(t, publicURL)
+	known := deviceOf(t, s.login(password))
+	requireError(t, s.send("GET", "/me", "", device(known)), 401, protocol.ErrorCodeUnauthorized)
+	assert.False(t, s.signedIn(&http.Cookie{Name: loginCookie, Value: known.Value}))
+	requireError(t, s.login("wrong", device(known)), 403, protocol.ErrorCodePasswordIncorrect)
+	requireError(t, s.changePassword(password, "a-new-password", device(known)), 401, protocol.ErrorCodeUnauthorized)
+}
+
+// blockWrites keeps every change to the logins there are waiting until release
+// is called.
+func (s *site) blockWrites() (release func()) {
+	s.t.Helper()
+	tx, err := s.pool.Begin(s.t.Context())
+	require.NoError(s.t, err)
+	_, err = tx.Exec(s.t.Context(), `SELECT FROM web_session FOR UPDATE`)
+	require.NoError(s.t, err)
+	release = sync.OnceFunc(func() { _ = tx.Rollback(context.Background()) })
+	s.t.Cleanup(release)
+	return release
+}
+
+// waitUntilBlocked returns once a statement waits for a lock.
+func (s *site) waitUntilBlocked() {
+	s.t.Helper()
+	require.Eventually(s.t, func() (waits bool) {
+		err := s.pool.QueryRow(s.t.Context(), `SELECT EXISTS (SELECT FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waits)
+		return err == nil && waits
+	}, timeout, time.Millisecond)
+}
+
+// The browser goes away while the database is at work. Whatever is changed has
+// to be reported, or the web sockets of ended logins stay open.
+func TestWriting_ClientGoesAway_IsFinishedAndReported(t *testing.T) {
+	for name, tc := range map[string]struct {
+		request func(s *site, options ...option) *httptest.ResponseRecorder
+		status  int
+	}{
+		"sign out": {func(s *site, options ...option) *httptest.ResponseRecorder {
+			return s.send("POST", "/logout", "", options...)
+		}, http.StatusNoContent},
+		"sign in again": {func(s *site, options ...option) *httptest.ResponseRecorder {
+			return s.login(password, options...)
+		}, http.StatusOK},
+		"change the password": {func(s *site, options ...option) *httptest.ResponseRecorder {
+			return s.changePassword(password, "a-new-password", options...)
+		}, http.StatusNoContent},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSite(t, publicURL)
+			cookie, id := s.signIn()
+			ended := id
+			if name == "change the password" {
+				_, ended = s.signIn()
+			}
+
+			release := s.blockWrites()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			answer := make(chan *httptest.ResponseRecorder, 1)
+			go func() { answer <- tc.request(s, signedInWith(cookie), until(ctx)) }()
+			s.waitUntilBlocked()
+			cancel()
+			select {
+			case res := <-answer:
+				t.Fatalf("given up: %d %s", res.Code, res.Body)
+			case <-time.After(50 * time.Millisecond): // it would have noticed by now
+			}
+			release()
+
+			assert.Equal(t, tc.status, (<-answer).Code)
+			assert.Equal(t, [][]string{{ended}}, s.allRevoked())
+			var there bool
+			require.NoError(t, s.pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM web_session WHERE id = $1)`, ended).Scan(&there))
+			assert.False(t, there)
+		})
+	}
+}
+
+func TestWriting_ClientIsGoneBefore_DoesNotBegin(t *testing.T) {
+	s := newSite(t, publicURL)
+	ctx, cancel := context.WithCancel(t.Context())
+	s.auth.AroundHashes(func(compute func()) { compute(); cancel() })
+	assert.Equal(t, http.StatusInternalServerError, s.login(password, until(ctx)).Code)
+	assert.Zero(t, s.countWebSessions())
+}
+
+func TestWriting_DatabaseHangs_IsGivenUp(t *testing.T) {
+	s := newSite(t, publicURL)
+	s.auth.SetWriteTimeout(50 * time.Millisecond)
+	cookie, _ := s.signIn()
+	release := s.blockWrites()
+	for name, request := range map[string]func() *httptest.ResponseRecorder{
+		"sign out": func() *httptest.ResponseRecorder { return s.send("POST", "/logout", "", signedInWith(cookie)) },
+		"sign in":  func() *httptest.ResponseRecorder { return s.login(password, signedInWith(cookie)) },
+	} {
+		answer := make(chan *httptest.ResponseRecorder, 1)
+		go func() { answer <- request() }()
+		select {
+		case res := <-answer:
+			requireError(t, res, 500, protocol.ErrorCodeInternal)
+		case <-time.After(timeout):
+			release()
+			t.Fatal("still waiting: ", name)
+		}
+	}
+	release()
+	assert.True(t, s.signedIn(cookie))
+	assert.Empty(t, s.allRevoked())
+}
+
+// The database may have carried out a commit that failed for us, so the logins
+// count as ended.
+func TestWriting_UnknownOutcome_IsReported(t *testing.T) {
+	s := newSite(t, publicURL)
+	cookie, _ := s.signIn()
+	_, other := s.signIn()
+	_, err := s.pool.Exec(t.Context(), `
+		CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$;
+		CREATE CONSTRAINT TRIGGER fail_at_commit AFTER DELETE ON web_session
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail()`)
+	require.NoError(t, err)
+	requireError(t, s.changePassword(password, "a-new-password", signedInWith(cookie)), 500, protocol.ErrorCodeInternal)
+	assert.Equal(t, [][]string{{other}}, s.allRevoked())
+}
+
 func TestSameOrigin(t *testing.T) {
 	for name, tc := range map[string]struct {
 		publicURL string
@@ -747,8 +1024,9 @@ func TestDatabaseDown_IsNeitherUnauthorizedNorAFailure(t *testing.T) {
 func TestSecrets_AreNeitherLoggedNorStored(t *testing.T) {
 	s := newSite(t, publicURL)
 	const next, wrong = "the-new-password", "a-wrong-password"
-	cookie, _ := s.signIn()
-	s.login(wrong)
+	res := s.login(password)
+	cookie, known := cookieOf(t, res), deviceOf(t, res)
+	s.login(wrong, device(known))
 	s.changePassword(wrong, next, signedInWith(cookie))
 	require.Equal(t, http.StatusNoContent, s.changePassword(password, next, signedInWith(cookie)).Code)
 	s.wait(2 * time.Hour)
@@ -765,7 +1043,7 @@ func TestSecrets_AreNeitherLoggedNorStored(t *testing.T) {
 	s.send("GET", "/me", "", signedInWith(cookie))
 
 	require.NotEmpty(t, s.log.String())
-	for _, secret := range []string{password, next, wrong, cookie.Value, fmt.Sprintf("%x", cookie.Value), "argon2id"} {
+	for _, secret := range []string{password, next, wrong, cookie.Value, fmt.Sprintf("%x", cookie.Value), known.Value, "argon2id"} {
 		assert.NotContains(t, s.log.String(), secret)
 		if secret != "argon2id" {
 			assert.NotContains(t, stored, secret)

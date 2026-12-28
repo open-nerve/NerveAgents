@@ -1,5 +1,7 @@
 package auth
 
+import "time"
+
 // MakeHashesCheap keeps tests that are not about the hashes fast.
 func (s *Service) MakeHashesCheap() { s.passwords.cost = cost{memory: 8, rounds: 1, lanes: 1} }
 
@@ -24,3 +26,6 @@ func (s *Service) CountedFailures() int {
 	}
 	return total
 }
+
+// SetWriteTimeout changes how long a change to the logins may take.
+func (s *Service) SetWriteTimeout(limit time.Duration) { s.writeTimeout = limit }
