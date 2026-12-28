@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -401,6 +402,47 @@ func TestWrap_AnswerCannotBeStored_IsGivenButNotRepeated(t *testing.T) {
 	assert.Equal(t, http.StatusCreated, s.post("k", "x").Code)
 	testutil.RequireError(t, s.post("k", "x"), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
 	assert.Equal(t, 1, s.called())
+}
+
+// As when PostgreSQL starts again while a request waits for the machine: the server finds
+// out about each of its connections only when it uses that.
+func TestWrap_AllConnectionsToTheDatabaseAreGone_TheAnswerIsKeptAllTheSame(t *testing.T) {
+	s := newEcho(t)
+	outside, err := pgx.ConnectConfig(t.Context(), s.pool.Config().ConnConfig)
+	require.NoError(t, err)
+	defer func() { _ = outside.Close(context.Background()) }()
+	losing := func(answer http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			var open []*pgxpool.Conn
+			for range min(4, s.pool.Config().MaxConns) {
+				conn, err := s.pool.Acquire(r.Context())
+				if assert.NoError(t, err) {
+					open = append(open, conn)
+				}
+			}
+			for _, conn := range open {
+				conn.Release()
+			}
+			_, err := outside.Exec(r.Context(), `SELECT pg_terminate_backend(pid, 10000) FROM pg_stat_activity
+				WHERE datname = current_database() AND pid <> pg_backend_pid()`)
+			assert.NoError(t, err)
+			answer(w, r)
+		}
+	}
+	s.does(losing(status(http.StatusConflict, "no")))
+	first := s.post("refused", "x")
+	assert.Equal(t, http.StatusConflict, first.Code)
+	s.pool.Reset()
+	s.does(losing(status(http.StatusInternalServerError, protocol.ErrorBody{Error: protocol.ErrorDetail{Code: "internal"}})))
+	assert.Equal(t, http.StatusInternalServerError, s.post("failed", "x").Code)
+
+	s.pool.Reset() // this is not about the connections of the next requests
+	s.does(status(http.StatusCreated, "yes"))
+	again := s.post("refused", "x")
+	assert.Equal(t, http.StatusConflict, again.Code)
+	assert.Equal(t, first.Body.String(), again.Body.String())
+	assert.Equal(t, http.StatusCreated, s.post("failed", "x").Code, "it can be tried again")
+	assert.NotContains(t, s.log.String(), "cannot keep the answer")
 }
 
 // A command may be on its way to the machine, whatever the request has come to.

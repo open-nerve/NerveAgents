@@ -245,20 +245,34 @@ func (s *Service) begin(ctx context.Context, key string, request []byte) (*answe
 // end stores the answer with the key. If that fails, the request counts as one
 // whose outcome is unknown. A stop of the server does not end it, as the answer is
 // known now.
+//
+// It tries several times. If the database has started again while the request was
+// waiting for a machine, all connections that were open are dead, which is only noticed
+// one after the other. The client waits meanwhile, so half a second has to be enough.
 func (s *Service) end(ctx context.Context, key string, a answer) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.timeout)
 	defer cancel()
+	const attempts, pause = 25, 20 * time.Millisecond // more than a pool has connections
 	var err error
+	for i := range attempts {
+		if i > 0 {
+			time.Sleep(pause)
+		}
+		if err = s.keep(ctx, key, a); err == nil {
+			return
+		}
+	}
+	slog.Error("cannot keep the answer to a request", "status", a.status, "error", logsafe.Error(err))
+}
+
+// keep can be repeated, even if nobody knows whether the database has carried it out.
+func (s *Service) keep(ctx context.Context, key string, a answer) error {
 	if a.status == http.StatusInternalServerError {
-		err = s.store.Read().DeleteIdempotencyKey(ctx, key)
-	} else {
-		err = s.store.Read().StoreIdempotentAnswer(ctx, dbgen.StoreIdempotentAnswerParams{
-			Key: key, Status: int32(a.status), Body: a.body, //nolint:gosec // three digits
-		})
+		return s.store.Read().DeleteIdempotencyKey(ctx, key)
 	}
-	if err != nil {
-		slog.Error("cannot keep the answer to a request", "status", a.status, "error", logsafe.Error(err))
-	}
+	return s.store.Read().StoreIdempotentAnswer(ctx, dbgen.StoreIdempotentAnswerParams{
+		Key: key, Status: int32(a.status), Body: a.body, //nolint:gosec // three digits
+	})
 }
 
 // Sweep deletes the keys that are older than a day, with their answers. New requests
