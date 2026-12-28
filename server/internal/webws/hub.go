@@ -140,6 +140,8 @@ func (h *Hub) remove(c *conn) {
 //
 // The removal of a session or a machine also ends the subscriptions. So it must be
 // published under the lock of the session, or once the machine is no longer there.
+// sessions.Sweep needs neither: what it deletes has been marked as removed before, and
+// nobody can subscribe to that any more.
 func (h *Hub) Publish(events ...push.Event) {
 	encoded := make([][]byte, len(events))
 	for i, e := range events {
