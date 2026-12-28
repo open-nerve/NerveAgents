@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,8 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/db"
 	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
+
+func TestMain(m *testing.M) { os.Exit(testutil.Main(m)) }
 
 func serverEnv(databaseURL, redisURL, listenAddr string) func(string) string {
 	env := map[string]string{
@@ -42,7 +45,7 @@ func listeningAddress(log string) string {
 }
 
 func TestRun_Starts_ServesHealth_AndStopsWhenCancelled(t *testing.T) {
-	databaseURL, redisURL := testutil.StartPostgres(t), testutil.StartRedis(t)
+	databaseURL, redisURL := testutil.EmptyDB(t), testutil.StartRedis(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -86,7 +89,7 @@ func TestRun_Starts_ServesHealth_AndStopsWhenCancelled(t *testing.T) {
 }
 
 func TestRun_RedisUnreachable_SaysWhatHappenedAndWhatToDo(t *testing.T) {
-	env := serverEnv(testutil.StartPostgres(t), "redis://127.0.0.1:1/0", "127.0.0.1:0")
+	env := serverEnv(testutil.EmptyDB(t), "redis://127.0.0.1:1/0", "127.0.0.1:0")
 
 	var stderr bytes.Buffer
 	code := run(context.Background(), env, &stderr)
@@ -96,7 +99,7 @@ func TestRun_RedisUnreachable_SaysWhatHappenedAndWhatToDo(t *testing.T) {
 }
 
 func TestRun_DatabaseNewerThanProgram_TellsToUpgrade(t *testing.T) {
-	ctx, databaseURL := context.Background(), testutil.StartPostgres(t)
+	ctx, databaseURL := context.Background(), testutil.EmptyDB(t)
 	pool, err := db.Open(ctx, databaseURL)
 	require.NoError(t, err)
 	defer pool.Close()

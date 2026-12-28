@@ -1,0 +1,152 @@
+// Package store runs the transactions of the server. It keeps the writes to a
+// session in one order, and lets nothing out before it is committed.
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
+	"github.com/open-nerve/nerveagents/server/internal/push"
+)
+
+// ErrNotFound means that there is no such row.
+var ErrNotFound = errors.New("not found")
+
+// endTimeout is how long ending a transaction may take.
+const endTimeout = 10 * time.Second
+
+// Store gives access to the database and passes events on once they are true.
+type Store struct {
+	pool      *pgxpool.Pool
+	publisher push.Publisher
+	sessions  sessionLocks
+}
+
+// New returns a Store that publishes through publisher.
+func New(pool *pgxpool.Pool, publisher push.Publisher) *Store {
+	return &Store{pool: pool, publisher: publisher}
+}
+
+// Read returns the queries for use without a transaction.
+func (s *Store) Read() *dbgen.Queries { return dbgen.New(s.pool) }
+
+// Publish passes on events that do not depend on a transaction.
+func (s *Store) Publish(events ...push.Event) { s.publisher.Publish(events...) }
+
+// Tx is a transaction in progress. It must not be used after the function that
+// received it has returned.
+type Tx struct {
+	*dbgen.Queries
+	events      []push.Event
+	afterCommit []func()
+}
+
+// Publish passes the events on once the transaction is committed, and never if
+// it is not.
+func (tx *Tx) Publish(events ...push.Event) { tx.events = append(tx.events, events...) }
+
+// AfterCommit has fn called once the transaction is committed and its events
+// are published. The functions run one after the other, in this order. By then
+// the transaction has given its connection back, but in InSession the session
+// is still locked: fn must not call InSession for it, nor take long. The context
+// of the caller may be cancelled by then.
+func (tx *Tx) AfterCommit(fn func()) { tx.afterCommit = append(tx.afterCommit, fn) }
+
+// Tx runs fn in a transaction. It is committed if fn returns nil; otherwise it
+// is rolled back and Tx returns the error of fn. Whatever changes a session, its
+// turns, records or approvals belongs in InSession instead.
+//
+// Once fn has returned nil, cancelling ctx no longer stops anything. When Tx
+// reports that the commit failed, it is unknown whether the database has carried
+// it out; nothing is published then.
+func (s *Store) Tx(ctx context.Context, fn func(*Tx) error) error {
+	tx, err := s.commit(ctx, fn)
+	if err != nil {
+		return err
+	}
+	if len(tx.events) > 0 {
+		s.publisher.Publish(tx.events...)
+	}
+	for _, fn := range tx.afterCommit {
+		fn()
+	}
+	return nil
+}
+
+// commit returns after the connection is back in the pool.
+func (s *Store) commit(ctx context.Context, fn func(*Tx) error) (*Tx, error) {
+	conn, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin a transaction: %w", err)
+	}
+	// If ctx were cancelled during the commit, nobody would know its outcome,
+	// and rolling back would cost the connection.
+	end := func(how func(context.Context) error) error {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), endTimeout)
+		defer cancel()
+		return how(ctx)
+	}
+	// Also when fn panics. After a commit this does nothing; if it fails, the
+	// pool drops the connection, which ends the transaction too.
+	defer func() { _ = end(conn.Rollback) }()
+
+	tx := &Tx{Queries: dbgen.New(conn)}
+	if err := fn(tx); err != nil {
+		return nil, err
+	}
+	if err := end(conn.Commit); err != nil {
+		return nil, fmt.Errorf("commit: %w", err)
+	}
+	return tx, nil
+}
+
+// InSession runs fn as Tx does, while nobody else writes to the session, and
+// gives it the session as it is now. The session stays locked until the events
+// are published and the AfterCommit functions have returned. So the writes to a
+// session, the ids of its records and its events all have the same order, and a
+// page that asks for the records after a certain id misses none.
+//
+// It returns ErrNotFound if there is no such session. fn may delete the session.
+// Neither fn nor whoever else is in a transaction may call InSession: it would
+// wait for a session while holding a connection.
+func (s *Store) InSession(ctx context.Context, sessionID string, fn func(*Tx, dbgen.Session) error) error {
+	// The lock in memory comes first, so that those who wait have no connection,
+	// and lasts longer than the lock on the row, which ends with the commit.
+	unlock, err := s.sessions.lock(ctx, sessionID)
+	if err != nil {
+		return fmt.Errorf("wait for the session: %w", err)
+	}
+	defer unlock()
+
+	return s.Tx(ctx, func(tx *Tx) error {
+		session, err := tx.LockSession(ctx, sessionID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock the session: %w", err)
+		}
+		return fn(tx, session)
+	})
+}
+
+// IsContentError reports whether the database refused what it was given, so that
+// trying again is pointless, but works as such. The message of such an error may
+// quote the content: only its code belongs in the log.
+func IsContentError(err error) bool {
+	var refused *pgconn.PgError
+	return errors.As(err, &refused) && len(refused.Code) == 5 &&
+		slices.Contains([]string{
+			"22", // data exception
+			"23", // integrity constraint violation
+			"54", // program limit exceeded
+		}, refused.Code[:2])
+}

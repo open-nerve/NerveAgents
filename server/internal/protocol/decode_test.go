@@ -1,0 +1,110 @@
+package protocol_test
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/open-nerve/nerveagents/server/internal/protocol"
+)
+
+func TestDecode_FillsTheStructFromTheCheckedValue(t *testing.T) {
+	request, err := protocol.Decode[protocol.LoginRequest]("LoginRequest", []byte(`{"password":"first","password":"last"}`))
+	require.NoError(t, err)
+	assert.Equal(t, protocol.LoginRequest{Password: "last"}, request)
+
+	// encoding/json alone would take this name for "password".
+	_, err = protocol.Decode[protocol.LoginRequest]("LoginRequest", []byte(`{"Password":"secret"}`))
+	assert.Equal(t, "invalid_message", protocolError(t, err).Reason)
+	assert.NotContains(t, err.Error(), "secret")
+}
+
+func TestDecode_EveryExampleOfAnObject_KeepsItsContent(t *testing.T) {
+	for _, s := range samples(t, "examples") {
+		object, err := protocol.Decode[map[string]json.RawMessage](s.definition, s.data)
+		if !assert.NoError(t, err, s.name) {
+			continue
+		}
+		out, err := json.Marshal(object)
+		require.NoError(t, err)
+		// Unknown names, which only the handshake accepts, are left out.
+		if s.name != withUnknownNames[0] && s.name != withUnknownNames[1] {
+			assert.JSONEq(t, string(s.data), string(out), s.name)
+		}
+	}
+}
+
+func TestDecode_MemberOfAUnion(t *testing.T) {
+	data := []byte(`{"type":"session_removed","sessionId":"s1"}`)
+	push, err := protocol.Decode[protocol.SessionRemovedPush]("CenterToWeb", data)
+	require.NoError(t, err)
+	assert.Equal(t, protocol.SessionRemovedPush{
+		Type: protocol.SessionRemovedPushTypeSessionRemoved, SessionID: "s1",
+	}, push)
+}
+
+func TestDecode_Refusals(t *testing.T) {
+	for _, tc := range []struct{ name, data, want string }{
+		{"not JSON", `{"password":"secret`, "invalid_json"},
+		{"another shape", `["secret"]`, "invalid_message at /: type"},
+		{"missing field", `{}`, "invalid_message at /: required"},
+		{"wrong type", `{"password":7}`, "invalid_message at /password: type"},
+	} {
+		request, err := protocol.Decode[protocol.LoginRequest]("LoginRequest", []byte(tc.data))
+		assert.EqualError(t, protocolError(t, err), tc.want, tc.name)
+		assert.Zero(t, request, tc.name)
+	}
+
+	_, err := protocol.Decode[protocol.LoginRequest]("NoSuchDefinition", []byte(`{}`))
+	assert.ErrorContains(t, err, "NoSuchDefinition")
+}
+
+// PostgreSQL stores U+0000 neither in text nor in jsonb.
+func TestDecode_RemovesNULFromEveryString(t *testing.T) {
+	request, err := protocol.Decode[protocol.LoginRequest]("LoginRequest", []byte(`{"password":"\u0000a\u0000\u0000b\u0000"}`))
+	require.NoError(t, err)
+	assert.Equal(t, "ab", request.Password)
+
+	// A backslash followed by u0000 is ordinary text.
+	request, err = protocol.Decode[protocol.LoginRequest]("LoginRequest", []byte(`{"password":"a\\u0000"}`))
+	require.NoError(t, err)
+	assert.Equal(t, `a\u0000`, request.Password)
+
+	// The same for messages of the edge program, at any depth.
+	m, err := protocol.DecodeEdgeToCenter([]byte(`{"type":"records","sessionId":"s\u00001","records":[` +
+		`{"seq":1,"turnId":"t1","at":"2026-01-01T00:00:00.000Z","kind":"approval_requested","body":{` +
+		`"approvalId":"a1","toolKind":"edit","title":"","options":[],"detail":{"notes":["x\u0000y"]}}}]}`))
+	require.NoError(t, err)
+	records := m.(*protocol.Records)
+	assert.Equal(t, "s1", records.SessionID)
+	assert.JSONEq(t, `{"approvalId":"a1","toolKind":"edit","title":"","options":[],"detail":{"notes":["xy"]}}`,
+		string(records.Records[0].Body))
+}
+
+func TestDecode_StringOfOnlyNUL_CountsAsEmpty(t *testing.T) {
+	_, withNUL := protocol.Decode[protocol.RenameRequest]("RenameRequest", []byte(`{"name":"\u0000"}`))
+	_, empty := protocol.Decode[protocol.RenameRequest]("RenameRequest", []byte(`{"name":""}`))
+	assert.EqualError(t, withNUL, "invalid_message at /name: minLength")
+	assert.Equal(t, empty, withNUL)
+	assert.Equal(t, empty, protocol.Validate("RenameRequest", []byte(`{"name":"\u0000"}`)))
+}
+
+func TestFormatTime_IsUTCWithMilliseconds(t *testing.T) {
+	east := time.FixedZone("east", 8*60*60)
+	for _, tc := range []struct {
+		time time.Time
+		want string
+	}{
+		{time.Date(2026, 1, 2, 3, 4, 5, 678_999_999, time.UTC), "2026-01-02T03:04:05.678Z"},
+		{time.Date(2026, 1, 1, 0, 0, 0, 0, east), "2025-12-31T16:00:00.000Z"},
+	} {
+		assert.Equal(t, tc.want, protocol.FormatTime(tc.time))
+		// It has to match the definition of a timestamp too.
+		at, err := json.Marshal(protocol.FormatTime(tc.time))
+		require.NoError(t, err)
+		assert.NoError(t, protocol.Validate("Timestamp", at))
+	}
+}

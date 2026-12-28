@@ -1,0 +1,26 @@
+# make gen writes internal/db/dbgen from the migrations and the queries.
+version: "2"
+sql:
+  - engine: postgresql
+    schema: internal/db/migrations
+    queries: internal/db/queries
+    gen:
+      go:
+        package: dbgen
+        out: internal/db/dbgen
+        sql_package: pgx/v5
+        # NULL is a nil pointer. The overrides below have to say so themselves.
+        emit_pointers_for_null_types: true
+        rename:
+          os: OS
+        overrides:
+          - db_type: jsonb
+            go_type: { import: encoding/json, type: RawMessage }
+          - db_type: jsonb
+            nullable: true
+            go_type: { import: encoding/json, type: RawMessage, pointer: true }
+          - db_type: timestamptz
+            go_type: { import: time, type: Time }
+          - db_type: timestamptz
+            nullable: true
+            go_type: { import: time, type: Time, pointer: true }

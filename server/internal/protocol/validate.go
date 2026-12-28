@@ -55,7 +55,26 @@ func Validate(definition string, data []byte) error {
 	return definitions().check(definition, value)
 }
 
-// parse reads one JSON value. Numbers keep the way they are written.
+// Decode checks data against the definition of that name, as Validate does, and
+// fills a T from the value that was checked.
+func Decode[T any](definition string, data []byte) (T, error) {
+	var filled, none T
+	value, err := parse(data)
+	if err != nil {
+		return none, err
+	}
+	set := definitions()
+	if err := set.check(definition, value); err != nil {
+		return none, err
+	}
+	if err := set.fill(&filled, definition, value); err != nil {
+		return none, err
+	}
+	return filled, nil
+}
+
+// parse reads one JSON value. Numbers keep the way they are written; strings
+// lose every U+0000, before any rule about their length is checked.
 func parse(data []byte) (any, error) {
 	// encoding/json would silently replace invalid bytes.
 	if utf8.Valid(data) {
@@ -63,11 +82,30 @@ func parse(data []byte) (any, error) {
 			if rule := exceededLimit(value); rule != "" {
 				return nil, invalidMessage("", rule)
 			}
-			return value, nil
+			return withoutNUL(value), nil
 		}
 	}
 	// The error of the parser quotes the input, so it is not passed on.
 	return nil, &Error{Reason: reasonInvalidJSON}
+}
+
+// withoutNUL removes U+0000 from all strings in value, which it changes in
+// place. PostgreSQL can store that character neither in text nor in jsonb.
+// Names in objects are left alone: no definition declares one that has it.
+func withoutNUL(value any) any {
+	switch v := value.(type) {
+	case string:
+		return strings.ReplaceAll(v, "\x00", "")
+	case []any:
+		for i, item := range v {
+			v[i] = withoutNUL(item)
+		}
+	case map[string]any:
+		for name, item := range v {
+			v[name] = withoutNUL(item)
+		}
+	}
+	return value
 }
 
 // Limits on what a message holds, checked before the library sees it.

@@ -1,0 +1,390 @@
+//go:build integration
+
+package store_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
+	"github.com/open-nerve/nerveagents/server/internal/push"
+	"github.com/open-nerve/nerveagents/server/internal/store"
+	"github.com/open-nerve/nerveagents/server/internal/testutil"
+)
+
+func TestMain(m *testing.M) { os.Exit(testutil.Main(m)) }
+
+// timeout ends a test that would otherwise hang.
+const timeout = 20 * time.Second
+
+func testContext(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// publisherFunc is a push.Publisher that is called for each event.
+type publisherFunc func(message any)
+
+func (f publisherFunc) Publish(events ...push.Event) {
+	for _, event := range events {
+		f(event.Message)
+	}
+}
+
+func ignore(any) {}
+
+// messages keeps what was published.
+type messages struct {
+	mu   sync.Mutex
+	list []any
+}
+
+func (m *messages) add(message any) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.list = append(m.list, message)
+}
+
+func newSessions(t *testing.T, pool *pgxpool.Pool, ids ...string) {
+	t.Helper()
+	_, err := pool.Exec(t.Context(), `
+		WITH m AS (INSERT INTO machine (id, name, credential_hash, created_at) VALUES ('m', 'm', '', now()) RETURNING id),
+		     p AS (INSERT INTO project (id, machine_id, path, name, created_at) SELECT 'p', id, '/p', 'p', now() FROM m RETURNING id)
+		INSERT INTO session (id, project_id, agent, title, chosen_options, created_at, updated_at)
+		SELECT s, p.id, 'codex', '0', '{}', now(), now() FROM p, unnest($1::text[]) s`, ids)
+	require.NoError(t, err)
+}
+
+// withOneConnection returns a pool for the same database that has a single
+// connection, so that whoever does not return it blocks everybody else.
+func withOneConnection(t *testing.T, pool *pgxpool.Pool) *pgxpool.Pool {
+	t.Helper()
+	cfg := pool.Config()
+	cfg.MaxConns = 1
+	single, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		// Close would wait for it for ever.
+		if assert.Zero(t, single.Stat().AcquiredConns(), "the connection was not given back") {
+			single.Close()
+		}
+	})
+	return single
+}
+
+func setTitle(ctx context.Context, tx *store.Tx, session, title string) error {
+	return tx.SetSessionTitle(ctx, dbgen.SetSessionTitleParams{ID: session, Title: &title})
+}
+
+func title(t *testing.T, q *dbgen.Queries, session string) string {
+	t.Helper()
+	found, err := q.GetSession(testContext(t), session)
+	require.NoError(t, err)
+	return *found.Title
+}
+
+// assertUsable checks that neither the session nor a connection is still taken.
+func assertUsable(t *testing.T, st *store.Store, session string) {
+	t.Helper()
+	assert.NoError(t, st.InSession(testContext(t), session, func(*store.Tx, dbgen.Session) error { return nil }))
+}
+
+// occupy starts a writer that has the session until release is called.
+func occupy(t *testing.T, st *store.Store, session string) (release func()) {
+	t.Helper()
+	entered, finish, ended := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		ended <- st.InSession(testContext(t), session, func(*store.Tx, dbgen.Session) error {
+			close(entered)
+			<-finish
+			return nil
+		})
+	}()
+	select {
+	case <-entered:
+	case err := <-ended:
+		t.Fatalf("the first writer did not get the session: %v", err)
+	}
+	return func() {
+		t.Helper()
+		close(finish)
+		require.NoError(t, <-ended)
+	}
+}
+
+// The title counts the writes: each one adds 1 to what it finds.
+func TestInSession_ConcurrentWriters_SeeEachOther_AndEventsComeInTheOrderOfTheCommits(t *testing.T) {
+	const writers, writes = 2, 200
+	ctx, pool := testContext(t), testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	var published messages
+	st := store.New(pool, publisherFunc(published.add))
+
+	var wg sync.WaitGroup
+	for range writers {
+		wg.Go(func() {
+			for range writes {
+				err := st.InSession(ctx, "s", func(tx *store.Tx, session dbgen.Session) error {
+					n, err := strconv.Atoi(*session.Title)
+					if err != nil {
+						return err
+					}
+					tx.Publish(push.Event{Message: n + 1})
+					return setTitle(ctx, tx, "s", strconv.Itoa(n+1))
+				})
+				if !assert.NoError(t, err) {
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	want := make([]any, writers*writes)
+	for i := range want {
+		want[i] = i + 1
+	}
+	assert.Equal(t, want, published.list)
+	assert.Equal(t, strconv.Itoa(writers*writes), title(t, st.Read(), "s"))
+}
+
+func TestInSession_AfterTheCommit_PublishesThenRunsAfterCommit_AndOnlyThenLetsTheNextOneIn(t *testing.T) {
+	ctx, pool := testContext(t), testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	var (
+		st    *store.Store
+		steps []string
+	)
+	step := func(name string) {
+		steps = append(steps, name)
+		assert.Equal(t, "written", title(t, dbgen.New(pool), "s"), "%s before the commit", name)
+		// Whoever wants the session now has to wait.
+		brief, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		err := st.InSession(brief, "s", func(*store.Tx, dbgen.Session) error { return nil })
+		assert.ErrorIs(t, err, context.DeadlineExceeded, "%s without the lock", name)
+	}
+	st = store.New(pool, publisherFunc(func(message any) { step(message.(string)) }))
+
+	require.NoError(t, st.InSession(ctx, "s", func(tx *store.Tx, _ dbgen.Session) error {
+		tx.AfterCommit(func() { step("first") })
+		tx.Publish(push.Event{Message: "event 1"}, push.Event{Message: "event 2"})
+		tx.AfterCommit(func() { step("second") })
+		tx.Publish(push.Event{Message: "event 3"})
+		return setTitle(ctx, tx, "s", "written")
+	}))
+
+	assert.Equal(t, []string{"event 1", "event 2", "event 3", "first", "second"}, steps)
+	assertUsable(t, st, "s")
+}
+
+// With a single connection, AfterCommit only gets one if the transaction and
+// the writers that wait for the session have none.
+func TestInSession_AfterCommitAndWaitingWriters_HoldNoConnection(t *testing.T) {
+	ctx, pool := testContext(t), testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	pool = withOneConnection(t, pool)
+	st := store.New(pool, publisherFunc(ignore))
+
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			err := st.InSession(ctx, "s", func(tx *store.Tx, _ dbgen.Session) error {
+				tx.AfterCommit(func() { assert.NoError(t, pool.Ping(ctx)) })
+				return nil
+			})
+			assert.NoError(t, err)
+		})
+	}
+	wg.Wait()
+}
+
+func TestInSession_SessionsDoNotWaitForEachOther(t *testing.T) {
+	pool := testutil.NewDB(t)
+	newSessions(t, pool, "s1", "s2")
+	st := store.New(pool, publisherFunc(ignore))
+
+	release := occupy(t, st, "s1")
+	assertUsable(t, st, "s2")
+	release()
+}
+
+// The row is locked too, for writers that do not share the lock in memory.
+func TestInSession_WriterOfAnotherProcess_Waits(t *testing.T) {
+	ctx, pool := testContext(t), testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	st, other := store.New(pool, publisherFunc(ignore)), store.New(pool, publisherFunc(ignore))
+
+	var wg sync.WaitGroup
+	found := make(chan string, 1)
+	require.NoError(t, st.InSession(ctx, "s", func(tx *store.Tx, _ dbgen.Session) error {
+		wg.Go(func() {
+			assert.NoError(t, other.InSession(ctx, "s", func(_ *store.Tx, session dbgen.Session) error {
+				found <- *session.Title
+				return nil
+			}))
+		})
+		require.Eventually(t, func() bool {
+			var waiting bool
+			err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity
+				WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting)
+			return len(found) > 0 || err == nil && waiting
+		}, timeout, 5*time.Millisecond)
+		return setTitle(ctx, tx, "s", "written")
+	}))
+	wg.Wait()
+	close(found)
+	assert.Equal(t, "written", <-found)
+}
+
+func TestInSession_NothingHappensUnlessTheTransactionIsCommitted(t *testing.T) {
+	failure := errors.New("refused")
+	for name, tc := range map[string]struct {
+		fn    func(ctx context.Context, tx *store.Tx) error
+		check func(t *testing.T, err error)
+	}{
+		"error": {
+			func(context.Context, *store.Tx) error { return failure },
+			func(t *testing.T, err error) { assert.Equal(t, failure, err) },
+		},
+		"error of the content": {
+			func(ctx context.Context, tx *store.Tx) error { return setTitle(ctx, tx, "s", "\x00") },
+			func(t *testing.T, err error) { assert.True(t, store.IsContentError(err), "%v", err) },
+		},
+		"commit refused": {
+			// After an error that fn keeps to itself, PostgreSQL rolls back.
+			func(ctx context.Context, tx *store.Tx) error { _ = setTitle(ctx, tx, "s", "\x00"); return nil },
+			func(t *testing.T, err error) { assert.Error(t, err) },
+		},
+		"panic": {
+			func(context.Context, *store.Tx) error { panic(failure) },
+			func(t *testing.T, err error) { assert.Equal(t, failure, err) },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, pool := testContext(t), testutil.NewDB(t)
+			newSessions(t, pool, "s")
+			var published messages
+			st := store.New(withOneConnection(t, pool), publisherFunc(published.add))
+
+			err := func() (err error) {
+				defer func() {
+					if thrown := recover(); thrown != nil {
+						err = thrown.(error)
+					}
+				}()
+				return st.InSession(ctx, "s", func(tx *store.Tx, _ dbgen.Session) error {
+					tx.Publish(push.Event{Message: "event"})
+					tx.AfterCommit(func() { published.add("after commit") })
+					require.NoError(t, setTitle(ctx, tx, "s", "written"))
+					return tc.fn(ctx, tx)
+				})
+			}()
+
+			tc.check(t, err)
+			assert.Empty(t, published.list)
+			assert.Equal(t, "0", title(t, st.Read(), "s"))
+			assertUsable(t, st, "s")
+		})
+	}
+}
+
+func TestInSession_CancelledOnceTheWorkIsDone_StillFinishes(t *testing.T) {
+	pool := testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	var published messages
+	st := store.New(pool, publisherFunc(published.add))
+
+	ctx, cancel := context.WithCancel(testContext(t))
+	require.NoError(t, st.InSession(ctx, "s", func(tx *store.Tx, _ dbgen.Session) error {
+		tx.Publish(push.Event{Message: "event"})
+		tx.AfterCommit(func() { published.add("after commit") })
+		err := setTitle(ctx, tx, "s", "written")
+		cancel()
+		return err
+	}))
+	assert.Equal(t, []any{"event", "after commit"}, published.list)
+	assert.Equal(t, "written", title(t, st.Read(), "s"))
+}
+
+func TestInSession_NoSuchSession(t *testing.T) {
+	st := store.New(testutil.NewDB(t), publisherFunc(ignore))
+	err := st.InSession(testContext(t), "s", func(*store.Tx, dbgen.Session) error {
+		t.Error("called without a session")
+		return nil
+	})
+	assert.ErrorIs(t, err, store.ErrNotFound)
+}
+
+func TestInSession_MayDeleteTheSession(t *testing.T) {
+	ctx, pool := testContext(t), testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	var published messages
+	st := store.New(pool, publisherFunc(published.add))
+	remove := func(tx *store.Tx, _ dbgen.Session) error {
+		tx.Publish(push.Event{Message: "removed"})
+		return tx.DeleteSession(ctx, "s")
+	}
+
+	require.NoError(t, st.InSession(ctx, "s", remove))
+	assert.ErrorIs(t, st.InSession(ctx, "s", remove), store.ErrNotFound)
+	assert.Equal(t, []any{"removed"}, published.list)
+}
+
+func TestInSession_CancelledWhileAnotherWriterHasTheSession_ReturnsAtOnce(t *testing.T) {
+	pool := testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	st := store.New(pool, publisherFunc(ignore))
+
+	release := occupy(t, st, "s")
+	ctx, cancel := context.WithCancel(testContext(t))
+	time.AfterFunc(10*time.Millisecond, cancel)
+	err := st.InSession(ctx, "s", func(*store.Tx, dbgen.Session) error {
+		t.Error("two writers have the session")
+		return nil
+	})
+	assert.ErrorIs(t, err, context.Canceled)
+	release()
+	assertUsable(t, st, "s")
+}
+
+func TestTx_PublishesOnlyAfterACommit(t *testing.T) {
+	ctx, pool := testContext(t), testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	var published messages
+	st := store.New(pool, publisherFunc(func(message any) {
+		published.add(message)
+		published.add(title(t, dbgen.New(pool), "s"))
+	}))
+	write := func(result error) error {
+		return st.Tx(ctx, func(tx *store.Tx) error {
+			tx.Publish(push.Event{Message: "event"})
+			tx.AfterCommit(func() { published.add("after commit") })
+			return errors.Join(setTitle(ctx, tx, "s", "written"), result)
+		})
+	}
+
+	failure := errors.New("refused")
+	require.ErrorIs(t, write(failure), failure)
+	assert.Empty(t, published.list)
+	assert.Equal(t, "0", title(t, st.Read(), "s"))
+
+	require.NoError(t, write(nil))
+	assert.Equal(t, []any{"event", "written", "after commit"}, published.list)
+}
+
+func TestPublish_WithoutATransaction(t *testing.T) {
+	var published messages
+	store.New(nil, publisherFunc(published.add)).Publish(push.Event{Message: 1}, push.Event{Message: 2})
+	assert.Equal(t, []any{1, 2}, published.list)
+}

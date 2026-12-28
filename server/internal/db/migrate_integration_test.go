@@ -4,6 +4,7 @@ package db_test
 
 import (
 	"context"
+	"os"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -13,8 +14,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMain(m *testing.M) { os.Exit(testutil.Main(m)) }
+
 func open(t *testing.T) *pgxpool.Pool {
-	pool, err := db.Open(context.Background(), testutil.StartPostgres(t))
+	pool, err := db.Open(context.Background(), testutil.EmptyDB(t))
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	return pool
@@ -22,11 +25,18 @@ func open(t *testing.T) *pgxpool.Pool {
 
 func TestMigrate_FromEmpty_ReachesLatest_AndIsRepeatable(t *testing.T) {
 	ctx, pool := context.Background(), open(t)
-	require.NoError(t, db.Migrate(ctx, pool))
 	v, err := db.CurrentVersion(ctx, pool)
 	require.NoError(t, err)
-	assert.Equal(t, db.LatestVersion(), v)
+	require.Zero(t, v)
+
 	require.NoError(t, db.Migrate(ctx, pool))
+	v, err = db.CurrentVersion(ctx, pool)
+	require.NoError(t, err)
+	assert.Equal(t, db.LatestVersion(), v)
+
+	applied := count(t, pool, "goose_db_version")
+	require.NoError(t, db.Migrate(ctx, pool))
+	assert.Equal(t, applied, count(t, pool, "goose_db_version"))
 }
 
 func TestMigrate_DatabaseNewerThanBinary_Refuses(t *testing.T) {
