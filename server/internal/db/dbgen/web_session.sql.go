@@ -118,6 +118,22 @@ func (q *Queries) FindWebSession(ctx context.Context, arg FindWebSessionParams) 
 	return i, err
 }
 
+const isWebSession = `-- name: IsWebSession :one
+SELECT EXISTS (SELECT 1 FROM web_session WHERE id = $1 AND expires_at > $2)
+`
+
+type IsWebSessionParams struct {
+	ID  string
+	Now time.Time
+}
+
+func (q *Queries) IsWebSession(ctx context.Context, arg IsWebSessionParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isWebSession, arg.ID, arg.Now)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const renewWebSession = `-- name: RenewWebSession :execrows
 UPDATE web_session SET expires_at = $1 WHERE id = $2
 `

@@ -382,6 +382,36 @@ func TestLogin_EndsAfter30DaysWithoutUse(t *testing.T) {
 	assert.False(t, s.signedIn(untouched))
 }
 
+// Whoever has just passed RequireLogin may have been signed out a moment later.
+func TestSessionValid_SaysWhetherTheLoginIsStillThere(t *testing.T) {
+	s := newSite(t, publicURL)
+	valid := func(id string) bool {
+		t.Helper()
+		yes, err := s.auth.SessionValid(t.Context(), id)
+		require.NoError(t, err)
+		return yes
+	}
+	out, outID := s.signIn()
+	_, otherID := s.signIn()
+	kept, keptID := s.signIn()
+	assert.True(t, valid(outID))
+	assert.False(t, valid(ids.New()))
+	assert.False(t, valid(""))
+
+	require.Equal(t, http.StatusNoContent, s.send("POST", "/logout", "", signedInWith(out)).Code)
+	assert.False(t, valid(outID))
+	assert.True(t, valid(otherID))
+	require.Equal(t, http.StatusNoContent, s.changePassword(password, "a-new-password", signedInWith(kept)).Code)
+	assert.False(t, valid(otherID))
+	assert.True(t, valid(keptID))
+	s.wait(30 * day)
+	assert.False(t, valid(keptID))
+
+	s.pool.Close()
+	_, err := s.auth.SessionValid(t.Context(), keptID)
+	assert.Error(t, err, "nobody knows")
+}
+
 func TestLogin_IsRenewedAtMostOncePerHour(t *testing.T) {
 	s := newSite(t, publicURL)
 	cookie, _ := s.signIn()

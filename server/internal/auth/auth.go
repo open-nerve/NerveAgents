@@ -223,3 +223,15 @@ func (s *Service) findLogin(ctx context.Context, token string) (webSessionID str
 	}
 	return login.ID, true, nil
 }
+
+// SessionValid reports whether the login with this id is still there. Something that
+// stays open, such as a web socket, has to ask again once OnRevoked could find it:
+// the login may have ended after RequireLogin had let the request through, with
+// nobody to tell yet.
+func (s *Service) SessionValid(ctx context.Context, id string) (bool, error) {
+	valid, err := s.store.Read().IsWebSession(ctx, dbgen.IsWebSessionParams{ID: id, Now: s.now()})
+	if err != nil {
+		return false, fmt.Errorf("look for the login: %w", err)
+	}
+	return valid, nil
+}

@@ -4,6 +4,9 @@ INSERT INTO web_session (id, token_hash, created_at, expires_at) VALUES ($1, $2,
 -- name: FindWebSession :one
 SELECT * FROM web_session WHERE token_hash = @token_hash AND expires_at > @now;
 
+-- name: IsWebSession :one
+SELECT EXISTS (SELECT 1 FROM web_session WHERE id = @id AND expires_at > @now);
+
 -- name: RenewWebSession :execrows
 UPDATE web_session SET expires_at = @expires_at WHERE id = @id;
 
