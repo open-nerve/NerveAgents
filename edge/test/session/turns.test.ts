@@ -9,7 +9,7 @@ import { hashPrompt } from '../../src/store/running-turns.js'
 import { methodsSeen } from '../driver/helpers.js'
 import { gate } from '../store/helpers.js'
 import type { Step } from '../fake-agent/scenario.js'
-import { cleanup, liveTexts, slow, start, stubDriver, type Started } from './helpers.js'
+import { cleanup, liveTexts, RETRY_MS, slow, start, stubDriver, type Started } from './helpers.js'
 
 afterEach(cleanup)
 
@@ -290,6 +290,21 @@ describe('a turn that cannot start', { timeout: 30_000 }, () => {
     await expectNothing(s)
     // 原因还在，结果一样，不会说回合还在进行
     await expect(s.prompt()).rejects.toMatchObject({ code })
+  })
+
+  it.each(['../x', '', 'a'.repeat(65)])('refuses the session id %j at once', async (sessionId) => {
+    const s = await start()
+    const invalid = { code: 'invalid_request' }
+    await expect(s.prompt({ sessionId })).rejects.toMatchObject(invalid)
+    await expect(s.setOption({ sessionId })).rejects.toMatchObject(invalid)
+    s.manager.setWatching(sessionId, true)
+    // 没有起适配器，也就没有留下原生会话
+    expect(await s.f.log()).toEqual([])
+    expect(s.manager.runningTurns()).toEqual([])
+    await expect(s.manager.closeSession(sessionId)).rejects.toMatchObject(invalid)
+    // 没有标记要清，不会一直重试
+    expect(s.clock.armed(RETRY_MS)).toBe(0)
+    await s.expectWorks()
   })
 
   it('refuses an agent it has no driver for', async () => {

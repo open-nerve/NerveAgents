@@ -18,6 +18,7 @@ import type { Clock } from '../clock.js'
 import type { AgentDriver, DriverEvent, DriverSession } from '../driver/types.js'
 import { codeOf, EdgeError } from '../errors.js'
 import type { Logger } from '../log.js'
+import { checkId } from '../store/files.js'
 import { hashPrompt, type RunningTurns } from '../store/running-turns.js'
 import { clean, limitText } from './limits.js'
 import { isCount, RETRY_MS, Turn, type RecordSink } from './turn.js'
@@ -104,6 +105,9 @@ function refuseBlocked(text: string, blocked: readonly string[]): void {
   )
 }
 
+/** 有记录因为磁盘出错还没写进去，回合结束不了 */
+const notRecorded = () => new EdgeError('storage_error', 'the turn could not be recorded yet')
+
 /** 等 `work` 的结果，但 `signal` 一中止就抛出它的 `reason`，不再等 */
 async function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   let leave = () => {}
@@ -155,7 +159,7 @@ export class Session {
   async prompt(p: PromptParams): Promise<PromptResult> {
     if (this.current) {
       throw this.turn?.stuck
-        ? new EdgeError('storage_error', 'the last turn could not be recorded yet')
+        ? notRecorded()
         : new EdgeError('turn_in_progress', 'a turn is running')
     }
     const operation = new AbortController()
@@ -180,6 +184,8 @@ export class Session {
       throw new EdgeError('no_turn_in_progress', 'this turn is not running')
     }
     if (this.turn?.turnId === turnId) {
+      // 磁盘一出错就已经在取消了，再取消一次什么也改变不了
+      if (this.turn.stuck) throw notRecorded()
       this.turn.cancel()
       return
     }
@@ -474,11 +480,19 @@ export class Session {
 
   private async listen(adapter: Adapter): Promise<void> {
     let error: { code: ErrorCode; message: string } | undefined
-    for await (const event of adapter.driver.events) {
-      // 关不掉，已经不管它了
+    try {
+      for await (const event of adapter.driver.events) {
+        // 关不掉，已经不管它了
+        if (this.adapter !== adapter) return
+        if (event.type === 'error') error = event
+        else this.handle(event, adapter.driver)
+      }
+    } catch (thrown) {
       if (this.adapter !== adapter) return
-      if (event.type === 'error') error = event
-      else this.handle(event, adapter.driver)
+      // 我们自己没想到的错，只影响这一个会话：关掉适配器，按它没了收尾
+      this.log('event not handled', { code: codeOf(thrown) })
+      void this.closeAdapter()
+      await adapter.closing
     }
     const { code, message: reason } = error ?? {}
     if (!adapter.closing) this.log('adapter exited', { code, reason })
@@ -552,6 +566,7 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
   return {
     async prompt(p) {
       signal.throwIfAborted()
+      checkId(p.sessionId)
       refuseBlocked(p.text, driverFor(deps, p.agent).blockedCommands)
       return sessionOf(p.sessionId).prompt(p)
     },
@@ -570,11 +585,15 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
 
     async setOption(p) {
       signal.throwIfAborted()
+      checkId(p.sessionId)
       return sessionOf(p.sessionId).setOption(p)
     },
 
     async closeSession(sessionId) {
-      await sessions.get(sessionId)?.close()
+      checkId(sessionId)
+      // 上次启动留下的标记也要清掉，不然下次启动又会打开它
+      const marked = deps.runningTurns.all().some((turn) => turn.sessionId === sessionId)
+      if (marked || sessions.has(sessionId)) await sessionOf(sessionId).close()
     },
 
     setWatching(sessionId, on) {

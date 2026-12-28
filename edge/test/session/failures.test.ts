@@ -3,9 +3,10 @@ import { join } from 'node:path'
 import process from 'node:process'
 import type { ErrorCode } from '@nerveagents/protocol'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { AgentDriver } from '../../src/driver/types.js'
+import type { AgentDriver, DriverEvent, DriverSession } from '../../src/driver/types.js'
 import { EdgeError } from '../../src/errors.js'
 import type { RecordSink } from '../../src/session/session-manager.js'
+import { hashPrompt, openRunningTurns } from '../../src/store/running-turns.js'
 import type { NewRecord } from '../../src/store/spool.js'
 import { alive } from '../driver/helpers.js'
 import type { Step } from '../fake-agent/scenario.js'
@@ -506,6 +507,133 @@ describe('an adapter that cannot be closed', { timeout: 30_000 }, () => {
   })
 })
 
+describe('an event that cannot be handled', { timeout: 30_000 }, () => {
+  /** 编号不是文字，处理到它就抛出错误 */
+  const bad = { type: 'message_delta', messageId: 1, text: 'secret' } as unknown as DriverEvent
+  const done: DriverEvent = { type: 'turn_end', reason: 'completed' }
+  const failure = {
+    level: 'warn',
+    message: 'event not handled',
+    fields: { sessionId: 's1', code: 'internal' },
+  }
+
+  /** 第一条消息演 `first`，后面的都正常完成。记下关掉过几个会话 */
+  function scripted(first: (session: DriverSession, push: (event: DriverEvent) => void) => void) {
+    const state = { closed: 0 }
+    let turns = 0
+    const base = stubDriver((session) => {
+      const push = (event: DriverEvent) => session.push(event)
+      if (turns++ === 0) first(session, push)
+      else push(done)
+    })
+    const driver: AgentDriver = {
+      ...base,
+      async open(input) {
+        const session = await base.open(input)
+        const close = session.close.bind(session)
+        session.close = () => {
+          state.closed++
+          return close()
+        }
+        return session
+      },
+    }
+    return { state, driver: () => driver }
+  }
+
+  it('ends its turn like a lost adapter, and leaves the other sessions alone', async () => {
+    const { state, driver } = scripted((_, push) => {
+      push({ type: 'message_delta', messageId: 'm1', text: 'half' })
+      push({
+        ...{ type: 'approval_requested', approvalNativeId: 'a1', toolKind: 'execute' },
+        ...{ title: 'May I?', detail: {}, options: [] },
+      })
+      push(bad)
+      // 之后的都不算数了
+      push(done)
+    })
+    let other: (() => void) | undefined
+    const s = await start(
+      {},
+      {
+        driver: () => ({
+          ...driver(),
+          open: (input) =>
+            input.nativeSessionId === 'other'
+              ? stubDriver((session) => (other = () => session.push(done))).open(input)
+              : driver().open(input),
+        }),
+      },
+    )
+    const second = { sessionId: 's2', turnId: 'o1', nativeSessionId: 'other' }
+    await s.manager.prompt(s.params(second))
+    await s.prompt({ turnId: 't1' })
+    const all = await s.ended('t1')
+    expect(all.filter((r) => r.kind !== 'approval_requested')).toEqual([
+      text('half'),
+      expired,
+      notice('adapter_exited'),
+      end('interrupted'),
+    ])
+    expect(state.closed).toBe(1)
+    expect(s.logs.filter(({ level }) => level === 'warn')).toEqual([failure])
+    expect(JSON.stringify(s.logs)).not.toContain('secret')
+
+    expect(s.manager.runningTurns()).toEqual([{ sessionId: 's2', turnId: 'o1' }])
+    other!()
+    await vi.waitFor(() => expect(s.spool.pending('s2')).toHaveLength(1), slow)
+    expect(s.spool.pending('s2')).toMatchObject([{ body: { reason: 'completed' } }])
+    await s.prompt({ turnId: 't2' })
+    expect(await s.ended('t2')).toEqual([end('completed')])
+  })
+
+  it('without a turn: closes the adapter, the next message opens another', async () => {
+    const title = { type: 'title_changed', title: 1 } as unknown as DriverEvent
+    const { state, driver } = scripted((_, push) => {
+      push(done)
+      push(title)
+    })
+    const s = await start({}, { driver })
+    await s.prompt()
+    await vi.waitFor(() => expect(s.logs).toContainEqual(failure), slow)
+    expect(await s.ended()).toEqual([end('completed')])
+    await s.expectWorks()
+    expect(state.closed).toBe(1)
+    expect(s.opened).toHaveLength(2)
+  })
+
+  it('or cannot even be read: ends its turn the same way', async () => {
+    const handedOver = gate()
+    const { state, driver } = scripted(() => handedOver.open())
+    async function* breaking(): AsyncGenerator<DriverEvent> {
+      await handedOver.opened
+      yield { type: 'message_delta', messageId: 'm1', text: 'half' }
+      throw new Error('secret')
+    }
+    let first = true
+    const s = await start(
+      {},
+      {
+        driver: () => ({
+          ...driver(),
+          async open(input) {
+            const session = await driver().open(input)
+            if (!first) return session
+            first = false
+            return { ...session, events: breaking() }
+          },
+        }),
+      },
+    )
+    await s.prompt()
+    expect(await s.ended()).toEqual([text('half'), notice('adapter_exited'), end('interrupted')])
+    expect(s.logs).toContainEqual(failure)
+    expect(JSON.stringify(s.logs)).not.toContain('secret')
+    expect(state.closed).toBe(1)
+    await s.expectWorks()
+  })
+})
+
 describe('a record that cannot be stored', { timeout: 30_000 }, () => {
   it('because the spool is full: the turn is cancelled, with a notice', async () => {
     const s = await start(
@@ -558,8 +686,8 @@ describe('a record that cannot be stored', { timeout: 30_000 }, () => {
     await expect(s.manager.prompt(s.params())).rejects.toMatchObject(broken)
     // 试了不止一次，日志只说一次
     expect(s.logs.filter((l) => l.message === 'record not stored')).toHaveLength(1)
-    // 还没写成结尾，取消不报错
-    await s.manager.cancel('s1', 't1')
+    // 停不停得下来要看磁盘，不能说取消好了
+    await expect(s.manager.cancel('s1', 't1')).rejects.toMatchObject(broken)
     expect(s.manager.runningTurns()).toEqual([{ sessionId: 's1', turnId: 't1' }])
 
     await repair()
@@ -578,9 +706,13 @@ describe('a record that cannot be stored', { timeout: 30_000 }, () => {
     )
     await s.prompt()
     await s.clock.untilArmed(RETRY_MS)
+    await expect(s.manager.cancel('s1', 't1')).rejects.toMatchObject({ code: 'storage_error' })
     broken = false
     s.clock.advance(RETRY_MS)
     expect(await s.ended()).toEqual([text('Done.'), end('completed')])
+    await expect(s.manager.cancel('s1', 't1')).rejects.toMatchObject({
+      code: 'no_turn_in_progress',
+    })
     await s.expectWorks()
   })
 
@@ -863,6 +995,28 @@ describe('closing a session', { timeout: 30_000 }, () => {
     expect(s.records('t1')).toEqual([])
     await s.manager.closeSession('s1')
     await noAdapters(s.f)
+  })
+
+  it('that is known only by its mark, from before a restart: clears the mark', async () => {
+    const s = await start()
+    const { sessionId, turnId, lastSeq, options } = s.params()
+    const rest = { agent: 'codex' as const, cwd: s.f.dir, promptHash: hashPrompt('go') }
+    const mark = { turnId, lastSeq, options, nativeSessionId: 'n1', ...rest }
+    await s.marks.mark(sessionId, mark)
+    await s.marks.mark('s2', mark)
+    await s.manager.closeSession(sessionId)
+    // 清掉了，下次启动不会再把删掉的会话打开；别人的不动
+    const reopened = await openRunningTurns(s.marksDir)
+    expect(reopened.all()).toMatchObject([{ sessionId: 's2' }])
+
+    const repair = await breakDir(s.marksDir)
+    await expect(s.manager.closeSession('s2')).rejects.toMatchObject({ code: 'storage_error' })
+    // 没有这个会话，也没有标记：没有要做的事
+    await s.manager.closeSession('s3')
+    await repair()
+    await s.manager.closeSession('s2')
+    expect(s.marks.all()).toEqual([])
+    expect(await s.f.log()).toEqual([])
   })
 
   it('while it is opening: hands nothing over', async () => {
