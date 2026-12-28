@@ -32,10 +32,10 @@ func TestHasher_UsesArgon2idWithTheAgreedCost(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, argon2.IDKey([]byte(password), salt, 3, 64*1024, 4, 32), key)
 
-	right, err := h.matches(ctx, encoded, password)
+	right, err := h.matches(ctx, encoded, password, false)
 	require.NoError(t, err)
 	assert.True(t, right)
-	right, err = h.matches(ctx, encoded, password+"x")
+	right, err = h.matches(ctx, encoded, password+"x", false)
 	require.NoError(t, err)
 	assert.False(t, right)
 }
@@ -60,7 +60,7 @@ func TestHasher_SamePassword_AnotherHash(t *testing.T) {
 func TestHasher_TakesTheCostFromTheHash(t *testing.T) {
 	encoded, err := cheapHasher().hash(t.Context(), password)
 	require.NoError(t, err)
-	right, err := newHasher().matches(t.Context(), encoded, password)
+	right, err := newHasher().matches(t.Context(), encoded, password, true)
 	require.NoError(t, err)
 	assert.True(t, right)
 }
@@ -92,7 +92,7 @@ func TestHasher_DamagedHash_LetsNobodyIn(t *testing.T) {
 		"part too many":   valid + "$",
 	} {
 		t.Run(name, func(t *testing.T) {
-			right, err := h.matches(t.Context(), encoded, password)
+			right, err := h.matches(t.Context(), encoded, password, true)
 			require.Error(t, err)
 			assert.False(t, right)
 			if encoded != "" {
@@ -104,6 +104,8 @@ func TestHasher_DamagedHash_LetsNobodyIn(t *testing.T) {
 
 func TestHasher_WaitsForItsTurnOnlyAsLongAsTheRequest(t *testing.T) {
 	h := cheapHasher()
+	encoded, err := h.hash(t.Context(), password)
+	require.NoError(t, err)
 	started, release := make(chan struct{}, 4), make(chan struct{})
 	compute := h.compute
 	h.compute = func(password, salt []byte, c cost) []byte {
@@ -111,30 +113,37 @@ func TestHasher_WaitsForItsTurnOnlyAsLongAsTheRequest(t *testing.T) {
 		<-release
 		return compute(password, salt, c)
 	}
-	done := make(chan error, 2)
-	for range 2 {
-		go func() { _, err := h.hash(context.Background(), password); done <- err }()
+	check := func(ctx context.Context, known bool) <-chan error {
+		done := make(chan error, 1)
+		go func() { _, err := h.matches(ctx, encoded, password, known); done <- err }()
+		return done
+	}
+	var begun []<-chan error
+	for _, known := range []bool{false, true} {
+		begun = append(begun, check(context.Background(), known))
 		<-started
 	}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	waiting := make(chan error, 1)
-	go func() { _, err := h.hash(ctx, password); waiting <- err }()
-	cancel()
-	select {
-	case err := <-waiting:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-started:
-		t.Fatal("a third hash is being computed")
-	case <-time.After(20 * time.Second):
-		t.Fatal("still waiting")
+	for _, known := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		waiting := check(ctx, known)
+		cancel()
+		select {
+		case err := <-waiting:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-started:
+			t.Fatal("a third hash is being computed")
+		case <-time.After(20 * time.Second):
+			t.Fatal("still waiting")
+		}
 	}
 
 	close(release)
-	require.NoError(t, <-done)
-	require.NoError(t, <-done)
-	_, err := h.hash(t.Context(), password)
-	require.NoError(t, err, "the places are free again")
+	for i, known := range []bool{false, true} {
+		require.NoError(t, <-begun[i])
+		require.NoError(t, <-check(t.Context(), known), "the place is free again")
+	}
+	assert.Empty(t, h.waiting)
 }
 
 func TestCheckStrength(t *testing.T) {

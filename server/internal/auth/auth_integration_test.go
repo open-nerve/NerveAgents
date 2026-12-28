@@ -527,20 +527,12 @@ func TestChangePassword_TwoAtTheSameTime_OneWins(t *testing.T) {
 	first, _ := s.signIn()
 	second, _ := s.signIn()
 
-	var checked sync.WaitGroup // both have found the current password right
-	checked.Add(2)
-	var hashes int
-	var mu sync.Mutex
+	var once sync.Once
 	s.auth.AroundHashes(func(compute func()) {
 		compute()
-		mu.Lock()
-		hashes++
-		check := hashes <= 2
-		mu.Unlock()
-		if check {
-			checked.Done()
-			checked.Wait()
-		}
+		once.Do(func() { // by then the other one has read the current password too
+			assert.Eventually(t, func() bool { return s.auth.CountedFailures() == 2 }, timeout, time.Millisecond)
+		})
 	})
 	codes := make(chan int, 2)
 	for i, cookie := range []*http.Cookie{first, second} {
@@ -642,53 +634,148 @@ func TestFailures_AttemptsAtTheSameTime_CannotPassTheLimit(t *testing.T) {
 	}
 }
 
-func TestLogin_20AtTheSameTime_ComputesAtMostTwoHashes(t *testing.T) {
-	s := newSite(t, publicURL)
-	var mu sync.Mutex
-	running, most := 0, 0
-	release := make(chan struct{})
+// heldHashes makes every hash that begins from now on wait for its release. It
+// returns once a login from a browser that nobody knows has begun with one; its
+// answer comes later.
+func (s *site) heldHashes() (h *holding, first <-chan *httptest.ResponseRecorder) {
+	s.t.Helper()
+	h = &holding{started: make(chan struct{}, 100), release: make(chan struct{})}
+	h.releaseAll = sync.OnceFunc(func() { close(h.release) })
+	s.t.Cleanup(h.releaseAll)
 	s.auth.AroundHashes(func(compute func()) {
-		mu.Lock()
-		running++
-		most = max(most, running)
-		mu.Unlock()
-		<-release
+		if h.over.Load() {
+			compute()
+			return
+		}
+		h.mu.Lock()
+		h.running++
+		h.most = max(h.most, h.running)
+		h.mu.Unlock()
+		h.started <- struct{}{}
+		<-h.release
 		compute()
-		mu.Lock()
-		running--
-		mu.Unlock()
+		h.mu.Lock()
+		h.running--
+		h.mu.Unlock()
 	})
-	runningNow := func() int { mu.Lock(); defer mu.Unlock(); return running }
+	first = s.signingIn(password, from("203.0.113.1"))
+	testutil.Receive(s.t, "the first hash", h.started)
+	return h, first
+}
 
-	answers := make(chan int, 20)
-	for i := range cap(answers) {
-		go func() { answers <- s.login(password, from(fmt.Sprintf("203.0.113.%d", i))).Code }()
+type holding struct {
+	started chan struct{}
+	release chan struct{}
+	over    atomic.Bool // hashes that begin now do not wait
+
+	releaseAll func()
+
+	mu            sync.Mutex
+	running, most int
+}
+
+// signingIn is login for one that has to wait.
+func (s *site) signingIn(password string, options ...option) <-chan *httptest.ResponseRecorder {
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- s.login(password, options...) }()
+	return done
+}
+
+// crowd has n strangers try to sign in, each from an address of its own.
+func (s *site) crowd(n int, password string) <-chan *httptest.ResponseRecorder {
+	answers := make(chan *httptest.ResponseRecorder, n)
+	for i := range n {
+		go func() { answers <- s.login(password, from(fmt.Sprintf("198.51.100.%d", i))) }()
 	}
-	// Each attempt counts from before its hash until it was found right.
-	require.Eventually(t, func() bool { return s.auth.CountedFailures() == 20 && runningNow() >= 2 }, timeout, time.Millisecond)
-	for range cap(answers) {
-		release <- struct{}{} // one after the other, so that the rest has every chance to start too early
+	return answers
+}
+
+func TestLogin_ManyStrangersAtTheSameTime_16WaitAndTheRestIsRefused(t *testing.T) {
+	s := newSite(t, publicURL)
+	h, first := s.heldHashes()
+	answers := s.crowd(20, password)
+	for range 4 {
+		res := testutil.Receive(t, "a refusal", answers)
+		requireError(t, res, 429, protocol.ErrorCodeRateLimited)
+		assert.Equal(t, "5", res.Header().Get("Retry-After"))
 	}
-	for range cap(answers) {
-		assert.Equal(t, http.StatusOK, <-answers)
+	testutil.MustWait(t, answers)
+	assert.Equal(t, 17, s.auth.CountedFailures(), "the password of the others was not checked")
+
+	h.release <- struct{}{} // now one of those that wait has its turn, and there is room for another
+	assert.Equal(t, http.StatusOK, testutil.Receive(t, "the first login", first).Code)
+	testutil.Receive(t, "the second hash", h.started)
+	late := s.signingIn(password, from("203.0.113.2"))
+	testutil.MustWait(t, late)
+	requireError(t, s.login(password, from("203.0.113.3")), 429, protocol.ErrorCodeRateLimited)
+
+	h.releaseAll()
+	for range 16 {
+		assert.Equal(t, http.StatusOK, testutil.Receive(t, "a login", answers).Code)
 	}
-	assert.Equal(t, 2, most)
+	assert.Equal(t, http.StatusOK, testutil.Receive(t, "the late login", late).Code)
+	assert.Equal(t, 1, h.most)
 	assert.Zero(t, s.auth.CountedFailures())
+}
+
+// Without a place of its own, a browser that has signed in before would have to wait
+// for everybody who guesses.
+func TestLogin_WhileManyStrangersGuess_AKnownBrowserDoesNotWait(t *testing.T) {
+	s := newSite(t, publicURL)
+	res := s.login(password)
+	owner, known := cookieOf(t, res), deviceOf(t, res)
+	h, first := s.heldHashes()
+	answers := s.crowd(20, "wrong")
+	for range 4 {
+		requireError(t, testutil.Receive(t, "a refusal", answers), 429, protocol.ErrorCodeRateLimited)
+	}
+	h.over.Store(true) // from now on a hash takes no time, for those who get to it
+
+	res = testutil.Receive(t, "the login of the known browser", s.signingIn(password, device(known)))
+	require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+	changed := make(chan *httptest.ResponseRecorder, 1)
+	go func() { changed <- s.changePassword(password, "a-new-password", signedInWith(owner)) }()
+	assert.Equal(t, http.StatusNoContent, testutil.Receive(t, "the change of the password", changed).Code)
+
+	testutil.MustWait(t, answers)
+	h.releaseAll()
+	for range 16 {
+		requireError(t, testutil.Receive(t, "an answer", answers), 403, protocol.ErrorCodePasswordIncorrect)
+	}
+	requireError(t, testutil.Receive(t, "the first login", first), 403, protocol.ErrorCodePasswordIncorrect) // no longer the password
+}
+
+func TestLogin_KnownBrowsersAndStrangers_ComputeAtMostTwoHashes(t *testing.T) {
+	s := newSite(t, publicURL)
+	var known []*http.Cookie
+	for range 5 {
+		known = append(known, deviceOf(t, s.login(password)))
+	}
+	h, first := s.heldHashes()
+	strangers := s.crowd(10, password)
+	browsers := make(chan *httptest.ResponseRecorder, 2*len(known))
+	for i := range cap(browsers) {
+		go func() { browsers <- s.login(password, device(known[i%len(known)])) }()
+	}
+	testutil.Receive(t, "a hash for a known browser", h.started)
+	// Each attempt counts from before its hash until it was found right.
+	require.Eventually(t, func() bool { return s.auth.CountedFailures() == 21 }, timeout, time.Millisecond)
+	testutil.MustWait(t, h.started)
+	for range 21 {
+		h.release <- struct{}{} // one after the other, so that the rest has every chance to start too early
+	}
+	for range 10 {
+		assert.Equal(t, http.StatusOK, testutil.Receive(t, "a login of a stranger", strangers).Code)
+		assert.Equal(t, http.StatusOK, testutil.Receive(t, "a login of a known browser", browsers).Code)
+	}
+	assert.Equal(t, http.StatusOK, testutil.Receive(t, "the first login", first).Code)
+	assert.Equal(t, 2, h.most)
 }
 
 // Whoever has gone away must not keep a place in the queue.
 func TestLogin_ClientGoesAwayWhileWaiting_LeavesTheQueue(t *testing.T) {
 	s := newSite(t, publicURL)
-	release := make(chan struct{})
-	started := make(chan struct{}, 3)
-	s.auth.AroundHashes(func(compute func()) { started <- struct{}{}; <-release; compute() })
-	var busy sync.WaitGroup
-	defer busy.Wait()
-	defer close(release)
-	for i := range 2 {
-		busy.Go(func() { s.login(password, from(fmt.Sprintf("203.0.113.%d", i))) })
-		<-started
-	}
+	h, first := s.heldHashes()
 
 	ended := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -696,6 +783,7 @@ func TestLogin_ClientGoesAwayWhileWaiting_LeavesTheQueue(t *testing.T) {
 		close(ended)
 	}))
 	defer server.Close()
+	defer h.releaseAll()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	r, err := http.NewRequestWithContext(ctx, "POST", server.URL+"/login", strings.NewReader(`{"password":"wrong"}`))
@@ -708,7 +796,7 @@ func TestLogin_ClientGoesAwayWhileWaiting_LeavesTheQueue(t *testing.T) {
 			_ = res.Body.Close()
 		}
 	}()
-	require.Eventually(t, func() bool { return s.auth.CountedFailures() == 4 }, timeout, time.Millisecond) // 2 + source and proxy
+	require.Eventually(t, func() bool { return s.auth.CountedFailures() == 3 }, timeout, time.Millisecond) // 1 + source and proxy
 	cancel()
 	<-gone
 	select {
@@ -716,7 +804,16 @@ func TestLogin_ClientGoesAwayWhileWaiting_LeavesTheQueue(t *testing.T) {
 	case <-time.After(timeout):
 		t.Fatal("the request is still waiting")
 	}
-	assert.Equal(t, 2, s.auth.CountedFailures(), "its password was not checked")
+	assert.Equal(t, 1, s.auth.CountedFailures(), "its password was not checked")
+
+	answers := s.crowd(17, password)
+	requireError(t, testutil.Receive(t, "the refusal of the one too many", answers), 429, protocol.ErrorCodeRateLimited)
+	testutil.MustWait(t, answers)
+	h.releaseAll()
+	for range 16 {
+		assert.Equal(t, http.StatusOK, testutil.Receive(t, "a login", answers).Code)
+	}
+	assert.Equal(t, http.StatusOK, testutil.Receive(t, "the first login", first).Code)
 }
 
 // Strangers with twelve networks fill the limit of the proxy minute after

@@ -23,9 +23,11 @@ const (
 	saltBytes = 16
 	keyBytes  = 32
 
-	// Each computation takes 64 MiB, and anybody can ask for one.
-	maxComputations = 2
+	maxWaiting = 16 // strangers who wait for a hash
 )
+
+// errBusy means that too many strangers wait for a hash already.
+var errBusy = errors.New("too many passwords wait to be checked")
 
 // cost is how much work a hash takes. It is part of the text of the hash, so
 // changing it here does not make existing hashes useless.
@@ -35,11 +37,17 @@ type cost struct {
 	lanes  uint8 // computed in parallel
 }
 
-// hasher computes argon2id hashes of passwords, only a few at the same time.
+// hasher computes argon2id hashes of passwords. Each computation takes 64 MiB, and
+// anybody can ask for one, so there are only two at the same time: one for strangers,
+// and one for those whom the server knows. So these never wait for a stranger.
 type hasher struct {
 	cost    cost
 	compute func(password, salt []byte, c cost) []byte
-	places  chan struct{} // holds one item for each computation in progress
+
+	// Each holds an item for everybody who is there.
+	known     chan struct{}
+	strangers chan struct{}
+	waiting   chan struct{} // strangers only
 }
 
 func newHasher() *hasher {
@@ -48,15 +56,16 @@ func newHasher() *hasher {
 		compute: func(password, salt []byte, c cost) []byte {
 			return argon2.IDKey(password, salt, c.rounds, c.memory, c.lanes, keyBytes)
 		},
-		places: make(chan struct{}, maxComputations),
+		known: make(chan struct{}, 1), strangers: make(chan struct{}, 1), waiting: make(chan struct{}, maxWaiting),
 	}
 }
 
-// hash returns the text to store for password, with a new salt.
+// hash returns the text to store for password, with a new salt. Nobody can ask for
+// it whom the server does not know.
 func (h *hasher) hash(ctx context.Context, password string) (string, error) {
 	salt := make([]byte, saltBytes)
 	_, _ = rand.Read(salt) // never fails, by its documentation
-	key, err := h.key(ctx, password, salt, h.cost)
+	key, err := h.key(ctx, password, salt, h.cost, true)
 	if err != nil {
 		return "", err
 	}
@@ -65,28 +74,56 @@ func (h *hasher) hash(ctx context.Context, password string) (string, error) {
 }
 
 // matches reports whether encoded is a hash of password. An error means that
-// this was not found out.
-func (h *hasher) matches(ctx context.Context, encoded, password string) (bool, error) {
+// this was not found out; it is errBusy if somebody who is not known should come
+// back later.
+func (h *hasher) matches(ctx context.Context, encoded, password string, known bool) (bool, error) {
 	c, salt, want, err := parseHash(encoded)
 	if err != nil {
 		return false, err
 	}
-	key, err := h.key(ctx, password, salt, c)
+	key, err := h.key(ctx, password, salt, c, known)
 	if err != nil {
 		return false, err
 	}
 	return subtle.ConstantTimeCompare(key, want) == 1, nil
 }
 
-// key waits until there is a place for the computation or ctx ends.
-func (h *hasher) key(ctx context.Context, password string, salt []byte, c cost) ([]byte, error) {
+func (h *hasher) key(ctx context.Context, password string, salt []byte, c cost, known bool) ([]byte, error) {
+	leave, err := h.enter(ctx, known)
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
+	return h.compute([]byte(password), salt, c), nil
+}
+
+// enter waits until a hash may be computed or ctx ends. The caller has to call leave
+// after that. For a stranger, it returns errBusy at once if too many wait.
+func (h *hasher) enter(ctx context.Context, known bool) (leave func(), err error) {
+	place := h.known
+	if !known {
+		place = h.strangers
+	}
+	leave = func() { <-place }
 	select {
-	case h.places <- struct{}{}:
+	case place <- struct{}{}: // never while others wait for it
+		return leave, nil
+	default:
+	}
+	if !known {
+		select {
+		case h.waiting <- struct{}{}:
+			defer func() { <-h.waiting }()
+		default:
+			return nil, errBusy
+		}
+	}
+	select {
+	case place <- struct{}{}:
+		return leave, nil
 	case <-ctx.Done():
 		return nil, fmt.Errorf("wait to hash the password: %w", ctx.Err())
 	}
-	defer func() { <-h.places }()
-	return h.compute([]byte(password), salt, c), nil
 }
 
 // parseHash reads what hash has written. It is strict: with an empty key, for

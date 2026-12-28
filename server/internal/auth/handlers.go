@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -12,6 +13,10 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/httpx"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
+
+// busyFor is when to come back if too many passwords wait to be checked. By then most
+// of them are.
+const busyFor = 5 * time.Second
 
 // Routes adds the routes of the account to r, which has to be behind
 // RequireSameOrigin. Where a login is needed, they see to that themselves.
@@ -99,21 +104,24 @@ func (s *Service) checkPassword(w http.ResponseWriter, r *http.Request, password
 		return "", fmt.Errorf("read the account: %w", err)
 	}
 	sources := sourcesOf(r)
-	if device := deviceOf(r, hash); device != "" {
+	device := deviceOf(r, hash)
+	if device != "" {
 		sources = []source{{device: device}}
 	}
 	takeBack, retryAfter := s.failures.count(sources)
 	if retryAfter > 0 {
-		seconds := (retryAfter + time.Second - 1) / time.Second // rounded up
-		w.Header().Set("Retry-After", strconv.Itoa(int(seconds)))
-		return "", apierr.New(protocol.ErrorCodeRateLimited, "too many wrong passwords; try again later")
+		return "", rateLimited(w, retryAfter, "too many wrong passwords; try again later")
 	}
 	if len(password) > maxPasswordBytes {
 		return "", passwordIncorrect() // no need to wait for a hash, holding all of it
 	}
-	right, err := s.passwords.matches(r.Context(), hash, password)
+	known := device != "" || WebSessionID(r.Context()) != ""
+	right, err := s.passwords.matches(r.Context(), hash, password, known)
 	if err != nil {
 		takeBack() // it was not checked, so nobody has learned anything
+		if errors.Is(err, errBusy) {
+			return "", rateLimited(w, busyFor, "too many people are signing in; try again in a moment")
+		}
 		return "", err
 	}
 	if !right {
@@ -121,4 +129,12 @@ func (s *Service) checkPassword(w http.ResponseWriter, r *http.Request, password
 	}
 	takeBack()
 	return hash, nil
+}
+
+// rateLimited returns the error for somebody who should try again after wait, and
+// tells the browser how long that is.
+func rateLimited(w http.ResponseWriter, wait time.Duration, message string) error {
+	seconds := (wait + time.Second - 1) / time.Second // rounded up
+	w.Header().Set("Retry-After", strconv.Itoa(int(seconds)))
+	return apierr.New(protocol.ErrorCodeRateLimited, message)
 }
