@@ -112,7 +112,7 @@ func (s definitionSet) fill(target any, name string, value any) error {
 		})
 		value = declared
 	}
-	checked, err := marshal(value)
+	checked, err := Marshal(value)
 	if err != nil {
 		return &Error{Reason: reasonInvalidJSON}
 	}
@@ -125,7 +125,7 @@ func (s definitionSet) fill(target any, name string, value any) error {
 }
 
 func encode[T any](m T, decode func([]byte) (T, error)) ([]byte, error) {
-	data, err := marshal(m)
+	data, err := Marshal(m)
 	if err != nil {
 		// Only raw JSON that is not JSON can get here.
 		return nil, &Error{Reason: reasonInvalidJSON}

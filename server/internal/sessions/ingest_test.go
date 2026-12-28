@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -124,20 +125,50 @@ func TestRecords_TurnEnd_EndsItAndWhatIsLeftOfIt(t *testing.T) {
 	}
 }
 
-func TestRecords_TurnEndWithoutUsage_OrWithOneThatIsNoCount(t *testing.T) {
-	for name, body := range map[string]string{
-		"none":     `{"reason":"completed"}`,
-		"no count": `{"reason":"completed","usage":{"inputTokens":1.0,"outputTokens":1e30,"totalTokens":3}}`, // integers, says the definition
+// The definition calls 1e100 an integer, but not the hundred zeros that the
+// database makes of it. The recorder refuses a push with those.
+func TestRecords_TurnEndWithNumbersThatDoNotFit_IsStoredWithoutThem(t *testing.T) {
+	const counts = `{"inputTokens":10,"outputTokens":20,"totalTokens":30}`
+	for name, tt := range map[string]struct {
+		body, want string
+		hasUsage   bool
+	}{
+		"no numbers":           {`{"reason":"completed"}`, `{"reason":"completed"}`, false},
+		"a duration too large": {`{"reason":"completed","durationMs":1e100,"usage":` + counts + `}`, `{"reason":"completed","usage":` + counts + `}`, true},
+		"a count too large": {`{"reason":"completed","message":"a secret","durationMs":5,"usage":{"inputTokens":1,"outputTokens":2,"totalTokens":1e400}}`,
+			`{"reason":"completed","message":"a secret","durationMs":5}`, false},
+		"one more than fits": {`{"reason":"completed","durationMs":9223372036854775808}`, `{"reason":"completed"}`, false},
+		"written otherwise": {`{"reason":"completed","durationMs":1e30,"usage":{"inputTokens":1.0,"outputTokens":2,"totalTokens":3}}`,
+			`{"reason":"completed"}`, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newSite(t, sessions.Options{})
 			turn := s.startTurn()
-			s.report(protocol.DurableRecord{Seq: 1, TurnID: turn, At: reportedAt, Kind: "turn_end", Body: json.RawMessage(body)})
+			s.report(protocol.DurableRecord{Seq: 1, TurnID: turn, At: reportedAt, Kind: "turn_end", Body: json.RawMessage(tt.body)})
+			assert.JSONEq(t, tt.want, s.text(`SELECT body::text FROM record`))
+			assert.JSONEq(t, tt.want, string(last[protocol.RecordPush](s).Record.Body))
 			assert.Equal(t, "completed", s.turn(turn).Status)
-			assert.Nil(t, s.turn(turn).Usage)
-			assert.Nil(t, last[protocol.TurnPush](s).Turn.Usage)
+			assert.Equal(t, tt.hasUsage, s.turn(turn).Usage != nil)
+			assert.Equal(t, tt.hasUsage, last[protocol.TurnPush](s).Turn.Usage != nil)
 		})
 	}
+}
+
+// Texts come out as they went in, apart from what no database or no encoding has.
+func TestRecords_TextWithRareCharacters_IsShown(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	const text, want = `"\u0000\ud800\u2028\u0001\ufffe\"\\<\ud83d\ude00"`, "\ufffd\u2028\u0001\ufffe\"\\<\U0001f600"
+	r := message(1, turn, "n1")
+	r.Body = json.RawMessage(`{"text":` + text + `}`)
+	r.NativeID = new(string)
+	require.NoError(t, json.Unmarshal([]byte(text), r.NativeID))
+	s.report(r)
+	shown := last[protocol.RecordPush](s).Record
+	var body protocol.AgentMessageBody
+	require.NoError(t, json.Unmarshal(shown.Body, &body))
+	assert.Equal(t, want, body.Text)
+	assert.Equal(t, want, *shown.MessageID)
 }
 
 func TestRecords_AfterTheEndOfTheTurn_AreStoredAndChangeNothing(t *testing.T) {
@@ -229,6 +260,59 @@ func TestRecords_NumbersAreMissing_AreStoredAndLogged(t *testing.T) {
 	}
 }
 
+// The line about a gap is the only sign of lost records, so it must mean that.
+func TestRecords_ThatAreNotStored_LeaveNoGap(t *testing.T) {
+	gaps := func(s *site) int { return strings.Count(s.log.String(), "there is a gap") }
+	for name, tt := range map[string]struct {
+		refused int // the seq that the database refuses
+		batch   func(turn string) []protocol.DurableRecord
+	}{
+		"skipped in the middle": {0, func(turn string) []protocol.DurableRecord {
+			return []protocol.DurableRecord{message(1, turn, "n1"), message(2, turn, "n1"), message(3, turn, "n3")}
+		}},
+		"skipped at the end": {0, func(turn string) []protocol.DurableRecord {
+			return []protocol.DurableRecord{message(1, turn, "n1"), message(2, turn, "n2"), message(3, turn, "n1")}
+		}},
+		"refused in the middle": {2, func(turn string) []protocol.DurableRecord {
+			return []protocol.DurableRecord{notice(1, turn), notice(2, turn), notice(3, turn)}
+		}},
+		"refused at the end": {3, func(turn string) []protocol.DurableRecord {
+			return []protocol.DurableRecord{notice(1, turn), notice(2, turn), notice(3, turn)}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSite(t, sessions.Options{})
+			turn := s.startTurn()
+			s.refuse("record", fmt.Sprintf(`NEW.seq = %d`, tt.refused))
+			batch := tt.batch(turn)
+			s.report(batch...)
+			s.heal("record")
+			assert.Len(t, s.stored(), 2)
+			assert.Equal(t, 3, s.lastSeq())
+			s.report(notice(4, turn), notice(5, turn))
+			assert.Zero(t, gaps(s), s.log)
+
+			s.report(batch...) // again, as the confirmation was lost
+			assert.Equal(t, 5, s.lastSeq(), "it never goes down")
+			s.report(batch[0], notice(6, turn)) // an old one does not make the new one a gap
+			assert.Zero(t, gaps(s), s.log)
+
+			s.report(notice(9, turn))
+			assert.Equal(t, 1, gaps(s), s.log)
+			assert.Contains(t, s.log.String(), `"last":6,"next":9`)
+		})
+	}
+	t.Run("lost before the one that is refused", func(t *testing.T) {
+		s := newSite(t, sessions.Options{})
+		turn := s.startTurn()
+		s.report(notice(1, turn))
+		s.refuse("record", `NEW.seq = 4`)
+		s.report(notice(4, turn), notice(5, turn))
+		assert.Equal(t, 1, gaps(s), s.log)
+		assert.Contains(t, s.log.String(), `"last":1,"next":4`)
+	})
+}
+
 // What cannot be right is left out, and confirmed all the same: the machine would
 // report it for ever.
 func TestRecords_ThatConflict_AreSkippedAndConfirmed(t *testing.T) {
@@ -316,7 +400,8 @@ func TestRecords_TheDatabaseBreaksOff_IsNotConfirmedAndCanComeAgain(t *testing.T
 		"at an approval":  {"approval", `true`},
 		"at the turn":     {"turn", `NEW.status = 'awaiting_approval'`},
 		"at the turn_end": {"turn", `NEW.ended_at IS NOT NULL`},
-		"at the last":     {"session", `true`},
+		"at the session":  {"session", `NEW.last_seq = OLD.last_seq`},
+		"at the last":     {"session", `NEW.last_seq > OLD.last_seq`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newSite(t, sessions.Options{})
@@ -330,6 +415,7 @@ func TestRecords_TheDatabaseBreaksOff_IsNotConfirmedAndCanComeAgain(t *testing.T
 				assert.False(t, store.IsContentError(err))
 			}))
 			assert.Empty(t, s.stored())
+			assert.Zero(t, s.lastSeq())
 			assert.Equal(t, "running", s.turn(turn).Status)
 
 			s.heal(tt.table)
@@ -402,6 +488,9 @@ func TestRecords_OfATurnThatIsUnknown_AddThatTurn(t *testing.T) {
 		assert.EqualValues(t, 2, s.turn(second).Number)
 		assert.Equal(t, "completed", s.turn(first).Status)
 		assert.Equal(t, "running", s.turn(second).Status)
+		assert.Equal(t, []string{"record approval pending", "record agent_message", "turn awaiting_approval", "turn interrupted",
+			"session awaiting_approval"},
+			s.pushes(func() { s.report(requested(4, second, "a1"), message(5, ids.New(), "n3")) }))
 	})
 }
 
@@ -504,6 +593,40 @@ func TestRecords_TheLimitIsReached_IsNotConfirmed(t *testing.T) {
 			return nil
 		})
 	})
+}
+
+// deadlines notes until when each record has to be stored.
+type deadlines struct{ of []time.Time }
+
+func (d *deadlines) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(q.SQL, "INSERT INTO record") {
+		deadline, _ := ctx.Deadline()
+		d.of = append(d.of, deadline)
+	}
+	return ctx
+}
+
+func (d *deadlines) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// With one limit for the whole message, a long one could fail for ever once the
+// database refuses one of its records, as each of the others takes a transaction.
+func TestRecords_StoredOneByOne_EachHasTheFullLimit(t *testing.T) {
+	pool, seen := testutil.NewDB(t), &deadlines{}
+	config := pool.Config()
+	config.ConnConfig.Tracer = seen
+	traced, err := pgxpool.NewWithConfig(t.Context(), config)
+	require.NoError(t, err)
+	t.Cleanup(traced.Close)
+	s := newSiteOn(t, pool, traced, sessions.Options{})
+	turn := s.startTurn()
+	s.refuse("record", `NEW.seq = 1`)
+	s.report(notice(1, turn), notice(2, turn), notice(3, turn), notice(4, turn))
+	require.Len(t, s.stored(), 3)
+
+	require.Len(t, seen.of, 5, "the first attempt ends at the first record, then each has its own")
+	for i := 1; i < len(seen.of); i++ {
+		assert.True(t, seen.of[i].After(seen.of[i-1]), "the limit starts anew for each: %v", seen.of)
+	}
 }
 
 // Whoever holds a connection must not wait for another one.

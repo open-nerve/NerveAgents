@@ -1,7 +1,6 @@
 package sessions
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 
@@ -19,6 +18,7 @@ const (
 	kindApprovalResolved  = string(protocol.ApprovalResolvedRecordKindApprovalResolved)
 	kindTurnEnd           = string(protocol.TurnEndRecordKindTurnEnd)
 	kindNotice            = string(protocol.NoticeRecordKindNotice)
+	kindUserMessage       = string(protocol.UserMessageTimelineRecordKindUserMessage)
 )
 
 // sessionView is a session with the turn that is in progress, which is nil if
@@ -79,27 +79,15 @@ func timelineRecord(row dbgen.ListTimelineRecordsRow) (protocol.TimelineRecord, 
 	if err := json.Unmarshal(row.Body, &fields); err != nil {
 		return protocol.TimelineRecord{}, fmt.Errorf("decode the body of an approval: %T", err)
 	}
-	state, err := encode(approvalState(*row.ApprovalStatus, row.ApprovalOptionID))
+	state, err := protocol.Marshal(approvalState(*row.ApprovalStatus, row.ApprovalOptionID))
 	if err != nil {
 		return protocol.TimelineRecord{}, err
 	}
 	fields["state"] = state
-	view.Body, err = encode(fields)
+	view.Body, err = protocol.Marshal(fields)
 	return view, err
 }
 
 func approvalState(status string, optionID *string) protocol.ApprovalState {
 	return protocol.ApprovalState{Status: protocol.ApprovalStateStatus(status), OptionID: optionID}
-}
-
-// encode writes JSON without escaping <, > and &, which would make a text up to
-// six times as long.
-func encode(value any) (json.RawMessage, error) {
-	var out bytes.Buffer
-	encoder := json.NewEncoder(&out)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(value); err != nil {
-		return nil, fmt.Errorf("encode a %T: %T", value, err)
-	}
-	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), nil
 }

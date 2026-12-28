@@ -135,6 +135,27 @@ func (q *Queries) ListApprovals(ctx context.Context, recordIds []int64) ([]Appro
 	return items, nil
 }
 
+const occupyApproval = `-- name: OccupyApproval :execrows
+UPDATE approval SET answer_command_id = $1::text
+WHERE session_id = $2 AND md5(approval_id) = md5($3::text) AND status = 'pending' AND answer_command_id IS NULL
+`
+
+type OccupyApprovalParams struct {
+	CommandID  string
+	SessionID  string
+	ApprovalID string
+}
+
+// Has the command answer the approval. Returns 0 if it is not pending, or another
+// command is answering it.
+func (q *Queries) OccupyApproval(ctx context.Context, arg OccupyApprovalParams) (int64, error) {
+	result, err := q.db.Exec(ctx, occupyApproval, arg.CommandID, arg.SessionID, arg.ApprovalID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const releaseApproval = `-- name: ReleaseApproval :many
 UPDATE approval SET answer_command_id = NULL
 WHERE session_id = $1 AND answer_command_id = $2::text AND status = 'pending' RETURNING record_id

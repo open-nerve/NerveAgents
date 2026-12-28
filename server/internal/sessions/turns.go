@@ -10,7 +10,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
+	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
 
@@ -59,18 +61,54 @@ func (c *change) addTurn(ctx context.Context, id string) (*turn, error) {
 	if err != nil {
 		return nil, err
 	}
-	params := dbgen.CreateTurnParams{ID: id, SessionID: c.sessionID, Status: string(protocol.TurnStatusRunning), StartedAt: c.now}
+	status := protocol.TurnStatusRunning
 	if active != nil {
-		params.Status, params.EndedAt = string(protocol.TurnStatusInterrupted), &c.now
-	} else {
-		c.session = true
+		status = protocol.TurnStatusInterrupted
+	}
+	t, err := c.createTurn(ctx, id, status)
+	if err != nil {
+		return nil, err
+	}
+	c.logLater(slog.LevelWarn, "a turn that the server did not know has been added", "turn", id, "status", t.Status)
+	return t, nil
+}
+
+// startTurn starts a turn with a message of the user. If there is one in progress
+// already, the error is turn_in_progress.
+func (c *change) startTurn(ctx context.Context, text string) (*turn, error) {
+	active, err := c.activeTurn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if active != nil {
+		return nil, apierr.New(protocol.ErrorCodeTurnInProgress, "a turn is in progress")
+	}
+	t, err := c.createTurn(ctx, ids.New(), protocol.TurnStatusRunning)
+	if err != nil {
+		return nil, err
+	}
+	message, err := c.written(kindUserMessage, protocol.UserMessageBody{Text: text})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := c.addRecord(ctx, t, message); err != nil {
+		return nil, err
+	}
+	return t, c.touch(ctx)
+}
+
+// createTurn stores a turn that is running, or interrupted from the start.
+func (c *change) createTurn(ctx context.Context, id string, status protocol.TurnStatus) (*turn, error) {
+	params := dbgen.CreateTurnParams{ID: id, SessionID: c.sessionID, Status: string(status), StartedAt: c.now}
+	if status != protocol.TurnStatusRunning {
+		params.EndedAt = &c.now
 	}
 	row, err := c.tx.CreateTurn(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("add a turn: %w", err)
 	}
 	c.turns[id] = &turn{Turn: row, changed: true}
-	c.logLater(slog.LevelWarn, "a turn that the server did not know has been added", "turn", id, "status", row.Status)
+	c.session = c.session || row.EndedAt == nil // it has a turn in progress now
 	return c.turns[id], nil
 }
 
@@ -92,7 +130,7 @@ func (c *change) addRecord(ctx context.Context, t *turn, r dbgen.CreateRecordPar
 
 // written is a record of the server itself, which has no seq.
 func (c *change) written(kind string, body any) (dbgen.CreateRecordParams, error) {
-	encoded, err := encode(body)
+	encoded, err := protocol.Marshal(body)
 	return dbgen.CreateRecordParams{Kind: kind, Body: encoded, At: c.now}, err
 }
 
@@ -123,6 +161,21 @@ func (c *change) requestApproval(ctx context.Context, t *turn, r dbgen.CreateRec
 		return fmt.Errorf("store an approval: %w", err)
 	}
 	return c.setStatus(ctx, t, protocol.TurnStatusAwaitingApproval)
+}
+
+// occupyApproval has the command give the answer to an approval. If it is not
+// pending, or another command is answering it, the error is approval_not_pending.
+// The pages see no change until the machine says that the answer has been given; if
+// the command fails, answerEnded releases the approval.
+func (c *change) occupyApproval(ctx context.Context, approvalID, commandID string) error {
+	occupied, err := c.tx.OccupyApproval(ctx, dbgen.OccupyApprovalParams{SessionID: c.sessionID, ApprovalID: approvalID, CommandID: commandID})
+	if err != nil {
+		return fmt.Errorf("occupy an approval: %w", err)
+	}
+	if occupied == 0 {
+		return apierr.New(protocol.ErrorCodeApprovalNotPending, "the approval is not pending")
+	}
+	return nil
 }
 
 // resolveApproval keeps the record only to know it again when it comes twice.
@@ -196,15 +249,23 @@ func (c *change) endTurn(ctx context.Context, t *turn, end dbgen.CreateRecordPar
 	if t.hasEnd {
 		return skipped("the turn has its end already")
 	}
-	var body struct {
-		Reason protocol.TurnEndReason `json:"reason"`
-		Usage  *json.RawMessage       `json:"usage"`
-	}
-	if err := json.Unmarshal(end.Body, &body); err != nil {
+	var reason string
+	fields := map[string]json.RawMessage{}
+	if json.Unmarshal(end.Body, &fields) != nil || json.Unmarshal(fields["reason"], &reason) != nil {
 		return skipped("its body cannot be read")
 	}
-	if body.Usage != nil && json.Unmarshal(*body.Usage, new(protocol.Usage)) != nil {
-		body.Usage = nil // such as 1e30, which the definition allows; it stays in the record
+	// These are all the numbers in the bodies of records. The definition takes 1e100
+	// for an integer. The database writes it out in full, which makes it too long
+	// for the definition when the record is pushed.
+	dropUnless[protocol.Usage](fields, "usage")
+	dropUnless[int](fields, "durationMs")
+	var usage *json.RawMessage
+	if counts, ok := fields["usage"]; ok {
+		usage = &counts
+	}
+	var err error
+	if end.Body, err = protocol.Marshal(fields); err != nil {
+		return err
 	}
 	if _, err := c.addRecord(ctx, t, end); err != nil {
 		return err
@@ -214,16 +275,28 @@ func (c *change) endTurn(ctx context.Context, t *turn, end dbgen.CreateRecordPar
 		return fmt.Errorf("expire the approvals of a turn: %w", err)
 	}
 	c.approvals = append(c.approvals, expired...)
-	row, err := c.tx.EndTurn(ctx, dbgen.EndTurnParams{ID: t.ID, Status: string(body.Reason), Now: c.now, Usage: body.Usage})
+	row, err := c.tx.EndTurn(ctx, dbgen.EndTurnParams{ID: t.ID, Status: reason, Now: c.now, Usage: usage})
 	if err != nil {
 		return fmt.Errorf("end a turn: %w", err)
 	}
 	t.Turn, t.hasEnd, t.changed = row, true, true
+	c.logLater(slog.LevelInfo, "a turn has ended", "turn", t.ID, "status", row.Status, "by_machine", end.Seq != nil)
+	return c.touch(ctx)
+}
+
+// dropUnless removes a field whose value does not fit the type.
+func dropUnless[T any](fields map[string]json.RawMessage, name string) {
+	if json.Unmarshal(fields[name], new(T)) != nil {
+		delete(fields, name)
+	}
+}
+
+// touch sorts the session before the others, which a prompt and the end of a turn do.
+func (c *change) touch(ctx context.Context) error {
 	if err := c.tx.SetSessionUpdated(ctx, dbgen.SetSessionUpdatedParams{ID: c.sessionID, Now: c.now}); err != nil {
 		return fmt.Errorf("change the time of the session: %w", err)
 	}
 	c.session = true
-	c.logLater(slog.LevelInfo, "a turn has ended", "turn", t.ID, "status", row.Status, "by_machine", end.Seq != nil)
 	return nil
 }
 

@@ -11,6 +11,22 @@ import (
 	"time"
 )
 
+const chooseSessionOption = `-- name: ChooseSessionOption :exec
+UPDATE session SET chosen_options = chosen_options || jsonb_build_object($1::text, $2::text) WHERE id = $3
+`
+
+type ChooseSessionOptionParams struct {
+	Option string
+	Value  string
+	ID     string
+}
+
+// Changes one of the chosen options, and leaves the others.
+func (q *Queries) ChooseSessionOption(ctx context.Context, arg ChooseSessionOptionParams) error {
+	_, err := q.db.Exec(ctx, chooseSessionOption, arg.Option, arg.Value, arg.ID)
+	return err
+}
+
 const deleteSession = `-- name: DeleteSession :exec
 DELETE FROM session WHERE id = $1
 `
@@ -21,7 +37,7 @@ func (q *Queries) DeleteSession(ctx context.Context, id string) error {
 }
 
 const getSession = `-- name: GetSession :one
-SELECT id, project_id, agent, title, title_by_user, chosen_options, options, native_session_id, created_at, updated_at FROM session WHERE id = $1
+SELECT id, project_id, agent, title, title_by_user, chosen_options, options, native_session_id, last_seq, created_at, updated_at FROM session WHERE id = $1
 `
 
 func (q *Queries) GetSession(ctx context.Context, id string) (Session, error) {
@@ -36,6 +52,7 @@ func (q *Queries) GetSession(ctx context.Context, id string) (Session, error) {
 		&i.ChosenOptions,
 		&i.Options,
 		&i.NativeSessionID,
+		&i.LastSeq,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -59,7 +76,7 @@ func (q *Queries) IsSessionOfMachine(ctx context.Context, arg IsSessionOfMachine
 }
 
 const lockSession = `-- name: LockSession :one
-SELECT id, project_id, agent, title, title_by_user, chosen_options, options, native_session_id, created_at, updated_at FROM session WHERE id = $1 FOR UPDATE
+SELECT id, project_id, agent, title, title_by_user, chosen_options, options, native_session_id, last_seq, created_at, updated_at FROM session WHERE id = $1 FOR UPDATE
 `
 
 // Later changes to the session wait until the transaction has ended.
@@ -75,10 +92,27 @@ func (q *Queries) LockSession(ctx context.Context, id string) (Session, error) {
 		&i.ChosenOptions,
 		&i.Options,
 		&i.NativeSessionID,
+		&i.LastSeq,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const setLastSeq = `-- name: SetLastSeq :exec
+UPDATE session SET last_seq = $1 WHERE id = $2 AND last_seq < $1
+`
+
+type SetLastSeqParams struct {
+	LastSeq int64
+	ID      string
+}
+
+// The largest seq that was handled never goes down. If nothing is new, nothing is
+// written.
+func (q *Queries) SetLastSeq(ctx context.Context, arg SetLastSeqParams) error {
+	_, err := q.db.Exec(ctx, setLastSeq, arg.LastSeq, arg.ID)
+	return err
 }
 
 const setNativeSessionID = `-- name: SetNativeSessionID :exec
@@ -134,7 +168,7 @@ func (q *Queries) SetSessionOptions(ctx context.Context, arg SetSessionOptionsPa
 }
 
 const setSessionTitle = `-- name: SetSessionTitle :exec
-UPDATE session SET title = $2 WHERE id = $1
+UPDATE session SET title = $2, title_by_user = true WHERE id = $1
 `
 
 type SetSessionTitleParams struct {
@@ -142,6 +176,7 @@ type SetSessionTitleParams struct {
 	Title *string
 }
 
+// For a title that the user has chosen, which the agent does not replace.
 func (q *Queries) SetSessionTitle(ctx context.Context, arg SetSessionTitleParams) error {
 	_, err := q.db.Exec(ctx, setSessionTitle, arg.ID, arg.Title)
 	return err

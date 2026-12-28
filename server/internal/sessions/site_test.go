@@ -415,15 +415,14 @@ func (s *site) cancel(turnID string) (commandID string) {
 // answer sends the answer of the user to an approval, which has to be free.
 func (s *site) answer(approvalID, optionID string) (commandID string) {
 	s.t.Helper()
-	s.inSession(func(ctx context.Context, tx *store.Tx) (err error) {
-		commandID, err = s.create(ctx, tx, protocol.CommandKindAnswerApproval,
+	require.NoError(s.t, s.byUser(func(ctx context.Context, c *sessions.Change) (err error) {
+		commandID, err = s.create(ctx, c.Tx(), protocol.CommandKindAnswerApproval,
 			protocol.AnswerApprovalParams{SessionID: s.session, ApprovalID: approvalID, OptionID: optionID})
-		return err
-	})
-	changed, err := s.pool.Exec(context.Background(), `UPDATE approval SET answer_command_id = $1
-		WHERE approval_id = $2 AND status = 'pending' AND answer_command_id IS NULL`, commandID, approvalID)
-	require.NoError(s.t, err)
-	require.EqualValues(s.t, 1, changed.RowsAffected(), "the approval cannot be answered")
+		if err != nil {
+			return err
+		}
+		return c.OccupyApproval(ctx, approvalID, commandID)
+	}))
 	return commandID
 }
 
@@ -489,6 +488,11 @@ func (s *site) row() dbgen.Session {
 	row, err := s.store.Read().GetSession(context.Background(), s.session)
 	require.NoError(s.t, err)
 	return row
+}
+
+func (s *site) lastSeq() int {
+	s.t.Helper()
+	return s.number(`SELECT last_seq FROM session WHERE id = $1`, s.session)
 }
 
 func (s *site) approval(id string) dbgen.Approval {

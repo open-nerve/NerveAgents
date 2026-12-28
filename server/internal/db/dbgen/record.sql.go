@@ -46,18 +46,6 @@ func (q *Queries) CreateRecord(ctx context.Context, arg CreateRecordParams) (int
 	return id, err
 }
 
-const getLastSeq = `-- name: GetLastSeq :one
-SELECT COALESCE(max(seq), 0)::bigint FROM record WHERE session_id = $1
-`
-
-// 0 if no record of the session has one.
-func (q *Queries) GetLastSeq(ctx context.Context, sessionID string) (int64, error) {
-	row := q.db.QueryRow(ctx, getLastSeq, sessionID)
-	var column_1 int64
-	err := row.Scan(&column_1)
-	return column_1, err
-}
-
 const listStoredSeqs = `-- name: ListStoredSeqs :many
 SELECT seq::bigint FROM record WHERE session_id = $1 AND seq = ANY($2::bigint[])
 `

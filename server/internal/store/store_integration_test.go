@@ -450,3 +450,33 @@ func TestTxToEnd_OnceBegun_DoesNotStopWithItsCaller(t *testing.T) {
 	})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
+
+func TestInSessionToEnd_OnceBegun_DoesNotStopWithItsCaller(t *testing.T) {
+	pool := testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	st := store.New(pool, testutil.NewRecorder(t))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	require.NoError(t, st.InSessionToEnd(ctx, time.Minute, "s", func(ctx context.Context, tx *store.Tx, before dbgen.Session) error {
+		assert.Equal(t, "0", *before.Title)
+		cancel()
+		return setTitle(ctx, tx, "s", "1")
+	}))
+	assert.Equal(t, "1", title(t, st.Read(), "s"))
+
+	begins := func(context.Context, *store.Tx, dbgen.Session) error {
+		t.Error("begins although somebody else has the session")
+		return nil
+	}
+	release := occupy(t, st, "s")
+	require.ErrorIs(t, st.InSessionToEnd(ctx, time.Minute, "s", begins), context.Canceled)
+	require.ErrorIs(t, st.InSessionToEnd(t.Context(), 50*time.Millisecond, "s", begins), context.DeadlineExceeded)
+	release()
+
+	err := st.InSessionToEnd(t.Context(), 50*time.Millisecond, "s", func(ctx context.Context, _ *store.Tx, _ dbgen.Session) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assertUsable(t, st, "s")
+}

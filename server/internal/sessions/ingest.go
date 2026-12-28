@@ -24,7 +24,7 @@ import (
 // An error means that the database does not work, and that there is no answer: the
 // connection has to be closed, so that the machine reports the records again.
 func (s *Service) Records(ctx context.Context, machineID string, m *protocol.Records) (protocol.CenterToEdge, error) {
-	err := s.storeRecords(ctx, machineID, m.SessionID, m.Records, 0)
+	err := s.storeRecords(ctx, machineID, m.SessionID, m.Records)
 	if store.IsContentError(err) {
 		err = s.storeOneByOne(ctx, machineID, m.SessionID, m.Records)
 	}
@@ -45,41 +45,34 @@ func (s *Service) Records(ctx context.Context, machineID string, m *protocol.Rec
 // refused one of them, to find out which. Each has the full limit for the database,
 // and stays stored whatever happens to the next.
 func (s *Service) storeOneByOne(ctx context.Context, machineID, sessionID string, records []protocol.DurableRecord) error {
-	last := 0
 	for i, r := range records {
-		err := s.storeRecords(ctx, machineID, sessionID, records[i:i+1], last)
+		one := records[i : i+1]
+		err := s.storeRecords(ctx, machineID, sessionID, one)
 		if store.IsContentError(err) {
 			slog.Error("the database refuses a record", "machine", machineID, "session", sessionID,
 				"seq", r.Seq, "kind", r.Kind, "error", logsafe.Error(err))
-		} else if err != nil {
+			err = s.write(ctx, machineID, sessionID, func(ctx context.Context, c *change, before dbgen.Session) error {
+				return c.countAsHandled(ctx, machineID, before.LastSeq, one)
+			})
+		}
+		if err != nil {
 			return err
 		}
-		last = max(last, r.Seq)
 	}
 	return nil
 }
 
-// storeRecords stores the records in one transaction, or none of them. handled is
-// the largest seq that was dealt with before in the same message.
-func (s *Service) storeRecords(ctx context.Context, machineID, sessionID string, records []protocol.DurableRecord, handled int) error {
-	return s.write(ctx, machineID, sessionID, func(ctx context.Context, c *change) error {
-		stored, last, err := c.storedSeqs(ctx, records)
+// storeRecords stores the records in one transaction, or none of them.
+func (s *Service) storeRecords(ctx context.Context, machineID, sessionID string, records []protocol.DurableRecord) error {
+	return s.write(ctx, machineID, sessionID, func(ctx context.Context, c *change, before dbgen.Session) error {
+		stored, err := c.storedSeqs(ctx, records)
 		if err != nil {
 			return err
 		}
-		last = max(last, handled)
 		for _, r := range records {
 			if stored[r.Seq] {
 				continue // reported again, as the confirmation was lost
 			}
-			if r.Seq-1 > last {
-				// Records are lost only if this server or the machine has lost its data.
-				// One that was skipped leaves a gap too.
-				c.logLater(slog.LevelWarn, "there is a gap in the numbers of the records",
-					"machine", machineID, "last", last, "next", r.Seq)
-			}
-			last = max(last, r.Seq)
-
 			err := c.take(ctx, r)
 			var why skipped
 			if errors.As(err, &why) {
@@ -92,30 +85,44 @@ func (s *Service) storeRecords(ctx context.Context, machineID, sessionID string,
 			}
 			stored[r.Seq] = true
 		}
-		return nil
+		return c.countAsHandled(ctx, machineID, before.LastSeq, records)
 	})
 }
 
-// storedSeqs returns which of the records are stored already, and the largest seq
-// that the session has.
-func (c *change) storedSeqs(ctx context.Context, records []protocol.DurableRecord) (map[int]bool, int, error) {
+// countAsHandled has the session remember the largest seq that it has been given,
+// whether the records were stored or not. last is what it remembers so far. If
+// numbers are missing in between, records are lost: this server or the machine has
+// lost some of its data.
+func (c *change) countAsHandled(ctx context.Context, machineID string, last int64, records []protocol.DurableRecord) error {
+	for _, r := range records {
+		seq := int64(r.Seq)
+		if seq-1 > last {
+			c.logLater(slog.LevelWarn, "there is a gap in the numbers of the records",
+				"machine", machineID, "last", last, "next", seq)
+		}
+		last = max(last, seq)
+	}
+	if err := c.tx.SetLastSeq(ctx, dbgen.SetLastSeqParams{ID: c.sessionID, LastSeq: last}); err != nil {
+		return fmt.Errorf("remember the last number of the records: %w", err)
+	}
+	return nil
+}
+
+// storedSeqs returns which of the records are stored already.
+func (c *change) storedSeqs(ctx context.Context, records []protocol.DurableRecord) (map[int]bool, error) {
 	seqs := make([]int64, len(records))
 	for i, r := range records {
 		seqs[i] = int64(r.Seq)
 	}
 	found, err := c.tx.ListStoredSeqs(ctx, dbgen.ListStoredSeqsParams{SessionID: c.sessionID, Seqs: seqs})
 	if err != nil {
-		return nil, 0, fmt.Errorf("look for stored records: %w", err)
-	}
-	last, err := c.tx.GetLastSeq(ctx, c.sessionID)
-	if err != nil {
-		return nil, 0, fmt.Errorf("read the last number of the records: %w", err)
+		return nil, fmt.Errorf("look for stored records: %w", err)
 	}
 	stored := make(map[int]bool, len(records))
 	for _, seq := range found {
 		stored[int(seq)] = true
 	}
-	return stored, int(last), nil
+	return stored, nil
 }
 
 // take stores one record that a machine reports, with everything that follows from
@@ -166,7 +173,7 @@ func (c *change) reportedTime(text string) time.Time {
 // far as they are new. It is never confirmed, so whatever cannot be stored is only
 // logged. An error means that the database does not work.
 func (s *Service) Info(ctx context.Context, machineID string, m *protocol.SessionInfo) error {
-	err := s.write(ctx, machineID, m.SessionID, func(ctx context.Context, c *change) error {
+	err := s.write(ctx, machineID, m.SessionID, func(ctx context.Context, c *change, _ dbgen.Session) error {
 		if m.Title != nil {
 			if err := c.reportTitle(ctx, *m.Title); err != nil {
 				return err
@@ -212,11 +219,11 @@ func (c *change) setOptions(ctx context.Context, offered protocol.SessionOptions
 		}
 		return &option.Current
 	}
-	options, err := encode(offered)
+	options, err := protocol.Marshal(offered)
 	if err != nil {
 		return err
 	}
-	chosen, err := encode(protocol.ChosenOptions{
+	chosen, err := protocol.Marshal(protocol.ChosenOptions{
 		Model: selected(offered.Model), Effort: selected(offered.Effort), Mode: selected(offered.Mode),
 	})
 	if err != nil {

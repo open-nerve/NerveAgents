@@ -3,10 +3,8 @@
 package httpx
 
 import (
-	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,17 +26,13 @@ const maxBody = 1 << 20
 // WriteJSON answers with body as JSON.
 func WriteJSON(w http.ResponseWriter, status int, body any) {
 	// Encoded before the status is sent, which could not be taken back.
-	var encoded bytes.Buffer
-	encoder := json.NewEncoder(&encoded)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(body); err != nil {
-		// Only the types: the error may quote the content.
-		slog.Error("cannot encode an answer", "body", fmt.Sprintf("%T", body), "error", fmt.Sprintf("%T", err))
-		encoded.Reset()
+	encoded, err := protocol.Marshal(body)
+	if err != nil {
+		slog.Error("cannot encode an answer", "error", err)
 		status = http.StatusInternalServerError
-		_ = encoder.Encode(protocol.ErrorBody{Error: internalError().Detail()}) // texts only, which cannot fail
+		encoded, _ = protocol.Marshal(protocol.ErrorBody{Error: internalError().Detail()}) // texts only, which cannot fail
 	}
-	WriteEncoded(w, status, encoded.Bytes())
+	WriteEncoded(w, status, encoded)
 }
 
 // WriteEncoded answers with body, which is JSON already, or empty.

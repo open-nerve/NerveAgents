@@ -18,6 +18,12 @@ SELECT EXISTS (SELECT 1 FROM approval WHERE turn_id = @turn_id AND status = 'pen
 UPDATE approval SET status = 'expired', resolved_at = @now::timestamptz
 WHERE turn_id = @turn_id AND status = 'pending' RETURNING record_id;
 
+-- Has the command answer the approval. Returns 0 if it is not pending, or another
+-- command is answering it.
+-- name: OccupyApproval :execrows
+UPDATE approval SET answer_command_id = @command_id::text
+WHERE session_id = @session_id AND md5(approval_id) = md5(@approval_id::text) AND status = 'pending' AND answer_command_id IS NULL;
+
 -- Lets a pending approval that the command was to answer be answered again.
 -- name: ReleaseApproval :many
 UPDATE approval SET answer_command_id = NULL

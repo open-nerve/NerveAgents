@@ -175,14 +175,15 @@ func (l *limits) walk(value any) bool {
 	return true
 }
 
-// marshal encodes without escaping <, > and &, which would make text up to six
-// times as long.
-func marshal(value any) ([]byte, error) {
+// Marshal writes value as JSON without escaping <, > and &, which would make text
+// up to six times as long. Its error can be logged: it names only types, as the one
+// of encoding/json may quote the content.
+func Marshal(value any) (json.RawMessage, error) {
 	var out bytes.Buffer
 	encoder := json.NewEncoder(&out)
 	encoder.SetEscapeHTML(false)
 	if err := encoder.Encode(value); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("encode a %T: %T", value, err)
 	}
 	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), nil
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/commands"
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/ids"
@@ -62,17 +63,20 @@ func (s *Service) change(tx *store.Tx, sessionID string) *change {
 	return &change{tx: tx, sessionID: sessionID, now: s.now(), turns: map[string]*turn{}}
 }
 
+// writeFunc changes a session. It gets the session as it was before.
+type writeFunc = func(ctx context.Context, c *change, before dbgen.Session) error
+
 // write runs fn in a transaction of the session, within the limit for the
 // database, and publishes what fn has changed. If the machine has no such session,
 // this is logged, and the error is store.ErrNotFound.
-func (s *Service) write(ctx context.Context, machineID, sessionID string, fn func(context.Context, *change) error) error {
+func (s *Service) write(ctx context.Context, machineID, sessionID string, fn writeFunc) error {
 	if !ids.Valid(sessionID) {
 		slog.Warn("a machine reports something about a session with an id that the server has not given out", "machine", machineID)
 		return store.ErrNotFound
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.options.Timeout)
 	defer cancel()
-	err := s.store.InSession(ctx, sessionID, func(tx *store.Tx, _ dbgen.Session) error {
+	err := s.store.InSession(ctx, sessionID, func(tx *store.Tx, before dbgen.Session) error {
 		found, err := tx.IsSessionOfMachine(ctx, dbgen.IsSessionOfMachineParams{ID: sessionID, MachineID: machineID})
 		if err != nil {
 			return fmt.Errorf("look for the machine of the session: %w", err)
@@ -80,16 +84,37 @@ func (s *Service) write(ctx context.Context, machineID, sessionID string, fn fun
 		if !found {
 			return store.ErrNotFound
 		}
-		c := s.change(tx, sessionID)
-		if err := fn(ctx, c); err != nil {
-			return err
-		}
-		return c.publish(ctx)
+		return s.run(ctx, tx, before, fn)
 	})
 	if errors.Is(err, store.ErrNotFound) { // usually it was deleted while the machine was offline
 		slog.Info("a machine reports something about a session that it does not have", "machine", machineID, "session", sessionID)
 	}
 	return err
+}
+
+// writeForUser is write for a request of the user, for whom it does not matter
+// which machine has the session. Once fn has begun, it goes on to the end, even if
+// the browser is gone. If there is no such session, the error is session_not_found.
+func (s *Service) writeForUser(ctx context.Context, sessionID string, fn writeFunc) error {
+	err := store.ErrNotFound
+	if ids.Valid(sessionID) {
+		err = s.store.InSessionToEnd(ctx, s.options.Timeout, sessionID, func(ctx context.Context, tx *store.Tx, before dbgen.Session) error {
+			return s.run(ctx, tx, before, fn)
+		})
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return apierr.New(protocol.ErrorCodeSessionNotFound, "session not found")
+	}
+	return err
+}
+
+// run is what write and writeForUser have in common.
+func (s *Service) run(ctx context.Context, tx *store.Tx, before dbgen.Session, fn writeFunc) error {
+	c := s.change(tx, before.ID)
+	if err := fn(ctx, c, before); err != nil {
+		return err
+	}
+	return c.publish(ctx)
 }
 
 // publish reads what has changed as it is now, and has it pushed once the

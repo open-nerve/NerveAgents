@@ -152,6 +152,19 @@ func (s *Store) InSession(ctx context.Context, sessionID string, fn func(*Tx, db
 	})
 }
 
+// InSessionToEnd is InSession for changes that have to be followed up, as TxToEnd is
+// Tx. Waiting for the session ends with ctx, or after limit. Once fn has begun, it
+// has limit again, and has to use the context that it is given.
+func (s *Store) InSessionToEnd(ctx context.Context, limit time.Duration, sessionID string, fn func(context.Context, *Tx, dbgen.Session) error) error {
+	waiting, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	return s.InSession(waiting, sessionID, func(tx *Tx, session dbgen.Session) error {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
+		defer cancel()
+		return fn(ctx, tx, session)
+	})
+}
+
 // IsContentError reports whether the database refused what it was given, so that
 // trying again is pointless, but works as such. The message of such an error may
 // quote the content: only its code belongs in the log.

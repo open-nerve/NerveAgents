@@ -103,6 +103,7 @@ type Session struct {
 	ChosenOptions   json.RawMessage
 	Options         *json.RawMessage
 	NativeSessionID *string
+	LastSeq         int64
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }

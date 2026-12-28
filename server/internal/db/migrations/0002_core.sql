@@ -46,6 +46,7 @@ CREATE TABLE session (
     chosen_options    jsonb NOT NULL,
     options           jsonb,
     native_session_id text,
+    last_seq          bigint NOT NULL DEFAULT 0,  -- the largest seq that was handled, whether the record is stored or not
     created_at        timestamptz NOT NULL,
     updated_at        timestamptz NOT NULL
 );

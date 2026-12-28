@@ -5,10 +5,8 @@
 package commands
 
 import (
-	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -109,9 +107,9 @@ func (s *Service) BeforeResend(kind protocol.CommandKind, fn func(ctx context.Co
 // A command with a sessionID has to be created in a transaction of InSession for
 // that session. After deleting a session, use none.
 func (s *Service) Create(ctx context.Context, tx *store.Tx, machineID string, sessionID *string, kind protocol.CommandKind, params any) (string, error) {
-	encoded, err := encode(params)
+	encoded, err := protocol.Marshal(params)
 	if err != nil {
-		return "", fmt.Errorf("encode the parameters of a command: %s: %T", kind, err)
+		return "", fmt.Errorf("encode the parameters of a command: %s: %w", kind, err)
 	}
 	now := s.now()
 	c := dbgen.Command{
@@ -163,16 +161,6 @@ func (s *Service) checkMachine(ctx context.Context, q *dbgen.Queries, id string)
 	return nil
 }
 
-// encode writes JSON without escaping <, > and &, which would make a text up to
-// six times as long.
-func encode(value any) (json.RawMessage, error) {
-	var out bytes.Buffer
-	encoder := json.NewEncoder(&out)
-	encoder.SetEscapeHTML(false)
-	err := encoder.Encode(value)
-	return out.Bytes(), err
-}
-
 func messageOf(c dbgen.Command) *protocol.Command {
 	return &protocol.Command{Type: "command", CommandID: c.ID, Kind: protocol.CommandKind(c.Kind), Params: c.Params}
 }
@@ -184,17 +172,12 @@ func (s *Service) limited(ctx context.Context) (context.Context, context.CancelF
 }
 
 // write runs fn in a transaction, for a command of a session in one of the
-// session. Waiting for the session ends with ctx; once fn has begun, it goes on
-// to the end, as with store.TxToEnd.
+// session. Once fn has begun, it goes on to the end, whatever becomes of ctx.
 func (s *Service) write(ctx context.Context, sessionID *string, fn func(context.Context, *store.Tx) error) error {
 	if sessionID == nil {
 		return s.store.TxToEnd(ctx, s.options.Timeout, fn)
 	}
-	waiting, cancel := context.WithTimeout(ctx, s.options.Timeout)
-	defer cancel()
-	return s.store.InSession(waiting, *sessionID, func(tx *store.Tx, _ dbgen.Session) error {
-		ctx, cancel := s.limited(ctx)
-		defer cancel()
+	return s.store.InSessionToEnd(ctx, s.options.Timeout, *sessionID, func(ctx context.Context, tx *store.Tx, _ dbgen.Session) error {
 		return fn(ctx, tx)
 	})
 }
@@ -240,7 +223,7 @@ func (s *Service) finish(ctx context.Context, tx *store.Tx, c dbgen.Command, o O
 		params.Result = &o.Result
 	}
 	if o.Err != nil {
-		detail, err := encode(o.Err.Detail())
+		detail, err := protocol.Marshal(o.Err.Detail())
 		if err != nil {
 			return fmt.Errorf("encode the error of the command: %w", err)
 		}

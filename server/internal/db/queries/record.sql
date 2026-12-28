@@ -1,7 +1,3 @@
--- 0 if no record of the session has one.
--- name: GetLastSeq :one
-SELECT COALESCE(max(seq), 0)::bigint FROM record WHERE session_id = @session_id;
-
 -- name: ListStoredSeqs :many
 SELECT seq::bigint FROM record WHERE session_id = @session_id AND seq = ANY(@seqs::bigint[]);
 
