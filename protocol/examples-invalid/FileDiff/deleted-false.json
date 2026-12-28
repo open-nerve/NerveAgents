@@ -1,0 +1,12 @@
+{
+  "expect": {
+    "keyword": "const",
+    "path": "/deleted"
+  },
+  "value": {
+    "path": "/home/u/project/a.txt",
+    "oldText": "",
+    "newText": "",
+    "deleted": false
+  }
+}

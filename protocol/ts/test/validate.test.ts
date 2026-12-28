@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { ERROR_CODES, PROTOCOL_VERSION } from '../src/index.js'
-import { ProtocolError, parseCenterToEdge, parseEdgeToCenter } from '../src/validate.js'
+import {
+  isDurableRecord,
+  ProtocolError,
+  parseCenterToEdge,
+  parseEdgeToCenter,
+} from '../src/validate.js'
 import { enumOf, messages, protocolDir } from './schemas.js'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -116,4 +121,18 @@ describe('constants', () => {
     expect(PROTOCOL_VERSION).toBe(Number(file))
     expect(ERROR_CODES).toEqual(enumOf('ErrorCode'))
   })
+})
+
+it('tells whether a value is a durable record', () => {
+  const record = {
+    seq: 1,
+    turnId: 't1',
+    at: '2026-12-28T00:00:00.000Z',
+    kind: 'turn_end',
+    body: { reason: 'completed' },
+  }
+  expect(isDurableRecord(record)).toBe(true)
+  expect(isDurableRecord({ ...record, seq: 0 })).toBe(false)
+  expect(isDurableRecord({ ...record, kind: 'agent_message' })).toBe(false)
+  expect(isDurableRecord(null)).toBe(false)
 })

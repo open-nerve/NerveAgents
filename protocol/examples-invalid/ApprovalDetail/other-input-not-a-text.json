@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "keyword": "type",
+    "path": "/otherInput"
+  },
+  "value": {
+    "otherInput": {
+      "url": "https://registry.example.com"
+    }
+  }
+}

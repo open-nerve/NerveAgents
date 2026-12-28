@@ -1,0 +1,206 @@
+// 中心还没确认的记录。每个会话一个文件，逐行 JSON：第一行是格式版本和下一个编号，之后一行一条记录
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { DurableRecord } from '@nerveagents/protocol'
+import { isDurableRecord } from '@nerveagents/protocol/validate'
+import { EdgeError } from '../errors.js'
+import {
+  appendAt,
+  checkId,
+  guard,
+  invalidData,
+  isDiskFull,
+  keepAside,
+  keyedQueue,
+  openDir,
+  parseJson,
+  removeFile,
+  toJson,
+  writeWhole,
+} from './files.js'
+
+const FORMAT_VERSION = 1
+const LIMIT_BYTES = 16 * 1024 * 1024
+/** 一条记录的上限。只在写的时候查：以前写下的更长的照样读 */
+const MAX_RECORD_BYTES = 2 * 1024 * 1024
+const WHAT = 'spool file'
+
+type WithoutSeq<T> = T extends unknown ? Omit<T, 'seq'> : never
+export type NewRecord = WithoutSeq<DurableRecord>
+
+export interface Spool {
+  append(sessionId: string, record: NewRecord, lastSeq?: number): Promise<number>
+  pending(sessionId: string): DurableRecord[]
+  ack(sessionId: string, ackedSeq: number): Promise<void>
+  drop(sessionId: string): Promise<void>
+  /** 有未确认记录的会话 */
+  sessions(): string[]
+  /** 打开时发现损坏并丢弃过内容的会话 */
+  readonly damaged: string[]
+}
+
+interface Entry {
+  seq: number
+  line: string
+  /** `line` 的字节数。每次追加都要合计一遍，先算好 */
+  bytes: number
+}
+
+interface Session {
+  next: number
+  entries: Entry[]
+  /** 文件里写成了的字节数。`undefined`：文件的状况不清楚，下次写的时候整个重写 */
+  size: number | undefined
+}
+
+const toLine = (value: unknown) => `${JSON.stringify(value)}\n`
+const toEntry = (seq: number, line: string): Entry => ({
+  seq,
+  line,
+  bytes: Buffer.byteLength(line),
+})
+const bytesOf = (entries: Entry[]) => entries.reduce((total, entry) => total + entry.bytes, 0)
+const contentOf = (next: number, entries: Entry[]) =>
+  toLine({ version: FORMAT_VERSION, next }) + entries.map((entry) => entry.line).join('')
+
+const toNumber = (value: unknown) =>
+  Number.isSafeInteger(value) && (value as number) > 0 ? (value as number) : 0
+
+/** 读一个会话的文件。损坏的话只跳过坏的行 */
+function read(buffer: Buffer): Session & { damaged: boolean } {
+  // 最后一个换行符之后是没写完的一行，丢掉不算损坏
+  const size = buffer.lastIndexOf('\n') + 1
+  const [first = '', ...lines] = buffer.toString('utf8', 0, size).split('\n').slice(0, -1)
+  const header = (parseJson(first) ?? {}) as { version?: unknown; next?: unknown }
+  const unknownVersion = typeof header.version === 'number' && header.version !== FORMAT_VERSION
+  const headerNext = toNumber(header.next)
+  const entries: Entry[] = []
+  let damaged = header.version !== FORMAT_VERSION || headerNext === 0
+  // 读得出编号的最大那个，包括坏行和第一行位置上的记录
+  let highest = toNumber((header as { seq?: unknown }).seq)
+  let previous = 0
+  for (const line of lines) {
+    const record = parseJson(line)
+    highest = Math.max(highest, toNumber((record as { seq?: unknown } | null | undefined)?.seq))
+    // 版本不认识时一条都不用，但上面的编号还是要看
+    if (unknownVersion || !isDurableRecord(record) || record.seq <= previous) {
+      damaged = true
+      continue
+    }
+    previous = record.seq
+    entries.push(toEntry(record.seq, `${line}\n`))
+  }
+  // 损坏之后编号绝不能重用：坏掉的行用过哪些号已经读不出来，按行数往上算，宁可跳号
+  const base = headerNext || 1
+  const next = Math.max(damaged ? base + lines.length : base, highest + 1)
+  return { next, entries, size, damaged }
+}
+
+export async function openSpool(dir: string, opts: { limitBytes?: number } = {}): Promise<Spool> {
+  const limit = opts.limitBytes ?? LIMIT_BYTES
+  const sessions = new Map<string, Session>()
+  const damaged: string[] = []
+  const queue = keyedQueue()
+  const pathOf = (sessionId: string) => join(dir, `${sessionId}.jsonl`)
+
+  await guard(WHAT, async () => {
+    for (const id of await openDir(dir, 'jsonl')) {
+      const found = read(await readFile(pathOf(id)))
+      const { next, entries } = found
+      const session: Session = { next, entries, size: found.size }
+      if (found.damaged) {
+        damaged.push(id)
+        await keepAside(pathOf(id))
+        // 一行记录都没有过，第一行也没记着编号，就当没有这个会话
+        if (next === 1) {
+          await removeFile(pathOf(id))
+          continue
+        }
+        try {
+          await rewrite(id, session, next, entries)
+        } catch (error) {
+          // 磁盘满了不挡住别的会话，下一次写的时候整个重写
+          if (!isDiskFull(error)) throw error
+        }
+      }
+      sessions.set(id, session)
+    }
+  })
+
+  /** 整个重写成功后才改内存里的状态 */
+  async function rewrite(id: string, session: Session, next: number, entries: Entry[]) {
+    const content = contentOf(next, entries)
+    // 改名之后同步目录失败时，文件里已经是新内容，内存里还是旧的
+    session.size = undefined
+    await writeWhole(pathOf(id), content)
+    Object.assign(session, { next, entries, size: Buffer.byteLength(content) })
+    sessions.set(id, session)
+  }
+
+  return {
+    damaged,
+
+    async append(sessionId, record, lastSeq = 0) {
+      checkId(sessionId)
+      const snapshot = toJson('record', record)
+      return queue(sessionId, async () => {
+        const session = sessions.get(sessionId) ?? { next: 1, entries: [], size: undefined }
+        const copy = JSON.parse(snapshot) as NewRecord
+        const limited = copy.kind === 'agent_message' || copy.kind === 'approval_requested'
+        if (limited && bytesOf(session.entries) >= limit) {
+          throw new EdgeError('spool_full', 'the spool of this session is full')
+        }
+        const seq = Math.max(session.next, lastSeq + 1)
+        const line = toLine({ ...copy, seq })
+        const entry = toEntry(seq, line)
+        // 换行符不算
+        if (entry.bytes - 1 > MAX_RECORD_BYTES) throw new EdgeError('internal', 'record too long')
+        // 用读的时候那套规则：写得进却读不回来的记录，重启后会被当成损坏丢掉
+        if (!isDurableRecord(JSON.parse(line))) throw invalidData('record')
+        const { size } = session
+        await guard(WHAT, async () => {
+          // 这次写不成的话，下一次整个重写
+          session.size = undefined
+          if (size !== undefined && (await appendAt(pathOf(sessionId), line, size))) {
+            session.entries.push(entry)
+            session.size = size + entry.bytes
+          } else {
+            await rewrite(sessionId, session, session.next, [...session.entries, entry])
+          }
+          session.next = seq + 1
+        })
+        return seq
+      })
+    },
+
+    pending(sessionId) {
+      checkId(sessionId)
+      const entries = sessions.get(sessionId)?.entries ?? []
+      return entries.map((entry) => JSON.parse(entry.line) as DurableRecord)
+    },
+
+    async ack(sessionId, ackedSeq) {
+      checkId(sessionId)
+      return queue(sessionId, async () => {
+        const session = sessions.get(sessionId)
+        if (!session) return
+        const entries = session.entries.filter((entry) => entry.seq > ackedSeq)
+        const next = ackedSeq >= session.next ? ackedSeq + 1 : session.next
+        if (entries.length === session.entries.length && next === session.next) return
+        await guard(WHAT, () => rewrite(sessionId, session, next, entries))
+      })
+    },
+
+    async drop(sessionId) {
+      checkId(sessionId)
+      return queue(sessionId, async () => {
+        const session = sessions.get(sessionId)
+        if (session) session.size = undefined
+        await guard(WHAT, () => removeFile(pathOf(sessionId)))
+        sessions.delete(sessionId)
+      })
+    },
+
+    sessions: () => [...sessions].filter(([, s]) => s.entries.length > 0).map(([id]) => id),
+  }
+}

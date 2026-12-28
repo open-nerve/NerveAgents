@@ -11,6 +11,7 @@ export const ERROR_CODES: readonly ErrorCode[] = [
   'agent_not_installed',
   'agent_not_signed_in',
   'agent_version_too_old',
+  'agent_command_not_allowed',
   'turn_in_progress',
   'no_turn_in_progress',
   'session_not_found',
@@ -172,6 +173,18 @@ export interface ApprovalDetail {
   cwd?: string
   diffs?: FileDiff[]
   /**
+   * 也会碰到、但 diffs 里没有或者没有给全的路径
+   */
+  paths?: string[]
+  /**
+   * 请求附带的文字，按顺序。认不出来的内容和多出来的字段写成 JSON
+   */
+  notes?: string[]
+  /**
+   * 请求的参数里除了 command 和 cwd 以外的字段，写成 JSON 文字，只用来显示
+   */
+  otherInput?: string
+  /**
    * 内容超过单条上限，已截断
    */
   truncated?: true
@@ -183,6 +196,10 @@ export interface FileDiff {
    */
   oldText: string | null
   newText: string
+  /**
+   * 整个文件被删除，不是改成空文件
+   */
+  deleted?: true
 }
 export interface ApprovalOption {
   /**
@@ -269,6 +286,7 @@ export interface NoticeBody {
     | 'agent_not_installed'
     | 'agent_not_signed_in'
     | 'agent_version_too_old'
+    | 'agent_command_not_allowed'
     | 'turn_in_progress'
     | 'no_turn_in_progress'
     | 'session_not_found'
@@ -522,6 +540,7 @@ export interface ErrorDetail {
     | 'agent_not_installed'
     | 'agent_not_signed_in'
     | 'agent_version_too_old'
+    | 'agent_command_not_allowed'
     | 'turn_in_progress'
     | 'no_turn_in_progress'
     | 'session_not_found'
@@ -945,6 +964,7 @@ export type ErrorCode =
   | 'agent_not_installed'
   | 'agent_not_signed_in'
   | 'agent_version_too_old'
+  | 'agent_command_not_allowed'
   | 'turn_in_progress'
   | 'no_turn_in_progress'
   | 'session_not_found'

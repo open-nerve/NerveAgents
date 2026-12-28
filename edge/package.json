@@ -16,7 +16,12 @@
     "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
-    "build": "tsup"
+    "build": "tsup",
+    "conformance": "tsup --no-config --entry.run conformance/run.ts --format esm --target node22 --out-dir node_modules/.cache/conformance --silent && node node_modules/.cache/conformance/run.js"
+  },
+  "dependencies": {
+    "@agentclientprotocol/codex-acp": "2.18.0",
+    "@agentclientprotocol/sdk": "2.16.1"
   },
   "devDependencies": {
     "@nerveagents/protocol": "workspace:*",
