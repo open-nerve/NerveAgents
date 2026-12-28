@@ -14,9 +14,9 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
 
-// serveEdge runs a server that does with each connection what serve says, then
+// serve runs a server that does with each connection what with says, then
 // cuts it.
-func serveEdge(t *testing.T, serve func(ctx context.Context, conn *websocket.Conn)) (url string) {
+func serve(t *testing.T, with func(ctx context.Context, conn *websocket.Conn)) (url string) {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
@@ -24,7 +24,7 @@ func serveEdge(t *testing.T, serve func(ctx context.Context, conn *websocket.Con
 			return
 		}
 		defer func() { _ = conn.CloseNow() }()
-		serve(t.Context(), conn)
+		with(t.Context(), conn)
 	}))
 	t.Cleanup(server.Close)
 	return server.URL
@@ -54,7 +54,7 @@ const (
 
 func TestEdgeClient_SendsWhatItIsTold(t *testing.T) {
 	received := make(chan string, 2)
-	c := DialEdge(t, serveEdge(t, func(ctx context.Context, conn *websocket.Conn) {
+	c := DialEdge(t, serve(t, func(ctx context.Context, conn *websocket.Conn) {
 		for range 2 {
 			_, data, err := conn.Read(ctx)
 			assert.NoError(t, err)
@@ -74,7 +74,7 @@ func TestEdgeClient_SendsWhatItIsTold(t *testing.T) {
 }
 
 func TestExpect_TakesTheNextOfItsType_AndLeavesTheOthers(t *testing.T) {
-	c := DialEdge(t, serveEdge(t, func(ctx context.Context, conn *websocket.Conn) {
+	c := DialEdge(t, serve(t, func(ctx context.Context, conn *websocket.Conn) {
 		write(ctx, t, conn, goneOne, helloOK, goneTwo)
 	}))
 	assert.Equal(t, "1", Expect[*protocol.HelloOK](c).ServerVersion)
@@ -99,7 +99,7 @@ func TestEdgeClient_WhatDoesNotHappen_FailsTheTest(t *testing.T) {
 			serve:  func(ctx context.Context, conn *websocket.Conn) { write(ctx, t, conn, goneOne) },
 			expect: func(c *EdgeClient) { c.timeout = time.Hour; Expect[*protocol.HelloOK](c) },
 		},
-		"the connection stays open": {serve: silent, expect: (*EdgeClient).ExpectClosed},
+		"the connection stays open": {serve: silent, expect: func(c *EdgeClient) { c.ExpectClosed() }},
 		"a message that cannot be sent": {
 			serve: silent, expect: func(c *EdgeClient) { c.Send(&protocol.Hello{}) },
 		},
@@ -112,7 +112,7 @@ func TestEdgeClient_WhatDoesNotHappen_FailsTheTest(t *testing.T) {
 			// The connection begins with the first message, so that the
 			// stand-in is in place before the client can report anything.
 			begin := make(chan struct{})
-			c := DialEdge(t, serveEdge(t, func(ctx context.Context, conn *websocket.Conn) {
+			c := DialEdge(t, serve(t, func(ctx context.Context, conn *websocket.Conn) {
 				<-begin
 				tt.serve(ctx, conn)
 			}))
@@ -132,7 +132,7 @@ func TestEdgeClient_WhatDoesNotHappen_FailsTheTest(t *testing.T) {
 
 func TestEdgeClient_AnswersPings(t *testing.T) {
 	answered := make(chan error, 1)
-	c := DialEdge(t, serveEdge(t, func(ctx context.Context, conn *websocket.Conn) {
+	c := DialEdge(t, serve(t, func(ctx context.Context, conn *websocket.Conn) {
 		reading := conn.CloseRead(ctx)
 		answered <- conn.Ping(reading)
 	}))

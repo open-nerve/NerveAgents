@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -44,7 +42,7 @@ type site struct {
 	gateway *edgegw.Gateway
 	url     string
 	log     *testutil.Log
-	network heldNetwork
+	network testutil.HeldNetwork
 
 	// Set before the first connection, or with set.
 	hello        func(ctx context.Context, h *protocol.Hello) (*protocol.HelloRejected, error)
@@ -66,7 +64,7 @@ func newSite(t *testing.T, options edgegw.Options) *site {
 	s := &site{t: t, log: testutil.CaptureLog(t), changed: make(chan struct{}), inside: map[string]string{}}
 	s.gateway = edgegw.New(s, options)
 	server := httptest.NewUnstartedServer(s.gateway)
-	server.Listener = heldListener{server.Listener, &s.network}
+	server.Listener = s.network.Listen(server.Listener)
 	server.Start()
 	s.url = server.URL
 	t.Cleanup(func() {
@@ -74,58 +72,10 @@ func newSite(t *testing.T, options edgegw.Options) *site {
 		defer cancel()
 		assert.NoError(t, s.gateway.Close(ctx))
 		server.Close()
-		requireNothingRunning(t)
+		testutil.NothingRunning(t, "internal/edgegw.")
 		assert.NotContains(t, s.log.String(), secret)
 	})
 	return s
-}
-
-// heldNetwork is what the server writes to. While a test holds it, it takes
-// nothing, like one whose buffers are full.
-type heldNetwork struct {
-	sync.RWMutex
-	free int // writes up to this length pass all the same
-}
-
-type heldListener struct {
-	net.Listener
-	network *heldNetwork
-}
-
-func (l heldListener) Accept() (net.Conn, error) {
-	conn, err := l.Listener.Accept()
-	return heldConn{conn, l.network}, err
-}
-
-type heldConn struct {
-	net.Conn
-	network *heldNetwork
-}
-
-func (c heldConn) Write(p []byte) (int, error) {
-	if len(p) > c.network.free {
-		c.network.RLock()
-		defer c.network.RUnlock()
-	}
-	return c.Conn.Write(p)
-}
-
-// requireNothingRunning waits until no goroutine is in the gateway any more.
-func requireNothingRunning(t *testing.T) {
-	t.Helper()
-	var left []string
-	assert.Eventually(t, func() bool {
-		stacks := make([]byte, 4<<20)
-		stacks = stacks[:runtime.Stack(stacks, true)]
-		left = nil
-		for stack := range strings.SplitSeq(string(stacks), "\n\n") {
-			if strings.Contains(stack, "internal/edgegw.") {
-				left = append(left, stack)
-			}
-		}
-		return len(left) == 0
-	}, timeout, time.Millisecond)
-	assert.Empty(t, left)
 }
 
 // set changes what a callback does while the gateway is running.

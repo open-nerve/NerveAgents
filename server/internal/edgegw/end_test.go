@@ -136,7 +136,7 @@ func TestClose_EndsAllConnectionsAndRefusesNewOnes(t *testing.T) {
 	// All of it has happened by now.
 	assert.Equal(t, []string{"hello", "connected", "online", "disconnected", "offline"}, s.of("m1"))
 	assert.Equal(t, []string{"hello", "connected", "online", "handle", "disconnected", "offline"}, s.of("m2"))
-	requireNothingRunning(t)
+	testutil.NothingRunning(t, "internal/edgegw.")
 	for _, c := range []*testutil.EdgeClient{idle, busy, unknown} {
 		c.ExpectClosed()
 	}
@@ -182,7 +182,7 @@ func TestClose_CallbackThatIgnoresItsContext_ReturnsAtTheDeadline(t *testing.T) 
 			c.ExpectClosed()
 			before := s.of("m1")
 			close(proceed)
-			requireNothingRunning(t)
+			testutil.NothingRunning(t, "internal/edgegw.")
 			assert.Equal(t, before, s.of("m1"), "no callback begins after Close has returned")
 			assert.NoError(t, s.gateway.Close(closing(t, timeout)), "nothing is left")
 		})

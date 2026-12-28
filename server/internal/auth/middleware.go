@@ -62,6 +62,12 @@ func tokenOf(r *http.Request) string {
 
 type webSessionKey struct{}
 
+// WithWebSession returns a context for a request that belongs to the login with this
+// id. Only RequireLogin knows that, and tests that do without it.
+func WithWebSession(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, webSessionKey{}, id)
+}
+
 // WebSessionID returns the id of the login that the request belongs to, or ""
 // outside RequireLogin.
 func WebSessionID(ctx context.Context) string {
@@ -86,7 +92,7 @@ func (s *Service) RequireLogin(next http.Handler) http.Handler {
 		if renewed {
 			s.setLogin(w, token)
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), webSessionKey{}, id)))
+		next.ServeHTTP(w, r.WithContext(WithWebSession(r.Context(), id)))
 	})
 }
 
@@ -94,8 +100,22 @@ func (s *Service) RequireLogin(next http.Handler) http.Handler {
 // that come from our own web page. Browsers send the cookie along with whatever
 // makes the request, but they do not let other websites choose the origin.
 func (s *Service) RequireSameOrigin(next http.Handler) http.Handler {
+	checked := s.RequireSameOriginForWebSocket(next)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && !s.SameOrigin(r) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			next.ServeHTTP(w, r)
+			return
+		}
+		checked.ServeHTTP(w, r)
+	})
+}
+
+// RequireSameOriginForWebSocket is RequireSameOrigin for whatever the method is. A
+// web socket begins with a GET request, but the website that opens it can read all
+// that comes.
+func (s *Service) RequireSameOriginForWebSocket(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.SameOrigin(r) {
 			httpx.WriteError(w, r, apierr.New(protocol.ErrorCodeOriginMismatch,
 				"the request does not come from the address in NA_PUBLIC_URL"))
 			return
@@ -105,7 +125,7 @@ func (s *Service) RequireSameOrigin(next http.Handler) http.Handler {
 }
 
 // SameOrigin reports whether the request comes from our own web page, whatever
-// its method. Web sockets need it, as they start with a GET request.
+// its method.
 func (s *Service) SameOrigin(r *http.Request) bool {
 	values := r.Header.Values("Origin")
 	if len(values) != 1 {

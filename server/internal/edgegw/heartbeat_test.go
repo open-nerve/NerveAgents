@@ -123,7 +123,7 @@ const onlyMessages = 200
 func TestHeartbeat_LongMessageToTheMachine_StaysConnected(t *testing.T) {
 	const limit, limitOfTheLibrary = time.Second, 5 * time.Second
 	s := newSite(t, beating(10*time.Millisecond, limit))
-	s.network.free = onlyMessages
+	s.network.Free = onlyMessages
 	conn := s.deaf("m1")
 	conn.SetReadLimit(-1)
 	readAll(conn)
@@ -145,7 +145,7 @@ func TestHeartbeat_LongMessageToTheMachine_StaysConnected(t *testing.T) {
 func TestHeartbeat_NoAnswerAfterALongMessage_Disconnects(t *testing.T) {
 	const limit, message = time.Second, 2500 * time.Millisecond
 	s := newSite(t, beating(10*time.Millisecond, limit))
-	s.network.free = onlyMessages
+	s.network.Free = onlyMessages
 	conn := s.deaf("m1")
 
 	s.network.Lock()

@@ -1133,7 +1133,8 @@ func TestSameOrigin(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			service := auth.New(nil, tc.publicURL, "1.2.3", time.Now)
 			passed := false
-			h := service.RequireSameOrigin(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { passed = true }))
+			next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { passed = true })
+			h, forWebSocket := service.RequireSameOrigin(next), service.RequireSameOriginForWebSocket(next)
 			for _, method := range []string{"POST", "PUT", "PATCH", "DELETE", "OPTIONS", "GET", "HEAD"} {
 				r := httptest.NewRequest(method, "/", nil)
 				r.Header["Origin"] = tc.origin
@@ -1144,6 +1145,14 @@ func TestSameOrigin(t *testing.T) {
 				h.ServeHTTP(res, r)
 				reads := method == "GET" || method == "HEAD"
 				assert.Equal(t, tc.same || reads, passed, method)
+				if !passed {
+					requireError(t, res, 403, protocol.ErrorCodeOriginMismatch)
+				}
+
+				passed = false
+				res = httptest.NewRecorder()
+				forWebSocket.ServeHTTP(res, r)
+				assert.Equal(t, tc.same, passed, "a web socket, which begins with GET, can do more than read")
 				if !passed {
 					requireError(t, res, 403, protocol.ErrorCodeOriginMismatch)
 				}
