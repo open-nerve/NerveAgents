@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/edgegw"
-	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/store"
 )
@@ -73,13 +73,22 @@ func (s *Service) Connected(ctx context.Context, machineID string) error {
 	if err != nil {
 		return err
 	}
+	asked := append([]string{}, open[:min(len(open), maxPending)]...) // an empty list, not null
+	if len(asked) < len(open) {
+		slog.Warn("a machine has too many open commands to be asked about all of them",
+			"machine", machineID, "open", len(open), "asked", len(asked))
+	}
 	err = s.sender.Send(machineID, &protocol.CommandsPending{
-		Type:       protocol.CommandsPendingTypeCommandsPending,
-		CommandIDs: append([]string{}, open[:min(len(open), maxPending)]...), // an empty list, not null
+		Type: protocol.CommandsPendingTypeCommandsPending, CommandIDs: asked,
 	})
 	if err != nil {
 		return fmt.Errorf("ask about the open commands: %w", err)
 	}
+	// The machine reads the question after everything that was sent before it, so
+	// the answer counts for that too. It has to: some of it may have gone to a
+	// connection that ended before its turn, for which the gateway has called
+	// neither Connected nor Disconnected.
+	clear(line.arriving)
 	return nil
 }
 
@@ -138,20 +147,32 @@ func (s *Service) HandleState(ctx context.Context, machineID string, m *protocol
 }
 
 func (s *Service) handleRunning(ctx context.Context, machineID string, running []string) error {
-	running = slices.DeleteFunc(slices.Clone(running), func(id string) bool { return !ids.Valid(id) })
 	if len(running) == 0 {
 		return nil
+	}
+	reported := make(map[string]struct{}, len(running))
+	for _, id := range running {
+		reported[id] = struct{}{}
 	}
 	line := s.line(machineID)
 	line.Lock()
 	defer line.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, s.options.Timeout)
 	defer cancel()
-	changed, err := s.markSent(ctx, machineID, running...)
-	for _, c := range changed {
-		line.arriving[c.ID] = struct{}{} // whatever else the machine may say about it
+	open, err := s.store.Read().ListOpenCommands(ctx, machineID)
+	if err != nil {
+		return fmt.Errorf("list the open commands: %w", err)
 	}
-	return err
+	confirmed := slices.DeleteFunc(open, func(id string) bool {
+		_, found := reported[id]
+		return !found
+	})
+	// Also those that count as sent already: whatever else the machine may say
+	// about them, they are not undelivered.
+	for _, id := range confirmed {
+		line.arriving[id] = struct{}{}
+	}
+	return s.markSent(ctx, machineID, confirmed...)
 }
 
 // handleUnseen decides about a command that the machine had not got when it was
@@ -159,10 +180,10 @@ func (s *Service) handleRunning(ctx context.Context, machineID string, running [
 func (s *Service) handleUnseen(ctx context.Context, machineID, id string) error {
 	line := s.line(machineID)
 	if line.arrives(id) {
-		return nil // it was sent after the question
+		return nil // it was sent after the question, or the machine has it after all
 	}
-	// Until this is decided nobody else sends it, see trySend: Connected has made it
-	// unknown.
+	// Until this is decided nobody else sends it: either its creator has done so
+	// before the question, or Connected has made it unknown, see trySend.
 	looks := line.looks.Load()
 	err := s.writeOpen(ctx, machineID, id, func(ctx context.Context, tx *store.Tx, c dbgen.Command) error {
 		wanted, err := s.stillWanted(ctx, tx, c)

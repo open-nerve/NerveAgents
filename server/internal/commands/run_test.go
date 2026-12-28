@@ -19,6 +19,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/store"
+	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
 
 type answer struct {
@@ -43,7 +44,7 @@ func (s *site) run(ctx context.Context, sessionID *string, kind protocol.Command
 		result, err := s.commands.Run(ctx, s.machine.id, sessionID, kind, params)
 		answers <- answer{result, err}
 	}()
-	return receive(s.t, "the command", taken), answers
+	return testutil.Receive(s.t, "the command", taken), answers
 }
 
 func (s *site) runCheckDir() (id string, answered <-chan answer) {
@@ -55,10 +56,10 @@ func TestRun_ReturnsTheResultOnceItIsConfirmed(t *testing.T) {
 	s := newSite(t, patient)
 	id, answered := s.runCheckDir()
 	s.machine.set(func() {
-		s.machine.onAck = func(string) { mustWait(t, answered) }
+		s.machine.onAck = func(string) { testutil.MustWait(t, answered) }
 	})
 	s.result(ok(id, resolved))
-	got := receive(t, "the answer", answered)
+	got := testutil.Receive(t, "the answer", answered)
 	require.NoError(t, got.err)
 	assert.JSONEq(t, resolved, string(got.result))
 }
@@ -68,7 +69,7 @@ func TestRun_OfASession_ReturnsTheResult(t *testing.T) {
 	id, answered := s.run(t.Context(), &s.session, protocol.CommandKindCancel, protocol.CancelParams{SessionID: s.session, TurnID: "t"})
 	assert.Equal(t, s.session, *s.row(id).SessionID)
 	s.result(ok(id, ""))
-	got := receive(t, "the answer", answered)
+	got := testutil.Receive(t, "the answer", answered)
 	require.NoError(t, got.err)
 	assert.Empty(t, got.result)
 }
@@ -93,7 +94,7 @@ func TestRun_ResultComesBeforeCreateHasReturned_IsNotMissed(t *testing.T) {
 			result, err := s.commands.Run(context.Background(), s.machine.id, nil, protocol.CommandKindCheckDir, checkDir)
 			answered <- answer{result, err}
 		}()
-		got := receive(t, "the answer", answered)
+		got := testutil.Receive(t, "the answer", answered)
 		require.NoError(t, got.err)
 		assert.JSONEq(t, resolved, string(got.result))
 	}
@@ -104,7 +105,7 @@ func TestRun_MachineReportsAnError_ReturnsIt(t *testing.T) {
 	s := newSite(t, patient)
 	id, answered := s.runCheckDir()
 	s.result(failed(id, protocol.ErrorCodeDirNotFound, "no such directory"))
-	assert.Equal(t, apierr.New(protocol.ErrorCodeDirNotFound, "no such directory"), receive(t, "the answer", answered).err)
+	assert.Equal(t, apierr.New(protocol.ErrorCodeDirNotFound, "no such directory"), testutil.Receive(t, "the answer", answered).err)
 }
 
 func TestRun_Undelivered_ReturnsThat(t *testing.T) {
@@ -113,14 +114,14 @@ func TestRun_Undelivered_ReturnsThat(t *testing.T) {
 	s.reconnect()
 	s.pass(never)
 	s.state(protocol.CommandsState{Unseen: []string{id}})
-	requireCode(t, receive(t, "the answer", answered).err, protocol.ErrorCodeCommandUndelivered)
+	requireCode(t, testutil.Receive(t, "the answer", answered).err, protocol.ErrorCodeCommandUndelivered)
 }
 
 func TestRun_CannotBeSentAtAll_ReturnsInternal(t *testing.T) {
 	s := newSite(t, patient)
 	s.machine.set(func() { s.machine.refuses = errors.New("too long") })
 	_, answered := s.runCheckDir()
-	requireCode(t, receive(t, "the answer", answered).err, protocol.ErrorCodeInternal)
+	requireCode(t, testutil.Receive(t, "the answer", answered).err, protocol.ErrorCodeInternal)
 }
 
 func TestRun_NothingCanBeCreated_ReturnsWhy(t *testing.T) {
@@ -138,23 +139,31 @@ func TestRun_NothingCanBeCreated_ReturnsWhy(t *testing.T) {
 	assert.Zero(t, s.count("command"))
 }
 
+// The limits of Run, by default.
+const (
+	deadline = 30 * time.Second
+	runLimit = 75 * time.Second
+)
+
 func TestRun_DisconnectedAtTheDeadline_IsUnknown(t *testing.T) {
-	s := newSite(t, commands.Options{Deadline: time.Second, RunLimit: never})
+	s := newSite(t, commands.Options{})
+	alarms := s.alarms()
 	id, answered := s.runCheckDir()
 	s.disconnect()
-	mustWait(t, answered) // the machine could still come back
-	requireCode(t, receive(t, "the answer", answered).err, protocol.ErrorCodeCommandResultUnknown)
+	testutil.MustWait(t, answered) // the machine could still come back
+	alarms.ring(deadline)
+	requireCode(t, testutil.Receive(t, "the answer", answered).err, protocol.ErrorCodeCommandResultUnknown)
 	assert.Equal(t, protocol.CommandStatusUnknown, s.status(id), "its result may still come")
 }
 
 func TestRun_DisconnectedAfterTheDeadline_IsUnknownAtOnce(t *testing.T) {
-	const deadline = 50 * time.Millisecond
-	s := newSite(t, commands.Options{Deadline: deadline, RunLimit: never})
+	s := newSite(t, commands.Options{})
+	alarms := s.alarms()
 	_, answered := s.runCheckDir()
-	time.Sleep(2 * deadline) // passes, and must not matter, while the machine is connected
-	mustWait(t, answered)
+	alarms.ring(deadline)
+	testutil.MustWait(t, answered) // the machine is connected
 	s.disconnect()
-	requireCode(t, receive(t, "the answer", answered).err, protocol.ErrorCodeCommandResultUnknown)
+	requireCode(t, testutil.Receive(t, "the answer", answered).err, protocol.ErrorCodeCommandResultUnknown)
 }
 
 func TestRun_ReconnectedInTime_GoesOnWaiting(t *testing.T) {
@@ -163,28 +172,38 @@ func TestRun_ReconnectedInTime_GoesOnWaiting(t *testing.T) {
 		"unseen":  func(id string) protocol.CommandsState { return protocol.CommandsState{Unseen: []string{id}} },
 	} {
 		t.Run(name, func(t *testing.T) {
-			const deadline = time.Second
-			s := newSite(t, commands.Options{Deadline: deadline, RunLimit: never})
+			s := newSite(t, commands.Options{})
+			alarms := s.alarms()
 			id, answered := s.runCheckDir()
 			s.reconnect()
 			s.state(answer(id))
 			require.Equal(t, protocol.CommandStatusSent, s.status(id))
-			time.Sleep(deadline) // passes, and must not matter any more
-			mustWait(t, answered)
+			alarms.ring(deadline)
+			testutil.MustWait(t, answered)
 			s.result(ok(id, resolved))
-			assert.NoError(t, receive(t, "the answer", answered).err)
+			assert.NoError(t, testutil.Receive(t, "the answer", answered).err)
 		})
 	}
 }
 
 func TestRun_NoAnswerAtAll_IsUnknownInTheEnd(t *testing.T) {
-	s := newSite(t, commands.Options{Deadline: 10 * time.Millisecond, RunLimit: 300 * time.Millisecond})
+	s := newSite(t, commands.Options{})
+	alarms := s.alarms()
 	id, answered := s.runCheckDir()
-	mustWait(t, answered)
-	requireCode(t, receive(t, "the answer", answered).err, protocol.ErrorCodeCommandResultUnknown)
+	alarms.ring(deadline)
+	testutil.MustWait(t, answered)
+	alarms.ring(runLimit)
+	requireCode(t, testutil.Receive(t, "the answer", answered).err, protocol.ErrorCodeCommandResultUnknown)
 	assert.Equal(t, protocol.CommandStatusSent, s.status(id))
 	s.result(ok(id, resolved)) // for nobody
 	assert.Equal(t, protocol.CommandStatusDone, s.status(id))
+}
+
+// In the other tests time does not pass by itself.
+func TestRun_NothingHappens_EndsByItself(t *testing.T) {
+	s := newSite(t, commands.Options{RunLimit: time.Millisecond})
+	_, answered := s.runCheckDir()
+	requireCode(t, testutil.Receive(t, "the answer", answered).err, protocol.ErrorCodeCommandResultUnknown)
 }
 
 func TestRun_CallerGivesUp_ReturnsAtOnce(t *testing.T) {
@@ -192,7 +211,7 @@ func TestRun_CallerGivesUp_ReturnsAtOnce(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	id, answered := s.run(ctx, nil, protocol.CommandKindCheckDir, checkDir)
 	cancel()
-	assert.ErrorIs(t, receive(t, "the answer", answered).err, context.Canceled)
+	assert.ErrorIs(t, testutil.Receive(t, "the answer", answered).err, context.Canceled)
 	s.result(ok(id, resolved))
 	assert.Equal(t, protocol.CommandStatusDone, s.status(id))
 }
@@ -207,10 +226,10 @@ func TestRun_MachineIsRemoved_ReturnsAtOnce(t *testing.T) {
 			_, answered := s.runCheckDir()
 			s.commands.MachineRemoved(s.machine.id) // but its removal has failed
 			s.commands.MachineRemoved(ids.New())
-			mustWait(t, answered)
+			testutil.MustWait(t, answered)
 			s.execute(remove, s.machine.id)
 			s.commands.MachineRemoved(s.machine.id)
-			requireCode(t, receive(t, "the answer", answered).err, protocol.ErrorCodeMachineNotFound)
+			requireCode(t, testutil.Receive(t, "the answer", answered).err, protocol.ErrorCodeMachineNotFound)
 		})
 	}
 }
@@ -229,13 +248,15 @@ func TestRun_SessionIsDeleted_ReturnsThat(t *testing.T) {
 		id, answered := cancel(s)
 		remove(s)
 		s.result(ok(id, ""))
-		requireCode(t, receive(t, "the answer", answered).err, protocol.ErrorCodeSessionNotFound)
+		requireCode(t, testutil.Receive(t, "the answer", answered).err, protocol.ErrorCodeSessionNotFound)
 		assert.Equal(t, []string{id}, s.machine.acks())
 	})
 	t.Run("at the deadline", func(t *testing.T) {
-		s := newSite(t, commands.Options{Deadline: 300 * time.Millisecond, RunLimit: never})
+		s := newSite(t, commands.Options{})
+		alarms := s.alarms()
 		_, answered := cancel(s)
 		remove(s)
-		requireCode(t, receive(t, "the answer", answered).err, protocol.ErrorCodeSessionNotFound)
+		alarms.ring(deadline)
+		requireCode(t, testutil.Receive(t, "the answer", answered).err, protocol.ErrorCodeSessionNotFound)
 	})
 }

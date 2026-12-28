@@ -20,6 +20,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/store"
+	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
 
 func TestDisconnected_OpenCommandsBecomeUnknown(t *testing.T) {
@@ -52,7 +53,7 @@ func TestDisconnected_CommandsAreBeingDeleted_DoesNotWait(t *testing.T) {
 	require.NoError(t, err)
 	over := make(chan struct{})
 	go func() { defer close(over); s.disconnect() }()
-	receive(t, "Disconnected", over)
+	testutil.Receive(t, "Disconnected", over)
 }
 
 func TestConnected_AsksForAllOpenCommands_TheOldestFirst(t *testing.T) {
@@ -78,14 +79,25 @@ func TestConnected_ConnectionIsGone_ReturnsTheError(t *testing.T) {
 
 // The protocol limits a list to 10,000 items. A machine that has collected more
 // could never connect again.
-func TestConnected_VeryManyOpenCommands_AsksForTheOldest(t *testing.T) {
+func TestConnected_VeryManyOpenCommands_AsksForTheOldestAndLogsIt(t *testing.T) {
+	const most = 1000
 	s := newSite(t, commands.Options{})
-	s.execute(`INSERT INTO command (id, machine_id, kind, params, status, created_at, deadline_at)
-		SELECT 'c' || n, $1, 'check_dir', '{}', 'unknown', $2::timestamptz + n * interval '1 second', $2
-		FROM generate_series(1, 10001) n`, s.machine.id, s.now)
+	add := func(from, to int) {
+		s.execute(`INSERT INTO command (id, machine_id, kind, params, status, created_at, deadline_at)
+			SELECT 'c' || n, $1, 'check_dir', '{}', 'unknown', $2::timestamptz + n * interval '1 second', $2
+			FROM generate_series($3::int, $4::int) n`, s.machine.id, s.now, from, to)
+	}
+	add(1, most)
 	s.connect()
+	assert.Len(t, s.machine.asked(), most)
+	assert.NotContains(t, s.log.String(), `"level":"WARN"`)
+
+	add(most+1, 10001)
+	s.connect()
+	require.Len(t, s.machine.asked(), most)
 	assert.Equal(t, "c1", s.machine.asked()[0])
-	assert.GreaterOrEqual(t, len(s.machine.asked()), 1000)
+	assert.Equal(t, "c1000", s.machine.asked()[most-1])
+	assert.Regexp(t, `"level":"WARN",.*"machine":"`+s.machine.id+`","open":10001,"asked":1000}`, s.log.String())
 }
 
 func TestState_Seen_IsHandledAsAResult(t *testing.T) {
@@ -107,12 +119,15 @@ func TestState_Seen_IsHandledAsAResult(t *testing.T) {
 
 func TestState_Running_IsWaitedForAndNotSentAgain(t *testing.T) {
 	s := newSite(t, commands.Options{})
-	id := s.checkDir()
+	id, lost := s.checkDir(), s.checkDir()
 	s.reconnect()
 	s.pass(time.Hour)
 	s.state(protocol.CommandsState{Running: []string{id, ids.New(), "no id\x00"}})
 	assert.Equal(t, protocol.CommandStatusSent, s.status(id))
-	assert.Equal(t, []string{id}, s.machine.commands())
+	assert.Equal(t, protocol.CommandStatusUnknown, s.status(lost), "the machine has not said anything about it")
+	s.state(protocol.CommandsState{Running: []string{id}, Unseen: []string{lost}})
+	assert.Equal(t, protocol.CommandStatusUndelivered, s.status(lost))
+	assert.Equal(t, []string{id, lost}, s.machine.commands())
 	assert.Equal(t, []protocol.CommandStatus{"pending", "sent", "unknown", "sent"}, s.statuses(id))
 	s.result(ok(id, resolved))
 	assert.Equal(t, protocol.CommandStatusDone, s.status(id))
@@ -167,7 +182,7 @@ func TestState_IsSentAgainBeforeAnybodyElseWritesToTheSession(t *testing.T) {
 
 func assertUndelivered(t *testing.T, s *site, id string, calls *finishes) {
 	t.Helper()
-	assert.Equal(t, protocol.CommandStatusUndelivered, s.status(id))
+	require.Equal(t, protocol.CommandStatusUndelivered, s.status(id))
 	assert.Equal(t, []string{id}, s.machine.commands(), "not sent again")
 	pushes := s.pushes(id)
 	last := pushes[len(pushes)-1]
@@ -250,13 +265,71 @@ func TestState_UnseenButInTheQueue_IsLeftAlone(t *testing.T) {
 	assertUndelivered(t, s, id, calls)
 }
 
+// connectBriefly lets the gateway take a command for a connection that ends before
+// its turn. Then neither Connected nor Disconnected is called for that connection.
+func (s *site) connectBriefly(create func() string) (id string) {
+	s.t.Helper()
+	s.disconnect()
+	s.machine.set(func() { s.machine.connected, s.machine.online = true, true })
+	id = create()
+	require.Equal(s.t, protocol.CommandStatusSent, s.status(id))
+	s.machine.set(func() { s.machine.connected, s.machine.online = false, false })
+	return id
+}
+
+func TestState_UnseenAfterAConnectionThatNeverBegan_IsSettled(t *testing.T) {
+	t.Run("in time", func(t *testing.T) {
+		s := newSite(t, commands.Options{})
+		id := s.connectBriefly(s.createPrompt)
+		s.connect()
+		assert.Equal(t, []string{id}, s.machine.asked())
+		s.state(protocol.CommandsState{Unseen: []string{id}})
+		assert.Equal(t, []string{id, id}, s.machine.commands(), "sent again")
+		assert.Equal(t, protocol.CommandStatusSent, s.status(id))
+
+		// Now it is on its way.
+		s.pass(time.Hour)
+		s.state(protocol.CommandsState{Unseen: []string{id}})
+		assert.Equal(t, protocol.CommandStatusSent, s.status(id))
+	})
+	t.Run("after the deadline", func(t *testing.T) {
+		s := newSite(t, commands.Options{})
+		calls := s.finishes(protocol.CommandKindPrompt)
+		id := s.connectBriefly(s.createPrompt)
+		s.pass(30 * time.Second)
+		s.connect()
+		s.state(protocol.CommandsState{Unseen: []string{id}})
+		assertUndelivered(t, s, id, calls)
+	})
+}
+
+// The machine contradicts itself, so it is not certain that the command was not
+// carried out.
 func TestState_RunningAndUnseenAtOnce_IsNotCalledUndelivered(t *testing.T) {
-	s := newSite(t, commands.Options{})
-	id := s.checkDir()
-	s.reconnect()
-	s.pass(time.Hour)
-	s.state(protocol.CommandsState{Running: []string{id}, Unseen: []string{id}})
-	assert.Equal(t, protocol.CommandStatusSent, s.status(id))
+	for name, create := range map[string]func(s *site) string{
+		"sent on the last connection": func(s *site) string {
+			id := s.checkDir()
+			s.reconnect()
+			return id
+		},
+		"sent on this one, before the question": func(s *site) string {
+			s.disconnect()
+			s.machine.set(func() { s.machine.connected, s.machine.online = true, true })
+			id := s.checkDir()
+			s.connect()
+			return id
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSite(t, commands.Options{})
+			id := create(s)
+			s.pass(time.Hour)
+			s.state(protocol.CommandsState{Running: []string{id}, Unseen: []string{id}})
+			s.state(protocol.CommandsState{Unseen: []string{id}})
+			assert.Equal(t, protocol.CommandStatusSent, s.status(id))
+			assert.Equal(t, []string{id}, s.machine.commands())
+		})
+	}
 }
 
 // createLater commits a command whose creator is held up before it can send it.
@@ -270,11 +343,11 @@ func (s *site) createLater() (id string, proceed func()) {
 			return err
 		})
 	}()
-	receive(s.t, "the commit", committed)
+	testutil.Receive(s.t, "the commit", committed)
 	return id, func() {
 		s.t.Helper()
 		close(held)
-		require.NoError(s.t, receive(s.t, "the creator", over))
+		require.NoError(s.t, testutil.Receive(s.t, "the creator", over))
 	}
 }
 
@@ -361,11 +434,11 @@ func TestConnected_CommandIsStoredBeforeTheOpenOnesAreRead_IsSettledWithTheMachi
 	var id string
 	require.NoError(t, s.store.Tx(t.Context(), func(tx *store.Tx) (err error) {
 		go func() { connected <- s.commands.Connected(context.Background(), s.machine.id) }()
-		mustWait(t, connected) // for the connection that this transaction has
+		testutil.MustWait(t, connected) // for the connection that this transaction has
 		id, err = s.commands.Create(t.Context(), tx, s.machine.id, nil, protocol.CommandKindCheckDir, checkDir)
 		return err
 	}))
-	require.NoError(t, receive(t, "Connected", connected))
+	require.NoError(t, testutil.Receive(t, "Connected", connected))
 	assert.Equal(t, []string{id}, s.machine.asked())
 	assert.Empty(t, s.machine.commands())
 	assert.Equal(t, protocol.CommandStatusUnknown, s.status(id))
@@ -388,13 +461,13 @@ func TestDisconnected_WhileACommandIsBeingSent_ItEndsAsUnknown(t *testing.T) {
 	held, proceed := s.holdSending()
 	created := make(chan string, 1)
 	go func() { created <- s.checkDir() }()
-	receive(t, "the command", held)
+	testutil.Receive(t, "the command", held)
 	over := make(chan struct{})
 	go func() { defer close(over); s.disconnect() }()
-	mustWait(t, over)
+	testutil.MustWait(t, over)
 	proceed()
-	id := receive(t, "Create", created)
-	receive(t, "Disconnected", over)
+	id := testutil.Receive(t, "Create", created)
+	testutil.Receive(t, "Disconnected", over)
 	assert.Equal(t, protocol.CommandStatusUnknown, s.status(id))
 	assert.Equal(t, []protocol.CommandStatus{"pending", "sent", "unknown"}, s.statuses(id))
 }
@@ -407,17 +480,17 @@ func TestCreate_NotesLateThatTheOldConnectionWasBroken_StaysSent(t *testing.T) {
 	held, proceed := s.holdSending()
 	created := make(chan string, 1)
 	go func() { created <- s.checkDir() }()
-	receive(t, "the command", held)
+	testutil.Receive(t, "the command", held)
 	reconciled := make(chan struct{})
 	go func() {
 		defer close(reconciled)
 		s.reconnect()
 		s.state(protocol.CommandsState{Unseen: s.machine.asked()})
 	}()
-	mustWait(t, reconciled)
+	testutil.MustWait(t, reconciled)
 	proceed()
-	id := receive(t, "Create", created)
-	receive(t, "the reconciliation", reconciled)
+	id := testutil.Receive(t, "Create", created)
+	testutil.Receive(t, "the reconciliation", reconciled)
 	assert.Equal(t, []string{id}, s.machine.commands())
 	assert.Equal(t, protocol.CommandStatusSent, s.status(id))
 	assert.Equal(t, []protocol.CommandStatus{"pending", "unknown", "sent"}, s.statuses(id))
@@ -516,6 +589,17 @@ func TestCommands_CreatedWhileTheConnectionBreaks(t *testing.T) {
 			s.machine.set(func() { read = len(s.machine.sent) })
 		}
 		require.NoError(t, s.commands.Disconnected(t.Context(), s.machine.id))
+		if random.IntN(3) == 0 { // a connection that ends before its turn
+			s.machine.set(func() { s.machine.connected = true })
+			s.checkDir()
+			lost := random.IntN(2) == 0
+			s.machine.set(func() {
+				s.machine.connected = false
+				if lost {
+					read = len(s.machine.sent)
+				}
+			})
+		}
 		if random.IntN(4) == 0 {
 			s.pass(time.Minute)
 		}
@@ -578,7 +662,7 @@ func TestCommands_OneConnectionToTheDatabase_IsEnough(t *testing.T) {
 	}
 	started := time.Now()
 	for range creators * each {
-		s.result(ok(receive(t, "a command", taken), resolved))
+		s.result(ok(testutil.Receive(t, "a command", taken), resolved))
 	}
 	all.Wait()
 	assert.Less(t, time.Since(started), timeout/2)

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -95,17 +94,15 @@ func (s *Service) MachineRemoved(machineID string) {
 }
 
 func (s *Service) wait(ctx context.Context, w *waiter) (json.RawMessage, error) {
-	deadline, limit := time.NewTimer(s.options.Deadline), time.NewTimer(s.options.RunLimit)
-	defer deadline.Stop()
-	defer limit.Stop()
+	deadline, limit := s.after(s.options.Deadline), s.after(s.options.RunLimit)
 	late := false
 	for {
 		var last bool
 		select {
 		case <-w.woken:
-		case <-deadline.C:
+		case <-deadline:
 			late = true
-		case <-limit.C:
+		case <-limit:
 			last = true
 		case <-ctx.Done():
 			return nil, ctx.Err()

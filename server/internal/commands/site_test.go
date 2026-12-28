@@ -124,6 +124,40 @@ func (m *machine) asked() []string {
 	return all[len(all)-1].CommandIDs
 }
 
+// alarms stands in for time.After: a limit of Run is reached when the test says so.
+type alarms struct {
+	t  *testing.T
+	mu sync.Mutex
+	of map[time.Duration]chan time.Time
+}
+
+func (s *site) alarms() *alarms {
+	a := &alarms{t: s.t, of: map[time.Duration]chan time.Time{}}
+	s.commands.SetAfter(a.after)
+	return a
+}
+
+func (a *alarms) after(limit time.Duration) <-chan time.Time { return a.alarm(limit) }
+
+func (a *alarms) alarm(limit time.Duration) chan time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.of[limit] == nil {
+		a.of[limit] = make(chan time.Time)
+	}
+	return a.of[limit]
+}
+
+// ring returns once Run has noticed that it has waited for so long.
+func (a *alarms) ring(limit time.Duration) {
+	a.t.Helper()
+	select {
+	case a.alarm(limit) <- time.Time{}:
+	case <-time.After(timeout):
+		a.t.Fatalf("nobody waits for %v", limit)
+	}
+}
+
 // pages is the publisher. before is called with every command before it is pushed.
 type pages struct {
 	*testutil.Recorder
@@ -357,27 +391,4 @@ func (s *site) finishes(kind protocol.CommandKind) *finishes {
 	f := &finishes{}
 	s.commands.OnFinished(kind, f.add)
 	return f
-}
-
-// receive returns what arrives on the channel, in time.
-func receive[T any](t *testing.T, what string, from <-chan T) T {
-	t.Helper()
-	select {
-	case value := <-from:
-		return value
-	case <-time.After(timeout):
-		t.Fatalf("%s: not in time", what)
-		panic("unreachable")
-	}
-}
-
-// mustWait ends the test if done is ready soon. Code that waits as it should never
-// makes this fail; code that does not is very likely to be done by then.
-func mustWait[T any](t *testing.T, done <-chan T) {
-	t.Helper()
-	select {
-	case <-done:
-		t.Fatal("did not wait")
-	case <-time.After(200 * time.Millisecond):
-	}
 }

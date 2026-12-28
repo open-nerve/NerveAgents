@@ -170,28 +170,6 @@ func status(code int, body any) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) { httpx.WriteJSON(w, code, body) }
 }
 
-func receive[T any](t *testing.T, what string, from <-chan T) T {
-	t.Helper()
-	select {
-	case value := <-from:
-		return value
-	case <-time.After(timeout):
-		t.Fatalf("%s: not in time", what)
-		panic("unreachable")
-	}
-}
-
-// mustWait ends the test if done is ready soon. Code that waits as it should never
-// makes this fail; code that does not is very likely to be done by then.
-func mustWait[T any](t *testing.T, done <-chan T) {
-	t.Helper()
-	select {
-	case <-done:
-		t.Fatal("did not wait")
-	case <-time.After(200 * time.Millisecond):
-	}
-}
-
 func TestWrap_WithoutAUsableKey_IsRefused(t *testing.T) {
 	s := newEcho(t)
 	for name, keys := range map[string][]string{
@@ -242,7 +220,7 @@ func TestWrap_TwentyAtOnce_AreCarriedOutOnce(t *testing.T) {
 	for range 20 {
 		all = append(all, s.begin(t.Context(), "k", "x"))
 	}
-	receive(t, "the first", g.entered)
+	testutil.Receive(t, "the first", g.entered)
 	for _, one := range all {
 		select {
 		case <-one:
@@ -252,7 +230,7 @@ func TestWrap_TwentyAtOnce_AreCarriedOutOnce(t *testing.T) {
 	}
 	close(g.open)
 	for _, one := range all {
-		res := receive(t, "an answer", one)
+		res := testutil.Receive(t, "an answer", one)
 		assert.Equal(t, http.StatusCreated, res.Code)
 		assert.JSONEq(t, `{"call":1,"body":"x"}`, res.Body.String())
 	}
@@ -275,10 +253,10 @@ func TestWrap_OtherRequestWithTheSameKey_IsRefused(t *testing.T) {
 		assert.Equal(t, 1, s.called())
 	}
 	first := s.begin(t.Context(), "k", "x")
-	receive(t, "the first", g.entered)
+	testutil.Receive(t, "the first", g.entered)
 	refused() // at once
 	close(g.open)
-	receive(t, "the answer", first)
+	testutil.Receive(t, "the answer", first)
 	refused()
 	s.restart()
 	refused()
@@ -316,12 +294,12 @@ func TestWrap_After500_CanBeTriedAgain(t *testing.T) {
 		s.does(g.serve)
 		calls := s.called()
 		first := s.begin(t.Context(), name, "x")
-		receive(t, "the first", g.entered)
+		testutil.Receive(t, "the first", g.entered)
 		second := s.begin(t.Context(), name, "x")
-		mustWait(t, second)
+		testutil.MustWait(t, second)
 		close(g.open)
-		requireError(t, receive(t, "the first answer", first), http.StatusInternalServerError, protocol.ErrorCodeInternal)
-		requireError(t, receive(t, "the second answer", second), http.StatusInternalServerError, protocol.ErrorCodeInternal)
+		requireError(t, testutil.Receive(t, "the first answer", first), http.StatusInternalServerError, protocol.ErrorCodeInternal)
+		requireError(t, testutil.Receive(t, "the second answer", second), http.StatusInternalServerError, protocol.ErrorCodeInternal)
 		assert.Equal(t, calls+1, s.called(), "it was repeated before it had failed")
 
 		s.does(status(http.StatusOK, "good"))
@@ -337,17 +315,17 @@ func TestWrap_ClientGoesAway_IsFinishedAndAnsweredLater(t *testing.T) {
 	s.does(g.serve)
 	ctx, leave := context.WithCancel(t.Context())
 	first := s.begin(ctx, "k", "x")
-	working := receive(t, "the first", g.entered)
+	working := testutil.Receive(t, "the first", g.entered)
 	leave()
 	assert.NoError(t, working.Err(), "the work must not notice")
 	_, limited := working.Deadline()
 	assert.False(t, limited)
 
 	during := s.begin(t.Context(), "k", "x")
-	mustWait(t, during)
+	testutil.MustWait(t, during)
 	close(g.open)
-	receive(t, "the end of the first", first)
-	for _, res := range []*httptest.ResponseRecorder{receive(t, "the repeated one", during), s.post("k", "x")} {
+	testutil.Receive(t, "the end of the first", first)
+	for _, res := range []*httptest.ResponseRecorder{testutil.Receive(t, "the repeated one", during), s.post("k", "x")} {
 		assert.Equal(t, http.StatusCreated, res.Code)
 		assert.JSONEq(t, `"made"`, res.Body.String())
 	}
@@ -359,14 +337,14 @@ func TestWrap_ClientGoesAwayWhileItWaitsForTheFirst_WaitsNoLonger(t *testing.T) 
 	g := newGate(status(http.StatusCreated, "made"))
 	s.does(g.serve)
 	first := s.begin(t.Context(), "k", "x")
-	receive(t, "the first", g.entered)
+	testutil.Receive(t, "the first", g.entered)
 	ctx, leave := context.WithCancel(t.Context())
 	second := s.begin(ctx, "k", "x")
-	mustWait(t, second)
+	testutil.MustWait(t, second)
 	leave()
-	receive(t, "the second", second)
+	testutil.Receive(t, "the second", second)
 	close(g.open)
-	assert.Equal(t, http.StatusCreated, receive(t, "the first answer", first).Code)
+	assert.Equal(t, http.StatusCreated, testutil.Receive(t, "the first answer", first).Code)
 }
 
 // What has become of the first request nobody knows.
@@ -375,7 +353,7 @@ func TestWrap_ServerStoppedBeforeItAnswered_IsUnknown(t *testing.T) {
 	g := newGate(status(http.StatusCreated, "made"))
 	s.does(g.serve)
 	first := s.begin(t.Context(), "k", "x")
-	receive(t, "the first", g.entered)
+	testutil.Receive(t, "the first", g.entered)
 	s.restart()
 	s.does(status(http.StatusCreated, "made twice"))
 	for range 2 {
@@ -384,7 +362,7 @@ func TestWrap_ServerStoppedBeforeItAnswered_IsUnknown(t *testing.T) {
 	requireError(t, s.post("k", "y"), http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
 	assert.Equal(t, 1, s.called())
 	close(g.open)
-	receive(t, "the first answer", first)
+	testutil.Receive(t, "the first answer", first)
 }
 
 func TestWrap_KeysAreForgottenAfterADay(t *testing.T) {

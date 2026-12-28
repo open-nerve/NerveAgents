@@ -498,7 +498,7 @@ func TestEdgeUpdates_ConnectionEndsMeanwhile_AreFinishedAndAnnounced(t *testing.
 			go func() { done <- report(s, ctx, id, credential) }()
 			s.waitFor(blocked)
 			cancel()
-			mustWait(t, done)
+			testutil.MustWait(t, done)
 			release()
 
 			require.NoError(t, <-done)
@@ -565,17 +565,6 @@ func (s *site) holdAnnouncement(id string) (release func()) {
 	}
 }
 
-// mustWait ends the test if done is ready soon. Code that waits as it should never
-// makes this fail; code that does not is very likely to be done by then.
-func mustWait[T any](t *testing.T, done <-chan T) {
-	t.Helper()
-	select {
-	case <-done:
-		t.Fatal("did not wait")
-	case <-time.After(300 * time.Millisecond):
-	}
-}
-
 func TestAnnounce_WhileTheMachineIsRenamed_TheLastEventIsTheNewest(t *testing.T) {
 	s := newSite(t)
 	id, _ := s.add(linux)
@@ -585,7 +574,7 @@ func TestAnnounce_WhileTheMachineIsRenamed_TheLastEventIsTheNewest(t *testing.T)
 	renamed := make(chan *httptest.ResponseRecorder, 1)
 	go func() { renamed <- s.rename(id, "new name") }()
 	s.waitFor(`SELECT EXISTS (SELECT FROM machine WHERE name = 'new name')`)
-	mustWait(t, renamed)
+	testutil.MustWait(t, renamed)
 	release()
 	res := <-renamed
 	require.Equal(t, http.StatusOK, res.Code, res.Body.String())
@@ -624,7 +613,7 @@ func TestAnnounce_WhileTheMachineIsRemoved_TheRemovalComesLast(t *testing.T) {
 	removed := make(chan *httptest.ResponseRecorder, 1)
 	go func() { removed <- s.send("DELETE", "/machines/"+id, "") }()
 	s.waitFor(`SELECT NOT EXISTS (SELECT FROM machine)`)
-	mustWait(t, removed)
+	testutil.MustWait(t, removed)
 	release()
 	assert.Equal(t, http.StatusNoContent, (<-removed).Code)
 
@@ -723,7 +712,7 @@ func TestRemove_ClientGoesAway_IsFinishedAndReported(t *testing.T) {
 	go func() { done <- s.send("DELETE", "/machines/"+id, "", until(ctx)) }()
 	s.waitFor(blocked)
 	cancel()
-	mustWait(t, done)
+	testutil.MustWait(t, done)
 	release()
 
 	assert.Equal(t, http.StatusNoContent, (<-done).Code)
@@ -905,7 +894,7 @@ func TestRemove_AgainWhileItRuns_SharesTheRunAndItsResult(t *testing.T) {
 	assert.EqualValues(t, 2, s.pool.Stat().AcquiredConns())
 	leave()
 	assert.ErrorIs(t, <-third, context.Canceled)
-	mustWait(t, second)
+	testutil.MustWait(t, second)
 
 	release()
 	assert.NoError(t, <-first)

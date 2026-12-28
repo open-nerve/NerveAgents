@@ -19,6 +19,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/store"
+	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
 
 func TestResult_IsStoredFollowedUpAndConfirmed(t *testing.T) {
@@ -127,7 +128,7 @@ func TestResult_BeforeTheStatusIsNoted_StaysFinished(t *testing.T) {
 				}
 			})
 			id := s.checkDir()
-			require.NoError(t, receive(t, "the result", answered))
+			require.NoError(t, testutil.Receive(t, "the result", answered))
 			assert.Equal(t, protocol.CommandStatusDone, s.status(id))
 			assert.Equal(t, []protocol.CommandStatus{"pending", "done"}, s.statuses(id))
 		})
@@ -142,11 +143,11 @@ func TestResult_WhileAnotherStatusIsBeingPushed_IsPushedLast(t *testing.T) {
 		if c.Status == protocol.CommandStatusSent {
 			go func() { answered <- s.commands.HandleResult(context.Background(), s.machine.id, ok(c.ID, resolved)) }()
 			s.waitForStatus(c.ID, protocol.CommandStatusDone)
-			mustWait(t, answered)
+			testutil.MustWait(t, answered)
 		}
 	}
 	id := s.checkDir()
-	require.NoError(t, receive(t, "the result", answered))
+	require.NoError(t, testutil.Receive(t, "the result", answered))
 	assert.Equal(t, []protocol.CommandStatus{"pending", "sent", "done"}, s.statuses(id))
 }
 
@@ -275,15 +276,15 @@ func TestResult_SessionIsDeleted_IsOnlyConfirmed(t *testing.T) {
 			return tx.DeleteSession(context.Background(), s.session)
 		})
 	}()
-	receive(t, "the deletion begins", inside)
+	testutil.Receive(t, "the deletion begins", inside)
 	handled := make(chan error, 1)
 	go func() {
 		handled <- s.commands.HandleResult(context.Background(), s.machine.id, ok(id, `{"nativeSessionId":"n"}`))
 	}()
-	mustWait(t, handled)
+	testutil.MustWait(t, handled)
 	close(proceed)
-	require.NoError(t, receive(t, "the deletion", deleted))
-	require.NoError(t, receive(t, "the result", handled))
+	require.NoError(t, testutil.Receive(t, "the deletion", deleted))
+	require.NoError(t, testutil.Receive(t, "the result", handled))
 	assert.Equal(t, []string{id}, s.machine.acks())
 	assert.Empty(t, calls.all())
 	assert.Zero(t, s.count("command"))
@@ -300,11 +301,11 @@ func TestResult_OfASession_WaitsForOtherWriters(t *testing.T) {
 		go func() {
 			handled <- s.commands.HandleResult(context.Background(), s.machine.id, ok(id, `{"nativeSessionId":"n"}`))
 		}()
-		mustWait(t, handled)
+		testutil.MustWait(t, handled)
 		assert.Empty(t, calls.all())
 		return nil
 	}))
-	require.NoError(t, receive(t, "the result", handled))
+	require.NoError(t, testutil.Receive(t, "the result", handled))
 	assert.Len(t, calls.all(), 1)
 }
 
@@ -329,9 +330,9 @@ func TestResult_ConnectionEnds_WaitsNoLonger(t *testing.T) {
 	require.NoError(t, s.store.InSession(t.Context(), s.session, func(*store.Tx, dbgen.Session) error {
 		handled := make(chan error, 1)
 		go func() { handled <- s.commands.HandleResult(ctx, s.machine.id, ok(id, `{"nativeSessionId":"n"}`)) }()
-		mustWait(t, handled)
+		testutil.MustWait(t, handled)
 		cancel()
-		assert.ErrorIs(t, receive(t, "the result", handled), context.Canceled)
+		assert.ErrorIs(t, testutil.Receive(t, "the result", handled), context.Canceled)
 		return nil
 	}))
 	assert.Equal(t, protocol.CommandStatusSent, s.status(id))
@@ -360,8 +361,9 @@ func TestResult_ConnectionEndsWhileItIsStored_IsStored(t *testing.T) {
 }
 
 func TestResult_DatabaseDoesNotAnswer_IsGivenUpWithoutConfirmation(t *testing.T) {
-	s := newSite(t, commands.Options{Timeout: 100 * time.Millisecond})
+	s := newSite(t, commands.Options{})
 	id := s.checkDir()
+	s.commands = commands.New(s.store, s.machine, s.clock, commands.Options{Timeout: 100 * time.Millisecond})
 	hold, err := s.pool.Begin(t.Context())
 	require.NoError(t, err)
 	_, err = hold.Exec(t.Context(), `SELECT FROM command FOR UPDATE`)

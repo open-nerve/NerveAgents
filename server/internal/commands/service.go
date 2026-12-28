@@ -55,6 +55,7 @@ type Service struct {
 	store   *store.Store
 	sender  Sender
 	now     func() time.Time
+	after   func(time.Duration) <-chan time.Time // time.After, for the limits of Run
 	options Options
 
 	finished     map[protocol.CommandKind]finishedFunc
@@ -71,7 +72,7 @@ func New(st *store.Store, sender Sender, now func() time.Time, o Options) *Servi
 	o.RunLimit = cmp.Or(o.RunLimit, 75*time.Second)
 	o.Timeout = cmp.Or(o.Timeout, 10*time.Second)
 	return &Service{
-		store: st, sender: sender, now: now, options: o,
+		store: st, sender: sender, now: now, after: time.After, options: o,
 		finished: map[protocol.CommandKind]finishedFunc{}, beforeResend: map[protocol.CommandKind]resendFunc{},
 		lines: map[string]*line{}, waiters: map[string]*waiter{},
 	}

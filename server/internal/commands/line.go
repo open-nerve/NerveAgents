@@ -26,8 +26,9 @@ import (
 // nothing: the last push is the last status.
 type line struct {
 	sync.Mutex
-	// The commands that are in the queue of the present connection, or that the
-	// machine has confirmed on it.
+	// The commands that were sent, or that the machine has confirmed, since it was
+	// last asked about the open ones. It cannot have meant these if it answers that
+	// it has not seen them.
 	arriving map[string]struct{}
 	// How often the open commands have been looked through, at the beginning and at
 	// the end of a connection.
@@ -102,7 +103,7 @@ func (s *Service) trySend(ctx context.Context, c dbgen.Command, looks int64) err
 	switch {
 	case err == nil:
 		line.arriving[c.ID] = struct{}{}
-		_, err = s.markSent(ctx, c.MachineID, c.ID)
+		err = s.markSent(ctx, c.MachineID, c.ID)
 	case errors.Is(err, edgegw.ErrOffline):
 		err = s.markUnknown(ctx, c.MachineID, c.ID)
 	default:
@@ -117,15 +118,15 @@ func (s *Service) trySend(ctx context.Context, c dbgen.Command, looks int64) err
 
 // markSent and markUnknown change the status of those commands that are still
 // open. The line has to be locked.
-func (s *Service) markSent(ctx context.Context, machineID string, commandIDs ...string) (changed []dbgen.Command, err error) {
-	changed, err = s.store.Read().MarkCommandsSent(ctx, dbgen.MarkCommandsSentParams{IDs: commandIDs, MachineID: machineID})
+func (s *Service) markSent(ctx context.Context, machineID string, commandIDs ...string) error {
+	changed, err := s.store.Read().MarkCommandsSent(ctx, dbgen.MarkCommandsSentParams{IDs: commandIDs, MachineID: machineID})
 	if err != nil {
-		return nil, fmt.Errorf("note that commands are sent: %w", err)
+		return fmt.Errorf("note that commands are sent: %w", err)
 	}
 	for _, c := range changed {
 		s.tell(c)
 	}
-	return changed, nil
+	return nil
 }
 
 func (s *Service) markUnknown(ctx context.Context, machineID string, commandIDs ...string) error {
