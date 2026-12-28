@@ -16,6 +16,13 @@ func New(code protocol.ErrorCode, message string) *Error {
 	return &Error{Code: code, Message: message}
 }
 
+// OutcomeUnknown is for a request that may have been carried out or not. The text does not
+// say why, as whoever repeats the request has to get the same answer, and the server may
+// have forgotten the reason by then. The log has it.
+func OutcomeUnknown() *Error {
+	return New(protocol.ErrorCodeCommandResultUnknown, "the server cannot tell whether this request was carried out")
+}
+
 // MachineNotFound is the error for a machine that does not exist, or is being
 // removed.
 func MachineNotFound() *Error { return New(protocol.ErrorCodeMachineNotFound, "machine not found") }

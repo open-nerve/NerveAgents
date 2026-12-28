@@ -84,7 +84,7 @@ func (s *Service) changeOption(ctx context.Context, sessionID string, option pro
 		// Not a 500, after which the page may repeat the request: the option would be
 		// changed a second time, although somebody else can have changed it since.
 		slog.Error("an option is changed, but the session cannot be read", "session", sessionID, "error", logsafe.Error(err))
-		return protocol.Session{}, apierr.New(protocol.ErrorCodeCommandResultUnknown, "the option may be changed, but the session cannot be read")
+		return protocol.Session{}, apierr.OutcomeUnknown()
 	}
 	return session, err
 }

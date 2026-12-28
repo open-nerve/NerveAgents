@@ -148,7 +148,7 @@ func (s *Service) wait(ctx context.Context, r *Running) (json.RawMessage, error)
 			logFault("cannot look at a command", r.machineID, r.id, err)
 		}
 		if last || late && status == protocol.CommandStatusUnknown {
-			return nil, apierr.New(protocol.ErrorCodeCommandResultUnknown, "it is not known whether the machine has carried this out")
+			return nil, apierr.OutcomeUnknown()
 		}
 	}
 }

@@ -75,7 +75,7 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 		slog.Log(r.Context(), level, "a request failed", "method", r.Method, "route", r.Pattern, "error", logsafe.Error(err))
 		forUser = internalError()
 		if unknown {
-			forUser = apierr.New(protocol.ErrorCodeCommandResultUnknown, "the server has lost its database, and cannot tell whether this was carried out")
+			forUser = apierr.OutcomeUnknown()
 		}
 	}
 	status := statusOf(forUser.Code)

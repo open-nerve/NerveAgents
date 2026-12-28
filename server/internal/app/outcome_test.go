@@ -45,11 +45,12 @@ func TestOutcomeUnknown_ARequest_IsNotCarriedOutAgain(t *testing.T) {
 				return b.Send("POST", "/projects/"+project.ID+"/sessions", `{"agent":"codex","options":{}}`, testutil.WithKey("k"))
 			}
 			c.line.BreakAtCommit(carriedOut, true)
-			requireUnknown(t, create())
+			first := create()
+			requireUnknown(t, first)
 			c.repair()
-			requireUnknown(t, create())
+			assert.Equal(t, first.Body.String(), create().Body.String())
 			c.restart()
-			requireUnknown(t, create())
+			assert.Equal(t, first.Body.String(), create().Body.String())
 			assert.Equal(t, map[bool]int{true: 1, false: 0}[carriedOut], c.Number(`SELECT count(*) FROM session`))
 		})
 	}
@@ -68,12 +69,13 @@ func TestOutcomeUnknown_TheServerStops_TheRequestIsNotCarriedOutAgain(t *testing
 	creating := create()
 	require.Eventually(t, func() bool { return c.line.Refused() > 2 }, 20*time.Second, time.Millisecond, "it does not ask again")
 	c.stop() // long before it would give up
-	requireUnknown(t, testutil.Receive(t, "the answer", creating))
+	first := testutil.Receive(t, "the answer", creating)
+	requireUnknown(t, first)
 	nothingRunning(t)
 
 	c.line.Repair()
 	c.start()
-	requireUnknown(t, testutil.Receive(t, "the answer", create()))
+	assert.Equal(t, first.Body.String(), testutil.Receive(t, "the answer", create()).Body.String())
 	assert.Equal(t, 1, c.Number(`SELECT count(*) FROM session`))
 }
 

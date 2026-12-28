@@ -111,7 +111,7 @@ func (s *Service) Wrap(next http.Handler) http.Handler {
 		case <-r.Context().Done():
 			err := r.Context().Err()
 			if stopping.Now(r.Context()) {
-				err = cutOff()
+				err = apierr.OutcomeUnknown()
 			}
 			httpx.WriteError(w, r, err)
 		}
@@ -195,7 +195,7 @@ func (s *Service) carryOut(response *recorder, r *http.Request, key string, curr
 		var instead error
 		switch {
 		case stopping.Now(r.Context()) && (panicked || response.status == http.StatusInternalServerError):
-			instead = cutOff()
+			instead = apierr.OutcomeUnknown()
 		case panicked: // which goes on after this, and is answered further out
 			instead = errors.New("the handler has panicked")
 		}
@@ -207,10 +207,6 @@ func (s *Service) carryOut(response *recorder, r *http.Request, key string, curr
 	}()
 	next.ServeHTTP(response, r)
 	panicked = false
-}
-
-func cutOff() error {
-	return apierr.New(protocol.ErrorCodeCommandResultUnknown, "the server stops before it is known what has become of this request")
 }
 
 // begin stores the key, or returns the answer that is stored with it.
@@ -227,7 +223,7 @@ func (s *Service) begin(ctx context.Context, key string, request []byte) (*answe
 	case !bytes.Equal(row.RequestHash, request):
 		return nil, otherRequest()
 	case row.Status == nil:
-		return nil, apierr.New(protocol.ErrorCodeCommandResultUnknown, "the server could not keep the answer to this request, so nobody knows what has become of it")
+		return nil, apierr.OutcomeUnknown() // the server has stopped before it had an answer, or could not store it
 	default:
 		return &answer{int(*row.Status), row.Body}, nil
 	}
