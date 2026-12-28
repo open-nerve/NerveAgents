@@ -24,9 +24,12 @@ type operation struct {
 	tab        string
 	kind       string
 	session    string
-	what       string // the text of a prompt, the path of a project, the option and its value
+	what       string                 // the text of a prompt, the path of a project, the option and its value
+	option     string                 // with which an approval is answered
+	options    protocol.ChosenOptions // with which a session is created
 	path, body string
 	key        string
+	from, to   int // when it began, and when the user had an answer, see round.moment
 
 	unanswered int    // how often the request got no answer
 	failed     int    // how often the server may have failed at it, and forgotten its key
@@ -109,8 +112,10 @@ func (p *tab) send(method, path, body string, o *operation, options ...testutil.
 		}
 		if o != nil && res.Code != http.StatusServiceUnavailable {
 			p.r.operated(func() {
-				o.unanswered++
-				if failing {
+				if !failed {
+					o.unanswered++
+				}
+				if failing { // the answer that got lost can have been a 500 too
 					o.failed++
 				}
 			})
@@ -282,7 +287,8 @@ func (p *tab) do(kind string, s *shown) *operation {
 		}
 		o.what = pending[0]
 		o.path += "/approvals/" + o.what + "/answer"
-		o.body = canonical(protocol.AnswerApprovalRequest{OptionID: []string{"yes", "no"}[p.rnd.IntN(2)]})
+		o.option = []string{"yes", "no"}[p.rnd.IntN(2)]
+		o.body = canonical(protocol.AnswerApprovalRequest{OptionID: o.option})
 	case doOption:
 		choice := []protocol.SetOptionRequest{
 			{Option: "model", Value: "fast"}, {Option: "model", Value: "deep"}, {Option: "model", Value: "plain"},
@@ -294,7 +300,9 @@ func (p *tab) do(kind string, s *shown) *operation {
 		o.body = canonical(choice)
 	case doCreate:
 		o.path = "/projects/" + p.r.project + "/sessions"
-		o.body = `{"agent":"codex","options":{}}`
+		deep, high, auto := "deep", "high", "auto"
+		o.options = []protocol.ChosenOptions{{}, {Model: &deep}, {Effort: &high, Mode: &auto}}[p.rnd.IntN(3)]
+		o.body = canonical(protocol.CreateSessionRequest{Agent: protocol.AgentKindCodex, Options: o.options})
 	case doProject:
 		o.what = fmt.Sprintf("/secret/place/%d", n)
 		if p.rnd.IntN(3) == 0 {

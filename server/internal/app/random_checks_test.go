@@ -48,6 +48,8 @@ func (r *round) rest() {
 			p.pump()
 			differences = append(differences, p.differences(turns)...)
 		}
+		// Nothing confirms these, so nobody can tell when they have arrived.
+		differences = append(differences, r.optionDifferences(r.edge.Journal())...)
 		return strings.Join(differences, "\n")
 	})
 	r.note("everything is at rest")
@@ -72,12 +74,19 @@ func (r *round) list(query string, args ...any) (found []string) {
 
 // check compares everything with everything. It must be at rest.
 func (r *round) check() {
+	for _, o := range r.operations {
+		// If nobody knows whether a session was deleted, it is either there or not. If not, it
+		// has to be gone like all others.
+		if o.kind == doDelete && o.open() && !r.server.has(`SELECT true FROM session WHERE id = $1`, o.session) {
+			r.removed[o.session] = true
+		}
+	}
 	journal := r.edge.Journal()
 	r.checkTurns()
 	r.checkRecords(journal)
 	r.checkCommands(journal)
 	r.checkOperations(journal)
-	r.checkOptions(journal)
+	r.checkAsked(journal)
 	r.checkDeleted()
 }
 
@@ -233,7 +242,7 @@ func (r *round) checkCommands(journal testutil.SimJournal) {
 		case protocol.CommandStatusUndelivered:
 			truth = missing(result == nil && done[id] == 0, "the edge program has had it")
 		case protocol.CommandStatusFailed:
-			if code != protocol.ErrorCodeCommandResultUnknown {
+			if code != protocol.ErrorCodeCommandResultUnknown && !r.gaveUp[id] {
 				truth = missing(done[id] == 0, "it was carried out")
 			}
 			if result == nil || result.Error == nil || result.Error.Code != code {
@@ -322,6 +331,8 @@ func (r *round) checkOperations(journal testutil.SimJournal) {
 		switch o.kind {
 		case doPrompt, doAsk:
 			r.expect(o, "the message is there", r.server.number(`SELECT count(*) FROM record WHERE kind = 'user_message' AND body->>'text' = $1`, o.what), least, most)
+			r.expect(o, "it is in another session",
+				r.server.number(`SELECT count(*) FROM record WHERE body->>'text' = $1 AND session_id <> $2`, o.what, o.session), 0, 0)
 			e := effect{protocol.CommandKindPrompt, o.session, o.what}
 			wanted[e] = true
 			r.expect(o, "the message has reached the agent", done[e], 0, most) // see checkCommands
@@ -417,18 +428,32 @@ func (r *round) expect(o *operation, what string, n, least, most int) {
 	}
 }
 
-// checkOptions compares the options that the server shows with those that the edge
-// program has reported last.
-func (r *round) checkOptions(journal testutil.SimJournal) {
-	for _, id := range r.living() {
+// optionDifferences compares the options that the server shows with those that the edge
+// program has reported last. What the agent has is also what counts as chosen, once it has
+// the session.
+func (r *round) optionDifferences(journal testutil.SimJournal) (list []string) {
+	stored := map[string]string{}
+	r.each(`SELECT id, CASE WHEN native_session_id IS NULL THEN '' ELSE chosen_options::text END, coalesce(options, 'null') FROM session`,
+		func(id, chosen string, options json.RawMessage) {
+			stored[id] = canonical(options)
+			if chosen != "" {
+				stored[id] += " chosen " + canonical(json.RawMessage(chosen))
+			}
+		})
+	for _, id := range slices.Sorted(maps.Keys(stored)) {
 		reported, ok := journal.Options[id]
 		if !ok || reported.Uncertain {
 			continue
 		}
-		if a, b := canonical(reported.SessionOptions), canonical(json.RawMessage(r.server.text(`SELECT coalesce(options, 'null') FROM session WHERE id = $1`, id))); a != b {
-			r.t.Errorf("the options of %s are\n    %s\n  and not\n    %s", r.short(id), b, a)
+		expected := canonical(reported.SessionOptions)
+		if strings.Contains(stored[id], " chosen ") {
+			expected += " chosen " + canonical(selected(reported.SessionOptions))
+		}
+		if stored[id] != expected {
+			list = append(list, fmt.Sprintf("the options of %s are\n    %s\n  and not\n    %s", r.short(id), stored[id], expected))
 		}
 	}
+	return list
 }
 
 // checkDeleted looks for what is left of the deleted sessions. The pages know that they
@@ -436,6 +461,9 @@ func (r *round) checkOptions(journal testutil.SimJournal) {
 func (r *round) checkDeleted() {
 	edge := r.edge.State()
 	for _, id := range slices.Sorted(maps.Keys(r.removed)) {
+		if r.server.has(`SELECT true FROM session WHERE id = $1`, id) {
+			r.t.Errorf("%s is deleted, but it is still there", r.short(id))
+		}
 		for _, table := range []string{"turn", "record", "approval", "command", "idempotency_key", "session_tombstone"} {
 			if n := r.server.number(`SELECT count(*) FROM `+table+` WHERE session_id = $1`, id); n > 0 {
 				r.t.Errorf("%s is deleted, but there are %d rows in %s", r.short(id), n, table)
@@ -465,9 +493,9 @@ func (r *round) checkDeleted() {
 // session was being deleted is not remembered as one about it, as nothing can become of it.
 // If the server has stopped at that very moment, its answer stays: that nobody knows.
 //
-// A server that is without its database for long can give an answer, but not keep it. Then
-// nobody knows either. The request must not be carried out again, which the other checks
-// would find.
+// A server that is stopped while its database is away gives its answers, but cannot keep
+// them. Then nobody knows either. The request must not be carried out again, which the other
+// checks would find.
 func (r *round) askAgain() {
 	for _, o := range r.operations {
 		if o.key == "" || o.status == 0 {
@@ -485,10 +513,11 @@ func (r *round) askAgain() {
 	}
 }
 
-// couldNotKeep reports whether the answer to o is not stored, as there was no database.
+// couldNotKeep reports whether the answer to o is not stored, as the server had to stop
+// without a database.
 func (s *restless) couldNotKeep(o *operation, res *httptest.ResponseRecorder) bool {
 	return codeOf(res) == protocol.ErrorCodeCommandResultUnknown &&
-		slices.ContainsFunc(s.all, (*life).wasWithoutDatabase) &&
+		slices.ContainsFunc(s.all, (*life).stoppedWithoutDatabase) &&
 		s.has(`SELECT status IS NULL FROM idempotency_key WHERE key = $1`, o.key)
 }
 

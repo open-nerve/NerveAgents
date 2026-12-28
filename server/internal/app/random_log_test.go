@@ -36,6 +36,7 @@ type logLine struct {
 	secret bool
 
 	session string // that it is about, or nothing
+	command string // the same
 	seq     int    // the number of the record that it is about, or 0
 }
 
@@ -57,12 +58,13 @@ func (l *roundsLog) Write(line []byte) (int, error) {
 		Error   string
 		Reason  string
 		Session string
+		Command string
 		Seq     int
 	}
 	if err := json.Unmarshal(line, &fields); err != nil {
 		return 0, err
 	}
-	found := logLine{time: fields.Time, level: fields.Level, text: fields.Msg, session: fields.Session, seq: fields.Seq}
+	found := logLine{time: fields.Time, level: fields.Level, text: fields.Msg, session: fields.Session, command: fields.Command, seq: fields.Seq}
 	for _, more := range []string{fields.Error, fields.Reason} {
 		if more != "" {
 			found.text += ": " + more
@@ -159,6 +161,8 @@ type written struct {
 const (
 	cutInTwo    = "a message of a machine is ignored: invalid_json"
 	settledAnew = "all connections are ended, as nobody knows what is stored"
+
+	mayBeChanged = "an option may be changed, although the machine reports a failure"
 )
 
 // The machine has gone before it was accepted.
@@ -168,7 +172,7 @@ var goneEarly = regexp.MustCompile(`^a machine cannot connect: .*(EOF|closed by 
 var brokenConnection = regexp.MustCompile(`: (use of closed network connection|conn closed)$`)
 
 // explains reports whether a warning or an error is nothing but a consequence of what the
-// test does to the server and to the machine. There are seven reasons, and there must not
+// test does to the server and to the machine. There are eight reasons, and there must not
 // be more:
 func (l *life) explains(line logLine, skipped map[written]bool) bool {
 	ending := l.over != nil && !line.time.Before(l.overSince)
@@ -191,6 +195,9 @@ func (l *life) explains(line logLine, skipped map[written]bool) bool {
 		// The connection was cut in the middle of a message, just between two reads of the
 		// web socket library, which takes that for the end of the message. The machine sends
 		// it again, as it is not confirmed.
+		return true
+	case line.text == mayBeChanged && l.server.round.gaveUp[line.command]:
+		// The edge program has not waited for the agent.
 		return true
 	case goneEarly.MatchString(line.text):
 		// The connection was cut in the middle of the greeting.

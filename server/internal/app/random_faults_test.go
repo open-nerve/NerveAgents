@@ -49,6 +49,7 @@ const (
 	databaseAnswer    = "the server lost its connection to the database while it stored the answer to a request"
 	databaseCommit    = "the server lost its connection to the database during the commit of a prompt, which was carried out"
 	databaseOption    = "the server lost its connection to the database when an option was changed, but before it had answered"
+	optionLate        = "the edge program had reported that an option cannot be changed, and then the agent did it"
 	databaseGone      = "the server lost its database during a commit, and had to say that nobody knows what has become of it"
 	databaseBroken    = "the server lost a connection to the database"
 	requestUnknown    = "the answer to a request was that nobody knows"
@@ -60,7 +61,7 @@ const (
 
 var mustHappen = []string{
 	edgeLostRecords, edgeLostResult, edgeLostCommand, edgeLostApproval, killedRecords, killedCommand, killedTurn, killedApproval,
-	halfToEdge, halfFromEdge, commandSlow, commandTwice, commandLate, commandUnknown,
+	halfToEdge, halfFromEdge, commandSlow, commandTwice, commandLate, commandUnknown, optionLate,
 	crashed, crashedInTx, crashedNotSent, crashedNoResult, crashedApproval, stopped, stoppedWaiting,
 	databaseRecords, databaseResult, databaseCommand, databaseAnswer, databaseCommit, databaseOption, databaseGone, databaseBroken,
 	pageLost, pageLostAnswer, pageHalf, requestNoAnswer, requestUnknown,
@@ -210,12 +211,13 @@ func aims() []*aim {
 			}
 		}},
 		{what: databaseGone, needs: doAsk, times: 2, set: func(r *round) {
-			// The answer can be stored after the shorter outage, but not after the longer one.
+			// All of them are too long to find out what has become of the commit.
 			for i, outage := range []time.Duration{2, 4, 2} {
 				carriedOut := uint64(i) != r.seed%2 //nolint:gosec // it is small
 				r.server.set(&trap{breaks: true, prompt: true, answered: carriedOut, outage: outage * shortCommit})
 			}
 		}},
+		{what: optionLate, needs: doOption, times: often, set: func(*round) {}}, // see answers
 	}
 }
 
@@ -286,6 +288,34 @@ func (r *round) work(ctx context.Context, c *protocol.Command) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// answers decides when the agent answers that is to change an option.
+func (r *round) answers(c *protocol.Command) testutil.SimAnswer {
+	r.mu.Lock()
+	aiming := r.aim != nil && r.aim.what == optionLate && !r.aim.reached.Load()
+	if r.lateness == nil || !aiming && r.lateness.IntN(4) > 0 {
+		r.mu.Unlock()
+		return testutil.InTime
+	}
+	answer := []testutil.SimAnswer{testutil.LateAndChanged, testutil.LateAndRefused}[r.lateness.IntN(2)]
+	r.gaveUp[c.CommandID] = true
+	r.mu.Unlock()
+	r.note("the edge program gives up waiting for the agent: command %s, changed later: %v", r.short(c.CommandID), answer == testutil.LateAndChanged)
+	if answer == testutil.LateAndChanged {
+		r.reached(optionLate)
+	}
+	return answer
+}
+
+// lateChanges returns the commands that the edge program had given up when they took effect.
+func (r *round) lateChanges(journal testutil.SimJournal) (ids []string) {
+	for _, d := range journal.Done {
+		if r.gaveUp[d.CommandID] {
+			ids = append(ids, d.CommandID)
+		}
+	}
+	return ids
 }
 
 // happened counts something, and notes whether it is what the round aims at.

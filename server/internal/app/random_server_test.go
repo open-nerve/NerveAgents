@@ -411,6 +411,13 @@ func (l *life) wasWithoutDatabase() bool {
 	return !l.back.IsZero()
 }
 
+// stoppedWithoutDatabase reports whether the server was stopped before its database was back.
+func (l *life) stoppedWithoutDatabase() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.over != nil && !l.over.crash && l.overSince.Before(l.back)
+}
+
 func firstLine(sql string) string {
 	line, _, _ := strings.Cut(sql, "\n")
 	return line

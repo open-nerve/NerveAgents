@@ -152,6 +152,7 @@ type round struct {
 	notes      []*note
 	operations []*operation
 	operating  int                              // the number of the latest operation
+	moments    int                              // see moment
 	prepared   int                              // how many there were before the work
 	ambush     ambush                           // or nil
 	outcomes   map[string]protocol.CommandState // that a page was told, by command
@@ -162,6 +163,8 @@ type round struct {
 	lose       bool                             // the next confirmation is lost
 	repeat     bool                             // the next command arrives twice
 	slow       *slow                            // or nil
+	lateness   *rand.Rand                       // decides which agents answer too late, until the faults are over
+	gaveUp     map[string]bool                  // the commands of which the edge program did not wait for the answer
 }
 
 const enough = 1 * time.Minute // for a round, on a machine that does a lot of other things too
@@ -170,8 +173,9 @@ func newRound(t *testing.T, seed uint64, log *roundsLog, tally *tally) *round {
 	r := &round{
 		t: t, seed: seed, log: log, tally: tally, began: time.Now(), wire: &testutil.BreakingNetwork{},
 		outcomes: map[string]protocol.CommandState{}, names: map[string]string{}, removed: map[string]bool{},
-		repeated: map[string]bool{},
+		repeated: map[string]bool{}, gaveUp: map[string]bool{},
 	}
+	r.lateness = r.chance(5)
 	var cancel context.CancelFunc
 	r.ctx, cancel = context.WithTimeout(context.Background(), enough)
 	t.Cleanup(cancel)
@@ -233,7 +237,7 @@ func (r *round) prepare() {
 			}
 			return r.server.url("/edge/ws")
 		},
-		Plan: r.planTurn, Receive: r.receive, Work: r.work, Interrupted: r.interrupted,
+		Plan: r.planTurn, Receive: r.receive, Work: r.work, Answers: r.answers, Interrupted: r.interrupted,
 	})
 	r.until("the machine is online", func() string {
 		r.users[0].pump()
@@ -324,7 +328,7 @@ func (r *round) heal() {
 	r.server.removeTraps()
 	r.edge.KillAfter(0)
 	r.mu.Lock()
-	r.ambush, r.lose, r.repeat, r.slow, r.faults = nil, false, false, nil, nil
+	r.ambush, r.lose, r.repeat, r.slow, r.lateness, r.faults = nil, false, false, nil, nil, nil
 	r.mu.Unlock()
 	r.wire.Limit(nil)
 	r.wire.Cut(testutil.Unbroken, testutil.Unbroken) // what was to break after so many bytes does not
@@ -375,6 +379,7 @@ func (r *round) finish() {
 	r.server.close(ending{grace: 5 * time.Second})
 	r.server.checkLog(r.log, r.skipped)
 	r.tally.addSome(halfFromEdge, r.wire.Split())
+	r.tally.addSome(optionLate, len(r.lateChanges(r.edge.Journal())))
 	for _, p := range r.tabs() {
 		r.tally.addSome(pageHalf, p.wire.Split())
 	}
@@ -487,6 +492,7 @@ func (r *round) wrong(what string) {
 func (r *round) begin(o *operation) {
 	r.mu.Lock()
 	r.operations = append(r.operations, o)
+	o.from, o.to = r.moment(), never
 	o.hopeless = r.removed[o.session]
 	r.mu.Unlock()
 	where := ""
@@ -494,6 +500,13 @@ func (r *round) begin(o *operation) {
 		where = " in " + r.short(o.session)
 	}
 	r.note("%s%s", o, where)
+}
+
+// moment returns a number that is higher each time. So of two operations it is known
+// whether one of them had ended before the other one began. r must be locked.
+func (r *round) moment() int {
+	r.moments++
+	return r.moments
 }
 
 func (r *round) operated(change func()) {
@@ -505,6 +518,7 @@ func (r *round) operated(change func()) {
 func (r *round) finished(o *operation) {
 	about := ""
 	r.mu.Lock()
+	o.to = r.moment()
 	switch {
 	case o.kind == doCreate && o.succeeded():
 		id := idOf(o.answer)
@@ -517,7 +531,7 @@ func (r *round) finished(o *operation) {
 	if o.command != "" {
 		about = " command " + r.short(o.command)
 	}
-	r.note("  #%d: %d %s%s, %d times without an answer", o.number, o.status, o.code, about, o.unanswered)
+	r.note("  #%d: %d %s%s, %d times without an answer, %d failed", o.number, o.status, o.code, about, o.unanswered, o.failed)
 	if o.unanswered > 0 {
 		r.happened(requestNoAnswer)
 	}
