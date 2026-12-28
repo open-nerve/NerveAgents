@@ -41,3 +41,16 @@ UPDATE command SET status = 'unknown' WHERE finished_at IS NULL AND status IN ('
 -- name: FinishCommand :one
 UPDATE command SET status = @status, result = @result, error = @error, finished_at = @now::timestamptz, params = params - 'text'
 WHERE id = @id AND finished_at IS NULL RETURNING *;
+
+-- name: IsTurnBeingCancelled :one
+SELECT EXISTS (
+    SELECT 1 FROM command WHERE session_id = @session_id::text AND kind = 'cancel' AND finished_at IS NULL
+      AND params->>'turnId' = @turn_id::text
+);
+
+-- Whether a later command changes the same option of the session, or has tried to.
+-- name: IsOptionChangedLater :one
+SELECT EXISTS (
+    SELECT 1 FROM command WHERE session_id = @session_id::text AND kind = 'set_option' AND id > @id::text
+      AND params->>'option' = @option::text
+);

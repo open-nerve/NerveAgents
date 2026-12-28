@@ -7,6 +7,8 @@ package dbgen
 
 import (
 	"context"
+	"encoding/json"
+	"time"
 )
 
 const deleteSession = `-- name: DeleteSession :exec
@@ -40,6 +42,22 @@ func (q *Queries) GetSession(ctx context.Context, id string) (Session, error) {
 	return i, err
 }
 
+const isSessionOfMachine = `-- name: IsSessionOfMachine :one
+SELECT EXISTS (SELECT 1 FROM session s JOIN project p ON p.id = s.project_id WHERE s.id = $1 AND p.machine_id = $2)
+`
+
+type IsSessionOfMachineParams struct {
+	ID        string
+	MachineID string
+}
+
+func (q *Queries) IsSessionOfMachine(ctx context.Context, arg IsSessionOfMachineParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isSessionOfMachine, arg.ID, arg.MachineID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const lockSession = `-- name: LockSession :one
 SELECT id, project_id, agent, title, title_by_user, chosen_options, options, native_session_id, created_at, updated_at FROM session WHERE id = $1 FOR UPDATE
 `
@@ -63,6 +81,58 @@ func (q *Queries) LockSession(ctx context.Context, id string) (Session, error) {
 	return i, err
 }
 
+const setNativeSessionID = `-- name: SetNativeSessionID :exec
+UPDATE session SET native_session_id = $1::text WHERE id = $2
+`
+
+type SetNativeSessionIDParams struct {
+	NativeSessionID string
+	ID              string
+}
+
+func (q *Queries) SetNativeSessionID(ctx context.Context, arg SetNativeSessionIDParams) error {
+	_, err := q.db.Exec(ctx, setNativeSessionID, arg.NativeSessionID, arg.ID)
+	return err
+}
+
+const setReportedTitle = `-- name: SetReportedTitle :execrows
+UPDATE session SET title = $1::text WHERE id = $2 AND NOT title_by_user AND title IS DISTINCT FROM $1::text
+`
+
+type SetReportedTitleParams struct {
+	Title string
+	ID    string
+}
+
+// The next two change nothing, and return 0, if there is nothing new.
+// A title that the user has chosen stays.
+func (q *Queries) SetReportedTitle(ctx context.Context, arg SetReportedTitleParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setReportedTitle, arg.Title, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setSessionOptions = `-- name: SetSessionOptions :execrows
+UPDATE session SET options = $1::jsonb, chosen_options = $2::jsonb
+WHERE id = $3 AND (options IS DISTINCT FROM $1::jsonb OR chosen_options <> $2::jsonb)
+`
+
+type SetSessionOptionsParams struct {
+	Options       json.RawMessage
+	ChosenOptions json.RawMessage
+	ID            string
+}
+
+func (q *Queries) SetSessionOptions(ctx context.Context, arg SetSessionOptionsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setSessionOptions, arg.Options, arg.ChosenOptions, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const setSessionTitle = `-- name: SetSessionTitle :exec
 UPDATE session SET title = $2 WHERE id = $1
 `
@@ -74,5 +144,20 @@ type SetSessionTitleParams struct {
 
 func (q *Queries) SetSessionTitle(ctx context.Context, arg SetSessionTitleParams) error {
 	_, err := q.db.Exec(ctx, setSessionTitle, arg.ID, arg.Title)
+	return err
+}
+
+const setSessionUpdated = `-- name: SetSessionUpdated :exec
+UPDATE session SET updated_at = $1::timestamptz WHERE id = $2
+`
+
+type SetSessionUpdatedParams struct {
+	Now time.Time
+	ID  string
+}
+
+// Sorts the session before the others in the lists.
+func (q *Queries) SetSessionUpdated(ctx context.Context, arg SetSessionUpdatedParams) error {
+	_, err := q.db.Exec(ctx, setSessionUpdated, arg.Now, arg.ID)
 	return err
 }

@@ -133,6 +133,46 @@ func (q *Queries) GetOpenCommand(ctx context.Context, arg GetOpenCommandParams) 
 	return i, err
 }
 
+const isOptionChangedLater = `-- name: IsOptionChangedLater :one
+SELECT EXISTS (
+    SELECT 1 FROM command WHERE session_id = $1::text AND kind = 'set_option' AND id > $2::text
+      AND params->>'option' = $3::text
+)
+`
+
+type IsOptionChangedLaterParams struct {
+	SessionID string
+	ID        string
+	Option    string
+}
+
+// Whether a later command changes the same option of the session, or has tried to.
+func (q *Queries) IsOptionChangedLater(ctx context.Context, arg IsOptionChangedLaterParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isOptionChangedLater, arg.SessionID, arg.ID, arg.Option)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const isTurnBeingCancelled = `-- name: IsTurnBeingCancelled :one
+SELECT EXISTS (
+    SELECT 1 FROM command WHERE session_id = $1::text AND kind = 'cancel' AND finished_at IS NULL
+      AND params->>'turnId' = $2::text
+)
+`
+
+type IsTurnBeingCancelledParams struct {
+	SessionID string
+	TurnID    string
+}
+
+func (q *Queries) IsTurnBeingCancelled(ctx context.Context, arg IsTurnBeingCancelledParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isTurnBeingCancelled, arg.SessionID, arg.TurnID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const listOpenCommands = `-- name: ListOpenCommands :many
 SELECT id FROM command WHERE machine_id = $1 AND finished_at IS NULL ORDER BY created_at, id
 `

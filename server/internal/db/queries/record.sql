@@ -1,0 +1,19 @@
+-- 0 if no record of the session has one.
+-- name: GetLastSeq :one
+SELECT COALESCE(max(seq), 0)::bigint FROM record WHERE session_id = @session_id;
+
+-- name: ListStoredSeqs :many
+SELECT seq::bigint FROM record WHERE session_id = @session_id AND seq = ANY(@seqs::bigint[]);
+
+-- Returns no row if the session has a record with this native_id already.
+-- name: CreateRecord :one
+INSERT INTO record (session_id, turn_id, seq, native_id, kind, body, body_size, at)
+VALUES (@session_id, @turn_id, @seq, @native_id, @kind, @body, @body_size, @at)
+ON CONFLICT (session_id, md5(native_id)) WHERE native_id IS NOT NULL DO NOTHING
+RETURNING id;
+
+-- Those of the records that the timeline shows, with the state of the approvals.
+-- name: ListTimelineRecords :many
+SELECT r.id, r.turn_id, r.native_id, r.kind, r.body, r.at, a.status AS approval_status, a.option_id AS approval_option_id
+FROM record r LEFT JOIN approval a ON a.record_id = r.id
+WHERE r.id = ANY(@ids::bigint[]) AND r.kind <> 'approval_resolved' ORDER BY r.id;
