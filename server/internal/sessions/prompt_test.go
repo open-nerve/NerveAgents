@@ -388,18 +388,26 @@ func TestOptions_NoResult_IsUnknownInTheEnd(t *testing.T) {
 	testutil.RequireError(t, testutil.Receive(t, "the answer", answered), 504, protocol.ErrorCodeCommandResultUnknown)
 }
 
-func TestOptions_TheSessionCannotBeReadAfterwards_IsGivenUp(t *testing.T) {
+// The machine has changed the option by then. An answer with the status 500 would not be
+// kept, so that the page, which repeats the request, would have it changed once more. In
+// the meantime somebody else can have chosen another value.
+func TestOptions_TheSessionCannotBeReadAfterwards_IsNotChangedAgain(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	s.begun()
-	id, answered := s.choosing("b")
+	id, answered := s.choosing("b", testutil.WithKey("k"))
 	var release func()
 	s.machine.onAck = func() { // everything is stored by then
 		s.sessions.SetTimeout(100 * time.Millisecond)
 		release = s.Lock(`LOCK TABLE turn IN ACCESS EXCLUSIVE MODE`)
 	}
 	s.done(id, encoded(protocol.SetOptionResult{Options: options("b", "", "")}))
-	testutil.RequireError(t, testutil.Receive(t, "the answer", answered), 500, protocol.ErrorCodeInternal)
+	testutil.RequireError(t, testutil.Receive(t, "the answer", answered), 504, protocol.ErrorCodeCommandResultUnknown)
 	release()
+
+	again := s.Sending("POST", s.path("/options"), encoded(protocol.SetOptionRequest{Option: "model", Value: "b"}), testutil.WithKey("k"))
+	testutil.RequireError(t, testutil.Receive(t, "the answer to the same request", again), 504, protocol.ErrorCodeCommandResultUnknown)
+	assert.Len(t, s.machine.commands(protocol.CommandKindSetOption), 1)
+	assert.Equal(t, ptr("b"), s.get().ChosenOptions.Model)
 }
 
 // The option is changed then, and the answer to this request is kept.

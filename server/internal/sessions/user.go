@@ -2,11 +2,14 @@ package sessions
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/commands"
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
+	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/names"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
@@ -75,7 +78,15 @@ func (s *Service) changeOption(ctx context.Context, sessionID string, option pro
 	// The change is made, so not even a stop of the server keeps this back.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.options.Timeout)
 	defer cancel()
-	return s.Get(ctx, sessionID)
+	session, err := s.Get(ctx, sessionID)
+	var known *apierr.Error
+	if err != nil && !errors.As(err, &known) {
+		// Not a 500, after which the page may repeat the request: the option would be
+		// changed a second time, although somebody else can have changed it since.
+		slog.Error("an option is changed, but the session cannot be read", "session", sessionID, "error", logsafe.Error(err))
+		return protocol.Session{}, apierr.New(protocol.ErrorCodeCommandResultUnknown, "the option may be changed, but the session cannot be read")
+	}
+	return session, err
 }
 
 // setTitle stores a title that the user has chosen. From then on, the agent does
