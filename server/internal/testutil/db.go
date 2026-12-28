@@ -36,8 +36,8 @@ var (
 	stopsContainer    bool         // Main is in charge
 )
 
-// Main runs the tests of a package that uses NewDB or EmptyDB, then removes the
-// container of the databases. It returns the exit code:
+// Main runs the tests of a package that uses NewDB, EmptyDB or SharedRedis, then
+// removes the containers of the databases. It returns the exit code:
 //
 //	func TestMain(m *testing.M) { os.Exit(testutil.Main(m)) }
 func Main(m *testing.M) int {
@@ -46,7 +46,13 @@ func Main(m *testing.M) int {
 	if postgresContainer != nil {
 		if err := testcontainers.TerminateContainer(postgresContainer); err != nil {
 			fmt.Fprintln(os.Stderr, "remove the postgres container:", err)
-			return 1
+			code = 1
+		}
+	}
+	if redisContainer != nil {
+		if err := testcontainers.TerminateContainer(redisContainer); err != nil {
+			fmt.Fprintln(os.Stderr, "remove the redis container:", err)
+			code = 1
 		}
 	}
 	return code

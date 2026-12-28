@@ -4,11 +4,48 @@ package testutil
 
 import (
 	"context"
+	"sync"
 	"testing"
 
+	goredis "github.com/redis/go-redis/v9"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/redis"
 )
+
+// Starting a Redis takes seconds too, see sharedPostgres.
+var (
+	sharedRedis    = sync.OnceValues(startRedis)
+	redisContainer *redis.RedisContainer
+)
+
+func startRedis() (options *goredis.Options, err error) {
+	ctx := context.Background()
+	if redisContainer, err = redis.Run(ctx, "redis:8"); err != nil {
+		return nil, err
+	}
+	url, err := redisContainer.ConnectionString(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return goredis.ParseURL(url)
+}
+
+// SharedRedis returns a new client for a Redis that all tests of the process share, for
+// tests that do not mind what others publish there. Whoever wants to stop the Redis
+// needs NewRedis. The caller closes the client.
+func SharedRedis(t *testing.T) *goredis.Client {
+	t.Helper()
+	if !stopsContainer {
+		t.Fatal("tests that use Redis need a TestMain that calls testutil.Main")
+	}
+	shared, err := sharedRedis()
+	if err != nil {
+		t.Fatalf("start redis: %v", err)
+	}
+	options := *shared
+	options.ContextTimeoutEnabled = true
+	return goredis.NewClient(&options)
+}
 
 // Redis is a Redis for one test, which can stop it.
 type Redis struct {

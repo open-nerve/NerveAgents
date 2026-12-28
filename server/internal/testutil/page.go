@@ -44,6 +44,18 @@ var answers = []struct {
 	status     int
 	definition string
 }{
+	{route(`POST /login`), http.StatusOK, "Me"},
+	{route(`GET /me`), http.StatusOK, "Me"},
+	{route(`POST /logout`), http.StatusNoContent, ""},
+	{route(`POST /password`), http.StatusNoContent, ""},
+	{route(`GET /enroll-codes`), http.StatusOK, "EnrollCodeList"},
+	{route(`POST /enroll-codes`), http.StatusCreated, "CreatedEnrollCode"},
+	{route(`DELETE /enroll-codes/[^/]+`), http.StatusNoContent, ""},
+	{route(`POST /edge/enroll`), http.StatusCreated, "EnrollResponse"},
+	{route(`GET /machines`), http.StatusOK, "MachineList"},
+	{route(`GET /machines/[^/]+`), http.StatusOK, "Machine"},
+	{route(`PATCH /machines/[^/]+`), http.StatusOK, "Machine"},
+	{route(`DELETE /machines/[^/]+`), http.StatusNoContent, ""},
 	{route(`GET /machines/[^/]+/projects`), http.StatusOK, "ProjectList"},
 	{route(`POST /machines/[^/]+/projects`), http.StatusCreated, "Project"},
 	{route(`GET /projects/[^/]+`), http.StatusOK, "Project"},
