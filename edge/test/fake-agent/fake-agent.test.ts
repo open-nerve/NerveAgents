@@ -151,7 +151,7 @@ const summary = (options: SessionConfigOption[] | null | undefined) =>
 
 const command = { command: 'ls -a', cwd: '/work' }
 const diffs = [{ path: '/work/a.txt', oldText: null, newText: 'hello\n' }]
-const diffContent = [{ type: 'diff', path: '/work/a.txt', oldText: null, newText: 'hello\n' }]
+const diffContent = [{ type: 'diff', ...diffs[0], _meta: { kind: 'add' } }]
 
 const editTurn: Step[] = [
   { do: 'message', id: 'm1', parts: ['I will ', 'create a file.'] },

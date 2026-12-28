@@ -76,7 +76,8 @@ const isDiff = (v) =>
   isObject(v) &&
   isString(v.path) &&
   isString(v.newText) &&
-  (v.oldText === null || isString(v.oldText))
+  (v.oldText === null || isString(v.oldText)) &&
+  (v.kind === undefined || v.kind === 'delete')
 const isChoice = (c) => isObject(c) && isString(c.value) && isString(c.name)
 const isGroup = (g) => isObject(g) && isString(g.group) && listOf(isChoice)(g.options)
 const isOption = (v) =>
@@ -110,6 +111,7 @@ const STEP_FIELDS = {
     withdrawOn: optional(isString),
     noWait: optional((v) => v === !!v),
     wire: optional(isObject),
+    wireAround: optional(isObject),
   },
   gate: { file: isString },
   wait: {},
@@ -296,12 +298,16 @@ function appendLog(entry) {
   appendFileSync(join(stateDir, 'log.jsonl'), `${JSON.stringify(entry)}\n`)
 }
 
+/** 剧本里的 "$nest:层数" */
+const nest = (_, depth) => '['.repeat(depth) + ']'.repeat(depth)
+
 /** 写到标准输出的字节都写完了才算数，exit 步骤靠这一点不丢消息 */
 const stdout = new WritableStream({
   write: (chunk) =>
-    new Promise((done, failed) =>
-      process.stdout.write(chunk, (error) => (error ? failed(error) : done())),
-    ),
+    new Promise((done, failed) => {
+      const line = new globalThis.TextDecoder().decode(chunk).replace(/"\$nest:(\d+)"/g, nest)
+      process.stdout.write(line, (error) => (error ? failed(error) : done()))
+    }),
 })
 const wire = ndJsonStream(stdout, Readable.toWeb(process.stdin))
 
@@ -391,7 +397,10 @@ async function playTool(session, turn, step) {
   const detail = {
     ...(step.command && { rawInput: step.command }),
     ...(step.diffs && {
-      content: step.diffs.map((diff) => ({ type: 'diff', ...diff })),
+      content: step.diffs.map(({ kind, ...diff }) => ({
+        ...{ type: 'diff', ...diff },
+        _meta: { kind: kind ?? (diff.oldText === null ? 'add' : 'update') },
+      })),
       locations: step.diffs.map((diff) => ({ path: diff.path })),
     }),
     ...step.wire,
@@ -445,7 +454,10 @@ async function askPermission(session, turn, step) {
     ...(step.withCommand && { rawInput: tool.rawInput }),
     ...step.wire,
   }
-  const params = { sessionId: session.id, toolCall, options: PERMISSION_OPTIONS }
+  const params = {
+    ...{ sessionId: session.id, toolCall, options: PERMISSION_OPTIONS },
+    ...step.wireAround,
+  }
   const withdrawal = new globalThis.AbortController()
   const answer = connection.client.request(methods.client.session.requestPermission, params, {
     cancellationSignal: withdrawal.signal,

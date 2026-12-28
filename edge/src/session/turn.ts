@@ -125,6 +125,8 @@ export class Turn {
         return this.showActivity(event)
       case 'approval_requested':
         return this.requestApproval(event)
+      case 'approval_unreadable':
+        return this.refuseApproval()
       case 'approval_withdrawn': {
         const approval = this.approvals.findNative(event.approvalNativeId)
         if (approval) this.resolveApproval(approval, { outcome: 'expired' })
@@ -230,6 +232,13 @@ export class Turn {
     })
   }
 
+  /** 审批给不了人看：和存不下来的一样，停下回合，说一声 */
+  private refuseApproval(): void {
+    this.log('warn', 'approval not readable')
+    if (!this.cancel()) return
+    this.queue(() => this.tell('internal'))
+  }
+
   private resolveApproval(
     approval: Approval,
     outcome: Omit<ApprovalResolvedBody, 'approvalId'>,
@@ -302,12 +311,14 @@ export class Turn {
       if (failure !== 'storage_error' || isRequest || !(await this.pause())) break
       failure = await this.append(record)
     }
-    if (notice) {
-      this.toldFull ||= notice === 'spool_full'
-      const body = { code: notice, message: FAILURES[notice] }
-      await this.store(this.record({ kind: 'notice', body }))
-    }
+    if (notice) await this.tell(notice)
     return !failure
+  }
+
+  private async tell(notice: Failure): Promise<void> {
+    this.toldFull ||= notice === 'spool_full'
+    const body = { code: notice, message: FAILURES[notice] }
+    await this.store(this.record({ kind: 'notice', body }))
   }
 
   /** 写成了返回 undefined */

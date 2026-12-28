@@ -10,8 +10,10 @@ const MAX_LABEL_BYTES = 4096 - 2
 const MAX_FILES = 1000
 /** 审批里的 `paths` 和 `notes` 各最多这么多条：中心收的一条消息，里面的列表加起来有上限 */
 const MAX_ITEMS = 1000
-/** 审批里的 `otherInput`、`notes` 合计、`paths` 合计的上限，算上引号和括号 */
+/** 审批里的标题、`otherInput`、`notes` 合计、`paths` 合计的上限，算上引号和括号 */
 const MAX_EXTRA_BYTES = 64 * 1024
+/** `otherInput` 里的一段文字至少留这么多，再短就看不出是什么了 */
+const MIN_PIECE_BYTES = 64
 
 /** 中心的数据库存不了 U+0000 */
 export const dropNul = (text: string) => text.replaceAll('\0', '')
@@ -53,30 +55,12 @@ export const limitText = (text: string, room = MAX_TEXT_BYTES) =>
   text.slice(0, fit(text, room).length)
 
 const sizeOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
+/** 一段文字编码后多少字节，不算两头的引号 */
+const bytesOf = (text: string) => sizeOf(text) - 2
 
 /** 截掉末尾，让编码后至少少 `excess` 个字节；不够少就截空 */
 const shorten = (text: string, excess: number) =>
-  excess <= 0 ? text : text.slice(0, fit(text, sizeOf(text) - 2 - excess).length)
-
-/** 太多、太大时从末尾去掉，没有超过就原样返回。`part` 决定碰到的那一条能不能只留一截 */
-function limitList(list: string[], part: (text: string, excess: number) => string): string[] {
-  if (list.length <= MAX_ITEMS && sizeOf(list) <= MAX_EXTRA_BYTES) return list
-  const kept = list.slice(0, MAX_ITEMS)
-  let excess = sizeOf(kept) - MAX_EXTRA_BYTES
-  while (excess > 0) {
-    const last = kept.pop()!
-    const rest = part(last, excess)
-    if (rest !== '') return [...kept, rest]
-    excess -= sizeOf(last) + 1
-  }
-  return kept
-}
-
-const limitNotes = (notes: string[]) => limitList(notes, shorten)
-/** 半截的路径是另一个地方，只能整条去掉 */
-const limitPaths = (paths: string[]) => limitList(paths, () => '')
-
-const cleanAll = (texts: string[]) => texts.map(clean).filter((text) => text !== '')
+  excess <= 0 ? text : text.slice(0, fit(text, bytesOf(text) - excess).length)
 
 /** 0 到 `count` 里放得下的最大的数。放得下一个数，就放得下更小的 */
 function most(count: number, fits: (n: number) => boolean): number {
@@ -89,6 +73,84 @@ function most(count: number, fits: (n: number) => boolean): number {
   return low
 }
 
+/** 每段最多留多少字节，加起来才不超过 `room`：短的都不动，长的截到一样长 */
+const share = (texts: string[], room: number) => {
+  const sizes = texts.map(bytesOf)
+  return most(
+    Math.max(0, room),
+    (each) => sizes.reduce((sum, size) => sum + Math.min(size, each), 0) <= room,
+  )
+}
+
+/** 最多留 `room` 个字节，截过的以 … 结尾。`tidy` 去掉截断的地方剩下的半个东西 */
+const shortenTo = (text: string, room: number, tidy = (cut: string) => cut) =>
+  bytesOf(text) <= room ? text : `${tidy(limitText(text, room - 3))}…`
+
+/** 太多时从末尾去掉，太大时长的各自截短：很长的一条不能挤掉别的 */
+function limitNotes(notes: string[]): string[] {
+  if (notes.length <= MAX_ITEMS && sizeOf(notes) <= MAX_EXTRA_BYTES) return notes
+  const kept = notes.slice(0, MAX_ITEMS)
+  // 除了内容，每条还有引号和逗号。条数有上限，所以每条总能分到几十个字节
+  const each = share(kept, MAX_EXTRA_BYTES - 1 - 3 * kept.length)
+  return kept.map((note) => shortenTo(note, each))
+}
+
+/** 半截的路径是另一个地方，只能整条去掉。先去掉最长的，很长的一条就挤不掉别的。`paths` 里没有重复 */
+function limitPaths(paths: string[]): string[] {
+  const sized = paths.map((path) => ({ path, size: sizeOf(path) + 1 }))
+  const fitting = new Set<string>()
+  let room = MAX_EXTRA_BYTES - 1
+  for (const { path, size } of sized.sort((a, b) => a.size - b.size)) {
+    if (size > room) break
+    room -= size
+    fitting.add(path)
+  }
+  if (fitting.size === paths.length && paths.length <= MAX_ITEMS) return paths
+  return paths.filter((path) => fitting.has(path)).slice(0, MAX_ITEMS)
+}
+
+/** 把 JSON 文字拆开：每段字符串（连字段名）的内容，和它们周围的部分。引号算在周围 */
+function splitJson(json: string): { around: string[]; texts: string[] } {
+  const around: string[] = []
+  const texts: string[] = []
+  let start = 0
+  let next = json.indexOf('"')
+  // 一段字符串光是引号就占 4 个字节。再多的反正放不下，不再拆
+  while (next >= 0 && texts.length * 4 < MAX_EXTRA_BYTES) {
+    let end = next + 1
+    while (end < json.length && json[end] !== '"') end += json[end] === '\\' ? 2 : 1
+    around.push(json.slice(start, next + 1))
+    texts.push(json.slice(next + 1, end))
+    start = end
+    next = json.indexOf('"', end + 1)
+  }
+  return { around: [...around, json.slice(start)], texts }
+}
+
+/** 不留下半个转义符。成对的反斜杠是完整的 */
+const dropHalfEscape = (text: string) =>
+  text.replace(/(?<!\\)((?:\\\\)*)\\(?:u[\da-f]{0,3})?$/i, '$1')
+
+/**
+ * 先把里面的长文字各自截短，这样每个字段都还在；放不下就去掉缩进，嵌套很深时它比内容还长；
+ * 再放不下才从末尾截
+ */
+function limitInput(json: string): string {
+  const room = MAX_EXTRA_BYTES - 2
+  if (bytesOf(json) <= room) return json
+  const { around, texts } = splitJson(json)
+  let whole = ''
+  for (const rest of [around, around.map((part) => part.replace(/\s+/g, ''))]) {
+    const each = Math.max(MIN_PIECE_BYTES, share(texts, room - bytesOf(rest.join(''))))
+    const cut = texts.map((text) => shortenTo(text, each, dropHalfEscape))
+    whole = rest.map((part, i) => part + (cut[i] ?? '')).join('')
+    if (bytesOf(whole) <= room) return whole
+  }
+  return limitText(whole, room)
+}
+
+const cleanAll = (texts: string[]) => texts.map(clean).filter((text) => text !== '')
+
 /** 没有内容的字段不带 */
 function compact({ diffs, paths, notes, otherInput, ...rest }: ApprovalDetail): ApprovalDetail {
   return {
@@ -100,7 +162,7 @@ function compact({ diffs, paths, notes, otherInput, ...rest }: ApprovalDetail): 
   }
 }
 
-/** 去掉存不了的字符，各项截到自己的上限。命令、改动和标题只有合起来的上限，由 `limitApproval` 截 */
+/** 去掉存不了的字符，各项截到自己的上限。命令和改动只有合起来的上限，由 `limitApproval` 截 */
 function cleanApproval(body: ApprovalRequestedBody): ApprovalRequestedBody {
   const { command, cwd, diffs, paths = [], notes = [], otherInput = '', ...rest } = body.detail
   let cut = false
@@ -112,6 +174,7 @@ function cleanApproval(body: ApprovalRequestedBody): ApprovalRequestedBody {
   const label = (text: string) => limited(clean(text), (whole) => limitText(whole, MAX_LABEL_BYTES))
   const toolKind = label(body.toolKind)
   const dir = cwd && label(cwd)
+  const title = limited(clean(body.title), (whole) => limitText(whole, MAX_EXTRA_BYTES - 2))
   const options = body.options
     // 编号要原样还给 agent，不能改也不能截。中心存不了的编号选了也没用，不给人看
     .filter(({ optionId }) => optionId === clean(optionId))
@@ -119,18 +182,19 @@ function cleanApproval(body: ApprovalRequestedBody): ApprovalRequestedBody {
   const extras = {
     paths: limited([...new Set(cleanAll(paths))], limitPaths),
     notes: limited(cleanAll(notes), limitNotes),
-    otherInput: limited(clean(otherInput), (whole) => limitText(whole, MAX_EXTRA_BYTES - 2)),
+    otherInput: limited(clean(otherInput), limitInput),
   }
   return {
     approvalId: body.approvalId,
     toolKind,
-    title: clean(body.title),
+    title,
     detail: compact({
       ...rest,
       ...(command !== undefined && { command: clean(command) }),
       ...(dir && { cwd: dir }),
       ...(diffs && {
-        diffs: diffs.map(({ path, oldText, newText }) => ({
+        diffs: diffs.map(({ path, oldText, newText, ...mark }) => ({
+          ...mark,
           path: clean(path),
           oldText: oldText === null ? null : clean(oldText),
           newText: clean(newText),
@@ -144,8 +208,8 @@ function cleanApproval(body: ApprovalRequestedBody): ApprovalRequestedBody {
 }
 
 /**
- * 审批截到放得下为止：先从后往前去掉文件，它们的路径补进 `paths`；再截命令；最后截标题。
- * 附带的 `paths`、`notes` 和 `otherInput` 只有自己的上限，不因为命令长而变少：
+ * 审批截到放得下为止：先从后往前去掉文件，它们的路径补进 `paths`；再截命令。
+ * 标题和附带的 `paths`、`notes`、`otherInput` 只有自己的上限，不因为命令长而变少：
  * 不然一条很长的命令就能把跟着它的权限挤掉，用户看不到
  */
 export function limitApproval(input: ApprovalRequestedBody): ApprovalRequestedBody {
@@ -170,6 +234,5 @@ export function limitApproval(input: ApprovalRequestedBody): ApprovalRequestedBo
   )
   const { command } = body.detail
   if (command) body.detail.command = shorten(command, excessOf(body))
-  body.title = shorten(body.title, excessOf(body))
   return body
 }

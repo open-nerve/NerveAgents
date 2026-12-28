@@ -10,7 +10,7 @@ import { AdapterConnection, CANCELLED, type PermissionResponse } from './connect
 import { detectAgent, SIGN_IN_TIMEOUT_MS } from './detect.js'
 import { OPTION_IDS, parseOptions, toSessionOptions, type AgentOptions } from './options.js'
 import { Replay, reopenSession } from './reopen.js'
-import { agentText, approvalOptions, isRecord, Translator, type TurnResult } from './translate.js'
+import { agentText, isRecord, Translator, type TurnResult } from './translate.js'
 
 const INVALID_PARAMS = -32602
 export const RESPONSE_TIMEOUT_MS = 60_000
@@ -282,15 +282,18 @@ class AcpSession implements DriverSession {
     if (!this.turn || this.turn.cancelled || this.lost.signal.aborted || this.closing) {
       return Promise.resolve(CANCELLED)
     }
-    const request = isRecord(params) ? params : {}
-    const { events, ...shown } = this.translator.approval(request.toolCall)
-    const options = approvalOptions(request.options)
+    const { events, shown } = this.translator.approval(params)
     const approvalNativeId = `approval-${++this.approvalCount}`
     this.emit(events)
-    this.emit([{ type: 'approval_requested', approvalNativeId, ...shown, options }])
+    this.emit([
+      shown
+        ? { type: 'approval_requested', approvalNativeId, ...shown }
+        : { type: 'approval_unreadable' },
+    ])
+    // 看不了的也一样等着：没有选项可答，收到取消的时候回给 agent
     return new Promise((respond, reject) => {
       this.approvals.set(approvalNativeId, {
-        optionIds: options.map((option) => option.optionId),
+        optionIds: (shown?.options ?? []).map((option) => option.optionId),
         respond,
       })
       // agent 撤回了请求（$/cancel_request）

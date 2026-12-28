@@ -6,6 +6,12 @@
       "path": "/home/u/project/a.txt",
       "oldText": "old\n",
       "newText": "new\n"
+    },
+    {
+      "path": "/home/u/project/gone.txt",
+      "oldText": "bye\n",
+      "newText": "",
+      "deleted": true
     }
   ],
   "paths": ["/home/u/project/old-name.txt"],

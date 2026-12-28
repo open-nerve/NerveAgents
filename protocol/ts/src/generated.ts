@@ -177,7 +177,7 @@ export interface ApprovalDetail {
    */
   paths?: string[]
   /**
-   * 请求附带的文字，按顺序。认不出来的内容整项写成 JSON
+   * 请求附带的文字，按顺序。认不出来的内容和多出来的字段写成 JSON
    */
   notes?: string[]
   /**
@@ -196,6 +196,10 @@ export interface FileDiff {
    */
   oldText: string | null
   newText: string
+  /**
+   * 整个文件被删除，不是改成空文件
+   */
+  deleted?: true
 }
 export interface ApprovalOption {
   /**

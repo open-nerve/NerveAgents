@@ -18,7 +18,8 @@ export type FakeOption = {
 /** 让一个请求报内部错误；details 放在 data.details 里 */
 export type FakeError = { message: string; details?: string }
 
-export type Diff = { path: string; oldText: string | null; newText: string }
+/** 每处改动都带着和真实适配器一样的 `_meta.kind`：新文件是 add，别的是 update，删除要写明 */
+export type Diff = { path: string; oldText: string | null; newText: string; kind?: 'delete' }
 
 export type Scenario = {
   cliVersion?: string // 默认 '0.200.0'，由假的 CLI 报出
@@ -46,6 +47,7 @@ export type Scenario = {
 }
 
 // wire：照线路上的原样并进这一条的字段，盖住别的写法给出的同名字段。真实适配器各种审批的样子见 approvals.test.ts
+// 里面写 "$nest:20000" 的地方，发出去的是这么多层数组：JSON.stringify 写不出来
 // gate 的 file、permission 的 withdrawOn 和 spawn_orphan 的 pidFile 写相对路径时，相对于 fakeAgent() 返回的 dir
 export type Step =
   // 不写 id 是适配器自己说的话（警告、出错的原因），重放时没有
@@ -68,6 +70,7 @@ export type Step =
       withdrawOn?: string // 回答到来之前这个文件出现了，就撤回审批；路径规则同 gate
       noWait?: boolean // 发出审批后不等回答，接着演
       wire?: Record<string, unknown>
+      wireAround?: Record<string, unknown> // 同样，并进整个请求，在 toolCall 的外面
     }
   | { do: 'gate'; file: string } // 等到这个文件出现才往下走，测试靠它控制时机
   | { do: 'wait' } // 等到被取消

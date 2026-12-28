@@ -141,15 +141,11 @@ describe('limitApproval', () => {
     [
       'notes, all together',
       (x) => ({ notes: ['first', x, 'last'] }),
-      { notes: ['first', text(KIB64 - 18), 'las'] },
+      { notes: ['first', `${text(KIB64 - 22)}…`, 'last'] },
     ],
-    ['a single note', (x) => ({ notes: [x] }), { notes: [text(KIB64 - 4)] }],
-    // 半截的路径是另一个地方，所以整条去掉
-    [
-      'paths, all together',
-      (x) => ({ paths: ['/a', x, '/b'] }),
-      { paths: ['/a', text(KIB64 - 13)] },
-    ],
+    ['a single note', (x) => ({ notes: [x] }), { notes: [`${text(KIB64 - 7)}…`] }],
+    // 半截的路径是另一个地方，所以整条去掉，后面的还在
+    ['paths, all together', (x) => ({ paths: ['/a', x, '/b'] }), { paths: ['/a', '/b'] }],
   ])('keeps exactly 64 KiB of %s', (_, make, cut) => {
     const [field] = Object.keys(cut) as (keyof Detail)[]
     const size = (detail: Detail) => sizeOf(detail[field!])
@@ -162,12 +158,105 @@ describe('limitApproval', () => {
     expect(limited.detail).toEqual({ ...cut, truncated: true })
   })
 
-  it('drops notes from the end until they fit', () => {
-    const notes = [text(100), text(KIB64 / 2), text(KIB64), 'last']
+  it('cuts long notes to the same length, and keeps every short one', () => {
+    const notes = [text(100), text(KIB64 / 2), text(3 * MIB), text(KIB64), 'last']
     const { detail } = limitApproval(approval({ notes }))
-    const x = expect.stringMatching(/^x+$/) as string
-    expect(detail).toEqual({ notes: [notes[0], notes[1], x], truncated: true })
-    expect(sizeOf(detail.notes)).toBe(KIB64)
+    const long = expect.stringMatching(/^x{21000,}…$/) as string
+    expect(detail).toEqual({ notes: [notes[0], long, long, long, 'last'], truncated: true })
+    expect(new Set(detail.notes!.map((note) => note.length)).size).toBe(3)
+    expect(sizeOf(detail.notes)).toBeLessThanOrEqual(KIB64)
+    expect(sizeOf(detail.notes)).toBeGreaterThan(KIB64 - 3)
+    // 再多也每条都看得到开头
+    const many = Array.from({ length: 1000 }, (_, i) => `${i}: ${text(1000)}`)
+    const { detail: all } = limitApproval(approval({ notes: many }))
+    expect(all.notes!.map((note) => parseInt(note))).toEqual(many.map((_, i) => i))
+  })
+
+  it('drops the longest paths, and keeps the others in their order', () => {
+    const [half, long] = [`/half/${text(KIB64 / 2)}`, `/long/${text(KIB64)}`]
+    // 单独放得下、只是把别的挤掉的，也要让开
+    const paths = [long, text(KIB64 - 10), '/a', half, '/b', `${half}y`, '/home/u/.ssh']
+    expect(limitApproval(approval({ paths })).detail).toEqual({
+      ...{ paths: ['/a', half, '/b', '/home/u/.ssh'], truncated: true },
+    })
+    // 去掉的不占 1,000 条的名额
+    const many = Array.from({ length: 1000 }, (_, i) => `/${i}`)
+    expect(limitApproval(approval({ paths: [long, ...many, '/x'] })).detail.paths).toEqual(many)
+  })
+
+  const json = (value: unknown) => JSON.stringify(value, null, 2)
+  /** 截过的 `otherInput`，还是完整的 JSON */
+  function cutInput(input: unknown): unknown {
+    const { detail } = limitApproval(approval({ otherInput: json(input) }))
+    expect(detail.truncated).toBe(true)
+    expect(sizeOf(detail.otherInput)).toBeLessThanOrEqual(KIB64)
+    return JSON.parse(detail.otherInput!)
+  }
+  const long = (least: number) => expect.stringMatching(new RegExp(`^x{${least},}…$`)) as string
+
+  it('cuts the long texts of the input to the same length, and nothing else', () => {
+    const [a, b, short] = [text(MIB), text(KIB64), text(5000)]
+    const rest = { short, list: [1, null, { url: 'https://example.com' }], write: ['/home/u/.ssh'] }
+    expect(cutInput({ a, b, ...rest })).toEqual({ a: long(29_000), b: long(29_000), ...rest })
+    expect(cutInput(a)).toEqual(long(65_000))
+  })
+
+  it('cuts long names in the input too', () => {
+    const cut = cutInput({ [text(KIB64)]: { [text(MIB)]: 1 }, write: ['/home/u/.ssh'] }) as object
+    expect(Object.entries(cut)).toEqual([
+      [long(32_000), { [Object.keys(Object.values(cut)[0] as object)[0]!]: 1 }],
+      ['write', ['/home/u/.ssh']],
+    ])
+  })
+
+  it.each(['\n', '"', '\\', '\u0001', '\\u00', '😀', '中', 'x\u001f\\'])(
+    'does not cut %j in the input in two',
+    (part) => {
+      for (const lead of ['', 'x', 'xx', 'xxx', 'xxxx', 'xxxxx', 'xxxxxx', 'xxxxxxx']) {
+        const whole = lead + part.repeat(KIB64)
+        const { a, b } = cutInput({ a: whole, b: 'last' }) as { a: string; b: string }
+        expect(b).toBe('last')
+        expect(a.endsWith('…')).toBe(true)
+        expect(whole.startsWith(a.slice(0, -1))).toBe(true)
+        expect(a.length).toBeGreaterThan(5000)
+        expect(a).not.toMatch(/\p{Surrogate}/u)
+      }
+    },
+  )
+
+  it('leaves out the indentation of deeply nested input before it cuts the end', () => {
+    const deep: unknown = JSON.parse(`${'['.repeat(900)}"a  b"${']'.repeat(900)}`)
+    const input = { deep, write: ['/home/u/.ssh'] }
+    expect(json(input).length).toBeGreaterThan(MIB)
+    expect(cutInput(input)).toEqual(input)
+    // 长文字和很深的一起
+    expect(cutInput({ a: text(MIB), ...input })).toEqual({ a: long(50_000), ...input })
+  })
+
+  it('cuts the end of input with too many items, and keeps the start of each before it', () => {
+    const items = (count: number, length: number) =>
+      Array.from({ length: count }, (_, i) => `${i}-${text(length)}`)
+    // 每段还留得下开头：都在
+    const some = cutInput([...items(500, 1000), 'last']) as string[]
+    expect(some.map((item) => parseInt(item))).toEqual([...items(500, 0).map((_, i) => i), NaN])
+    for (const many of [items(5000, 1000), items(100_000, 0), items(3000, 20)]) {
+      const { detail } = limitApproval(approval({ otherInput: json(many) }))
+      expect(detail.otherInput).toMatch(/^\["0-/)
+      expect(sizeOf(detail.otherInput)).toBeLessThanOrEqual(KIB64)
+      expect(sizeOf(detail.otherInput)).toBeGreaterThan(KIB64 - 4)
+      expect(detail.truncated).toBe(true)
+    }
+  })
+
+  it('keeps 64 KiB of the title', () => {
+    const fits = text(KIB64 - 2)
+    expect(limitApproval(approval({}, fits))).toEqual(approval({}, fits))
+    expect(limitApproval(approval({}, `${fits}y`))).toEqual(approval({ truncated: true }, fits))
+  })
+
+  it('keeps the mark of a deleted file', () => {
+    const diffs = [{ path: 'a\0', oldText: '', newText: '', deleted: true as const }]
+    expect(limitApproval(approval({ diffs })).detail.diffs).toEqual([{ ...diffs[0], path: 'a' }])
   })
 
   const extras = {
@@ -187,7 +276,8 @@ describe('limitApproval', () => {
       // 标题一样长的时候也是
       const { detail, title } = limitApproval({ ...body, title: text(length) })
       expect(detail).toMatchObject(extras)
-      expect(title.length).toBeGreaterThan(MIB / 2)
+      expect(title).toBe(text(KIB64 - 2))
+      expect(detail.command!.length).toBeGreaterThan(MIB / 2)
     },
   )
 
@@ -215,12 +305,13 @@ describe('limitApproval', () => {
 
   it('does not cut a pair in two in the input and the notes', () => {
     const long = 'x' + '😀'.repeat(KIB64)
-    const { detail } = limitApproval(approval({ otherInput: long, notes: [long] }))
+    const { detail, title } = limitApproval(approval({ otherInput: long, notes: [long] }, long))
     expect(detail.otherInput).toMatch(/^x(😀)+$/u)
-    expect(detail.notes).toEqual([expect.stringMatching(/^x(😀)+$/u)])
+    expect(title).toMatch(/^x(😀)+$/u)
+    expect(detail.notes).toEqual([expect.stringMatching(/^x(😀)+…$/u)])
   })
 
-  it('cuts the command after the files, then the title', () => {
+  it('cuts the command after the files', () => {
     const big = 'x'.repeat(MIB)
     const command = limitApproval(approval({ command: big, cwd: '/work', diffs: files(2) }))
     expect(command.detail).toEqual({
@@ -231,10 +322,6 @@ describe('limitApproval', () => {
     })
     expect(command.title).toBe('Edit')
     expect(sizeOf(command)).toBe(MIB)
-
-    const title = limitApproval(approval({ command: big }, big))
-    expect(title.detail).toEqual({ command: '', truncated: true })
-    expect(sizeOf(title)).toBe(MIB)
   })
 
   it('does not cut a pair in two', () => {

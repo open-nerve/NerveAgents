@@ -169,7 +169,7 @@ const IN_SHELL = /^(?:\/usr)?\/bin\/(?:bash|zsh|sh) -l?c '([^']*)'$/
 
 /**
  * 这个审批为什么不能同意；没有问题返回 undefined。命令差一个字、多带一处改动、改到外面都不行，
- * 附带了网站、额外权限、别的路径或者以后才有的东西也不行：没有哪一项检查要它们
+ * 附带了网站、额外权限、别的路径或者以后才有的东西也不行，删除文件也不行：没有哪一项检查要它们
  */
 function objection(
   { toolKind, detail }: RecordOf<'approval_requested'>['body'],
@@ -197,6 +197,7 @@ function objection(
   if (diffs.length === 0 || command !== undefined)
     return new NotDone('the agent asked for something other than an edit')
   if (extra) return new NotDone(`the approval of the edit also has ${extra}`)
+  if (diffs.some(({ deleted }) => deleted)) return new NotDone('the agent asked to delete a file')
   if (toolKind !== 'edit') return new Unexpected('a change of files is of the kind "edit"')
   // `..` 前面有链接的话，两种读法不是同一个地方，都要在里面
   const inside = ({ path }: { path: string }) =>

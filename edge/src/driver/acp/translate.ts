@@ -15,8 +15,17 @@ type ToolState = {
   cwd?: string
   /** 最近一次的 `rawInput`，原样 */
   input?: unknown
-  diffs?: Diff[]
-  paths?: string[]
+  /** 最近一次的 `content` 里的改动和 `locations`，原样 */
+  changes?: unknown[]
+  locations?: unknown[]
+}
+
+/** 给用户看的审批 */
+type ShownApproval = {
+  toolKind: string
+  title: string
+  detail: ApprovalDetail
+  options: ApprovalOption[]
 }
 
 export type TurnResult = { response: unknown } | { error: string }
@@ -54,14 +63,12 @@ const isOptionKind = (value: unknown): value is ApprovalOption['kind'] =>
   value === 'reject_once' ||
   value === 'reject_always'
 
-export function approvalOptions(options: unknown): ApprovalOption[] {
-  if (!Array.isArray(options)) return []
-  return options.flatMap((option: unknown) => {
-    if (!isRecord(option)) return []
-    const { optionId, kind, name } = option
-    if (typeof optionId !== 'string' || optionId === '' || !isOptionKind(kind)) return []
-    return [{ optionId, kind, label: text(name) ?? optionId }]
-  })
+/** 能选的选项。没有编号、种类不认识的选不了 */
+function optionOf(option: unknown): ApprovalOption | undefined {
+  if (!isRecord(option)) return undefined
+  const { optionId, kind, name } = option
+  if (typeof optionId !== 'string' || optionId === '' || !isOptionKind(kind)) return undefined
+  return { optionId, kind, label: text(name) ?? optionId }
 }
 
 /** 列表原样，单独一项当作只有一项的列表，没有就是空的 */
@@ -70,40 +77,89 @@ const listOf = (value: unknown): unknown[] =>
 
 const isGiven = (value: unknown) => value !== undefined && value !== null
 
+const isChange = (item: unknown) => isRecord(item) && item.type === 'diff'
+
+/** 删除文件和清空文件的内容一样，适配器只在自己的标记里区分 */
+const markOf = ({ _meta }: Record<string, unknown>) =>
+  isRecord(_meta) && _meta.kind === 'delete' ? { deleted: true as const } : {}
+
 /** 看得懂的改动。缺了路径或内容、内容不是文字的都不算 */
 function diffOf(item: unknown): Diff | undefined {
-  if (!isRecord(item) || item.type !== 'diff') return undefined
+  if (!isRecord(item) || !isChange(item)) return undefined
   const { path, oldText, newText } = item
   if (typeof path !== 'string' || path === '' || typeof newText !== 'string') return undefined
   if (isGiven(oldText) && typeof oldText !== 'string') return undefined
-  return { path, oldText: text(oldText) ?? null, newText }
+  return { path, oldText: text(oldText) ?? null, newText, ...markOf(item) }
 }
-
-const diffsOf = (content: unknown) => listOf(content).flatMap((item) => diffOf(item) ?? [])
 
 const pathOf = (location: unknown) => (isRecord(location) && text(location.path)) || undefined
 
 const json = (value: unknown) => JSON.stringify(value, null, 2)
 
-/** 审批请求里认识的字段。`name` 是工具在 agent 内部的名字，标题已经说清楚了 */
-const REQUEST_FIELDS = new Set([
-  ...['toolCallId', 'name', 'title', 'kind', 'status'],
-  ...['content', 'locations', 'rawInput'],
-])
+/** 审批请求里的东西写成 JSON。`_meta` 是适配器自己的标记，不显示 */
+const noteOf = (value: unknown) =>
+  JSON.stringify(value, (key, part: unknown) => (key === '_meta' ? undefined : part), 2)
 
-/** 审批请求里的文字。改动和路径另外显示；别的看不懂的都写成 JSON，不能让人不知道 */
-function notesOf(request: Record<string, unknown>): string[] {
-  const notes = listOf(request.content).flatMap((item) => {
-    // 终端只是输出要显示在哪里
-    if (diffOf(item) || (isRecord(item) && item.type === 'terminal')) return []
-    const block = isRecord(item) && item.type === 'content' ? item.content : undefined
-    const plain = isRecord(block) && block.type === 'text' ? text(block.text) : undefined
-    return plain ?? json(item)
-  })
-  const odd = listOf(request.locations).filter((location) => pathOf(location) === undefined)
-  const unknown = Object.entries(request).filter(([key]) => !REQUEST_FIELDS.has(key))
-  if (unknown.length > 0) odd.push(Object.fromEntries(unknown))
-  return [...notes, ...odd.map(json)].filter((note) => note !== '')
+const isText = (value: unknown) => typeof value === 'string'
+const isAny = () => true
+
+/** 每一种东西里认识的字段和它该有的样子：不是单独显示了，就是不用显示。别的都要让人看到 */
+type Known = Record<string, (value: unknown) => boolean>
+const REQUEST: Known = { sessionId: isText, toolCall: isRecord, options: Array.isArray }
+const TOOL_CALL: Known = {
+  ...{ toolCallId: isText, title: isText, kind: isText, status: isText },
+  // 工具在 agent 内部的名字，标题已经说清楚了
+  name: isText,
+  // 这三样里面的另外看
+  ...{ content: isAny, locations: isAny, rawInput: isAny },
+}
+const DIFF: Known = { type: isText, path: isText, oldText: isAny, newText: isText }
+const CONTENT: Known = { type: isText, content: isRecord }
+const TEXT: Known = { type: isText, text: isText }
+// 终端只是输出要显示在哪里
+const TERMINAL: Known = { type: isText, terminalId: isText }
+const LOCATION: Known = { path: isText, line: Number.isInteger }
+const OPTION: Known = { optionId: isText, name: isText, kind: isText }
+/** 这几个字段说明是哪一项，和不认识的字段写在一起 */
+const NAMES = ['type', 'path', 'optionId']
+
+/** `item` 里不认识的字段，没有就是空的 */
+function unknownIn(item: Record<string, unknown>, known: Known): string[] {
+  const isKnown = (key: string, value: unknown) =>
+    key === '_meta' || (Object.hasOwn(known, key) && (!isGiven(value) || known[key]!(value)))
+  const fields = Object.entries(item)
+  if (fields.every(([key, value]) => isKnown(key, value))) return []
+  const shown = fields.filter(([key, value]) => NAMES.includes(key) || !isKnown(key, value))
+  return [noteOf(Object.fromEntries(shown))]
+}
+
+/** `content` 里的一项除了改动以外要显示的：文字，和看不懂的部分 */
+function contentNotes(item: unknown): string[] {
+  if (!isRecord(item)) return [noteOf(item)]
+  if (isChange(item)) {
+    return diffOf(item) ? unknownIn(item, DIFF) : [noteOf({ ...item, ...markOf(item) })]
+  }
+  if (item.type === 'terminal') return unknownIn(item, TERMINAL)
+  const block = item.type === 'content' ? item.content : undefined
+  if (!isRecord(block) || block.type !== 'text' || typeof block.text !== 'string') {
+    return [noteOf(item)]
+  }
+  return [block.text, ...unknownIn(item, CONTENT), ...unknownIn(block, TEXT)]
+}
+
+const locationNotes = (location: unknown) =>
+  isRecord(location) && pathOf(location) !== undefined
+    ? unknownIn(location, LOCATION)
+    : [noteOf(location)]
+
+const optionNotes = (option: unknown) =>
+  isRecord(option) && optionOf(option) ? unknownIn(option, OPTION) : []
+
+/** 攒下的和请求自己的合起来。请求把攒下的又说了一遍的，只算一次 */
+function together(before: unknown[] = [], own: unknown[]): unknown[] {
+  if (before.length === 0 || own.length === 0) return [...before, ...own]
+  const seen = new Set(before.map((item) => JSON.stringify(item)))
+  return [...before, ...own.filter((item) => !seen.has(JSON.stringify(item)))]
 }
 
 /** 参数里除了已经单独显示的命令和目录，剩下的全部。不挑认识的字段 */
@@ -130,11 +186,56 @@ function merge(before: ToolState | undefined, update: Record<string, unknown>): 
     if (command !== undefined) state.command = command
     if (cwd) state.cwd = cwd
   }
-  if (isGiven(update.content)) state.diffs = diffsOf(update.content)
-  if (isGiven(update.locations)) {
-    state.paths = listOf(update.locations).flatMap((location) => pathOf(location) ?? [])
-  }
+  // 别的内容是工具的输出，不留
+  if (isGiven(update.content)) state.changes = listOf(update.content).filter(isChange)
+  if (isGiven(update.locations)) state.locations = listOf(update.locations)
   return state
+}
+
+/** 审批请求和之前的工具调用合起来。用户同意的每一样东西都要在这里面 */
+function shownApproval(
+  request: Record<string, unknown>,
+  tools: ReadonlyMap<string, ToolState>,
+): ShownApproval {
+  const toolCall = isRecord(request.toolCall) ? request.toolCall : {}
+  const id = text(toolCall.toolCallId)
+  const known = id === undefined ? undefined : tools.get(id)
+  const { command, cwd, kind, title, input } = merge(known, toolCall)
+
+  const content = listOf(toolCall.content)
+  const changes = together(known?.changes, content.filter(isChange))
+  const diffs = changes.flatMap((change) => diffOf(change) ?? [])
+  const locations = together(known?.locations, listOf(toolCall.locations))
+  // 改名的旧路径、适配器没有给出改动的文件，都只在这里看得到
+  const shown = new Set(diffs.map(({ path }) => path))
+  const touched = new Set(locations.flatMap((location) => pathOf(location) ?? []))
+  const paths = [...touched].filter((path) => !shown.has(path))
+  const own = content.flatMap(contentNotes)
+  const said = new Set(own)
+  const notes = [
+    // 文字只取请求自己的，攒下的是工具的输出；攒下的改动里看不懂的也算
+    ...own,
+    ...(known?.changes ?? []).flatMap(contentNotes).filter((note) => !said.has(note)),
+    ...locations.flatMap(locationNotes),
+    ...unknownIn(toolCall, TOOL_CALL),
+    ...listOf(request.options).flatMap(optionNotes),
+    ...unknownIn(request, REQUEST),
+  ].filter((note) => note !== '')
+  // MCP 工具的审批只带工具调用的编号，参数在攒下的那一份里
+  const otherInput = otherInputOf(input)
+  return {
+    toolKind: kind,
+    title,
+    detail: {
+      ...(command !== undefined && { command }),
+      ...(cwd !== undefined && { cwd }),
+      ...(diffs.length > 0 && { diffs }),
+      ...(paths.length > 0 && { paths }),
+      ...(notes.length > 0 && { notes }),
+      ...(otherInput !== undefined && { otherInput }),
+    },
+    options: listOf(request.options).flatMap((option) => optionOf(option) ?? []),
+  }
 }
 
 function usageOf(value: unknown): Usage | undefined {
@@ -178,42 +279,15 @@ export class Translator {
   }
 
   /**
-   * 审批请求里的 toolCall 和攒下的内容合起来。用户同意的每一样东西都要在这里面，
+   * 一个审批请求。`shown` 是给用户看的内容；写不成文字的没有，比如嵌套几万层、写出来太长的。
    * 请求本身不改攒下的内容
    */
-  approval(toolCall: unknown): {
-    events: DriverEvent[]
-    toolKind: string
-    title: string
-    detail: ApprovalDetail
-  } {
-    const request = isRecord(toolCall) ? toolCall : {}
-    const id = text(request.toolCallId)
-    const known = id === undefined ? undefined : this.tools.get(id)
-    const state = merge(known, request)
-    const { command, cwd } = state
-    // 请求带了别的内容（比如一段说明）时，改动仍然用攒下的
-    const diffs = state.diffs?.length ? state.diffs : known?.diffs
-    // 改名的旧路径、适配器没有给出改动的文件，都只在这里看得到
-    const shown = new Set(diffs?.map(({ path }) => path))
-    const touched = new Set([...(known?.paths ?? []), ...(state.paths ?? [])])
-    const paths = [...touched].filter((path) => !shown.has(path))
-    // 文字只取请求自己的，攒下的是工具的输出
-    const notes = notesOf(request)
-    // MCP 工具的审批只带工具调用的编号，参数在攒下的那一份里
-    const otherInput = otherInputOf(state.input)
-    return {
-      events: this.endMessage(),
-      toolKind: state.kind,
-      title: state.title,
-      detail: {
-        ...(command !== undefined && { command }),
-        ...(cwd !== undefined && { cwd }),
-        ...(diffs?.length && { diffs }),
-        ...(paths.length > 0 && { paths }),
-        ...(notes.length > 0 && { notes }),
-        ...(otherInput !== undefined && { otherInput }),
-      },
+  approval(request: unknown): { events: DriverEvent[]; shown?: ShownApproval } {
+    const events = this.endMessage()
+    try {
+      return { events, shown: shownApproval(isRecord(request) ? request : {}, this.tools) }
+    } catch {
+      return { events }
     }
   }
 

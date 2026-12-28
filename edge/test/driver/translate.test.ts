@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { agentText, approvalOptions, Translator } from '../../src/driver/acp/translate.js'
+import { agentText, Translator } from '../../src/driver/acp/translate.js'
 
 const chunk = (text: string, messageId?: string) => ({
   sessionUpdate: 'agent_message_chunk',
@@ -10,6 +10,12 @@ const delta = (messageId: unknown, text: string) => ({ type: 'message_delta', me
 const done = (messageId: unknown) => ({ type: 'message_done', messageId })
 const tool = { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Run', kind: 'execute' }
 const completed = { response: { stopReason: 'end_turn' } }
+/** 用户会看到的审批 */
+const ask = (t: Translator, toolCall: object, around: object = {}) =>
+  t.approval({ sessionId: 's1', toolCall, options: [], ...around }).shown!
+const json = (value: unknown) => JSON.stringify(value, null, 2)
+// 真实适配器给每处改动的标记
+const [add, update, remove] = ['add', 'update', 'delete'].map((kind) => ({ _meta: { kind } }))
 
 describe('message boundaries', () => {
   it('ends a message when the next one, a tool call or the turn comes', () => {
@@ -82,48 +88,48 @@ describe('tool calls', () => {
 
   it('builds the approval detail from the accumulated call and the request', () => {
     const t = new Translator()
-    const diff = { type: 'diff', path: '/w/a', oldText: 'old', newText: 'new' }
+    const diff = { type: 'diff', path: '/w/a', oldText: 'old', newText: 'new', ...update }
     t.update({ ...tool, kind: 'edit', content: [{ type: 'mystery' }, diff, null] })
     t.update(chunk('a', 'm1'))
-    expect(t.approval({ toolCallId: 't1', title: 'Edit a' })).toEqual({
+    const yes = { optionId: 'yes', name: 'Yes', kind: 'allow_once' }
+    const toolCall = { toolCallId: 't1', title: 'Edit a' }
+    expect(t.approval({ sessionId: 's1', toolCall, options: [yes] })).toEqual({
       events: [done('m1')],
-      toolKind: 'edit',
-      title: 'Edit a',
-      detail: { diffs: [{ path: '/w/a', oldText: 'old', newText: 'new' }] },
+      shown: {
+        toolKind: 'edit',
+        title: 'Edit a',
+        detail: { diffs: [{ path: '/w/a', oldText: 'old', newText: 'new' }] },
+        options: [{ optionId: 'yes', kind: 'allow_once', label: 'Yes' }],
+      },
     })
-    expect(t.approval({ toolCallId: 't2', rawInput: { command: 'ls', cwd: '/w' } }).detail).toEqual(
-      { command: 'ls', cwd: '/w' },
-    )
+    expect(ask(t, { toolCallId: 't2', rawInput: { command: 'ls', cwd: '/w' } }).detail).toEqual({
+      command: 'ls',
+      cwd: '/w',
+    })
     const note = { type: 'content', content: { type: 'text', text: 'why' } }
-    expect(t.approval({ toolCallId: 't1', content: [note] }).detail.diffs).toHaveLength(1)
-    expect(t.approval({ toolCallId: 't3', title: 'Network' })).toEqual({
-      events: [],
-      toolKind: 'other',
-      title: 'Network',
-      detail: {},
+    expect(ask(t, { toolCallId: 't1', content: [note] }).detail.diffs).toHaveLength(1)
+    expect(ask(t, { toolCallId: 't3', title: 'Network' })).toEqual({
+      ...{ toolKind: 'other', title: 'Network', detail: {}, options: [] },
     })
   })
 
   it('shows the files of the call and of the request that no change is shown for, once', () => {
     const t = new Translator()
-    const diff = (path: string) => ({ type: 'diff', path, oldText: null, newText: 'x' })
+    const diff = (path: string) => ({ type: 'diff', path, oldText: null, newText: 'x', ...add })
     const at = (...paths: string[]) => ({ locations: paths.map((path) => ({ path })) })
     t.update({ ...tool, content: [diff('/a')], ...at('/a', '/b', '/b') })
-    expect(t.approval({ toolCallId: 't1' }).detail.paths).toEqual(['/b'])
-    expect(t.approval({ toolCallId: 't1', ...at('/c', '/b', '/a') }).detail.paths).toEqual([
-      '/b',
-      '/c',
-    ])
-    // 请求自己带了改动，就只显示它的
-    const own = t.approval({ toolCallId: 't1', content: [diff('/c')], ...at('/c') }).detail
-    expect(own).toMatchObject({ diffs: [{ path: '/c' }], paths: ['/a', '/b'] })
+    expect(ask(t, { toolCallId: 't1' }).detail.paths).toEqual(['/b'])
+    expect(ask(t, { toolCallId: 't1', ...at('/c', '/b', '/a') }).detail.paths).toEqual(['/b', '/c'])
+    // 请求自己带的改动，和之前的合起来
+    const own = ask(t, { toolCallId: 't1', content: [diff('/c')], ...at('/c') }).detail
+    expect(own).toMatchObject({ diffs: [{ path: '/a' }, { path: '/c' }], paths: ['/b'] })
     // 请求不改攒下的
-    expect(t.approval({ toolCallId: 't1' }).detail.paths).toEqual(['/b'])
+    expect(ask(t, { toolCallId: 't1' }).detail.paths).toEqual(['/b'])
     // 后来的更新换掉整份
     t.update({ sessionUpdate: 'tool_call_update', toolCallId: 't1', ...at('/d') })
-    expect(t.approval({ toolCallId: 't1' }).detail.paths).toEqual(['/d'])
+    expect(ask(t, { toolCallId: 't1' }).detail.paths).toEqual(['/d'])
     // 这一份里没有路径可显示
-    expect(t.approval({ toolCallId: 't2', ...at() }).detail).toEqual({})
+    expect(ask(t, { toolCallId: 't2', ...at() }).detail).toEqual({})
   })
 
   it('does not show the output of a tool as part of the request', () => {
@@ -132,14 +138,14 @@ describe('tool calls', () => {
     const output = { type: 'content', content: { type: 'text', text: 'the output' } }
     const more = { rawOutput: { exit_code: 0 }, content: [output] }
     t.update({ sessionUpdate: 'tool_call_update', toolCallId: 't1', ...more })
-    expect(t.approval({ toolCallId: 't1' }).detail).toEqual({ command: 'ls' })
+    expect(ask(t, { toolCallId: 't1' }).detail).toEqual({ command: 'ls' })
   })
 
   it('shows the input of the call unless the request has its own', () => {
     const t = new Translator()
     t.update({ ...tool, rawInput: { command: 'ls', cwd: '/w', first: 1 } })
     const other = (rawInput?: unknown) =>
-      t.approval({ toolCallId: 't1', ...(rawInput !== undefined && { rawInput }) }).detail
+      ask(t, { toolCallId: 't1', ...(rawInput !== undefined && { rawInput }) }).detail
     expect(other()).toEqual({ command: 'ls', cwd: '/w', otherInput: '{\n  "first": 1\n}' })
     expect(other(null)).toEqual(other())
     expect(other({ second: 2 }).otherInput).toBe('{\n  "second": 2\n}')
@@ -153,12 +159,17 @@ describe('tool calls', () => {
     ['a single item of content', { content: { type: 'x' } }, { notes: ['{\n  "type": "x"\n}'] }],
     [
       'a change whose old content is not a text',
-      { content: [{ type: 'diff', path: '/a', oldText: 5, newText: '' }] },
+      { content: [{ type: 'diff', path: '/a', oldText: 5, newText: '', ...update }] },
       { notes: [expect.stringContaining('"oldText": 5') as string] },
     ],
     [
+      'the deletion of something without a path',
+      { content: [{ type: 'diff', oldText: '', newText: '', ...remove }] },
+      { notes: [json({ type: 'diff', oldText: '', newText: '', deleted: true })] },
+    ],
+    [
       'a change without a path',
-      { content: [{ type: 'diff', path: '', oldText: null, newText: 'n' }] },
+      { content: [{ type: 'diff', path: '', oldText: null, newText: 'n', ...add }] },
       { notes: [expect.stringContaining('"newText": "n"') as string] },
     ],
     [
@@ -167,7 +178,7 @@ describe('tool calls', () => {
       { paths: ['/c'], notes: ['{\n  "uri": "file:///a"\n}', '"/b"'] },
     ],
   ])('does not drop what it cannot read: %s', (_name, request, detail) => {
-    expect(new Translator().approval({ toolCallId: 't1', ...request }).detail).toEqual(detail)
+    expect(ask(new Translator(), { toolCallId: 't1', ...request }).detail).toEqual(detail)
   })
 
   it('leaves out an empty text, the place of a terminal and the name of the tool', () => {
@@ -176,19 +187,162 @@ describe('tool calls', () => {
       { type: 'content', content: { type: 'text', text: '' } },
     ]
     const request = { toolCallId: 't1', name: 'shell', status: 'pending', content }
-    expect(new Translator().approval(request).detail).toEqual({})
+    expect(ask(new Translator(), request).detail).toEqual({})
   })
 
-  it('leaves out options it does not understand', () => {
-    expect(
-      approvalOptions([
-        { optionId: 'a', name: 'Yes', kind: 'allow_once' },
-        { optionId: 'b', name: 'Later', kind: 'ask_later' },
-        { optionId: '', name: 'Empty', kind: 'reject_once' },
-        null,
-      ]),
-    ).toEqual([{ optionId: 'a', kind: 'allow_once', label: 'Yes' }])
-    expect(approvalOptions(undefined)).toEqual([])
+  it('leaves out options that cannot be chosen', () => {
+    const options = [
+      { optionId: 'a', name: 'Yes', kind: 'allow_once' },
+      { optionId: 'b', name: 'Later', kind: 'ask_later' },
+      { optionId: '', name: 'Empty', kind: 'reject_once' },
+      null,
+    ]
+    const shown = ask(new Translator(), {}, { options })
+    expect(shown).toMatchObject({ detail: {}, options: [{ optionId: 'a', label: 'Yes' }] })
+    expect(ask(new Translator(), {}, { options: undefined }).options).toEqual([])
+  })
+
+  it('tells the deletion of a file from emptying it', () => {
+    const t = new Translator()
+    const change = (path: string, oldText: string) => ({ type: 'diff', path, oldText, newText: '' })
+    const [gone, empty, emptied] = [change('/gone', 'bye'), change('/empty', ''), change('/e', 'x')]
+    const content = [
+      { ...gone, ...remove },
+      { ...emptied, ...update },
+    ]
+    t.update({ ...tool, content })
+    expect(ask(t, { toolCallId: 't1', content: [{ ...empty, ...remove }] }).detail).toEqual({
+      diffs: [
+        { path: '/gone', oldText: 'bye', newText: '', deleted: true },
+        { path: '/e', oldText: 'x', newText: '' },
+        { path: '/empty', oldText: '', newText: '', deleted: true },
+      ],
+    })
+  })
+
+  it('adds the changes of the request to the earlier ones, each of them once', () => {
+    const t = new Translator()
+    const change = (newText: string) => ({
+      ...{ type: 'diff', path: '/a', oldText: 'a', newText, ...update },
+    })
+    const odd = { type: 'diff', path: '/odd', ...update }
+    // 同一个文件里两处一样的改动，是两处
+    t.update({ ...tool, content: [change('b'), change('b'), odd] })
+    const request = { toolCallId: 't1', content: [change('b'), odd, change('c')] }
+    const { diffs, notes } = ask(t, request).detail
+    expect(diffs?.map(({ newText }) => newText)).toEqual(['b', 'b', 'c'])
+    expect(notes).toEqual([json({ type: 'diff', path: '/odd' })])
+  })
+
+  it('shows what it cannot read in the changes and places of the earlier call', () => {
+    const t = new Translator()
+    const output = { type: 'content', content: { type: 'text', text: 'the output' }, more: 1 }
+    const odd = { type: 'diff', path: '/a', newText: 5 }
+    const good = { type: 'diff', path: '/b', oldText: null, newText: 'b' }
+    const content = [
+      output,
+      { type: 'mystery' },
+      { ...odd, ...add },
+      { ...good, ...add, mode: 777 },
+    ]
+    t.update({ ...tool, content, locations: [{ uri: 'file:///c' }] })
+    const why = { type: 'content', content: { type: 'text', text: 'why' } }
+    expect(ask(t, { toolCallId: 't1', content: [why] }).detail).toEqual({
+      diffs: [{ path: '/b', oldText: null, newText: 'b' }],
+      notes: [
+        ...['why', json(odd), json({ type: 'diff', path: '/b', mode: 777 })],
+        json({ uri: 'file:///c' }),
+      ],
+    })
+  })
+
+  const block = { type: 'text', text: 'why' }
+  const place = { path: '/a', line: 7 }
+  const yes = { optionId: 'yes', name: 'Yes', kind: 'allow_once' }
+  const change = { type: 'diff', path: '/a', oldText: null, newText: 'n' }
+  const terminal = { type: 'terminal', terminalId: 'c1' }
+
+  it.each<[string, object, object, unknown]>([
+    [
+      'a place',
+      { locations: [{ ...place, recursive: true }] },
+      {},
+      { path: '/a', recursive: true },
+    ],
+    [
+      'the line of a place',
+      { locations: [{ path: '/a', line: 'all' }] },
+      {},
+      { path: '/a', line: 'all' },
+    ],
+    [
+      'a change',
+      { content: [{ ...change, mode: 777 }] },
+      {},
+      { type: 'diff', path: '/a', mode: 777 },
+    ],
+    [
+      'an item with a text',
+      { content: [{ type: 'content', content: block, scope: 'all' }] },
+      {},
+      { type: 'content', scope: 'all' },
+    ],
+    [
+      'a text',
+      { content: [{ type: 'content', content: { ...block, annotations: { priority: 1 } } }] },
+      {},
+      { type: 'text', annotations: { priority: 1 } },
+    ],
+    [
+      'a terminal',
+      { content: [{ ...terminal, root: true }] },
+      {},
+      { type: 'terminal', root: true },
+    ],
+    ['an option', {}, { options: [{ ...yes, scope: 'all' }] }, { optionId: 'yes', scope: 'all' }],
+    ['the call', { grants: ['root'], forever: null }, {}, { grants: ['root'], forever: null }],
+    ['a title that is not a text', { title: ['Run'] }, {}, { title: ['Run'] }],
+    ['the request', {}, { scope: 'all' }, { scope: 'all' }],
+    ['a call that is not an object', {}, { toolCall: 'rm' }, { toolCall: 'rm' }],
+  ])('shows an unknown field: %s', (_name, toolCall, around, note) => {
+    const { detail } = ask(new Translator(), toolCall, around)
+    expect(detail.notes?.filter((shown) => shown !== 'why')).toEqual([json(note)])
+  })
+
+  it('does not show the marks of the adapter, and all of the input', () => {
+    const _meta = { mark: 1 }
+    const toolCall = {
+      ...{ toolCallId: 't1', title: null, status: null, _meta, rawInput: { _meta } },
+      content: [
+        { type: 'content', content: { ...block, _meta }, _meta },
+        { ...change, _meta },
+        { ...terminal, _meta },
+        { type: 'mystery', parts: [{ _meta, part: 1 }], _meta },
+      ],
+      locations: [
+        { ...place, _meta },
+        { path: '/b', line: null },
+      ],
+    }
+    const around = { options: [{ ...yes, _meta }], _meta }
+    expect(ask(new Translator(), toolCall, around).detail).toEqual({
+      diffs: [{ path: '/a', oldText: null, newText: 'n' }],
+      paths: ['/b'],
+      notes: ['why', json({ type: 'mystery', parts: [{ part: 1 }] })],
+      otherInput: json({ _meta }),
+    })
+  })
+
+  it('has nothing to show for what cannot be written as text', () => {
+    const t = new Translator()
+    const deep: unknown = JSON.parse('['.repeat(20_000) + ']'.repeat(20_000))
+    t.update(chunk('a', 'm1'))
+    for (const toolCall of [{ rawInput: { deep } }, { content: [deep] }, { deep }]) {
+      const { shown, events } = t.approval({ toolCall, options: [yes] })
+      expect(shown).toBeUndefined()
+      expect(events).toEqual(toolCall.rawInput ? [done('m1')] : [])
+    }
+    expect(ask(t, { title: 'Next' }).title).toBe('Next')
   })
 })
 

@@ -161,7 +161,7 @@ type ApprovalDetail struct {
 	// Diffs corresponds to the JSON schema field "diffs".
 	Diffs []FileDiff `json:"diffs,omitempty,omitzero"`
 
-	// 请求附带的文字，按顺序。认不出来的内容整项写成 JSON
+	// 请求附带的文字，按顺序。认不出来的内容和多出来的字段写成 JSON
 	Notes []string `json:"notes,omitempty,omitzero"`
 
 	// 请求的参数里除了 command 和 cwd 以外的字段，写成 JSON 文字，只用来显示
@@ -622,6 +622,9 @@ type ErrorDetail struct {
 }
 
 type FileDiff struct {
+	// 整个文件被删除，不是改成空文件
+	Deleted *bool `json:"deleted,omitempty,omitzero"`
+
 	// NewText corresponds to the JSON schema field "newText".
 	NewText string `json:"newText"`
 

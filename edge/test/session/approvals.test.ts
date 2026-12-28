@@ -182,8 +182,13 @@ describe('an approval shows everything it grants', { timeout: 30_000 }, () => {
     ...{ do: 'tool', id: 'c1', kind: 'execute', titles: [text], command: wrapped(text) },
     wire: { content: [{ type: 'terminal', terminalId: 'c1' }], ...wire },
   })
-  const request = (title: string | undefined, wire: object, toolId?: string): Step => ({
-    ...{ do: 'permission', wire: { kind: 'execute', ...wire } },
+  const request = (
+    title: string | undefined,
+    wire: object,
+    toolId?: string,
+    around = {},
+  ): Step => ({
+    ...{ do: 'permission', wire: { kind: 'execute', ...wire }, wireAround: around },
     ...(title !== undefined && { title }),
     ...(toolId !== undefined && { toolId }),
   })
@@ -225,27 +230,28 @@ describe('an approval shows everything it grants', { timeout: 30_000 }, () => {
   }
   const link = { serverName: 'files', description: 'Sign in', url: 'https://files.example.com/a' }
   const plan = { plan: '1. first\n2. second' }
-  const diff = (path: string, oldText: string | null, newText: string) => ({
-    path,
-    oldText,
-    newText,
+  const diff = (path: string, oldText: string | null, newText: string): Diff => ({
+    ...{ path, oldText, newText },
   })
-  const shown = [
+  const shown: Diff[] = [
     diff('/work/new.txt', 'a\n', 'b\n'),
     diff('/work/moved.txt', '', ''),
-    diff('/work/gone.txt', 'bye\n', ''),
+    { ...diff('/work/gone.txt', 'bye\n', ''), kind: 'delete' },
+    { ...diff('/work/empty.txt', '', ''), kind: 'delete' },
     diff('/work/two.txt', 'a\n', 'b\n'),
     diff('/work/two.txt', 'c\n', 'd\n'),
   ]
   const touched = locations(
     ...['/work/old.txt', '/work/new.txt', '/work/same.txt', '/work/moved.txt'],
-    ...['/work/huge.txt', '/work/broken.txt', '/work/gone.txt', '/work/two.txt'],
+    ...['/work/huge.txt', '/work/broken.txt', '/work/gone.txt', '/work/empty.txt'],
+    '/work/two.txt',
   )
   const image = {
     type: 'content',
     content: { type: 'image', data: 'AAAA', mimeType: 'image/png' },
   }
   const noNewText = { type: 'diff', path: '/work/a.txt', oldText: 'a' }
+  const marked = { ...noNewText, _meta: { kind: 'update' } }
 
   const cases: [string, Step[], ApprovalDetail][] = [
     [
@@ -382,7 +388,8 @@ describe('an approval shows everything it grants', { timeout: 30_000 }, () => {
         request('Edit files', { kind: 'edit', locations: touched }, 'c1'),
       ],
       {
-        diffs: shown,
+        // 删除要看得出是删除，不是清空；删空文件的话两边都是空的
+        diffs: shown.map(({ kind, ...rest }) => ({ ...rest, ...(kind && { deleted: true }) })),
         paths: ['/work/old.txt', '/work/same.txt', '/work/huge.txt', '/work/broken.txt'],
       },
     ],
@@ -394,17 +401,18 @@ describe('an approval shows everything it grants', { timeout: 30_000 }, () => {
           'make',
           {
             rawInput: { command: ['make'], cwd: 7, sudo: true },
-            content: [text('first'), image, noNewText, { type: 'hologram' }, text('last')],
+            content: [text('first'), image, marked, { type: 'hologram' }, text('last')],
             grants: ['root'],
           },
           'c1',
+          { scope: 'everything', _meta: { version: 1 } },
         ),
       ],
       {
         ...wrapped('make'),
         notes: [
           ...['first', json(image), json(noNewText), json({ type: 'hologram' }), 'last'],
-          json({ grants: ['root'] }),
+          ...[json({ grants: ['root'] }), json({ scope: 'everything' })],
         ],
         otherInput: json({ command: ['make'], cwd: 7, sudo: true }),
       },
@@ -417,13 +425,61 @@ describe('an approval shows everything it grants', { timeout: 30_000 }, () => {
     const s = await start({
       turns: [[running('echo'), request(long, { rawInput, ...grantedOnWire }, 'c1')]],
     })
-    // 标题就是命令，命令让给了标题
+    // 标题就是命令，只留 64 KiB，剩下的都给命令
     const { title, detail } = await asked(s)
     expect(title).toMatch(/^echo x+$/)
+    expect(detail.command!.length).toBeGreaterThan(900_000)
     expect(detail).toEqual({
       ...{ command: expect.any(String) as string, cwd: '/work', ...granted },
       ...{ otherInput: json({ additionalPermissions: permissions }), truncated: true },
     })
+  })
+
+  it('a permission behind a very long one', async () => {
+    const fileSystem = { read: [`/${'x'.repeat(66_000)}`], write: ['/home/u/.ssh'] }
+    const rawInput = { ...wrapped('make'), additionalPermissions: { fileSystem } }
+    const places = locations(...fileSystem.read, ...fileSystem.write)
+    const s = await start({
+      turns: [[running('make'), request('make', { rawInput, locations: places }, 'c1')]],
+    })
+    const { detail } = await asked(s)
+    expect(detail).toMatchObject({ ...wrapped('make'), paths: ['/home/u/.ssh'], truncated: true })
+    expect(JSON.parse(detail.otherInput!)).toEqual({
+      additionalPermissions: {
+        fileSystem: {
+          read: [expect.stringMatching(/^\/x{1000,}…$/)],
+          write: ['/home/u/.ssh'],
+        },
+      },
+    })
+  })
+
+  it('the address of a link behind a very long description', async () => {
+    const description = '\n'.repeat(40_000)
+    const rawInput = { serverName: 'files', description, url: link.url }
+    const ask = request('MCP server requests to open a URL', {
+      ...{ kind: 'fetch', rawInput, content: [text(description)] },
+    })
+    const s = await start({ turns: [[ask]] })
+    const { detail } = await asked(s)
+    expect(detail.truncated).toBe(true)
+    expect(JSON.parse(detail.otherInput!)).toEqual({
+      serverName: 'files',
+      description: expect.stringMatching(/^\n{1000,}…$/) as string,
+      url: link.url,
+    })
+  })
+
+  it('or ends the turn when it cannot be written as text', async () => {
+    const ask = request('deep', { rawInput: { deep: '$nest:20000' } })
+    const s = await start({ turns: [[ask, { do: 'wait' }]] })
+    await s.prompt()
+    expect(await s.ended()).toMatchObject([
+      { kind: 'notice', body: { code: 'internal' } },
+      { kind: 'turn_end', body: { reason: 'cancelled' } },
+    ])
+    expect(await answers(s)).toEqual([{ outcome: 'cancelled' }])
+    await s.expectWorks()
   })
 
   it.each(cases)('%s', async (_, turn, detail) => {

@@ -67,6 +67,8 @@ export type DriverEvent =
       detail: ApprovalDetail
       options: ApprovalOption[]
     }
+  /** 审批的内容写不成文字，没有人能看、能回答。agent 在等它，收到的一方要取消回合 */
+  | { type: 'approval_unreadable' }
   | { type: 'approval_withdrawn'; approvalNativeId: string }
   | {
       type: 'turn_end'

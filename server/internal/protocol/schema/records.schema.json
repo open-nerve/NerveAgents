@@ -66,6 +66,11 @@
         },
         "newText": {
           "type": "string"
+        },
+        "deleted": {
+          "description": "整个文件被删除，不是改成空文件",
+          "type": "boolean",
+          "const": true
         }
       }
     },
@@ -95,7 +100,7 @@
           }
         },
         "notes": {
-          "description": "请求附带的文字，按顺序。认不出来的内容整项写成 JSON",
+          "description": "请求附带的文字，按顺序。认不出来的内容和多出来的字段写成 JSON",
           "type": "array",
           "items": {
             "type": "string",
