@@ -32,18 +32,17 @@ func deviceValue(id, passwordHash string) string {
 	return id + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// deviceOf returns the id of the browser, or "" if it has no valid cookie.
+// deviceOf returns the id of the browser, or "" if it has no valid cookie. It can
+// have several of the name, as another server on the same host may use it too.
 func deviceOf(r *http.Request, passwordHash string) string {
-	cookie, err := r.Cookie(deviceCookieName)
-	if err != nil {
-		return ""
+	for _, cookie := range r.CookiesNamed(deviceCookieName) {
+		id, _, _ := strings.Cut(cookie.Value, ".")
+		// The id is compared as well, and in constant time like the code.
+		if ids.Valid(id) && hmac.Equal([]byte(cookie.Value), []byte(deviceValue(id, passwordHash))) {
+			return id
+		}
 	}
-	id, _, _ := strings.Cut(cookie.Value, ".")
-	// The id is compared as well, and in constant time like the code.
-	if !ids.Valid(id) || !hmac.Equal([]byte(cookie.Value), []byte(deviceValue(id, passwordHash))) {
-		return ""
-	}
-	return id
+	return ""
 }
 
 // newDevice makes the browser a known one from now on.

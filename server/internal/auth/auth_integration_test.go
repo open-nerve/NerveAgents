@@ -801,6 +801,32 @@ func TestDevice_MadeUpOrOutdated_DoesNotCount(t *testing.T) {
 	assert.Equal(t, http.StatusOK, s.login("a-new-password", device(valid)).Code)
 }
 
+// Another server on the same host, or an older path of this one, can have left a
+// cookie of the same name behind. The browser then sends all of them.
+func TestDevice_SeveralOfTheSameName_OneThatIsValidCounts(t *testing.T) {
+	s := newSite(t, publicURL)
+	valid := deviceOf(t, s.login(password))
+	elsewhere := &http.Cookie{Name: deviceCookie, Value: ids.New() + ".a-code-of-another-server"}
+	broken := &http.Cookie{Name: deviceCookie, Value: "x"}
+	for range 5 {
+		requireError(t, s.login("wrong"), 403, protocol.ErrorCodePasswordIncorrect)
+	}
+	// This address is locked: whoever gets through has been recognised.
+	for name, cookies := range map[string][]*http.Cookie{
+		"last": {broken, elsewhere, valid}, "in the middle": {elsewhere, valid, broken}, "first": {valid, elsewhere},
+	} {
+		all := func(r *http.Request) {
+			for _, cookie := range cookies {
+				r.AddCookie(cookie)
+			}
+		}
+		res := s.login(password, all)
+		require.Equal(t, http.StatusOK, res.Code, "%s: %s", name, res.Body)
+		assert.NotContains(t, cookiesOf(t, res), deviceCookie, name)
+	}
+	requireError(t, s.login(password, device(broken), device(elsewhere)), 429, protocol.ErrorCodeRateLimited)
+}
+
 func TestDevice_IsGivenToWhoeverHasNoValidOne(t *testing.T) {
 	s := newSite(t, publicURL)
 	known := deviceOf(t, s.login(password))
