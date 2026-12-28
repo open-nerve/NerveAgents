@@ -198,6 +198,36 @@ describe('the size limit', () => {
   })
 })
 
+describe('the size of one record', () => {
+  const bare = Buffer.byteLength(JSON.stringify({ ...message(''), seq: 1 }))
+  /** 写成 JSON 之后正好这么多字节 */
+  const sized = (bytes: number) => message('x'.repeat(bytes - bare))
+  const MAX = 2 * 1024 * 1024
+
+  it('is at most 2 MiB, a longer one uses no number', async () => {
+    const dir = await tempDir()
+    const spool = await openSpool(dir)
+    const tooLong = { code: 'internal' }
+    await expect(spool.append('s1', sized(MAX + 1))).rejects.toMatchObject(tooLong)
+    expect(await spool.append('s1', sized(MAX))).toBe(1)
+    await expect(spool.append('s1', sized(MAX + 1))).rejects.toMatchObject(tooLong)
+    expect(await spool.append('s1', message())).toBe(2)
+    const reopened = await openSpool(dir)
+    expect(reopened.damaged).toEqual([])
+    expect(seqs(reopened.pending('s1'))).toEqual([1, 2])
+  })
+
+  it('does not matter for one that is there already', async () => {
+    const dir = await filled(1)
+    const long = { ...sized(MAX + 1), seq: 2 }
+    await writeFile(fileOf(dir), `${JSON.stringify(long)}\n`, { flag: 'a' })
+    const spool = await openSpool(dir)
+    expect(spool.damaged).toEqual([])
+    expect(spool.pending('s1')[1]).toEqual(long)
+    expect(await spool.append('s1', message())).toBe(3)
+  })
+})
+
 describe('damaged files', () => {
   it('drops an unfinished last line without calling it damage', async () => {
     const dir = await filled(2)

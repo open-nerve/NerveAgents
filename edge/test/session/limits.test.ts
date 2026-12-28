@@ -1,7 +1,13 @@
 import type { ApprovalRequestedBody } from '@nerveagents/protocol'
 import { parseEdgeToCenter } from '@nerveagents/protocol/validate'
 import { describe, expect, it } from 'vitest'
-import { clean, fit, limitApproval as limit, limitText } from '../../src/session/limits.js'
+import {
+  clean,
+  fit,
+  limitApproval as limit,
+  limitText,
+  MAX_TEXT_BYTES,
+} from '../../src/session/limits.js'
 
 const MIB = 1024 * 1024
 const sizeOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
@@ -31,8 +37,8 @@ describe('limitText', () => {
   it('keeps a text of exactly 1 MiB and cuts one more byte', () => {
     const text = 'x'.repeat(MIB - 2)
     expect(sizeOf(text)).toBe(MIB)
-    expect(limitText(text)).toBe(text)
-    expect(limitText(`${text}y`)).toBe(text)
+    expect(limitText(text, MAX_TEXT_BYTES)).toBe(text)
+    expect(limitText(`${text}y`, MAX_TEXT_BYTES)).toBe(text)
   })
 })
 

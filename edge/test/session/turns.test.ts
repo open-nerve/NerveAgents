@@ -385,6 +385,31 @@ describe('what is reported about the session', { timeout: 30_000 }, () => {
     ])
   })
 
+  it('has titles of 4 KiB at most, of the session and of its tool calls', async () => {
+    // 4 KiB 连引号，截在一个表情的中间
+    const long = `${'x'.repeat(4096 - 2 - 3)}😀 and more`
+    const cut = 'x'.repeat(4096 - 2 - 3)
+    const exact = 'y'.repeat(4096 - 2)
+    const call = (id: string, title: string): Step => ({
+      ...{ do: 'tool', id, kind: 'execute', titles: [title] },
+    })
+    const named = (title: string): Step => ({ do: 'title', title })
+    const turn = [call('c1', long), call('c2', exact), named(long), named(exact), waitGo]
+    const s = await start({ turns: [turn] })
+    s.manager.setWatching('s1', true)
+    await s.prompt()
+    await vi.waitFor(() => expect(s.info).toHaveLength(3), slow)
+    expect(s.info.slice(1)).toEqual([{ title: cut }, { title: exact }])
+    const titles = () =>
+      s.live.flatMap(({ event }) => (event.kind === 'activity' ? [event.title] : []))
+    expect(titles()).toEqual([cut, exact])
+    // 后来才看的人也一样
+    s.manager.setWatching('s1', true)
+    expect(titles()).toEqual([cut, exact, cut, exact])
+    await go(s)
+    await s.ended()
+  })
+
   it('lists the options of a directory without a session', async () => {
     const s = await start()
     const { options } = await s.manager.listOptions({ agent: 'codex', cwd: s.f.dir })

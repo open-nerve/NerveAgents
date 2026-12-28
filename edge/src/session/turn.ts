@@ -16,7 +16,7 @@ import type { RunningTurns } from '../store/running-turns.js'
 import type { NewRecord } from '../store/spool.js'
 import { PendingApprovals, type Approval } from './approvals.js'
 import { Assembler, type Message } from './assembler.js'
-import { clean, limitApproval, limitText } from './limits.js'
+import { clean, limitApproval, limitText, MAX_LABEL_BYTES } from './limits.js'
 
 /** 磁盘出错后隔这么久再试 */
 export const RETRY_MS = 5000
@@ -205,9 +205,9 @@ export class Turn {
   // ---- 事件变成记录 ----
 
   private showActivity(event: Extract<DriverEvent, { type: 'activity' }>): void {
-    const { toolCallId, toolKind, title, status } = event
-    const activity = { toolCallId, toolKind, title: limitText(clean(title)), status }
-    const shown: ActivityEvent = { kind: 'activity', ...activity }
+    const { toolCallId, toolKind, status } = event
+    const title = limitText(clean(event.title), MAX_LABEL_BYTES)
+    const shown: ActivityEvent = { kind: 'activity', toolCallId, toolKind, title, status }
     if (status === 'completed' || status === 'failed') this.tools.delete(toolCallId)
     else this.tools.set(toolCallId, shown)
     this.deps.live(shown)

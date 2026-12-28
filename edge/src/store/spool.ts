@@ -21,6 +21,8 @@ import {
 
 const FORMAT_VERSION = 1
 const LIMIT_BYTES = 16 * 1024 * 1024
+/** 一条记录的上限。只在写的时候查：以前写下的更长的照样读 */
+const MAX_RECORD_BYTES = 2 * 1024 * 1024
 const WHAT = 'spool file'
 
 type WithoutSeq<T> = T extends unknown ? Omit<T, 'seq'> : never
@@ -150,9 +152,11 @@ export async function openSpool(dir: string, opts: { limitBytes?: number } = {})
         }
         const seq = Math.max(session.next, lastSeq + 1)
         const line = toLine({ ...copy, seq })
+        const entry = toEntry(seq, line)
+        // 换行符不算
+        if (entry.bytes - 1 > MAX_RECORD_BYTES) throw new EdgeError('internal', 'record too long')
         // 用读的时候那套规则：写得进却读不回来的记录，重启后会被当成损坏丢掉
         if (!isDurableRecord(JSON.parse(line))) throw invalidData('record')
-        const entry = toEntry(seq, line)
         const { size } = session
         await guard(WHAT, async () => {
           // 这次写不成的话，下一次整个重写

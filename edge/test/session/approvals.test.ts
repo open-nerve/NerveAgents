@@ -482,6 +482,24 @@ describe('an approval shows everything it grants', { timeout: 30_000 }, () => {
     await s.expectWorks()
   })
 
+  it('or ends the turn when it is too long to be stored', async () => {
+    const option = (i: number) => ({
+      optionId: `o${i}`,
+      name: 'x'.repeat(4096),
+      kind: 'allow_once',
+    })
+    const options = Array.from({ length: 600 }, (_, i) => option(i))
+    const ask: Step = { do: 'permission', title: 'Which?', wireAround: { options } }
+    const s = await start({ turns: [[ask, { do: 'wait' }]] })
+    await s.prompt()
+    expect(await s.ended()).toMatchObject([
+      { kind: 'notice', body: { code: 'internal' } },
+      { kind: 'turn_end', body: { reason: 'cancelled' } },
+    ])
+    expect(await answers(s)).toEqual([{ outcome: 'cancelled' }])
+    await s.expectWorks()
+  })
+
   it.each(cases)('%s', async (_, turn, detail) => {
     const s = await start({ turns: [turn] })
     expect((await asked(s)).detail).toEqual(detail)

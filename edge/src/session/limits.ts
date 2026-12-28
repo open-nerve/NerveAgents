@@ -5,8 +5,8 @@ import type { ApprovalDetail, ApprovalRequestedBody } from '@nerveagents/protoco
 const MAX_BODY_BYTES = 1024 * 1024
 /** 一段文字的上限。它编码后两头的引号也算在 1 MiB 里 */
 export const MAX_TEXT_BYTES = MAX_BODY_BYTES - 2
-/** 审批里的目录、工具种类、选项文字的上限，同样算上引号 */
-const MAX_LABEL_BYTES = 4096 - 2
+/** 审批里的目录、工具种类、选项文字，还有会话标题、实时内容里的工具标题的上限，同样算上引号 */
+export const MAX_LABEL_BYTES = 4096 - 2
 const MAX_FILES = 1000
 /** 审批里的 `paths` 和 `notes` 各最多这么多条：中心收的一条消息，里面的列表加起来有上限 */
 const MAX_ITEMS = 1000
@@ -51,8 +51,7 @@ export function fit(text: string, room: number): { length: number; bytes: number
   return { length, bytes }
 }
 
-export const limitText = (text: string, room = MAX_TEXT_BYTES) =>
-  text.slice(0, fit(text, room).length)
+export const limitText = (text: string, room: number) => text.slice(0, fit(text, room).length)
 
 const sizeOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
 /** 一段文字编码后多少字节，不算两头的引号 */

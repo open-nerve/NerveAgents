@@ -20,7 +20,7 @@ import { codeOf, EdgeError } from '../errors.js'
 import type { Logger } from '../log.js'
 import { checkId } from '../store/files.js'
 import { hashPrompt, type RunningTurns } from '../store/running-turns.js'
-import { clean, limitText } from './limits.js'
+import { clean, limitText, MAX_LABEL_BYTES } from './limits.js'
 import { isCount, RETRY_MS, Turn, type RecordSink } from './turn.js'
 
 export type { RecordSink }
@@ -505,7 +505,7 @@ export class Session {
         // 事件可能是积压下来的，以驱动现在的整套为准
         return this.reportChange({ options: driver.options })
       case 'title_changed': {
-        const title = limitText(clean(event.title))
+        const title = limitText(clean(event.title), MAX_LABEL_BYTES)
         if (title) this.reportChange({ title })
         return
       }
