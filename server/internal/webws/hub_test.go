@@ -295,6 +295,26 @@ func TestCloseWebSessions_ASlowPageToo(t *testing.T) {
 	s.network.Unlock()
 }
 
+func TestDisconnectAll_EndsAllPages_AndTakesNewOnes(t *testing.T) {
+	s := newSite(t, webws.Options{})
+	s.add("s1", m1)
+	s.add("s2", m1)
+	idle, watching, waiting := s.pageOf("a"), s.pageOf("b"), s.pageOf("c")
+	watching.Subscribe("s1")
+	testutil.Pushed[protocol.SubscribedPush](watching)
+	s.write("s2", func(*session) {
+		waiting.Subscribe("s2")
+		s.hub.DisconnectAll()
+		for _, page := range []*testutil.WebClient{idle, watching, waiting} {
+			assert.Equal(t, websocket.StatusTryAgainLater, page.ExpectClosed())
+		}
+	})
+	s.waitWatched(watch{m1, "s1", true}, watch{m1, "s1", false})
+	again := s.pageOf("a")
+	again.Subscribe("s1")
+	testutil.Pushed[protocol.SubscribedPush](again)
+}
+
 func TestClose_EndsEverything_AndRefusesNewPages(t *testing.T) {
 	s := newSite(t, webws.Options{})
 	s.add("s1", m1)

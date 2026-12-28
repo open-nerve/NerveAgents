@@ -224,6 +224,16 @@ func (h *Hub) CloseWebSessions(ids []string) {
 	}
 }
 
+// DisconnectAll ends all connections, also those that are only being set up, and does not
+// wait for that. The pages connect again, and fetch what they show.
+func (h *Hub) DisconnectAll() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for c := range h.conns {
+		c.end(errOutOfDate)
+	}
+}
+
 // Close ends all connections, refuses new ones, and waits until nothing is left of
 // them. If ctx ends before that, it returns the error of ctx. The other methods can
 // still be called afterwards.
@@ -380,6 +390,7 @@ var (
 	errTooLong     = &ending{websocket.StatusMessageTooBig, "the page has sent a message that is too long"}
 	errTooSlow     = &ending{websocket.StatusTryAgainLater, "the page is too slow"}
 	errUnavailable = &ending{websocket.StatusTryAgainLater, "the server could not look for a session"}
+	errOutOfDate   = &ending{websocket.StatusTryAgainLater, "the page may have missed something"}
 	errOver        = errors.New("over")
 )
 

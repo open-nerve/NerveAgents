@@ -40,17 +40,25 @@ type Store struct {
 	sessions  sessionLocks
 
 	endTimeout time.Duration // how long a commit or a rollback may take
+	onUnknown  func()        // see OnOutcomeUnknown
 }
 
 // New returns a Store that publishes through publisher.
 func New(pool *pgxpool.Pool, publisher push.Publisher) *Store {
-	return &Store{pool: pool, publisher: publisher, endTimeout: 10 * time.Second}
+	return &Store{pool: pool, publisher: publisher, endTimeout: 10 * time.Second, onUnknown: func() {}}
 }
 
 // SetEndTimeout changes how long a commit or a rollback may take, and after that finding
 // out what has become of a commit: 10 seconds each. It is not safe to call it once the
 // Store is in use.
 func (s *Store) SetEndTimeout(limit time.Duration) { s.endTimeout = limit }
+
+// OnOutcomeUnknown has fn called for each transaction that ends with ErrOutcomeUnknown. If
+// it was carried out after all, nobody learns of what it would have published, and nothing
+// is done that was to follow. So fn has to see to it that everybody looks into the database
+// again. It must not wait for anything, as a session can be locked. It is not safe to call
+// OnOutcomeUnknown once the Store is in use.
+func (s *Store) OnOutcomeUnknown(fn func()) { s.onUnknown = fn }
 
 // Read returns the queries for use without a transaction. A change that is made with them
 // can be carried out although it returns an error.
@@ -153,6 +161,7 @@ func (s *Store) commit(ctx context.Context, fn func(*Tx) error) (*Tx, error) {
 		case aborted:
 			return nil, fmt.Errorf("commit: %w", err)
 		default:
+			s.onUnknown()
 			// Only the text of the cause. Callers look for refusals in an error, and for
 			// the end of a context, and must not find one here.
 			return nil, fmt.Errorf("commit: %w: %s", ErrOutcomeUnknown, logsafe.Error(err))

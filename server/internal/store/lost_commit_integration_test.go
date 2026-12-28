@@ -25,12 +25,15 @@ type unsure struct {
 	line      testutil.DatabaseLine
 	store     *store.Store
 	published messages
+	unknown   int // how often OnOutcomeUnknown was called
 }
 
 func newUnsure(t *testing.T) *unsure {
 	u := &unsure{t: t, pool: testutil.NewDB(t)}
 	newSessions(t, u.pool, "s")
 	u.store = store.New(u.line.Pool(t, u.pool, 2), publisherFunc(u.published.add))
+	u.store.OnOutcomeUnknown(func() { u.unknown++ })
+	t.Cleanup(func() { assert.Zero(t, u.unknown, "called for something that is known") })
 	return u
 }
 
@@ -120,8 +123,8 @@ func TestInSession_TheServerStops_TheDatabaseIsAskedOnce(t *testing.T) {
 	assert.Equal(t, "2", u.title())
 }
 
-// requireUnknown checks that nobody can take the error for anything else, and that nothing
-// was published.
+// requireUnknown checks that nobody can take the error for anything else, that nothing was
+// published, and that this was said once.
 func (u *unsure) requireUnknown(err error) {
 	u.t.Helper()
 	require.ErrorIs(u.t, err, store.ErrOutcomeUnknown)
@@ -130,4 +133,6 @@ func (u *unsure) requireUnknown(err error) {
 	assert.NotErrorIs(u.t, err, store.ErrNotFound)
 	assert.False(u.t, store.IsContentError(err))
 	assert.Empty(u.t, u.published.list)
+	assert.Equal(u.t, 1, u.unknown)
+	u.unknown = 0
 }

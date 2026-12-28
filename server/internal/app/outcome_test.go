@@ -138,3 +138,30 @@ func TestOutcomeUnknown_WhatAMachineReports_IsNotConfirmed(t *testing.T) {
 		})
 	}
 }
+
+// Nobody has sent the command or told the pages, as nobody knew that there was anything
+// to tell. The machine and the pages are still connected and have nothing to say, so they
+// would never find out by themselves.
+func TestOutcomeUnknown_ItWasCarriedOut_TheMachineAndThePagesLearnOfIt(t *testing.T) {
+	c := newCenter(t, forgetful)
+	b := c.signIn()
+	m := c.addMachine(b)
+	m.connect()
+	session := m.addSession(b)
+	page := c.watch(b, session)
+	page.Subscribe("none")
+	testutil.Pushed[protocol.SessionRemovedPush](page) // so the first subscription has committed, which it does after its answer
+
+	c.line.BreakAtCommit(true, true)
+	requireUnknown(t, b.Send("POST", "/sessions/"+session+"/prompt", `{"text":"a secret question"}`))
+	m.ExpectClosed()
+	page.ExpectClosed()
+	c.repair()
+
+	prompted := c.Text(`SELECT id FROM command WHERE kind = 'prompt'`)
+	assert.Equal(t, []string{prompted}, m.connect())
+	m.settle(protocol.CommandsState{Unseen: []string{prompted}})
+	again, _ := command[protocol.PromptParams](m, protocol.CommandKindPrompt)
+	assert.Equal(t, prompted, again)
+	m.done(prompted, protocol.PromptResult{NativeSessionID: "native"})
+}

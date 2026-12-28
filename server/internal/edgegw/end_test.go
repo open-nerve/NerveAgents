@@ -29,6 +29,19 @@ func TestDisconnect_ClosesTheConnection(t *testing.T) {
 	assert.False(t, other.Closed())
 }
 
+func TestDisconnectAll_ClosesTheConnections_AndTakesNewOnes(t *testing.T) {
+	s := newSite(t, quiet)
+	s.gateway.DisconnectAll()
+	first, second := s.connect("m1"), s.connect("m2")
+	s.gateway.DisconnectAll()
+	first.ExpectClosed()
+	second.ExpectClosed()
+	s.wait("m1", "offline", 1)
+	s.wait("m2", "offline", 1)
+	s.connect("m1")
+	assert.True(t, s.gateway.Online("m1"))
+}
+
 // The machine can give a reason, which is a text like any other.
 func TestLog_SaysWhyAConnectionHasEnded_WithoutTheWordsOfTheMachine(t *testing.T) {
 	const content = "what-the-machine-says"

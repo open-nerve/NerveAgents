@@ -111,6 +111,13 @@ func start(ctx context.Context, d Deps, l limits) (*App, error) {
 
 	st := store.New(d.Pool, a.pages)
 	st.SetEndTimeout(l.commit)
+	// Whoever connects again starts from what the database says: the machines are asked about
+	// their commands, and the pages fetch everything.
+	st.OnOutcomeUnknown(func() {
+		slog.Warn("all connections are ended, as nobody knows what is stored")
+		a.gateway.DisconnectAll()
+		a.pages.DisconnectAll()
+	})
 	a.auth = auth.New(st, d.Config.PublicURL, d.Version, d.Now)
 	a.auth.OnRevoked(a.pages.CloseWebSessions)
 	workers := machines.New(st, a.gateway.Online, d.Now)

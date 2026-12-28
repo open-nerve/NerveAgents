@@ -209,6 +209,16 @@ func (g *Gateway) Disconnect(machineID string) {
 	}
 }
 
+// DisconnectAll is Disconnect for all machines. They connect again by themselves.
+func (g *Gateway) DisconnectAll() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, m := range g.machines {
+		m.active.end(errDisconnected)
+		m.next.end(errDisconnected)
+	}
+}
+
 // End ends all connections and refuses new ones, and does not wait for that. What fails
 // in a callback from then on does not count as a fault.
 func (g *Gateway) End() {
