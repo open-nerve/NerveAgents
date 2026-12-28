@@ -16,7 +16,8 @@
 //	1001  the server is stopping
 //	1008  the page has sent something that is not in the protocol, or wants to watch too many sessions
 //	1009  the page has sent a message that is too long
-//	1013  the page is too slow, or the server could not look for a session
+//	1013  the page is too slow, or may have missed something for another reason, or the server
+//	      could not look for a session
 package webws
 
 import (

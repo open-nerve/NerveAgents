@@ -6,7 +6,9 @@
 SELECT * FROM idempotency_key WHERE key = @key AND created_at > @after;
 
 -- The session of a request can be unknown, or be going at this moment. Then the key
--- stays without one: the answer can only be that there is no such session.
+-- stays without one, and is kept as long as all others. That does no harm: the answer
+-- says that there is no such session or, if the server has stopped meanwhile, that the
+-- outcome is unknown. Nothing of the session is in it.
 -- name: CreateIdempotencyKey :exec
 INSERT INTO idempotency_key (key, request_hash, created_at, session_id) VALUES (@key, @request_hash, @created_at, (
     SELECT id FROM session WHERE id = sqlc.narg(session_id)::text FOR KEY SHARE SKIP LOCKED

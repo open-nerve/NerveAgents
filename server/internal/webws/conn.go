@@ -133,8 +133,8 @@ func (c *conn) checkLogin() error {
 // refuse answers a request that does not become a connection.
 func refuse(w http.ResponseWriter, r *http.Request, reason error) {
 	switch {
-	case errors.Is(reason, errStopping):
-		http.Error(w, errStopping.Error(), http.StatusServiceUnavailable)
+	case errors.Is(reason, errStopping), errors.Is(reason, errOutOfDate): // which is no fault
+		http.Error(w, reason.Error(), http.StatusServiceUnavailable)
 	case errors.Is(reason, errLoginEnded):
 		httpx.WriteError(w, r, apierr.New(protocol.ErrorCodeUnauthorized, "sign in first"))
 	default:

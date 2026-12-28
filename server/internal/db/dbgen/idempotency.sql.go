@@ -24,7 +24,9 @@ type CreateIdempotencyKeyParams struct {
 }
 
 // The session of a request can be unknown, or be going at this moment. Then the key
-// stays without one: the answer can only be that there is no such session.
+// stays without one, and is kept as long as all others. That does no harm: the answer
+// says that there is no such session or, if the server has stopped meanwhile, that the
+// outcome is unknown. Nothing of the session is in it.
 func (q *Queries) CreateIdempotencyKey(ctx context.Context, arg CreateIdempotencyKeyParams) error {
 	_, err := q.db.Exec(ctx, createIdempotencyKey,
 		arg.Key,

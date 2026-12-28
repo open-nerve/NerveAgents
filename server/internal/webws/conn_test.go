@@ -73,6 +73,16 @@ func TestConnect_TheServerStopsMeanwhile_IsRefused(t *testing.T) {
 	assert.ErrorIs(t, <-stopped, context.Canceled)
 }
 
+// It connects again by itself, like all the others. Nothing has gone wrong here.
+func TestConnect_AllAreDisconnectedMeanwhile_IsRefused(t *testing.T) {
+	s := newSite(t, webws.Options{})
+	s.checking = s.hub.DisconnectAll
+	assert.Equal(t, 503, s.refused("owner").StatusCode)
+	assert.NotContains(t, s.log.String(), "a request failed")
+	s.set(func() { s.checking = nil })
+	assert.False(t, s.page().Closed())
+}
+
 func TestKeepalive(t *testing.T) {
 	s := newSite(t, webws.Options{KeepaliveInterval: 10 * time.Millisecond})
 	page := s.page()
