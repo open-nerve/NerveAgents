@@ -1,3 +1,7 @@
+import { Buffer } from 'node:buffer'
+import process from 'node:process'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { describe, expect, it } from 'vitest'
 import { agentText, Translator } from '../../src/driver/acp/translate.js'
 
@@ -343,6 +347,51 @@ describe('tool calls', () => {
       expect(events).toEqual(toolCall.rawInput ? [done('m1')] : [])
     }
     expect(ask(t, { title: 'Next' }).title).toBe('Next')
+  })
+})
+
+describe('a finished tool call', () => {
+  const edit = (id: string, text: string) => ({
+    ...{ ...tool, toolCallId: id, kind: 'edit', title: 'Edit', rawInput: { text } },
+    content: [{ type: 'diff', path: '/w/a', oldText: text, newText: text, ...update }],
+    locations: [{ path: '/w/a' }],
+  })
+  const end = (toolCallId: string, status: string) => ({
+    ...{ sessionUpdate: 'tool_call_update', toolCallId, status },
+  })
+
+  it.each(['completed', 'failed'])('keeps its kind, title and status: %s', (status) => {
+    const t = new Translator()
+    t.update(edit('t1', 'x'))
+    expect(ask(t, { toolCallId: 't1' }).detail).not.toEqual({})
+    t.update(end('t1', status))
+    const kept = { toolKind: 'edit', title: 'Edit', status }
+    expect(t.update({ sessionUpdate: 'tool_call_update', toolCallId: 't1' })).toMatchObject([kept])
+    // 适配器自己这时也忘了它的内容，不会再为它问；真问了，也只有请求自己带的
+    expect(ask(t, { toolCallId: 't1' })).toMatchObject({ toolKind: 'edit', title: 'Edit' })
+    expect(ask(t, { toolCallId: 't1' }).detail).toEqual({})
+  })
+
+  it('does not hold on to the contents of files until the turn ends', () => {
+    setFlagsFromString('--expose-gc')
+    const collect = runInNewContext('gc') as () => void
+    const heapMiB = () => {
+      collect()
+      return process.memoryUsage().heapUsed / 1024 / 1024
+    }
+    const t = new Translator()
+    const before = heapMiB()
+    // 每次都是新的一份，都留着的话是 60 × 0.5 MiB
+    const content = () => Buffer.alloc(512 * 1024, 'x').toString('latin1')
+    for (let i = 0; i < 60; i++) {
+      t.update(edit(`t${i}`, content()))
+      t.update(end(`t${i}`, 'completed'))
+      // 结束之后才来的内容，也不留
+      t.update({ ...edit(`t${i}`, content()), sessionUpdate: 'tool_call_update' })
+    }
+    expect(heapMiB() - before).toBeLessThan(10)
+    // 用着它，免得连它一起回收了
+    expect(t.boundary()).toEqual([])
   })
 })
 

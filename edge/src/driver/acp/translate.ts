@@ -355,8 +355,10 @@ export class Translator {
     // 已知工具调用的进度更新不打断正在说的话
     const events = before && update.sessionUpdate === 'tool_call_update' ? [] : this.endMessage()
     const state = merge(before, update)
-    this.tools.set(toolCallId, state)
-    const { kind: toolKind, title, status } = state
-    return [...events, { type: 'activity', toolCallId, toolKind, title, status }]
+    const { kind, title, status } = state
+    // 结束了就不会再为它要审批，适配器自己这时也只留这几样。改动里是整个文件，不能留到回合结束
+    const finished = status === 'completed' || status === 'failed'
+    this.tools.set(toolCallId, finished ? { kind, title, status } : state)
+    return [...events, { type: 'activity', toolCallId, toolKind: kind, title, status }]
   }
 }
