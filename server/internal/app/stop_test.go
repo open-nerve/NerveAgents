@@ -60,6 +60,7 @@ func TestClose_OpenWebSockets_EndAtOnce(t *testing.T) {
 	assert.Equal(t, websocket.StatusGoingAway, page.ExpectClosed())
 	assert.Equal(t, websocket.StatusGoingAway, idle.ExpectClosed())
 	nothingRunning(t)
+	assert.Contains(t, c.log.String(), `"msg":"the server ends its work","open":0`, "they are no requests")
 	assert.NotContains(t, c.log.String(), "cut off")
 }
 
@@ -231,6 +232,7 @@ func TestClose_DuringACommit_WaitsForIt(t *testing.T) {
 
 	stopped := c.stopping()
 	c.logged("what is still going on is cut off")
+	m.ExpectClosed() // although the request is still open
 	testutil.MustWait(t, stopped)
 	release()
 	assert.Equal(t, http.StatusOK, testutil.Receive(t, "the answer", renaming).Code)
@@ -264,6 +266,21 @@ func TestClose_DuringCallbacks_CutsThemOff(t *testing.T) {
 	assert.Less(t, time.Since(begun), 9*time.Second, "the queries have a limit too, of 10 seconds")
 	m.ExpectClosed()
 	nothingRunning(t)
+	release()
+}
+
+func TestClose_WhileAMachineIsAnnounced_CutsThatOff(t *testing.T) {
+	c := newCenter(t, impatient)
+	m := c.addMachine(c.signIn())
+	m.connect()
+	release := c.Lock(`LOCK TABLE machine`)
+	m.Close()
+	c.WaitForBlocked(1)
+	begun := time.Now()
+	c.stop()
+	assert.Less(t, time.Since(begun), 9*time.Second, "an announcement has a limit too, of 10 seconds")
+	nothingRunning(t)
+	assert.Empty(t, c.faults())
 	release()
 }
 
