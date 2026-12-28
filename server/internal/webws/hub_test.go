@@ -2,6 +2,7 @@ package webws_test
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,6 +95,35 @@ func TestPublish_ReachesThePagesThatItIsFor_InOrder(t *testing.T) {
 	s.hub.Publish(push.Event{Message: machineRemoved("m3")})
 	for _, page := range []*testutil.WebClient{first, second, none} {
 		assert.Equal(t, machineRemoved("m3"), testutil.Pushed[any](page), "and nothing else before it")
+	}
+}
+
+// A machine that was away brings what it has kept in batches of up to 500 records.
+// Each of them is one transaction and one Publish, which is faster than any page.
+func TestPublish_TwoLargeBatches_ReachAPageThatReads(t *testing.T) {
+	s := newSite(t, webws.Options{KeepaliveInterval: time.Hour})
+	s.add("s1", m1)
+	pages := make([]*testutil.WebClient, 5)
+	for i := range pages {
+		pages[i] = s.page()
+		pages[i].Subscribe("s1")
+		testutil.Pushed[protocol.SessionPush](pages[i])
+	}
+	text := strings.Repeat("a secret text ", 70) // about 1 KiB
+	var batches [2][]push.Event
+	for i := range 1000 {
+		batches[i/500] = append(batches[i/500], record("s1", i+1, text))
+	}
+	s.hub.Publish(batches[0]...)
+	s.hub.Publish(batches[1]...)
+	for _, page := range pages {
+		for i := range 1000 {
+			require.Equal(t, record("s1", i+1, text).Message, testutil.Pushed[any](page))
+		}
+	}
+	s.approve("s1")
+	for _, page := range pages {
+		assert.Equal(t, approval("s1", 1).Message, testutil.Pushed[any](page), "it is still connected")
 	}
 }
 

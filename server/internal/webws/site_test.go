@@ -242,6 +242,20 @@ func approval(sessionID string, version int) push.Event {
 	}}
 }
 
+// record is what an agent has written.
+func record(sessionID string, id int, text string) push.Event {
+	body, err := protocol.Marshal(protocol.AgentMessageBody{Text: text})
+	if err != nil {
+		panic(err)
+	}
+	message := "m"
+	return push.Event{SessionID: sessionID, Message: protocol.RecordPush{
+		Type: protocol.RecordPushTypeRecord, SessionID: sessionID, Record: protocol.TimelineRecord{
+			ID: int64(id), TurnID: "t", At: "2026-01-02T03:04:05.678Z", Kind: "agent_message", MessageID: &message, Body: body,
+		},
+	}}
+}
+
 func sessionPush(id string, version int) protocol.SessionPush {
 	return protocol.SessionPush{Type: protocol.SessionPushTypeSession, Session: view(id, version)}
 }

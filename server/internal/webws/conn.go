@@ -25,8 +25,11 @@ import (
 const (
 	maxMessage = 16 << 10 // of a page, in bytes
 
-	// What may wait to be sent on a connection.
-	maxQueued      = 256
+	// What may wait to be sent on a connection. The records of a machine come in
+	// batches of up to 500, and all events of a batch at once, faster than anybody can
+	// write them. So the number has to be several times that, or a page would count as
+	// slow however fast it is.
+	maxQueued      = 2048
 	maxQueuedBytes = 16 << 20
 
 	// lastWord is how long a message that is on its way, and the status for the page,

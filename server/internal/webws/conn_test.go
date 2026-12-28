@@ -178,29 +178,43 @@ func TestSubscribe_WaitsForTheSession_TheRestGoesOn(t *testing.T) {
 }
 
 func TestSlowPage_IsClosed_AndNobodyWaitsForIt(t *testing.T) {
-	long := sessionPush("s1", 0)
-	title := strings.Repeat("x", 1<<20)
-	long.Session.Title = &title
 	for name, tc := range map[string]struct {
-		message protocol.SessionPush
-		count   int // that is too much, together with the one that is on its way
+		event push.Event
+		fit   int // so many can wait
 	}{
-		"many messages": {sessionPush("s1", 0), 258},
-		"many bytes":    {long, 17},
+		"many messages": {approval("s1", 1), 2048},                         // of less than 1 MiB together
+		"many bytes":    {record("s1", 1, strings.Repeat("x", 1<<20)), 15}, // of a little more than 1 MiB each
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newSite(t, webws.Options{WriteTimeout: time.Hour, KeepaliveInterval: time.Hour})
+			s.add("s1", m1)
+			s.add("s2", m1)
 			slow, other := s.slowPage(), s.page()
+			slow.Subscribe("s1")
+			testutil.Pushed[protocol.SessionPush](slow)
+			other.Subscribe("s2")
+			testutil.Pushed[protocol.SessionPush](other)
+			publish := func(count int) {
+				t.Helper()
+				published := make(chan struct{})
+				go func() {
+					defer close(published)
+					for range count {
+						s.hub.Publish(tc.event, approval("s2", 1))
+						testutil.Pushed[protocol.ApprovalPush](other)
+					}
+				}()
+				testutil.Receive(t, "the end of publishing", published)
+			}
 			s.network.Lock()
-			published := make(chan struct{})
-			go func() {
-				defer close(published)
-				for range tc.count {
-					s.hub.Publish(push.Event{Message: tc.message})
-					testutil.Pushed[protocol.SessionPush](other) // keeps up
-				}
-			}()
-			testutil.Receive(t, "the end of publishing", published)
+			publish(tc.fit)
+			s.network.Unlock()
+			for range tc.fit {
+				require.Equal(t, tc.event.Message, testutil.Pushed[any](slow))
+			}
+
+			s.network.Lock()
+			publish(tc.fit + 2) // one is on its way, and one is too many
 			slow.ExpectClosed()
 			assert.False(t, other.Closed())
 			s.network.Unlock()
@@ -213,12 +227,12 @@ func TestSlowPage_IsClosed_AndNobodyWaitsForIt(t *testing.T) {
 // Text while it is being written must not take the place of what is needed.
 func TestSlowPage_LiveContentLeavesHalfOfTheQueue(t *testing.T) {
 	for name, tc := range map[string]struct {
-		text    string
-		most    int // that can wait, together with one that is on its way
-		publish int
+		text   string
+		most   int // that can wait, together with one that is on its way
+		events int // that have room beside that
 	}{
-		"many messages": {"text", 129, 300},
-		"many bytes":    {strings.Repeat("x", 1<<20), 8, 20}, // of a little more than 1 MiB each
+		"many messages": {"text", 1025, 1023},
+		"many bytes":    {strings.Repeat("x", 1<<20), 8, 1023}, // of a little more than 1 MiB each
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newSite(t, webws.Options{WriteTimeout: time.Hour, KeepaliveInterval: time.Hour})
@@ -227,14 +241,14 @@ func TestSlowPage_LiveContentLeavesHalfOfTheQueue(t *testing.T) {
 			page.Subscribe("s1")
 			testutil.Pushed[protocol.SessionPush](page)
 			s.network.Lock()
-			for range tc.publish {
+			for range tc.most + 10 {
 				s.hub.PublishLive(delta("s1", tc.text))
 			}
-			for range 127 {
+			for range tc.events {
 				s.approve("s1")
 			}
 			s.network.Unlock()
-			for i := range 127 {
+			for i := range tc.events {
 				require.Equal(t, approval("s1", i+1).Message, testutil.Pushed[protocol.ApprovalPush](page))
 			}
 			live := len(page.Left())
