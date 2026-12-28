@@ -103,7 +103,7 @@ func (q *Queries) ListMachines(ctx context.Context) ([]Machine, error) {
 }
 
 const renameMachine = `-- name: RenameMachine :one
-UPDATE machine SET name = $1 WHERE id = $2 RETURNING id, name, credential_hash, edge_version, protocol_version, os, agents, created_at, last_seen_at
+UPDATE machine SET name = $1 WHERE id = $2 AND credential_hash <> ''::bytea RETURNING id, name, credential_hash, edge_version, protocol_version, os, agents, created_at, last_seen_at
 `
 
 type RenameMachineParams struct {
@@ -111,6 +111,9 @@ type RenameMachineParams struct {
 	ID   string
 }
 
+// A machine whose credential is revoked is being removed: for every change but
+// the removal it does not exist. The condition also keeps these statements from
+// waiting for the deletion, which holds the row.
 func (q *Queries) RenameMachine(ctx context.Context, arg RenameMachineParams) (Machine, error) {
 	row := q.db.QueryRow(ctx, renameMachine, arg.Name, arg.ID)
 	var i Machine
@@ -142,7 +145,7 @@ func (q *Queries) RevokeMachineCredential(ctx context.Context, id string) (int64
 }
 
 const setMachineSeen = `-- name: SetMachineSeen :execrows
-UPDATE machine SET last_seen_at = $1::timestamptz WHERE id = $2
+UPDATE machine SET last_seen_at = $1::timestamptz WHERE id = $2 AND credential_hash <> ''::bytea
 `
 
 type SetMachineSeenParams struct {
@@ -159,7 +162,7 @@ func (q *Queries) SetMachineSeen(ctx context.Context, arg SetMachineSeenParams) 
 }
 
 const setMachineStatus = `-- name: SetMachineStatus :execrows
-UPDATE machine SET os = $1::jsonb, agents = $2::jsonb WHERE id = $3
+UPDATE machine SET os = $1::jsonb, agents = $2::jsonb WHERE id = $3 AND credential_hash <> ''::bytea
 `
 
 type SetMachineStatusParams struct {

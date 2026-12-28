@@ -8,8 +8,11 @@ SELECT * FROM machine WHERE id = @id;
 -- name: ListMachines :many
 SELECT * FROM machine ORDER BY created_at, id;
 
+-- A machine whose credential is revoked is being removed: for every change but
+-- the removal it does not exist. The condition also keeps these statements from
+-- waiting for the deletion, which holds the row.
 -- name: RenameMachine :one
-UPDATE machine SET name = @name WHERE id = @id RETURNING *;
+UPDATE machine SET name = @name WHERE id = @id AND credential_hash <> ''::bytea RETURNING *;
 
 -- No credential has an empty hash, so none is accepted any more.
 -- name: RevokeMachineCredential :execrows
@@ -24,7 +27,7 @@ UPDATE machine SET edge_version = @edge_version::text, protocol_version = @proto
 WHERE id = @id AND credential_hash = @credential_hash;
 
 -- name: SetMachineStatus :execrows
-UPDATE machine SET os = @os::jsonb, agents = @agents::jsonb WHERE id = @id;
+UPDATE machine SET os = @os::jsonb, agents = @agents::jsonb WHERE id = @id AND credential_hash <> ''::bytea;
 
 -- name: SetMachineSeen :execrows
-UPDATE machine SET last_seen_at = @now::timestamptz WHERE id = @id;
+UPDATE machine SET last_seen_at = @now::timestamptz WHERE id = @id AND credential_hash <> ''::bytea;

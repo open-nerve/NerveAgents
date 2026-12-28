@@ -396,20 +396,39 @@ func TestUpdateStatus_TextsAreCutAndNeverRefused(t *testing.T) {
 		OS: protocol.MachineOS{Platform: long, Arch: long, Hostname: long},
 		Agents: []protocol.AgentStatus{
 			{Kind: protocol.AgentKindCodex, Version: &long, MinVersion: &long, VerifiedVersion: &long, Plan: &long},
-			{Kind: protocol.AgentKindCodex, Version: &empty, MinVersion: &empty, VerifiedVersion: &empty, Plan: &empty},
 		},
 	}))
 	machine := s.get(id)
 	assert.Equal(t, &protocol.MachineOS{Platform: cut, Arch: cut, Hostname: cut}, machine.OS)
 	assert.Equal(t, []protocol.AgentStatus{
 		{Kind: protocol.AgentKindCodex, Version: &cut, MinVersion: &cut, VerifiedVersion: &cut, Plan: &cut},
-		{Kind: protocol.AgentKindCodex},
 	}, machine.Agents)
+
+	require.NoError(t, s.machines.UpdateStatus(t.Context(), id, &protocol.MachineStatus{
+		OS: linux,
+		Agents: []protocol.AgentStatus{
+			{Kind: protocol.AgentKindCodex, Version: &empty, MinVersion: &empty, VerifiedVersion: &empty, Plan: &empty},
+		},
+	}))
+	assert.Equal(t, []protocol.AgentStatus{{Kind: protocol.AgentKindCodex}}, s.get(id).Agents)
 
 	require.NoError(t, s.machines.UpdateStatus(t.Context(), id, &protocol.MachineStatus{
 		OS: protocol.MachineOS{Platform: empty, Arch: empty, Hostname: empty},
 	}))
 	assert.Equal(t, &protocol.MachineOS{Platform: "unknown", Arch: "unknown", Hostname: "machine"}, s.get(id).OS)
+}
+
+// The list has no bound of its own, but there are only so many kinds.
+func TestUpdateStatus_KeepsTheFirstAgentOfEachKind(t *testing.T) {
+	s := newSite(t)
+	id, _ := s.add(linux)
+	first, later := "1", "2"
+	agents := []protocol.AgentStatus{{Kind: protocol.AgentKindCodex, Installed: true, Version: &first}}
+	for range 1000 {
+		agents = append(agents, protocol.AgentStatus{Kind: protocol.AgentKindCodex, Version: &later})
+	}
+	require.NoError(t, s.machines.UpdateStatus(t.Context(), id, &protocol.MachineStatus{OS: linux, Agents: agents}))
+	assert.Equal(t, agents[:1], s.get(id).Agents)
 }
 
 func TestHello_EdgeVersionIsCut(t *testing.T) {
@@ -782,6 +801,123 @@ func TestRemove_ClientGoesAwayBetweenTheSteps_IsFinished(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, s.send("DELETE", "/machines/"+id, "", until(ctx)).Code)
 	assert.Error(t, ctx.Err())
 	assert.Equal(t, []push.Event{removedPush(id)}, s.events(n))
+}
+
+// holdByChild keeps the deletion of the machine waiting, at one of the rows
+// that go with it, until release.
+func (s *site) holdByChild(id string) (release func()) {
+	s.t.Helper()
+	s.execute(`INSERT INTO project (id, machine_id, path, name, created_at) VALUES ('p', $1, '/p', 'p', now())`, id)
+	tx, err := s.pool.Begin(s.t.Context())
+	require.NoError(s.t, err)
+	s.t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	_, err = tx.Exec(s.t.Context(), `SELECT FROM project FOR UPDATE`)
+	require.NoError(s.t, err)
+	return func() { require.NoError(s.t, tx.Commit(s.t.Context())) }
+}
+
+// requireNoMachine checks that whatever is not a removal treats the machine as
+// gone, at once, and leaves it as it is.
+func (s *site) requireNoMachine(id string) {
+	s.t.Helper()
+	before, n := s.get(id), s.count()
+	// Waiting for the row would take longer than this.
+	ctx, cancel := context.WithTimeout(s.t.Context(), 5*time.Second)
+	defer cancel()
+	assert.ErrorIs(s.t, s.machines.Seen(ctx, id), store.ErrNotFound)
+	start := time.Now()
+	err := s.machines.UpdateStatus(ctx, id, &protocol.MachineStatus{
+		OS: protocol.MachineOS{Platform: "other", Arch: "other", Hostname: "other"},
+	})
+	assert.ErrorIs(s.t, err, store.ErrNotFound)
+	requireError(s.t, s.rename(id, "other", until(ctx)), 404, protocol.ErrorCodeMachineNotFound)
+	assert.Less(s.t, time.Since(start), 5*time.Second)
+	assert.Equal(s.t, before, s.get(id))
+	assert.Empty(s.t, s.events(n))
+}
+
+func TestRemove_WhileTheDataIsDeleted_TheMachineIsGoneForEverythingElse(t *testing.T) {
+	s := newSite(t)
+	id, _ := s.add(linux)
+	release := s.holdByChild(id)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- s.send("DELETE", "/machines/"+id, "") }()
+	s.waitFor(blocked)
+
+	s.requireNoMachine(id)
+
+	release()
+	assert.Equal(t, http.StatusNoContent, (<-done).Code)
+}
+
+func TestRemove_AfterAFailedDeletion_TheMachineIsGoneForEverythingElse(t *testing.T) {
+	s := newSite(t)
+	id, _ := s.add(linux)
+	release := s.holdByChild(id)
+	s.machines.SetDeleteTimeout(100 * time.Millisecond)
+	requireError(t, s.send("DELETE", "/machines/"+id, ""), 500, protocol.ErrorCodeInternal)
+	release()
+
+	s.requireNoMachine(id)
+}
+
+// remove starts to remove the machine and returns what will come of it.
+func (s *site) remove(ctx context.Context, id string) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- s.machines.Remove(ctx, id) }()
+	return done
+}
+
+func (s *site) waitForFollowers(id string, n int) {
+	s.t.Helper()
+	require.Eventually(s.t, func() bool { return s.machines.Followers(id) == n }, timeout, time.Millisecond)
+}
+
+// A proxy gives up on a long request, and the user clicks again.
+func TestRemove_AgainWhileItRuns_SharesTheRunAndItsResult(t *testing.T) {
+	s := newSite(t)
+	id, _ := s.add(linux)
+	n := s.count()
+	release := s.holdByChild(id)
+	ctx, cancel := context.WithCancel(t.Context())
+	first := s.remove(ctx, id)
+	s.waitFor(blocked)
+	cancel() // the run goes on all the same
+
+	second := s.remove(t.Context(), id)
+	leaving, leave := context.WithCancel(t.Context())
+	third := s.remove(leaving, id)
+	s.waitForFollowers(id, 2)
+	// Those who wait hold no connection: there is the run's and the one of the lock.
+	assert.EqualValues(t, 2, s.pool.Stat().AcquiredConns())
+	leave()
+	assert.ErrorIs(t, <-third, context.Canceled)
+	mustWait(t, second)
+
+	release()
+	assert.NoError(t, <-first)
+	assert.NoError(t, <-second)
+	assert.Equal(t, []string{id}, s.allRemoved())
+	assert.Equal(t, []push.Event{removedPush(id)}, s.events(n))
+}
+
+func TestRemove_AgainAfterAFailedOne_StartsAnew(t *testing.T) {
+	s := newSite(t)
+	id, _ := s.add(linux)
+	release := s.holdByChild(id)
+	s.machines.SetDeleteTimeout(2 * time.Second)
+	first := s.remove(t.Context(), id)
+	s.waitFor(blocked)
+	second := s.remove(t.Context(), id)
+	s.waitForFollowers(id, 1)
+	failure := <-first
+	assert.Error(t, failure)
+	assert.Equal(t, failure, <-second)
+
+	release()
+	s.machines.SetDeleteTimeout(timeout)
+	assert.NoError(t, <-s.remove(t.Context(), id))
+	assert.Equal(t, []string{id, id}, s.allRemoved())
 }
 
 // failCommit makes the transaction that deletes a machine fail when it commits.

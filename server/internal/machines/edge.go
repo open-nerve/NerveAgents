@@ -79,7 +79,8 @@ func credentialInvalid() *protocol.HelloRejected {
 }
 
 // UpdateStatus stores what the machine has found on itself, and announces it.
-// It returns store.ErrNotFound if there is no such machine.
+// It returns store.ErrNotFound, and stores nothing, if there is no such machine
+// or it is being removed.
 func (s *Service) UpdateStatus(ctx context.Context, machineID string, status *protocol.MachineStatus) error {
 	if !ids.Valid(machineID) {
 		return store.ErrNotFound
@@ -106,7 +107,8 @@ func (s *Service) UpdateStatus(ctx context.Context, machineID string, status *pr
 }
 
 // Seen notes that the machine has just been heard from. It returns
-// store.ErrNotFound if there is no such machine.
+// store.ErrNotFound if there is no such machine or it is being removed, so that
+// a connection that it still has can be closed.
 func (s *Service) Seen(ctx context.Context, machineID string) error {
 	if !ids.Valid(machineID) {
 		return store.ErrNotFound

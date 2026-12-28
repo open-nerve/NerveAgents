@@ -26,15 +26,21 @@ func reportedOS(os protocol.MachineOS) protocol.MachineOS {
 	}
 }
 
-// reportedAgents leaves out a text of which nothing is left. It returns a list
-// also for none, as the column takes no null, nor do the pages.
+// reportedAgents keeps the first entry of each kind, which bounds the list, and
+// leaves out a text of which nothing is left. It returns a list also for none, as
+// the column takes no null, nor do the pages.
 func reportedAgents(agents []protocol.AgentStatus) []protocol.AgentStatus {
-	fitted := append([]protocol.AgentStatus{}, agents...) // not the caller's
-	for i := range fitted {
-		agent := &fitted[i]
+	fitted := []protocol.AgentStatus{}
+	seen := map[protocol.AgentKind]bool{}
+	for _, agent := range agents { // a copy of each: they are the caller's
+		if seen[agent.Kind] {
+			continue
+		}
+		seen[agent.Kind] = true
 		for _, text := range []**string{&agent.Version, &agent.MinVersion, &agent.VerifiedVersion, &agent.Plan} {
 			*text = reportedOptional(*text)
 		}
+		fitted = append(fitted, agent)
 	}
 	return fitted
 }
