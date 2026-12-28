@@ -104,6 +104,25 @@ func TestHello_CannotBeChecked_IsNotAnswered(t *testing.T) {
 	}
 }
 
+// Anybody can send something bad all the time. That must not hide from the owner
+// that the server itself has a problem.
+func TestHello_CannotBeChecked_IsLoggedBesideWhatStrangersCause(t *testing.T) {
+	const message = "a machine cannot connect"
+	s := newSite(t, quiet)
+	s.hello = func(context.Context, *protocol.Hello) (*protocol.HelloRejected, error) {
+		return nil, errors.New("the database is down")
+	}
+	stranger := testutil.DialEdge(t, s.url)
+	stranger.SendRaw([]byte("{}"))
+	require.Eventually(t, func() bool { return len(s.logged(message)) == 1 }, timeout, time.Millisecond)
+
+	c := testutil.DialEdge(t, s.url)
+	c.Hello("m1", secret)
+	c.ExpectClosed()
+	require.Eventually(t, func() bool { return len(s.logged(message)) == 2 }, timeout, time.Millisecond)
+	assert.Contains(t, s.logged(message)[1]["reason"], "the hello cannot be checked")
+}
+
 func TestHello_DoesNotCome_IsClosed(t *testing.T) {
 	o := quiet
 	o.HelloTimeout = 20 * time.Millisecond

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,7 +47,10 @@ func TestHeartbeat_NoAnswer_DisconnectsOnce(t *testing.T) {
 
 func TestHeartbeat_Answered_KeepsAnIdleConnection(t *testing.T) {
 	const interval, limit = 10 * time.Millisecond, time.Second
-	s := newSite(t, beating(interval, limit))
+	o := beating(interval, limit)
+	// These are over with the handshake and with each write.
+	o.HelloTimeout, o.WriteTimeout = limit, limit
+	s := newSite(t, o)
 	var pings atomic.Int64
 	conn := s.plain(&websocket.DialOptions{OnPingReceived: func(context.Context, []byte) bool {
 		pings.Add(1)
@@ -109,27 +113,53 @@ func (c slowConn) Write(p []byte) (written int, err error) {
 	return written + n, err
 }
 
-// While a long message is on its way to a slow machine, the network takes nothing
-// more. The library would close the connection if that kept a ping, or the answer
-// to one, waiting for five seconds.
-func TestHeartbeat_PingsCannotBeWrittenForAWhile_StaysConnected(t *testing.T) {
-	s := newSite(t, beating(10*time.Millisecond, never))
+// onlyMessages is longer than any ping or pong: a network that is held lets these
+// pass until a message is on its way. After that they have to wait behind it.
+const onlyMessages = 200
+
+// While a long message is on its way to a slow machine, neither a ping nor the
+// answer to one gets through. That is no silence of the machine. The library
+// would also close the connection if one of them had to wait for five seconds.
+func TestHeartbeat_LongMessageToTheMachine_StaysConnected(t *testing.T) {
+	const limit, limitOfTheLibrary = time.Second, 5 * time.Second
+	s := newSite(t, beating(10*time.Millisecond, limit))
+	s.network.free = onlyMessages
 	conn := s.deaf("m1")
+	conn.SetReadLimit(-1)
 	readAll(conn)
 	require.NoError(t, conn.Ping(t.Context()))
 
-	// How long the network takes nothing: longer than that for a ping of the
-	// server, which comes first, and then for the answer to one of the machine.
-	const limitOfTheLibrary, more = 5 * time.Second, 300 * time.Millisecond
 	s.network.Lock()
-	time.Sleep(more)
+	require.NoError(t, s.gateway.Send("m1", prompt(1<<20)))
 	pinged := make(chan error, 1)
 	go func() { pinged <- conn.Ping(t.Context()) }()
-	time.Sleep(limitOfTheLibrary + more)
+	time.Sleep(limitOfTheLibrary + limit/2) // the network, not the test, takes this time
 	s.network.Unlock()
 	require.NoError(t, waitFor(t, "the ping of the machine is answered", pinged))
 	require.NoError(t, s.gateway.Send("m1", ack("s", 1)))
 	assert.Equal(t, []string{"hello", "connected", "online"}, s.of("m1"))
+}
+
+// After a message the machine has the whole limit again: it could not answer
+// before, and the end of the message can still be on its way.
+func TestHeartbeat_NoAnswerAfterALongMessage_DisconnectsAfterTheWholeLimit(t *testing.T) {
+	const limit = time.Second
+	s := newSite(t, beating(10*time.Millisecond, limit))
+	s.network.free = onlyMessages
+	s.deaf("m1")
+
+	s.network.Lock()
+	unlock := sync.OnceFunc(s.network.Unlock)
+	defer unlock() // also if the test fails before
+	require.NoError(t, s.gateway.Send("m1", prompt(8<<10)))
+	time.Sleep(limit + limit/2) // the network, not the test, takes this time
+	assert.Equal(t, []string{"hello", "connected", "online"}, s.of("m1"))
+
+	written := time.Now()
+	unlock()
+	s.wait("m1", "offline", 1)
+	assert.GreaterOrEqual(t, time.Since(written), limit)
+	assert.Equal(t, []any{"no sign of life from the machine"}, s.disconnections(1))
 }
 
 func TestHeartbeat_PingOfTheMachine_IsAnswered(t *testing.T) {

@@ -46,11 +46,13 @@ func (h heardConn) Read(p []byte) (int, error) {
 // Control frames, by RFC 6455 section 5.5.
 //
 // The library could send them itself, but gives each of them five seconds and
-// closes the connection after that. When a long message is on its way to a slow
-// machine, the network takes nothing more for longer than that. So they are
-// written here, between the messages and with the same limit. Whatever the
-// library writes at the same time, which is only a close frame, is a single
-// Write too, so the two cannot mix.
+// closes the connection after that. They cannot overtake a message, and a long
+// one takes longer than that on its way to a slow machine. So they are written
+// here, between the messages, and wait as long as it takes. No pong can come
+// meanwhile, which is why PongTimeout does not count then: how long a machine
+// may take for a message is only up to WriteTimeout. Whatever the library writes
+// at the same time, which is only a close frame, is a single Write too, so the
+// two cannot mix.
 const (
 	opPing = 0x9
 	opPong = 0xA
@@ -83,13 +85,11 @@ func (c *conn) writeText(data []byte) error {
 	return c.inTime(func() error { return c.ws.Write(context.Background(), websocket.MessageText, data) })
 }
 
-// inTime gives write the limit WriteTimeout.
+// inTime gives write the limit WriteTimeout. It may stay behind, as the next write
+// sets its own.
 func (c *conn) inTime(write func() error) error {
 	if err := c.raw.SetWriteDeadline(time.Now().Add(c.options.WriteTimeout)); err != nil {
 		return err
 	}
-	if err := write(); err != nil {
-		return err
-	}
-	return c.raw.SetWriteDeadline(time.Time{})
+	return write()
 }

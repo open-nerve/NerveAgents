@@ -318,6 +318,8 @@ func TestSend_TheQueueHolds1024Messages(t *testing.T) {
 	s.wait("m1", "offline", 1)
 }
 
+// While a message is being written, signs of life are not asked for, so nothing
+// else would end this.
 func TestSend_NobodyReads_ClosesAfterTheWriteTimeout(t *testing.T) {
 	o := quiet
 	o.WriteTimeout = 100 * time.Millisecond
@@ -331,6 +333,7 @@ func TestSend_NobodyReads_ClosesAfterTheWriteTimeout(t *testing.T) {
 	}
 	s.wait("m1", "offline", 1)
 	assert.Equal(t, 1, count(s.of("m1"), "disconnected"))
+	assert.Contains(t, s.disconnections(1)[0], "cannot write to the machine")
 }
 
 func TestSend_MessageThatTheMachineWouldNotAccept_IsRefused(t *testing.T) {

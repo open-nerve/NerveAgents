@@ -82,7 +82,10 @@ func newSite(t *testing.T, options edgegw.Options) *site {
 
 // heldNetwork is what the server writes to. While a test holds it, it takes
 // nothing, like one whose buffers are full.
-type heldNetwork struct{ sync.RWMutex }
+type heldNetwork struct {
+	sync.RWMutex
+	free int // writes up to this length pass all the same
+}
 
 type heldListener struct {
 	net.Listener
@@ -100,8 +103,10 @@ type heldConn struct {
 }
 
 func (c heldConn) Write(p []byte) (int, error) {
-	c.network.RLock()
-	defer c.network.RUnlock()
+	if len(p) > c.network.free {
+		c.network.RLock()
+		defer c.network.RUnlock()
+	}
 	return c.Conn.Write(p)
 }
 

@@ -36,20 +36,21 @@ type conn struct {
 	others sync.WaitGroup // the goroutines besides that of the request
 
 	incoming chan protocol.EdgeToCenter // read, and not handled yet
-	queue    chan []byte                // encoded, and not written yet
+	queue    chan []byte                // encoded, and not written yet; made once the machine is accepted
 	pongs    chan []byte                // the answer to the latest ping of the machine
 	turn     chan struct{}              // closed when it is the turn of this connection
 
-	began time.Time
-	heard atomic.Int64 // the latest sign of life, as the time since began
+	began   time.Time
+	heard   atomic.Int64 // the latest sign of life, as the time since began
+	writing atomic.Bool  // a message, for which the machine is given time
 }
 
 func newConn(g *Gateway) *conn {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	return &conn{
 		gateway: g, options: g.options, id: ids.New(), ctx: ctx, cancel: cancel,
-		incoming: make(chan protocol.EdgeToCenter), queue: make(chan []byte, queueCapacity),
-		pongs: make(chan []byte, 1), turn: make(chan struct{}), began: time.Now(),
+		incoming: make(chan protocol.EdgeToCenter), pongs: make(chan []byte, 1), turn: make(chan struct{}),
+		began: time.Now(),
 	}
 }
 
@@ -85,7 +86,6 @@ func (c *conn) run(w http.ResponseWriter, r *http.Request) {
 		slog.Info("a machine has disconnected", "machine", c.machine.id, "connection", c.id,
 			"reason", logsafe.Error(context.Cause(c.ctx)))
 	}()
-	c.hear()
 	c.others.Go(c.read)
 	c.others.Go(c.write)
 	c.others.Go(c.watch)
@@ -131,17 +131,17 @@ func (c *conn) receiveHello() *protocol.Hello {
 		}
 	}
 	c.end(closedByPeer(err))
-	c.refuse("", context.Cause(c.ctx))
+	c.refuse(&c.gateway.refused, "", context.Cause(c.ctx))
 	return nil
 }
 
 // refuse logs why a connection is not accepted. As anybody can connect, all of
-// them share one limit.
-func (c *conn) refuse(machineID string, reason error) {
+// them share the limit.
+func (c *conn) refuse(limit *logLimit, machineID string, reason error) {
 	if !ids.Valid(machineID) {
 		machineID = "unknown" // it could be any text
 	}
-	if skipped, ok := c.gateway.refused.allow(); ok {
+	if skipped, ok := limit.allow(); ok {
 		slog.Warn("a machine cannot connect", "machine", machineID, "connection", c.id,
 			"reason", logsafe.Error(reason), "not_logged", skipped)
 	}
@@ -162,21 +162,22 @@ func (c *conn) check(hello *protocol.Hello) bool {
 	}
 	if err != nil {
 		// Never answered: a rejection would stop the edge program for ever.
-		c.refuse(hello.MachineID, fmt.Errorf("the hello cannot be checked: %w", err))
+		c.refuse(&c.gateway.unchecked, hello.MachineID, fmt.Errorf("the hello cannot be checked: %w", err))
 		return false
 	}
 	if rejected != nil {
-		c.refuse(hello.MachineID, c.reject(rejected))
+		c.refuse(&c.gateway.refused, hello.MachineID, c.reject(rejected))
 		return false
 	}
 	accepted, err := protocol.EncodeCenterToEdge(&protocol.HelloOK{
 		Type: protocol.HelloOKTypeHelloOK, ServerVersion: c.options.ServerVersion,
 	})
 	if err != nil {
-		c.refuse(hello.MachineID, fmt.Errorf("encode the answer: %w", err))
+		c.refuse(&c.gateway.unchecked, hello.MachineID, fmt.Errorf("encode the answer: %w", err))
 		return false
 	}
-	c.queue <- accepted // the first message in it, as Send does not know the connection yet
+	c.queue = make(chan []byte, queueCapacity) // not before, as it is large and strangers connect too
+	c.queue <- accepted                        // the first message in it, as Send does not know the connection yet
 	return true
 }
 
@@ -309,6 +310,11 @@ func (c *conn) ignore(data []byte, size int64, reason string) {
 }
 
 // write does all the writing once the machine is accepted.
+//
+// Pings wait behind a message, and a slow machine has nothing to answer until a
+// long one is through. So watch does not count that time. It starts anew
+// afterwards, as buffers on the way can still hold a part of the message. The
+// write has a limit of its own.
 func (c *conn) write() {
 	ping := time.NewTicker(c.options.PingInterval)
 	defer ping.Stop()
@@ -318,7 +324,10 @@ func (c *conn) write() {
 		case <-c.ctx.Done():
 			return
 		case data := <-c.queue:
+			c.writing.Store(true)
 			err = c.writeText(data)
+			c.hear()
+			c.writing.Store(false)
 		case <-ping.C:
 			err = c.writeControl(opPing, nil)
 		case payload := <-c.pongs:
@@ -340,6 +349,10 @@ func (c *conn) watch() {
 		case <-c.ctx.Done():
 			return
 		case <-timer.C:
+			if c.writing.Load() {
+				timer.Reset(c.options.PongTimeout)
+				continue
+			}
 			silence := time.Since(c.began) - time.Duration(c.heard.Load())
 			if silence >= c.options.PongTimeout {
 				c.end(errSilent)
@@ -350,7 +363,7 @@ func (c *conn) watch() {
 	}
 }
 
-// hear notes a sign of life.
+// hear notes a sign of life, or that the time without one starts anew.
 func (c *conn) hear() { c.heard.Store(int64(time.Since(c.began))) }
 
 // closedByPeer replaces the error of a machine that has closed the connection
