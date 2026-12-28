@@ -72,7 +72,8 @@ func (s *Service) changeOption(ctx context.Context, sessionID string, option pro
 			return protocol.Session{}, err
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.options.Timeout) // it does not end by itself, see idempotency.Wrap
+	// The change is made, so not even a stop of the server keeps this back.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.options.Timeout)
 	defer cancel()
 	return s.Get(ctx, sessionID)
 }

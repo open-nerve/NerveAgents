@@ -402,6 +402,19 @@ func TestOptions_TheSessionCannotBeReadAfterwards_IsGivenUp(t *testing.T) {
 	release()
 }
 
+// The option is changed then, and the answer to this request is kept.
+func TestOptions_TheServerStopsWhenTheResultIsThere_AnswersWithIt(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.begun()
+	ctx, stop := testutil.Stoppable(t)
+	id, answered := s.choosing("b", testutil.WithKey("k"), testutil.Until(ctx))
+	s.machine.onAck = stop
+	s.done(id, encoded(protocol.SetOptionResult{Options: options("b", "", "")}))
+	session := testutil.Decode[protocol.Session](t, testutil.Receive(t, "the answer", answered))
+	assert.Equal(t, ptr("b"), session.ChosenOptions.Model)
+	assert.Equal(t, s.get(), session)
+}
+
 func TestTitle_IsThatOfTheUserFromThenOn(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	rename := func(title string) *httptest.ResponseRecorder {
