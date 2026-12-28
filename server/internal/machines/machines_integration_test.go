@@ -519,6 +519,19 @@ func TestSeen_StoresTheTime(t *testing.T) {
 	assert.ErrorIs(t, s.machines.Seen(t.Context(), ids.New()), store.ErrNotFound)
 }
 
+// Seen has to wait for the row if the credential has been revoked just after it
+// began. The deletion can hold the row for minutes.
+func TestSeen_RowIsHeld_IsGivenUp(t *testing.T) {
+	s := newSite(t)
+	id, _ := s.add(linux)
+	s.machines.SetTimeout(100 * time.Millisecond)
+	defer s.lockRow()()
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	assert.ErrorIs(t, s.machines.Seen(ctx, id), context.DeadlineExceeded)
+	assert.NoError(t, ctx.Err(), "it has a limit of its own")
+}
+
 func TestAnnounce_PushesTheMachineAsItIsNow(t *testing.T) {
 	s := newSite(t)
 	id, _ := s.add(linux)
@@ -918,6 +931,31 @@ func TestRemove_AgainAfterAFailedOne_StartsAnew(t *testing.T) {
 	s.machines.SetDeleteTimeout(timeout)
 	assert.NoError(t, <-s.remove(t.Context(), id))
 	assert.Equal(t, []string{id, id}, s.allRemoved())
+}
+
+type brokenPublisher struct{}
+
+func (brokenPublisher) Publish(...push.Event) { panic("broken") }
+
+// The run breaks down in its second step. Those who wait for it must not be told
+// that the machine has been removed.
+func TestRemove_PanicsWhileOthersWait_TheyGetAnError(t *testing.T) {
+	s := newSite(t)
+	id, _ := s.add(linux)
+	s.machines = machines.New(store.New(s.pool, brokenPublisher{}), s.isOnline, s.clock)
+	release := s.holdDeletion()
+	first := make(chan any, 1)
+	go func() {
+		defer func() { first <- recover() }()
+		_ = s.machines.Remove(context.Background(), id)
+	}()
+	s.waitFor(blocked)
+	second := s.remove(t.Context(), id)
+	s.waitForFollowers(id, 1)
+
+	release()
+	assert.Equal(t, "broken", <-first)
+	assert.Error(t, <-second)
 }
 
 // failCommit makes the transaction that deletes a machine fail when it commits.

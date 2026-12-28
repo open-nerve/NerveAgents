@@ -64,10 +64,12 @@ func (s *Service) Remove(ctx context.Context, id string) error {
 
 	// Others depend on this run too, so it is not for this caller to stop.
 	ctx = context.WithoutCancel(ctx)
-	if run.err = s.revoke(ctx, id); run.err == nil {
-		run.err = s.delete(ctx, id)
+	err := s.revoke(ctx, id)
+	if err == nil {
+		err = s.delete(ctx, id)
 	}
-	return run.err
+	run.err = err // not before the second step has ended, which could panic too
+	return err
 }
 
 // revoke makes the credential of the machine useless and has its connection

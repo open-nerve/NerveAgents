@@ -10,7 +10,8 @@ SELECT * FROM machine ORDER BY created_at, id;
 
 -- A machine whose credential is revoked is being removed: for every change but
 -- the removal it does not exist. The condition also keeps these statements from
--- waiting for the deletion, which holds the row.
+-- waiting for the deletion, which holds the row, unless they have begun just
+-- before the credential was revoked. So they need a time limit all the same.
 -- name: RenameMachine :one
 UPDATE machine SET name = @name WHERE id = @id AND credential_hash <> ''::bytea RETURNING *;
 

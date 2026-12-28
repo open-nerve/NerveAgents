@@ -113,7 +113,8 @@ type RenameMachineParams struct {
 
 // A machine whose credential is revoked is being removed: for every change but
 // the removal it does not exist. The condition also keeps these statements from
-// waiting for the deletion, which holds the row.
+// waiting for the deletion, which holds the row, unless they have begun just
+// before the credential was revoked. So they need a time limit all the same.
 func (q *Queries) RenameMachine(ctx context.Context, arg RenameMachineParams) (Machine, error) {
 	row := q.db.QueryRow(ctx, renameMachine, arg.Name, arg.ID)
 	var i Machine

@@ -113,6 +113,9 @@ func (s *Service) Seen(ctx context.Context, machineID string) error {
 	if !ids.Valid(machineID) {
 		return store.ErrNotFound
 	}
+	// It waits for the row if the credential has been revoked just after it began.
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
 	n, err := s.store.Read().SetMachineSeen(ctx, dbgen.SetMachineSeenParams{ID: machineID, Now: s.now()})
 	if err != nil {
 		return fmt.Errorf("store when the machine was seen: %w", err)
