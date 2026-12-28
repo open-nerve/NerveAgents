@@ -74,6 +74,7 @@ func TestClose_ARequestWaitsForAMachine_IsUnknown_NowAndAfterTheRestart(t *testi
 	}
 	waiting := add()
 	id, _ := command[protocol.CheckDirParams](m, protocol.CommandKindCheckDir)
+	c.WaitFor(`SELECT status = 'sent' FROM command`) // the machine can have it earlier, and cutting that off is logged as an error
 	c.stop()
 	testutil.RequireError(t, testutil.Receive(t, "the answer", waiting), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
 	m.ExpectClosed()
@@ -142,6 +143,7 @@ func TestClose_AMachineReportsAtTheLastMoment_IsNotConfirmed(t *testing.T) {
 	project := c.Text(`SELECT id FROM project`)
 	waiting := b.Sending("GET", "/projects/"+project+"/options?agent=codex", "")
 	open, _ := command[protocol.ListOptionsParams](m, protocol.CommandKindListOptions)
+	c.WaitFor(`SELECT count(*) = 2 FROM command WHERE status = 'sent'`) // or cutting that off is logged as an error
 	release := c.Lock(`LOCK TABLE record`)
 	m.report(session, message(t, 1, turn))
 	c.WaitForBlocked(1)
