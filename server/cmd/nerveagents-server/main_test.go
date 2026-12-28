@@ -9,13 +9,16 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/open-nerve/nerveagents/server/internal/httpx"
 	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
 
@@ -149,7 +152,7 @@ func TestServe_Cancelled_FinishesRequestsInFlight(t *testing.T) {
 	require.NoError(t, err)
 
 	served := make(chan error, 1)
-	go func() { served <- serve(ctx, listener, handler) }()
+	go func() { served <- serve(ctx, listener, newServer(handler)) }()
 
 	type reply struct {
 		body string
@@ -204,9 +207,9 @@ func TestServe_HandlerPanic_IsLoggedAsErrorAtWarnLevel(t *testing.T) {
 	require.NoError(t, err)
 	served := make(chan error, 1)
 	go func() {
-		served <- serve(ctx, listener, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		served <- serve(ctx, listener, newServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 			panic("handler broke")
-		}))
+		})))
 	}()
 
 	// The server logs the panic before it closes the connection, so the record
@@ -224,4 +227,118 @@ func TestServe_HandlerPanic_IsLoggedAsErrorAtWarnLevel(t *testing.T) {
 
 	cancel()
 	require.NoError(t, <-served)
+}
+
+// timed runs the real server with another limit for sending a request, and returns
+// its address.
+func timed(t *testing.T, limit time.Duration, handler http.Handler) (address string) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := newServer(handler)
+	require.Equal(t, time.Minute, server.ReadTimeout)
+	server.ReadTimeout = limit
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- serve(ctx, listener, server) }()
+	t.Cleanup(func() {
+		cancel()
+		assert.NoError(t, testutil.Receive(t, "the end of the server", served))
+	})
+	return listener.Addr().String()
+}
+
+// The client sends a byte now and then, so that it is never quiet for long.
+func TestServer_BodyThatTrickles_IsCutOff(t *testing.T) {
+	for name, handler := range map[string]http.HandlerFunc{
+		"while it is read": func(w http.ResponseWriter, r *http.Request) {
+			_, err := httpx.ReadBytes(w, r)
+			assert.Error(t, err)
+			httpx.WriteError(w, r, err)
+		},
+		"although nobody reads":  func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) },
+		"although it is ignored": func(http.ResponseWriter, *http.Request) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn, err := net.Dial("tcp", timed(t, 100*time.Millisecond, handler))
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
+			_, err = io.WriteString(conn, "POST / HTTP/1.1\r\nHost: na.example\r\nContent-Length: 100000\r\n\r\n")
+			require.NoError(t, err)
+			go func() {
+				for {
+					if _, err := io.WriteString(conn, "x"); err != nil {
+						return
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}()
+
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+			_, err = io.Copy(io.Discard, conn) // until the server closes the connection
+			assert.NotErrorIs(t, err, os.ErrDeadlineExceeded, "the connection is still open")
+		})
+	}
+}
+
+// The limit is for the client. That the deadline goes away at the end of the body is
+// not in the documentation of net/http.
+func TestServer_HandlerThatWorksLonger_IsNotDisturbed(t *testing.T) {
+	const limit = 50 * time.Millisecond
+	for name, tc := range map[string]struct{ method, body string }{
+		"after reading the body": {"POST", `{"password":"12345"}`},
+		"without a body":         {"POST", ""},
+		"get":                    {"GET", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			address := timed(t, limit, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				begun := time.Now()
+				_, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				select {
+				case <-r.Context().Done():
+					t.Errorf("cancelled after %v", time.Since(begun))
+				case <-time.After(6 * limit):
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			r, err := http.NewRequest(tc.method, "http://"+address, nil)
+			require.NoError(t, err)
+			client := &http.Client{Transport: &http.Transport{}}
+			defer client.CloseIdleConnections()
+			// The second request uses the same connection.
+			for range 2 {
+				r.Body, r.ContentLength = io.NopCloser(strings.NewReader(tc.body)), int64(len(tc.body))
+				res, err := client.Do(r)
+				require.NoError(t, err)
+				require.NoError(t, res.Body.Close())
+				assert.Equal(t, http.StatusNoContent, res.StatusCode)
+			}
+		})
+	}
+}
+
+// Nor is it for a web socket, which begins as a request.
+func TestServer_WebSocket_OutlivesTheLimit(t *testing.T) {
+	const limit = 50 * time.Millisecond
+	received := make(chan error, 1)
+	address := timed(t, limit, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if !assert.NoError(t, err) {
+			return
+		}
+		_, _, err = conn.Read(context.Background())
+		received <- err
+		_ = conn.CloseNow()
+	}))
+	conn, _, err := websocket.Dial(t.Context(), "ws://"+address, nil)
+	require.NoError(t, err)
+	defer func() { _ = conn.CloseNow() }()
+	select {
+	case err := <-received:
+		t.Fatalf("ended by the server: %v", err)
+	case <-time.After(6 * limit):
+	}
+	require.NoError(t, conn.Write(t.Context(), websocket.MessageText, []byte("late")))
+	require.NoError(t, testutil.Receive(t, "the message", received))
 }

@@ -26,9 +26,6 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/store"
 )
 
-// bodyTimeout is how long clients may take to send the body of a request.
-const bodyTimeout = 60 * time.Second
-
 // Deps is what the server is made from. Whoever opened the connections closes
 // them, after Close.
 type Deps struct {
@@ -78,8 +75,7 @@ func New(ctx context.Context, d Deps) (*App, error) {
 				directories.Routes(r, once)
 				conversations.Routes(r, once)
 			},
-			edgeRoutes:  enrolment.EdgeRoutes,
-			bodyTimeout: bodyTimeout,
+			edgeRoutes: enrolment.EdgeRoutes,
 		}),
 	}, nil
 }
@@ -100,14 +96,12 @@ type routing struct {
 	webRoutes func(chi.Router)
 	// What edgeRoutes adds is open: edge programs have credentials of their own.
 	// All of it has to be below /edge/.
-	edgeRoutes  func(chi.Router)
-	bodyTimeout time.Duration
+	edgeRoutes func(chi.Router)
 }
 
 func newRouter(to routing) http.Handler {
 	r := chi.NewRouter()
 	r.Use(httpx.Recover)
-	r.Use(httpx.LimitBodyTime(to.bodyTimeout))
 	r.NotFound(httpx.NotFound)
 	r.MethodNotAllowed(httpx.MethodNotAllowed)
 

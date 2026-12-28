@@ -31,7 +31,12 @@ var version = "dev"
 const (
 	connectTimeout    = 10 * time.Second
 	readHeaderTimeout = 10 * time.Second
+	readTimeout       = 60 * time.Second // for a whole request with its body
 	shutdownTimeout   = 30 * time.Second
+
+	// Longer than common proxies keep an idle connection, so that none of them sends a
+	// request into one that is just being closed.
+	idleTimeout = 3 * time.Minute
 )
 
 func main() {
@@ -142,7 +147,7 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 	}
 	slog.Info("server listening", "address", listener.Addr().String(), "version", version)
 
-	err = serve(ctx, listener, application.Handler())
+	err = serve(ctx, listener, newServer(application.Handler()))
 	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
 	return errors.Join(err, application.Close(closeCtx))
@@ -189,17 +194,24 @@ func misreadURL(rawURL string) bool {
 	return err != nil || u.Fragment != "" || strings.Contains(u.EscapedPath()+u.RawQuery, "@")
 }
 
-// serve answers requests on listener until ctx is cancelled, then waits for the
-// requests in flight to finish.
-func serve(ctx context.Context, listener net.Listener, handler http.Handler) error {
-	server := &http.Server{
+// newServer returns the HTTP server for handler. Its limits are for the clients: a
+// handler may work as long as it likes once it has read the body, and a web socket
+// has none of them.
+func newServer(handler http.Handler) *http.Server {
+	return &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		IdleTimeout:       idleTimeout,
 		// Without this, its messages, among them panics in handlers, are
 		// logged as information and lost at the higher log levels.
 		ErrorLog: slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
 	}
+}
 
+// serve answers requests on listener until ctx is cancelled, then waits for the
+// requests in flight to finish.
+func serve(ctx context.Context, listener net.Listener, server *http.Server) error {
 	failed := make(chan error, 1)
 	go func() { failed <- server.Serve(listener) }()
 

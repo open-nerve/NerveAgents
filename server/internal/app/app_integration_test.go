@@ -3,8 +3,6 @@
 package app
 
 import (
-	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -110,7 +108,7 @@ func TestRouter_GuardsTheRoutesOfTheWebPageOnly(t *testing.T) {
 	a := newApp(t, "https://na.example")
 	ok := func(w http.ResponseWriter, r *http.Request) { httpx.WriteJSON(w, 200, auth.WebSessionID(r.Context())) }
 	h := newRouter(routing{
-		health: http.NotFound, account: a.auth, bodyTimeout: bodyTimeout,
+		health: http.NotFound, account: a.auth,
 		webRoutes: func(r chi.Router) {
 			r.Get("/things", ok)
 			r.Post("/things", ok)
@@ -209,26 +207,6 @@ func TestApp_MachineJoinsWithACodeFromThePage(t *testing.T) {
 	requireError(t, send(h, "POST", projects, `{"path":"/a"}`, cookie, origin), 400, protocol.ErrorCodeInvalidRequest)
 	requireError(t, send(h, "POST", projects, `{"path":"/a"}`, cookie, origin, "Idempotency-Key: k"), 409, protocol.ErrorCodeMachineOffline)
 	requireError(t, send(h, "GET", "/nerve/api/sessions/x/records", "", cookie), 404, protocol.ErrorCodeSessionNotFound)
-}
-
-func TestApp_SlowBody_IsCutOff(t *testing.T) {
-	testutil.CaptureLog(t)
-	a := newApp(t, "https://na.example")
-	server := httptest.NewServer(newRouter(routing{
-		health: http.NotFound, account: a.auth,
-		webRoutes: func(chi.Router) {}, edgeRoutes: func(chi.Router) {},
-		bodyTimeout: 50 * time.Millisecond,
-	}))
-	defer server.Close()
-	conn, err := net.Dial("tcp", server.Listener.Addr().String())
-	require.NoError(t, err)
-	defer func() { _ = conn.Close() }()
-	_, err = io.WriteString(conn, "POST /api/login HTTP/1.1\r\nHost: na.example\r\nOrigin: https://na.example\r\nContent-Length: 100\r\n\r\n{")
-	require.NoError(t, err)
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(20*time.Second)))
-	answer, err := io.ReadAll(conn) // until the server closes the connection
-	require.NoError(t, err)
-	assert.Contains(t, string(answer), "400 Bad Request")
 }
 
 func TestNew_WeakInitialPassword_IsReportedAsSuch(t *testing.T) {
