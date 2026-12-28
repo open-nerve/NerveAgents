@@ -108,6 +108,26 @@ func TestBreakingNetwork_Requests(t *testing.T) {
 	}, 20*time.Second, time.Millisecond)
 }
 
+func TestBrowser_UsesTheNetworkForEverything(t *testing.T) {
+	server, url := serve(t, untilClosed), ""
+	n := &BreakingNetwork{}
+	b := NewBrowser(t, server, func() string { return url })
+	b.Use(n)
+	_, err := b.TryConnect()
+	assert.Error(t, err, "there is no server")
+
+	url = server
+	c, err := b.TryConnect()
+	require.NoError(t, err)
+	n.Cut(0, 0)
+	c.ExpectClosed()
+
+	n.Limit(func() (in, out int) { return 0, 0 })
+	_, err = b.TryConnect()
+	assert.Error(t, err)
+	assert.Equal(t, NoAnswer, b.Send("GET", "/me", "").Code)
+}
+
 func TestSimEdge_AMessageThatArrivesInPart(t *testing.T) {
 	s := newScripted(t)
 	ends := make(chan SimInterrupted, 10)

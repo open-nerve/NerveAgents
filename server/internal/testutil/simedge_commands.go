@@ -40,7 +40,7 @@ func (p *simProgram) command(c *protocol.Command) {
 			s := p.session(params.SessionID)
 			waiting := &simPrompt{}
 			s.waiting[params.TurnID] = waiting
-			p.after(s, func() { p.prompt(s, waiting, c, params) })
+			p.after(s, c, func() { p.prompt(s, waiting, c, params) })
 		})
 	case protocol.CommandKindCancel:
 		params := paramsOf[protocol.CancelParams](p, c)
@@ -52,7 +52,7 @@ func (p *simProgram) command(c *protocol.Command) {
 		params := paramsOf[protocol.SetOptionParams](p, c)
 		p.begun(c, "", func() {
 			s := p.session(params.SessionID)
-			p.after(s, func() { p.setOption(s, c, params) })
+			p.after(s, c, func() { p.setOption(s, c, params) })
 		})
 	case protocol.CommandKindCloseSession:
 		params := paramsOf[protocol.CloseSessionParams](p, c)
@@ -64,7 +64,7 @@ func (p *simProgram) command(c *protocol.Command) {
 	case protocol.CommandKindCheckDir:
 		params := paramsOf[protocol.CheckDirParams](p, c)
 		p.begun(c, "", func() {
-			p.later(func() {
+			p.later(c, func() {
 				if strings.Contains(params.Path, "missing") {
 					p.refuse(c.CommandID, protocol.ErrorCodeDirNotFound)
 					return
@@ -75,7 +75,7 @@ func (p *simProgram) command(c *protocol.Command) {
 		})
 	case protocol.CommandKindListOptions:
 		p.begun(c, "", func() {
-			p.later(func() {
+			p.later(c, func() {
 				options, _ := offered(protocol.ChosenOptions{})
 				p.done(c)
 				p.finish(c.CommandID, protocol.ListOptionsResult{Options: options})
@@ -110,15 +110,22 @@ func (p *simProgram) done(c *protocol.Command) {
 // pause is how long everything takes that is not immediate.
 const pause = time.Millisecond
 
-func (p *simProgram) later(work func()) {
+func (p *simProgram) later(c *protocol.Command, work func()) {
 	p.goroutines.Go(func() {
-		p.sleep(pause)
+		p.takeTime(c)
 		p.do(work)
 	})
 }
 
+func (p *simProgram) takeTime(c *protocol.Command) {
+	p.sleep(pause)
+	if p.e.o.Work != nil {
+		p.e.o.Work(p.ctx, c)
+	}
+}
+
 // after does the work of an operation when all earlier ones of the session have ended.
-func (p *simProgram) after(s *simSession, work func()) {
+func (p *simProgram) after(s *simSession, c *protocol.Command, work func()) {
 	before, ended := s.last, make(chan struct{})
 	s.last = ended
 	p.goroutines.Go(func() {
@@ -126,7 +133,7 @@ func (p *simProgram) after(s *simSession, work func()) {
 		if before != nil {
 			<-before // which also ends when the program does
 		}
-		p.sleep(pause)
+		p.takeTime(c)
 		work()
 	})
 }
@@ -295,8 +302,8 @@ func (p *simProgram) sendInfo(s *simSession) {
 		return
 	}
 	info := &protocol.SessionInfo{Type: protocol.SessionInfoTypeSessionInfo, SessionID: s.id, Options: s.options}
-	if s.title != "" {
-		info.Title = &s.title
+	if title := s.title; title != "" { // a copy, as the message is encoded later
+		info.Title = &title
 	}
 	p.send(info)
 }

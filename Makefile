@@ -8,6 +8,13 @@ server-test:
 	cd server && go test -race ./...
 server-test-integration:
 	cd server && go test -race -tags integration ./...
+# The random test of the whole server with many rounds: make test-random ROUNDS=2000
+# SEED repeats a run. Without it, the clock decides, and the output says what it was.
+.PHONY: test-random
+ROUNDS ?= 200
+test-random:
+	cd server && NA_RANDOM_ROUNDS=$(ROUNDS) NA_RANDOM_SEED=$(SEED) \
+		go test -race -tags integration -count=1 -v -timeout 6h -run '^TestRandom$$' ./internal/app
 dev-up:
 	docker compose -f deploy/dev/compose.yaml up -d --wait
 dev-down:

@@ -32,8 +32,8 @@ func startRedis() (options *goredis.Options, err error) {
 
 // SharedRedis returns a new client for a Redis that all tests of the process share, for
 // tests that do not mind what others publish there. Whoever wants to stop the Redis
-// needs NewRedis. The caller closes the client.
-func SharedRedis(t *testing.T) *goredis.Client {
+// needs NewRedis. change can change how the client connects. The caller closes it.
+func SharedRedis(t *testing.T, change ...func(*goredis.Options)) *goredis.Client {
 	t.Helper()
 	if !stopsContainer {
 		t.Fatal("tests that use Redis need a TestMain that calls testutil.Main")
@@ -44,6 +44,9 @@ func SharedRedis(t *testing.T) *goredis.Client {
 	}
 	options := *shared
 	options.ContextTimeoutEnabled = true
+	for _, fn := range change {
+		fn(&options)
+	}
 	return goredis.NewClient(&options)
 }
 

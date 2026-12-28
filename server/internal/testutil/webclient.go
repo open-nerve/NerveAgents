@@ -43,7 +43,12 @@ func DialWeb(t *testing.T, url string, header http.Header) *WebClient {
 // comes its answer, if there is one.
 func TryDialWeb(t *testing.T, url string, header http.Header) (*WebClient, *http.Response, error) {
 	t.Helper()
-	c, res, err := dial(t, url, header, -1, decodePush)
+	return tryDialWeb(t, nil, url, header)
+}
+
+func tryDialWeb(t *testing.T, from *http.Client, url string, header http.Header) (*WebClient, *http.Response, error) {
+	t.Helper()
+	c, res, err := dial(t, from, url, header, -1, decodePush)
 	if err != nil {
 		return nil, res, err
 	}
@@ -98,3 +103,8 @@ func Pushed[T any](c *WebClient) T {
 
 // Left returns the messages received so far that no Pushed has taken.
 func (c *WebClient) Left() []any { return c.left() }
+
+// TakeAll returns all messages received so far that nobody has taken, and leaves none
+// for later calls. changed is closed when there are more, or when the connection has
+// ended.
+func (c *WebClient) TakeAll() (messages []any, changed <-chan struct{}) { return c.takeAll() }

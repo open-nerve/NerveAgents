@@ -52,6 +52,11 @@ type SimEdgeOptions struct {
 	// Receive is asked about every message of the server before it is handled. It can wait.
 	Receive func(protocol.CenterToEdge) SimDelivery
 
+	// Work is called when the program has begun with a command that takes time, which are
+	// all but cancel, answer_approval and close_session. It can wait until ctx ends, which it
+	// does when the program is killed.
+	Work func(ctx context.Context, c *protocol.Command)
+
 	// Interrupted is told what the end of a connection, or of the program, has interrupted.
 	// It must not use the SimEdge.
 	Interrupted func(SimInterrupted)

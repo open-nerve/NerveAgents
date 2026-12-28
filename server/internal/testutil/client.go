@@ -26,20 +26,21 @@ type client struct {
 
 	mu       sync.Mutex
 	received []any         // that nobody has taken
-	changed  chan struct{} // closed when there are more
+	changed  chan struct{} // closed when there are more, or the connection has ended
 }
 
-// dial connects to url, which may begin with http or ws. The connection ends with
-// the test. If there is an answer that refuses it, that is returned with the error; as
-// much of its body as an error of the server has can be read.
-func dial(t *testing.T, url string, header http.Header, maxMessage int64, decode func([]byte) (any, error)) (*client, *http.Response, error) {
+// dial connects to url, which may begin with http or ws, by way of from, or of
+// nothing special if that is nil. The connection ends with the test. If there is an
+// answer that refuses it, that is returned with the error; as much of its body as an
+// error of the server has can be read.
+func dial(t *testing.T, from *http.Client, url string, header http.Header, maxMessage int64, decode func([]byte) (any, error)) (*client, *http.Response, error) {
 	t.Helper()
 	c := &client{
 		t: t, timeout: 20 * time.Second, decode: decode, closed: make(chan struct{}), changed: make(chan struct{}),
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
 	defer cancel()
-	conn, res, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: header}) //nolint:bodyclose // the library has read it
+	conn, res, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: from, HTTPHeader: header}) //nolint:bodyclose // the library has read it
 	if err != nil {
 		return nil, res, fmt.Errorf("connect to the server: %w", err)
 	}
@@ -54,7 +55,12 @@ func dial(t *testing.T, url string, header http.Header, maxMessage int64, decode
 }
 
 func (c *client) read() {
-	defer close(c.closed)
+	defer func() {
+		close(c.closed)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		close(c.changed)
+	}()
 	for {
 		_, data, err := c.conn.Read(context.Background())
 		if err != nil {
@@ -119,6 +125,15 @@ func take[T any](c *client) (found *T, others int, changed <-chan struct{}) {
 		}
 	}
 	return nil, len(c.received), c.changed
+}
+
+// takeAll returns the messages received so far that nobody has taken, and takes them.
+// changed is closed when there are more, or when the connection has ended.
+func (c *client) takeAll() (messages []any, changed <-chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	messages, c.received = c.received, nil
+	return messages, c.changed
 }
 
 // left returns the messages received so far that nobody has taken.

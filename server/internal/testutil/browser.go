@@ -40,6 +40,9 @@ func NewBrowser(t *testing.T, origin string, api func() string) *Browser {
 	return b
 }
 
+// Use has all requests and web sockets from now on go through this network.
+func (b *Browser) Use(n *BreakingNetwork) { b.client = n.Client() }
+
 // SignIn has to succeed. The login stays valid when the server starts again.
 func (b *Browser) SignIn(password string) {
 	b.t.Helper()
@@ -59,6 +62,17 @@ func (b *Browser) Enroll(hostname string) (machineID, credential string) {
 func (b *Browser) Connect() *WebClient {
 	b.t.Helper()
 	return DialWeb(b.t, b.api()+"/ws", b.Header())
+}
+
+// TryConnect is Connect for when the server may not be there, or refuse it.
+func (b *Browser) TryConnect() (*WebClient, error) {
+	b.t.Helper()
+	api := b.api()
+	if api == "" {
+		return nil, http.ErrServerClosed
+	}
+	c, _, err := tryDialWeb(b.t, b.client, api+"/ws", b.Header()) //nolint:bodyclose // see dial
+	return c, err
 }
 
 // Header returns what the browser adds to every request.

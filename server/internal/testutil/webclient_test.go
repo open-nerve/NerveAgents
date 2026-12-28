@@ -61,6 +61,43 @@ func TestPushed_KnowsEveryMessage(t *testing.T) {
 	assert.Empty(t, c.Left())
 }
 
+func TestTakeAll_TakesWhatIsThere_AndTellsWhenThereIsMore(t *testing.T) {
+	more := make(chan struct{})
+	c := DialWeb(t, serve(t, func(ctx context.Context, conn *websocket.Conn) {
+		write(ctx, t, conn, `{"type":"keepalive"}`, `{"type":"machine_removed","machineId":"1"}`)
+		<-more
+		write(ctx, t, conn, `{"type":"machine_removed","machineId":"2"}`)
+		<-more
+	}), nil)
+	take := func(n int) (messages []any, changed <-chan struct{}) {
+		for {
+			some, next := c.TakeAll()
+			messages, changed = append(messages, some...), next
+			if len(messages) >= n {
+				return messages, changed
+			}
+			Receive(t, "a message", changed)
+		}
+	}
+	removed := func(id string) any {
+		return protocol.MachineRemovedPush{Type: protocol.MachineRemovedPushTypeMachineRemoved, MachineID: id}
+	}
+	messages, changed := take(2)
+	assert.Equal(t, []any{protocol.KeepalivePush{Type: "keepalive"}, removed("1")}, messages)
+	select {
+	case <-changed:
+		t.Error("there is nothing new")
+	default:
+	}
+	more <- struct{}{}
+	Receive(t, "the news", changed)
+	messages, changed = take(1)
+	assert.Equal(t, []any{removed("2")}, messages)
+	more <- struct{}{}
+	Receive(t, "the end of the connection", changed)
+	assert.True(t, c.Closed())
+}
+
 func TestWebClient_AMessageThatIsNotInTheProtocol_FailsTheTest(t *testing.T) {
 	begin := make(chan struct{})
 	c := DialWeb(t, serve(t, func(ctx context.Context, conn *websocket.Conn) {

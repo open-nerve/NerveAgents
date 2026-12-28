@@ -107,6 +107,7 @@ func (p *simProgram) endTurn(sessionID string, mark *simMark, body protocol.Turn
 // seen the command before; if there is a result already, the server gets it again.
 func (p *simProgram) begin(id, turnID string) bool {
 	if c := p.e.disk.commands[id]; c != nil {
+		p.e.journal.Again = append(p.e.journal.Again, id)
 		if c.result != nil {
 			p.send(c.result)
 		}
@@ -177,6 +178,8 @@ type SimJournal struct {
 	Done    []SimDone
 	Results map[string]*protocol.CommandResult // the last one of each command
 	Options map[string]SimOptions              // what was reported last, by session
+	Again   []string                           // the commands that have come although it had seen them
+	Running []string                           // those that it was still busy with when the server asked
 }
 
 // SimDone is a command that has taken effect. A command that was refused has none.
@@ -218,6 +221,7 @@ func (e *SimEdge) Journal() SimJournal {
 	j := SimJournal{
 		Records: maps.Clone(e.journal.Records), Done: slices.Clone(e.journal.Done),
 		Results: maps.Clone(e.journal.Results), Options: maps.Clone(e.journal.Options),
+		Again: slices.Clone(e.journal.Again), Running: slices.Clone(e.journal.Running),
 	}
 	for id, records := range j.Records {
 		j.Records[id] = slices.Clone(records)
@@ -233,6 +237,7 @@ type SimState struct {
 	Approvals   []string          // that wait for an answer
 	Commands    int               // being carried out
 	Results     int               // that are not confirmed
+	Sessions    []string          // that it remembers
 }
 
 // AtRest reports whether the program is connected and has nothing to do and nothing to
@@ -250,6 +255,7 @@ func (e *SimEdge) State() SimState {
 
 func (e *SimEdge) state() SimState {
 	s := SimState{Connected: e.program.line != nil && !e.program.killed, Unconfirmed: map[string]int{}, Turns: map[string]string{}}
+	s.Sessions = sortedKeys(e.disk.spools)
 	for id, spool := range e.disk.spools {
 		if len(spool.records) > 0 {
 			s.Unconfirmed[id] = len(spool.records)

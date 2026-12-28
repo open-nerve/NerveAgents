@@ -137,6 +137,7 @@ func (p *simProgram) reconcile(asked []string) {
 			state.Unseen = append(state.Unseen, id)
 		case c.result == nil:
 			state.Running = append(state.Running, id)
+			p.e.journal.Running = append(p.e.journal.Running, id)
 		default:
 			state.Seen = append(state.Seen, protocol.SeenCommand{CommandID: id, OK: c.result.OK, Result: c.result.Result, Error: c.result.Error})
 		}

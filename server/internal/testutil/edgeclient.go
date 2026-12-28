@@ -27,7 +27,7 @@ func DialEdge(t *testing.T, url string) *EdgeClient {
 // comes its answer, if there is one.
 func TryDialEdge(t *testing.T, url string) (*EdgeClient, *http.Response, error) {
 	t.Helper()
-	c, res, err := dial(t, url, nil, maxEdgeMessage, func(data []byte) (any, error) {
+	c, res, err := dial(t, nil, url, nil, maxEdgeMessage, func(data []byte) (any, error) {
 		return protocol.DecodeCenterToEdge(data)
 	})
 	if err != nil {

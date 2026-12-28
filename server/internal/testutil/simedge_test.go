@@ -1,6 +1,7 @@
 package testutil
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -318,6 +319,41 @@ func TestSimEdge_ACommandThatWasRunningWhenItWasKilled_IsUnknown(t *testing.T) {
 	require.Len(t, seen, 1)
 	assert.Equal(t, protocol.ErrorCodeCommandResultUnknown, seen[0].Error.Code)
 	assert.Empty(t, e.Journal().Done)
+}
+
+func TestSimEdge_ACommandThatTakesTime_GoesOnWithoutAConnection_ButNotWithoutTheProgram(t *testing.T) {
+	s := newScripted(t)
+	begun, goOn := make(chan string, 1), make(chan struct{})
+	e := s.edgeWith(SimEdgeOptions{Work: func(ctx context.Context, c *protocol.Command) {
+		begun <- c.CommandID
+		select {
+		case <-goOn:
+		case <-ctx.Done():
+		}
+	}})
+	s.accept()
+	read[*protocol.CommandsState](s)
+	id := s.command(protocol.CommandKindCheckDir, protocol.CheckDirParams{Path: "/"})
+	assert.Equal(t, id, Receive(t, "the command", begun))
+	s.hangUp()
+
+	s.accept(id)
+	assert.Equal(t, []string{id}, read[*protocol.CommandsState](s).Running)
+	s.commandAs(id, protocol.CommandKindCheckDir, protocol.CheckDirParams{Path: "/"})
+	require.Eventually(t, func() bool { return slices.Equal([]string{id}, e.Journal().Again) }, 20*time.Second, time.Millisecond)
+	goOn <- struct{}{}
+	assert.True(t, s.result(id).OK)
+	s.confirmResult(id)
+	assert.Equal(t, []string{id}, e.Journal().Running)
+	assert.Len(t, e.Journal().Done, 1)
+
+	id = s.command(protocol.CommandKindCheckDir, protocol.CheckDirParams{Path: "/"})
+	assert.Equal(t, id, Receive(t, "the command", begun))
+	e.Kill()
+	s.accept(id)
+	seen := read[*protocol.CommandsState](s).Seen
+	require.Len(t, seen, 1)
+	assert.Equal(t, protocol.ErrorCodeCommandResultUnknown, seen[0].Error.Code)
 }
 
 func TestSimEdge_Answers_AndCancels(t *testing.T) {
