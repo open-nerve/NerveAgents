@@ -8,16 +8,22 @@ import (
 	"net"
 	"syscall"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// maxConns is the size of a pool whose URL does not say pool_max_conns. Deleting a
+// long history has a connection for minutes, and the default of the driver is the
+// number of processors, or 4.
+const maxConns = 20
 
 // Open returns a pool for the database at url, after checking that the database
 // answers. Its errors never quote url or the driver's messages: with a password
 // that is not percent-encoded, the driver reads parts of it as a host or
 // database name and repeats them.
 func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
-	cfg, err := pgxpool.ParseConfig(url)
+	cfg, err := poolConfig(url)
 	if err != nil {
 		return nil, errors.New("invalid database URL: check its format, and percent-encode special characters in the password")
 	}
@@ -30,6 +36,24 @@ func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
 		return nil, connectError(err)
 	}
 	return pool, nil
+}
+
+// poolConfig is pgxpool.ParseConfig with another default for the number of
+// connections.
+func poolConfig(url string) (*pgxpool.Config, error) {
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, err
+	}
+	// cfg does not tell whether the number is from the URL.
+	plain, err := pgx.ParseConfig(url)
+	if err != nil {
+		return nil, err
+	}
+	if _, given := plain.RuntimeParams["pool_max_conns"]; !given {
+		cfg.MaxConns = maxConns
+	}
+	return cfg, nil
 }
 
 // connectError describes err by its kind only.

@@ -4,9 +4,11 @@ package db_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-nerve/nerveagents/server/internal/db"
 	"github.com/open-nerve/nerveagents/server/internal/testutil"
@@ -81,5 +83,28 @@ func TestOpen_MalformedURL_ErrorHidesPasswordFragments(t *testing.T) { // 重点
 			require.Error(t, err)
 			assert.NotContains(t, err.Error(), "leaked-part")
 		})
+	}
+}
+
+// Each removal holds a connection for as long as it takes to delete a history. The
+// driver itself would allow only 4 on a small server.
+func TestOpen_NumberOfConnections(t *testing.T) {
+	url := testutil.EmptyDB(t)
+	config, err := pgx.ParseConfig(url)
+	require.NoError(t, err)
+	keysAndValues := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=disable",
+		config.Host, config.Port, config.User, config.Password, config.Database)
+	for given, want := range map[string]int32{
+		url:                                  20,
+		url + "&pool_max_conns=3":            3,
+		url + "&pool_max_conns=50":           50,
+		url + "&pool_min_conns=1":            20,
+		keysAndValues:                        20,
+		keysAndValues + " pool_max_conns=3 ": 3,
+	} {
+		pool, err := db.Open(t.Context(), given)
+		require.NoError(t, err, given)
+		assert.Equal(t, want, pool.Config().MaxConns, given)
+		pool.Close()
 	}
 }
