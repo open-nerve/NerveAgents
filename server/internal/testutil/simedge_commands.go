@@ -18,6 +18,8 @@ type simSession struct {
 	turn    *simTurn // that is running
 	title   string
 	options *protocol.SessionOptions // or nil, before the agent has said them
+	open    bool                     // the agent has it, so that its options are reported after every reconnect
+	unsent  bool                     // they have changed while there was no connection
 }
 
 // simPrompt is a prompt that the agent does not have yet.
@@ -177,7 +179,7 @@ func (p *simProgram) handOver(s *simSession, c *protocol.Command, params protoco
 	p.e.disk.marks[s.id] = mark
 	p.e.journal.add(c) // at once: if there is a mark, the turn has begun
 	p.written()
-	s.title = "a secret title"
+	s.title, s.open = "a secret title", true
 	s.turn = newSimTurn(p, s, mark, plan)
 	p.goroutines.Go(s.turn.run)
 }
@@ -213,11 +215,13 @@ func (p *simProgram) answer(c *protocol.Command, params protocol.AnswerApprovalP
 }
 
 func (p *simProgram) setOption(s *simSession, c *protocol.Command, params protocol.SetOptionParams) {
+	var late func() // what the agent does after all
 	p.do(func() {
 		if s.gone {
 			p.refuse(c.CommandID, protocol.ErrorCodeCommandUndelivered)
 			return
 		}
+		s.open = true
 		chosen := params.Options
 		if s.options != nil {
 			chosen = chosenOf(*s.options)
@@ -237,11 +241,27 @@ func (p *simProgram) setOption(s *simSession, c *protocol.Command, params protoc
 			p.refuse(c.CommandID, protocol.ErrorCodeOptionInvalid, refused)
 			return
 		}
+		if answer := p.e.o.Answers(c); answer != InTime {
+			late = func() {
+				p.late--
+				if answer == LateAndChanged && !s.gone {
+					p.e.journal.add(c)
+					p.inform(s, options)
+				}
+			}
+			p.late++
+			p.refuse(c.CommandID, protocol.ErrorCodeInternal)
+			return
+		}
 		s.options = &options
 		p.done(c)
 		p.e.journal.Options[s.id] = SimOptions{SessionOptions: options, stored: true}
 		p.finish(c.CommandID, protocol.SetOptionResult{Options: options})
 	})
+	if late != nil { // the next operation of the session has to wait for the agent too
+		p.sleep(pause)
+		p.do(late)
+	}
 }
 
 // The options that every agent offers. The model "plain" has no effort.
@@ -250,6 +270,13 @@ var (
 	efforts = []string{"low", "high"}
 	modes   = []string{"ask", "auto"}
 )
+
+// Offered returns the options of a session for which these are chosen, as a SimEdge
+// reports them.
+func Offered(chosen protocol.ChosenOptions) protocol.SessionOptions {
+	options, _ := offered(chosen)
+	return options
+}
 
 // offered returns the options of a session for which these are chosen, and one that the
 // agent does not accept, if there is one. In its place the first choice is current.
@@ -293,12 +320,12 @@ func chosenOf(o protocol.SessionOptions) (chosen protocol.ChosenOptions) {
 // inform reports the options and the title of a session.
 func (p *simProgram) inform(s *simSession, options protocol.SessionOptions) {
 	s.options = &options
-	p.e.journal.Options[s.id] = SimOptions{SessionOptions: options}
+	p.e.journal.Options[s.id] = SimOptions{SessionOptions: options, Uncertain: !s.open}
 	p.sendInfo(s)
 }
 
 func (p *simProgram) sendInfo(s *simSession) {
-	if s.options == nil {
+	if s.unsent = p.line == nil; s.unsent {
 		return
 	}
 	info := &protocol.SessionInfo{Type: protocol.SessionInfoTypeSessionInfo, SessionID: s.id, Options: s.options}

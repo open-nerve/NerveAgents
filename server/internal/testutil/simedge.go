@@ -57,6 +57,10 @@ type SimEdgeOptions struct {
 	// does when the program is killed.
 	Work func(ctx context.Context, c *protocol.Command)
 
+	// Answers says for each option that is to be changed when the agent answers. It must not
+	// use the SimEdge.
+	Answers func(setOption *protocol.Command) SimAnswer
+
 	// Interrupted is told what the end of a connection, or of the program, has interrupted.
 	// It must not use the SimEdge.
 	Interrupted func(SimInterrupted)
@@ -70,6 +74,17 @@ const (
 	Delivered SimDelivery = iota
 	Lost
 	Repeated
+)
+
+// SimAnswer is what an agent does that is to change an option.
+type SimAnswer int
+
+// The agent changes it at once. Or the program has given up by the time that the agent
+// answers, and has reported internal; the option can have changed all the same.
+const (
+	InTime SimAnswer = iota
+	LateAndChanged
+	LateAndRefused
 )
 
 // SimInterrupted counts what was going on when a connection has ended.
@@ -93,6 +108,9 @@ func NewSimEdge(t testing.TB, o SimEdgeOptions) *SimEdge {
 	}
 	if o.Receive == nil {
 		o.Receive = func(protocol.CenterToEdge) SimDelivery { return Delivered }
+	}
+	if o.Answers == nil {
+		o.Answers = func(*protocol.Command) SimAnswer { return InTime }
 	}
 	if o.Interrupted == nil {
 		o.Interrupted = func(SimInterrupted) {}
@@ -155,6 +173,7 @@ type simProgram struct {
 	told     bool     // of its end
 	line     *simLine // while the server has accepted the connection
 	sessions map[string]*simSession
+	late     int // answers of agents for which it does not wait any more
 }
 
 func (e *SimEdge) newProgram(ctx context.Context) *simProgram {

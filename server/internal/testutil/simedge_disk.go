@@ -196,7 +196,7 @@ func (j *SimJournal) add(c *protocol.Command) {
 // SimOptions are the options of a session as reported to the server.
 type SimOptions struct {
 	protocol.SessionOptions
-	Uncertain bool // whether they have arrived: the program was killed after that, and nothing repeats them
+	Uncertain bool // whether they have arrived: nothing repeats them, as the program was killed or the agent does not have the session
 	stored    bool // in the result of a command, which is repeated
 }
 
@@ -237,13 +237,14 @@ type SimState struct {
 	Approvals   []string          // that wait for an answer
 	Commands    int               // being carried out
 	Results     int               // that are not confirmed
+	Late        int               // options that can still change, although it has reported a failure
 	Sessions    []string          // that it remembers
 }
 
 // AtRest reports whether the program is connected and has nothing to do and nothing to
 // say.
 func (s SimState) AtRest() bool {
-	return s.Connected && len(s.Unconfirmed) == 0 && s.Commands == 0 && s.Results == 0
+	return s.Connected && len(s.Unconfirmed) == 0 && s.Commands == 0 && s.Results == 0 && s.Late == 0
 }
 
 // State returns what the edge is busy with now.
@@ -254,7 +255,10 @@ func (e *SimEdge) State() SimState {
 }
 
 func (e *SimEdge) state() SimState {
-	s := SimState{Connected: e.program.line != nil && !e.program.killed, Unconfirmed: map[string]int{}, Turns: map[string]string{}}
+	s := SimState{
+		Connected: e.program.line != nil && !e.program.killed, Late: e.program.late,
+		Unconfirmed: map[string]int{}, Turns: map[string]string{},
+	}
 	s.Sessions = sortedKeys(e.disk.spools)
 	for id, spool := range e.disk.spools {
 		if len(spool.records) > 0 {

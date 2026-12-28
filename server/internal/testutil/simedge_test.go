@@ -523,10 +523,78 @@ func TestSimEdge_Options(t *testing.T) {
 	}
 	assert.Empty(t, passed[*protocol.SessionInfo](s))
 	assert.Equal(t, "s1", read[*protocol.SessionInfo](s).SessionID)
-	assert.Equal(t, "s2", read[*protocol.SessionInfo](s).SessionID)
-	assert.False(t, e.Journal().Options["s2"].Uncertain)
+	assert.False(t, e.Journal().Options["s1"].Uncertain)
+	assert.True(t, e.Journal().Options["s2"].Uncertain, "the agent does not have this session, so nobody repeats it")
+	s.prompt("s3", "t2")
+	assert.Equal(t, "s3", until[*protocol.SessionInfo](s).SessionID, "and s2 has not come before")
+	assert.False(t, e.Journal().Options["s3"].Uncertain)
 	e.Kill()
-	assert.True(t, e.Journal().Options["s2"].Uncertain, "nobody repeats it now")
+	assert.True(t, e.Journal().Options["s3"].Uncertain, "nobody repeats it now")
+}
+
+func TestSimEdge_OptionsOfASessionThatTheAgentDoesNotHave_AreReportedOnce(t *testing.T) {
+	s := newScripted(t)
+	working, goOn := make(chan struct{}), make(chan struct{})
+	e := s.edgeWith(SimEdgeOptions{Work: func(context.Context, *protocol.Command) {
+		working <- struct{}{}
+		<-goOn
+	}})
+	s.accept()
+	gone := "gone"
+	id := s.prompt("s1", "t1", func(p *protocol.PromptParams) { p.Options.Mode = &gone })
+	Receive(t, "the command", working)
+	s.hangUp()
+	waitForState(t, e, func(is SimState) bool { return !is.Connected })
+	goOn <- struct{}{}
+	waitForState(t, e, func(is SimState) bool { return is.Results == 1 })
+	for i := range 2 {
+		s.accept()
+		assert.Equal(t, "option_invalid", resultCode(s.result(id)))
+		if i == 0 {
+			assert.Equal(t, "ask", until[*protocol.SessionInfo](s).Options.Mode.Current)
+		}
+		s.hangUp()
+	}
+	s.accept()
+	s.result(id)
+	s.command(protocol.CommandKindCheckDir, protocol.CheckDirParams{Path: "/"})
+	Receive(t, "the next command", working)
+	goOn <- struct{}{}
+	until[*protocol.CommandResult](s)
+	assert.Empty(t, passed[*protocol.SessionInfo](s))
+}
+
+func TestSimEdge_TheAgentAnswersTooLate_TheOptionMayChangeAllTheSame(t *testing.T) {
+	s := newScripted(t)
+	answers := []SimAnswer{LateAndRefused, LateAndChanged, InTime}
+	e := s.edgeWith(SimEdgeOptions{Answers: func(*protocol.Command) (next SimAnswer) {
+		next, answers = answers[0], answers[1:]
+		return next
+	}})
+	s.accept()
+	set := func(value string) (id string) {
+		return s.command(protocol.CommandKindSetOption, protocol.SetOptionParams{
+			SessionID: "s1", Agent: protocol.AgentKindCodex, Cwd: "/", NativeSessionID: "n", Option: protocol.OptionIDModel, Value: value,
+		})
+	}
+	refused := set("deep")
+	assert.Equal(t, "internal", resultCode(s.result(refused)))
+	changed := set("deep")
+	assert.Equal(t, "internal", resultCode(s.result(changed)))
+	assert.Equal(t, "deep", until[*protocol.SessionInfo](s).Options.Model.Current)
+	last := set("plain")
+	assert.True(t, s.result(last).OK)
+	assert.Empty(t, passed[*protocol.SessionInfo](s))
+
+	for _, id := range []string{refused, changed, last} {
+		s.confirmResult(id)
+	}
+	waitForState(t, e, SimState.AtRest)
+	var done []string
+	for _, d := range e.Journal().Done {
+		done = append(done, d.CommandID)
+	}
+	assert.Equal(t, []string{changed, last}, done)
 }
 
 func TestSimEdge_MessagesThatDoNotArrive_OrTwice(t *testing.T) {

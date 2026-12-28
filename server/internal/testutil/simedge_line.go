@@ -149,7 +149,9 @@ func (p *simProgram) reconcile(asked []string) {
 		}
 	}
 	for _, id := range sortedKeys(p.sessions) {
-		p.sendInfo(p.sessions[id])
+		if s := p.sessions[id]; s.options != nil && (s.open || s.unsent) {
+			p.sendInfo(s)
+		}
 	}
 }
 
