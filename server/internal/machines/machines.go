@@ -22,6 +22,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/names"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/push"
+	"github.com/open-nerve/nerveagents/server/internal/runs"
 	"github.com/open-nerve/nerveagents/server/internal/store"
 )
 
@@ -34,8 +35,7 @@ type Service struct {
 
 	announcing sync.Mutex // see Announce; never wait for it while holding a connection
 
-	removing sync.Mutex          // for the map and the counts in it
-	removals map[string]*removal // the runs of Remove that are going on
+	removals runs.Group // by the ids of the machines
 
 	timeout time.Duration // how long a change and an announcement may take
 	// Deleting a long history takes long: millions of records, minutes.
@@ -46,7 +46,7 @@ type Service struct {
 // it must not call the Service.
 func New(st *store.Store, online func(machineID string) bool, now func() time.Time) *Service {
 	return &Service{
-		store: st, online: online, now: now, removals: map[string]*removal{},
+		store: st, online: online, now: now,
 		timeout: 10 * time.Second, deleteTimeout: 10 * time.Minute,
 	}
 }

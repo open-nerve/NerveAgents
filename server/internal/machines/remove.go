@@ -2,7 +2,6 @@ package machines
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/open-nerve/nerveagents/server/internal/ids"
@@ -10,14 +9,6 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/push"
 	"github.com/open-nerve/nerveagents/server/internal/store"
 )
-
-// removal is one run of Remove, which whoever asks for the same machine while it
-// goes on shares.
-type removal struct {
-	done      chan struct{} // closed when err is set
-	err       error
-	followers int // calls that wait for the run
-}
 
 // Remove deletes the machine with all that the server has of it. Nothing on the
 // machine itself is touched. It takes two steps, as deleting a long history can
@@ -34,42 +25,12 @@ func (s *Service) Remove(ctx context.Context, id string) error {
 	if !ids.Valid(id) {
 		return notFound()
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	s.removing.Lock()
-	if run := s.removals[id]; run != nil {
-		run.followers++
-		s.removing.Unlock()
-		select {
-		case <-run.done:
-			return run.err
-		case <-ctx.Done():
-			s.removing.Lock()
-			defer s.removing.Unlock()
-			run.followers--
-			return ctx.Err()
+	return s.removals.Do(ctx, id, func(ctx context.Context) error {
+		if err := s.revoke(ctx, id); err != nil {
+			return err
 		}
-	}
-	// The error stays if the run panics.
-	run := &removal{done: make(chan struct{}), err: errors.New("the removal did not end")}
-	s.removals[id] = run
-	s.removing.Unlock()
-	defer func() {
-		s.removing.Lock()
-		defer s.removing.Unlock()
-		delete(s.removals, id)
-		close(run.done)
-	}()
-
-	// Others depend on this run too, so it is not for this caller to stop.
-	ctx = context.WithoutCancel(ctx)
-	err := s.revoke(ctx, id)
-	if err == nil {
-		err = s.delete(ctx, id)
-	}
-	run.err = err // not before the second step has ended, which could panic too
-	return err
+		return s.delete(ctx, id)
+	})
 }
 
 // revoke makes the credential of the machine useless and has its connection
