@@ -100,6 +100,30 @@ func TestInSession_NobodyCanTellWhatHasBecomeOfTheCommit(t *testing.T) {
 	}
 }
 
+// The database can be asked, but does not know yet either.
+func TestInSession_TheCommitTakesForEver_NobodyCanTellWhatBecomesOfIt(t *testing.T) {
+	u := newUnsure(t)
+	// The driver has the commit cancelled when it gives up, which must not help.
+	_, err := u.pool.Exec(t.Context(), `CREATE FUNCTION held() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+			BEGIN PERFORM pg_advisory_xact_lock(1);
+			EXCEPTION WHEN query_canceled THEN PERFORM pg_advisory_xact_lock(1); END;
+			RETURN NULL;
+		END $$;
+		CREATE CONSTRAINT TRIGGER held AFTER UPDATE ON session DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION held()`)
+	require.NoError(t, err)
+	holder, err := u.pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = holder.Rollback(context.Background()) }() // if the test fails
+	_, err = holder.Exec(t.Context(), `SELECT pg_advisory_xact_lock(1)`)
+	require.NoError(t, err)
+
+	u.store.SetEndTimeout(100 * time.Millisecond)
+	u.requireUnknown(u.write(testContext(t), "1"))
+	assert.Equal(t, "0", u.title())
+	require.NoError(t, holder.Rollback(t.Context()))
+	assert.Eventually(t, func() bool { return u.title() == "1" }, timeout, time.Millisecond, "it was carried out after all")
+}
+
 func TestInSession_TheServerStops_TheDatabaseIsAskedOnce(t *testing.T) {
 	u := newUnsure(t)
 	ctx, stop := testutil.Stoppable(t)
