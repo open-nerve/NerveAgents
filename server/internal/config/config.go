@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -92,6 +93,43 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// BasePath returns the path of publicURL, a value of NA_PUBLIC_URL that Load
+// accepts, without a trailing slash: "/nerve", or "" if it has none.
+func BasePath(publicURL string) string {
+	_, afterScheme, _ := strings.Cut(publicURL, "://")
+	_, path, found := strings.Cut(strings.TrimSuffix(afterScheme, "/"), "/")
+	if !found {
+		return ""
+	}
+	return "/" + path
+}
+
+// Origin returns scheme, host and port of rawURL, which is what browsers tell
+// websites apart by. It writes them in one way only: in lower case, the port
+// always there, an IPv6 address in its short form. It is not ok if Load would
+// refuse rawURL as NA_PUBLIC_URL.
+func Origin(rawURL string) (origin string, ok bool) {
+	if !isPublicURL(rawURL) {
+		return "", false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.String()
+	}
+	port := "80"
+	if u.Scheme == "https" {
+		port = "443"
+	}
+	if n, err := strconv.ParseUint(u.Port(), 10, 16); err == nil {
+		port = strconv.FormatUint(n, 10) // without leading zeros
+	}
+	return u.Scheme + "://" + net.JoinHostPort(host, port), true
 }
 
 // isPublicURL reports whether s is an http or https URL that consists of a host

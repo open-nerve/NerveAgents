@@ -204,3 +204,50 @@ func TestLoad_PublicURL(t *testing.T) {
 		})
 	}
 }
+
+func TestOrigin_SameWebsite_SameText(t *testing.T) {
+	for name, tc := range map[string]struct{ url, want string }{
+		"https":                {"https://na.example", "https://na.example:443"},
+		"http":                 {"http://na.example", "http://na.example:80"},
+		"default port written": {"https://na.example:443", "https://na.example:443"},
+		"port with a zero":     {"https://na.example:0443", "https://na.example:443"},
+		"port of the other":    {"http://na.example:443", "http://na.example:443"},
+		"other port":           {"https://na.example:8443", "https://na.example:8443"},
+		"upper case":           {"HTTPS://NA.Example", "https://na.example:443"},
+		"path":                 {"https://na.example/Nerve", "https://na.example:443"},
+		"IPv4":                 {"http://192.168.1.5:8080", "http://192.168.1.5:8080"},
+		"IPv6":                 {"http://[::1]:8080", "http://[::1]:8080"},
+		"IPv6 written in full": {"http://[0:0:0:0:0:0:0:1]:8080", "http://[::1]:8080"},
+		"IPv6 in upper case":   {"http://[FD00::A]", "http://[fd00::a]:80"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, ok := config.Origin(tc.url)
+			assert.True(t, ok)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestOrigin_NotAWebsite_IsRefused(t *testing.T) {
+	for _, text := range []string{
+		"", "null", "na.example", "//na.example", "https://", "ftp://na.example", "file:///na.example",
+		"https://user@na.example", "https://na.example?q", "https://na.example#f", "https://na.example:", "https://na%2eexample",
+		"https://na.example https://na.example", "https://na.example,https://na.example",
+	} {
+		got, ok := config.Origin(text)
+		assert.False(t, ok, "%q", text)
+		assert.Empty(t, got, "%q", text)
+	}
+}
+
+func TestBasePath(t *testing.T) {
+	for url, want := range map[string]string{
+		"https://na.example":            "",
+		"https://na.example/":           "",
+		"https://example.com/nerve":     "/nerve",
+		"https://example.com/nerve/":    "/nerve",
+		"http://[::1]:8080/a/B/.well~_": "/a/B/.well~_",
+	} {
+		assert.Equal(t, want, config.BasePath(url), "%q", url)
+	}
+}

@@ -1,3 +1,4 @@
+// Package httpapi serves the health check.
 package httpapi
 
 import (
@@ -6,6 +7,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/open-nerve/nerveagents/server/internal/httpx"
 )
 
 // checkTimeout is how long one dependency check may take.
@@ -21,14 +24,16 @@ type healthBody struct {
 	Components map[string]string `json:"components"`
 }
 
-func healthHandler(deps Deps) http.HandlerFunc {
+// Health reports whether the server and what it depends on work. The checks are
+// listed by the name of the dependency.
+func Health(version string, checks map[string]Check) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		body := healthBody{Status: "ok", Version: deps.Version, Components: map[string]string{}}
+		body := healthBody{Status: "ok", Version: version, Components: map[string]string{}}
 		status := http.StatusOK
 
 		var mu sync.Mutex
 		var wg sync.WaitGroup
-		for name, check := range deps.Checks {
+		for name, check := range checks {
 			wg.Go(func() {
 				err := runCheck(r.Context(), check)
 
@@ -47,7 +52,7 @@ func healthHandler(deps Deps) http.HandlerFunc {
 		}
 		wg.Wait()
 
-		writeJSON(w, status, body)
+		httpx.WriteJSON(w, status, body)
 	}
 }
 

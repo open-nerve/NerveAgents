@@ -10,17 +10,36 @@ import (
 	"net"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
+
+// runServer is run, which replaces the default logger, without that lasting
+// longer than the test.
+func runServer(t *testing.T, getenv func(string) string, stderr io.Writer) int {
+	t.Helper()
+	testutil.RestoreLog(t)
+	return run(context.Background(), getenv, stderr)
+}
+
+func TestRunServer_DoesNotAffectOtherTests(t *testing.T) {
+	logger, output := slog.Default(), log.Writer()
+	t.Run("run", func(t *testing.T) {
+		runServer(t, func(string) string { return "" }, io.Discard)
+		require.NotSame(t, logger, slog.Default())
+	})
+	assert.Same(t, logger, slog.Default())
+	assert.Equal(t, output, log.Writer())
+}
 
 func TestRun_MissingConfig_Exits1AndNamesVariables(t *testing.T) {
 	var stderr bytes.Buffer
-	code := run(context.Background(), func(string) string { return "" }, &stderr)
+	code := runServer(t, func(string) string { return "" }, &stderr)
 	assert.Equal(t, 1, code)
 	assert.Contains(t, stderr.String(), "NA_DATABASE_URL")
 	assert.Contains(t, stderr.String(), "NA_PUBLIC_URL")
@@ -34,7 +53,7 @@ func TestRun_UnreachableDatabase_Exits1WithoutLeakingSecrets(t *testing.T) { // 
 		"NA_INITIAL_PASSWORD": "initial-secret",
 	}
 	var stderr bytes.Buffer
-	code := run(context.Background(), func(k string) string { return env[k] }, &stderr)
+	code := runServer(t, func(k string) string { return env[k] }, &stderr)
 	assert.Equal(t, 1, code)
 	assert.Contains(t, stderr.String(), "connection refused")
 	assert.NotContains(t, stderr.String(), "super-secret-pw")
@@ -42,10 +61,7 @@ func TestRun_UnreachableDatabase_Exits1WithoutLeakingSecrets(t *testing.T) { // 
 }
 
 func TestOpenRedis_ClientLibraryMessagesGoToTheStructuredLog(t *testing.T) {
-	var logged bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logged, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	logged := testutil.CaptureLog(t)
 
 	_, err := openRedis(context.Background(), "redis://127.0.0.1:1/0")
 
@@ -69,10 +85,7 @@ func TestOpenRedis_MisreadURL_IsRejectedWithoutQuotingIt(t *testing.T) { // ÈáçÁ
 		"hash and no host":          "redis://leaked-user:9973#rest",
 	} {
 		t.Run(name, func(t *testing.T) {
-			var logged bytes.Buffer
-			previous := slog.Default()
-			slog.SetDefault(slog.New(slog.NewJSONHandler(&logged, nil)))
-			t.Cleanup(func() { slog.SetDefault(previous) })
+			logged := testutil.CaptureLog(t)
 
 			_, err := openRedis(context.Background(), url)
 
@@ -101,7 +114,7 @@ func TestRun_StartupFailure_SaysWhatHappenedAndWhatToDo(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var stderr bytes.Buffer
-			code := run(context.Background(), func(k string) string { return tc.env[k] }, &stderr)
+			code := runServer(t, func(k string) string { return tc.env[k] }, &stderr)
 			assert.Equal(t, 1, code)
 			assertStartupFailure(t, stderr.String(), tc.problem, tc.remedy)
 		})
@@ -178,37 +191,12 @@ func TestServe_Cancelled_FinishesRequestsInFlight(t *testing.T) {
 	require.NoError(t, <-served)
 }
 
-// syncBuffer collects the log of a server while the test reads it.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 // The HTTP server reports a panic in a handler through its error log. That must
 // not be filtered out together with the informational messages.
 func TestServe_HandlerPanic_IsLoggedAsErrorAtWarnLevel(t *testing.T) {
-	var logged syncBuffer
-	previous, output, flags := slog.Default(), log.Writer(), log.Flags()
+	testutil.RestoreLog(t)
+	var logged testutil.Log
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logged, &slog.HandlerOptions{Level: slog.LevelWarn})))
-	t.Cleanup(func() {
-		slog.SetDefault(previous)
-		// SetDefault also redirects the log package, and restoring the
-		// original logger does not undo that.
-		log.SetOutput(output)
-		log.SetFlags(flags)
-	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

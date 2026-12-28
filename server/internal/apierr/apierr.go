@@ -1,0 +1,31 @@
+// Package apierr holds the errors that are meant for the user: each has one of
+// the codes that the web page has a text for.
+package apierr
+
+import "github.com/open-nerve/nerveagents/server/internal/protocol"
+
+// Error is why something that the user asked for was not done.
+type Error struct {
+	Code    protocol.ErrorCode
+	Message string             // for people who read the raw answer, in English
+	Option  *protocol.OptionID // only with option_invalid: which option
+}
+
+// New returns an Error without an option.
+func New(code protocol.ErrorCode, message string) *Error {
+	return &Error{Code: code, Message: message}
+}
+
+// FromDetail returns the Error for what a machine reported.
+func FromDetail(d protocol.ErrorDetail) *Error {
+	return &Error{Code: d.Code, Message: d.Message, Option: d.Option}
+}
+
+// Error returns the code only. Errors get into the log, and the message of a
+// machine may contain what must not be there, such as the name of a directory.
+func (e *Error) Error() string { return string(e.Code) }
+
+// Detail returns the error the way the protocol writes it.
+func (e *Error) Detail() protocol.ErrorDetail {
+	return protocol.ErrorDetail{Code: e.Code, Message: e.Message, Option: e.Option}
+}

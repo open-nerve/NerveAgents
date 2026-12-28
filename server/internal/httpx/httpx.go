@@ -1,0 +1,186 @@
+// Package httpx is the common format of the HTTP interface: how requests are
+// read, and how answers and errors are written.
+package httpx
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/open-nerve/nerveagents/server/internal/apierr"
+	"github.com/open-nerve/nerveagents/server/internal/ids"
+	"github.com/open-nerve/nerveagents/server/internal/protocol"
+)
+
+// maxBody is the size of the largest request body, in bytes.
+const maxBody = 1 << 20
+
+// WriteJSON answers with body as JSON.
+func WriteJSON(w http.ResponseWriter, status int, body any) {
+	// Encoded before the status is sent, which could not be taken back.
+	var encoded bytes.Buffer
+	encoder := json.NewEncoder(&encoded)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(body); err != nil {
+		// Only the types: the error may quote the content.
+		slog.Error("cannot encode an answer", "body", fmt.Sprintf("%T", body), "error", fmt.Sprintf("%T", err))
+		encoded.Reset()
+		status = http.StatusInternalServerError
+		_ = encoder.Encode(protocol.ErrorBody{Error: internalError().Detail()}) // texts only, which cannot fail
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// Answers are private, and may carry the cookie of the login.
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	if _, err := w.Write(encoded.Bytes()); err != nil {
+		// The status is already sent; all that is left is to record it.
+		slog.Debug("writing the response failed", "error", err)
+	}
+}
+
+// WriteError answers with err. An *apierr.Error is for the user, and its code
+// decides about the status. Any other error is a fault of the server: it goes to
+// the log, and the user learns no more than that it happened.
+func WriteError(w http.ResponseWriter, r *http.Request, err error) {
+	var (
+		forUser  *apierr.Error
+		specific *statusError
+	)
+	if !errors.As(err, &forUser) {
+		level := slog.LevelError
+		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
+			level = slog.LevelDebug // the client did not wait for the answer
+		}
+		// The pattern of the path, as the path itself is content.
+		slog.Log(r.Context(), level, "a request failed", "method", r.Method, "route", r.Pattern, "error", withoutContent(err))
+		forUser = internalError()
+	}
+	status := statusOf(forUser.Code)
+	if errors.As(err, &specific) {
+		status = specific.status
+	}
+	WriteJSON(w, status, protocol.ErrorBody{Error: forUser.Detail()})
+}
+
+func internalError() *apierr.Error {
+	return apierr.New(protocol.ErrorCodeInternal, "the server failed; its log says why")
+}
+
+// withoutContent returns the text of err. PostgreSQL quotes the value that it
+// refuses, so its message is replaced by its code.
+func withoutContent(err error) string {
+	text := err.Error()
+	var refused *pgconn.PgError
+	if errors.As(err, &refused) {
+		text = strings.ReplaceAll(text, refused.Error(), "refused by the database (SQLSTATE "+refused.Code+")")
+	}
+	return text
+}
+
+func statusOf(code protocol.ErrorCode) int {
+	switch code {
+	case protocol.ErrorCodeInvalidRequest:
+		return http.StatusBadRequest
+	case protocol.ErrorCodeUnauthorized:
+		return http.StatusUnauthorized
+	case protocol.ErrorCodePasswordIncorrect, protocol.ErrorCodeOriginMismatch:
+		return http.StatusForbidden
+	case protocol.ErrorCodeMachineNotFound, protocol.ErrorCodeProjectNotFound, protocol.ErrorCodeSessionNotFound:
+		return http.StatusNotFound
+	case protocol.ErrorCodeMachineOffline, protocol.ErrorCodeTurnInProgress, protocol.ErrorCodeNoTurnInProgress,
+		protocol.ErrorCodeApprovalNotPending, protocol.ErrorCodeDirDuplicate,
+		protocol.ErrorCodeEnrollCodeInvalid, protocol.ErrorCodeEnrollCodeExpired,
+		protocol.ErrorCodeEnrollCodeUsed, protocol.ErrorCodeEnrollCodeRevoked:
+		return http.StatusConflict
+	case protocol.ErrorCodeRateLimited:
+		return http.StatusTooManyRequests
+	case protocol.ErrorCodeInternal, protocol.ErrorCodeStorageError:
+		return http.StatusInternalServerError
+	case protocol.ErrorCodeCommandUndelivered, protocol.ErrorCodeCommandResultUnknown:
+		return http.StatusGatewayTimeout
+	default:
+		return http.StatusUnprocessableEntity
+	}
+}
+
+// statusError is an invalid_request with a more specific status than 400.
+type statusError struct {
+	err    *apierr.Error
+	status int
+}
+
+func (e *statusError) Error() string { return e.err.Error() }
+
+func (e *statusError) Unwrap() error { return e.err }
+
+func invalidRequest(status int, message string) error {
+	return &statusError{apierr.New(protocol.ErrorCodeInvalidRequest, message), status}
+}
+
+// ReadBody reads the body of the request, checks it against the definition of
+// the protocol with that name, and fills a T from it. Its errors are for
+// WriteError and quote nothing of the body.
+func ReadBody[T any](w http.ResponseWriter, r *http.Request, definition string) (T, error) {
+	var none T
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return none, invalidRequest(http.StatusRequestEntityTooLarge, fmt.Sprintf("the request body is larger than %d bytes", maxBody))
+		}
+		return none, invalidRequest(http.StatusBadRequest, "the request body ended early")
+	}
+	body, err := protocol.Decode[T](definition, data)
+	var invalid *protocol.Error
+	if errors.As(err, &invalid) {
+		return none, invalidRequest(http.StatusBadRequest, "the request body is not valid: "+invalid.Error())
+	}
+	return body, err
+}
+
+// PathID returns the id in the place of the path that is called name. A text
+// that is no id cannot exist: the error then has the code notFound.
+func PathID(r *http.Request, name string, notFound protocol.ErrorCode) (string, error) {
+	id := chi.URLParam(r, name)
+	if !ids.Valid(id) {
+		return "", apierr.New(notFound, strings.ReplaceAll(string(notFound), "_", " "))
+	}
+	return id, nil
+}
+
+// NotFound answers a request for a path that does not exist.
+func NotFound(w http.ResponseWriter, r *http.Request) {
+	WriteError(w, r, invalidRequest(http.StatusNotFound, "not found"))
+}
+
+// MethodNotAllowed answers a request for a path that exists, but not with this
+// method.
+func MethodNotAllowed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Allow", strings.Join(allowedMethods(r), ", "))
+	WriteError(w, r, invalidRequest(http.StatusMethodNotAllowed, "method not allowed"))
+}
+
+func allowedMethods(r *http.Request) []string {
+	var allowed []string
+	routes := chi.RouteContext(r.Context()).Routes
+	path := cmp.Or(r.URL.RawPath, r.URL.Path) // as chi does
+	for _, method := range []string{
+		http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
+	} {
+		if routes.Match(chi.NewRouteContext(), method, path) {
+			allowed = append(allowed, method)
+		}
+	}
+	return allowed
+}

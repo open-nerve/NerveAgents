@@ -1,0 +1,112 @@
+package auth
+
+import (
+	"fmt"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/open-nerve/nerveagents/server/internal/apierr"
+	"github.com/open-nerve/nerveagents/server/internal/httpx"
+	"github.com/open-nerve/nerveagents/server/internal/protocol"
+)
+
+// Routes adds the routes of the account to r, which has to be behind
+// RequireSameOrigin. Where a login is needed, they see to that themselves.
+func (s *Service) Routes(r chi.Router) {
+	r.Post("/login", s.handleLogin)
+	r.Group(func(r chi.Router) {
+		r.Use(s.RequireLogin)
+		r.Post("/logout", s.handleLogout)
+		r.Get("/me", s.handleMe)
+		r.Post("/password", s.handleChangePassword)
+	})
+}
+
+func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
+	req, err := httpx.ReadBody[protocol.LoginRequest](w, r, "LoginRequest")
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	passwordHash, err := s.checkPassword(w, r, req.Password)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	token, err := s.signIn(r.Context(), passwordHash, tokenOf(r))
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	s.setCookie(w, token)
+	httpx.WriteJSON(w, http.StatusOK, s.me())
+}
+
+func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if err := s.signOut(r.Context(), WebSessionID(r.Context())); err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	s.setCookie(w, "")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Service) handleMe(w http.ResponseWriter, _ *http.Request) {
+	httpx.WriteJSON(w, http.StatusOK, s.me())
+}
+
+func (s *Service) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	req, err := httpx.ReadBody[protocol.ChangePasswordRequest](w, r, "ChangePasswordRequest")
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	if err := checkStrength(req.NewPassword); err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	oldHash, err := s.checkPassword(w, r, req.CurrentPassword)
+	if err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	if err := s.replacePassword(r.Context(), oldHash, req.NewPassword, WebSessionID(r.Context())); err != nil {
+		httpx.WriteError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Service) me() protocol.Me {
+	// The edge program comes with the server and has the same version.
+	return protocol.Me{ServerVersion: s.version, EdgeVersion: s.version}
+}
+
+// checkPassword returns the stored hash if it is the one of password. Every way
+// to try a password has to go through here, as it limits the guessing.
+func (s *Service) checkPassword(w http.ResponseWriter, r *http.Request, password string) (hash string, err error) {
+	takeBack, retryAfter := s.failures.count(sourcesOf(r))
+	if retryAfter > 0 {
+		seconds := (retryAfter + time.Second - 1) / time.Second // rounded up
+		w.Header().Set("Retry-After", strconv.Itoa(int(seconds)))
+		return "", apierr.New(protocol.ErrorCodeRateLimited, "too many wrong passwords; try again later")
+	}
+	hash, err = s.store.Read().GetPasswordHash(r.Context())
+	if err != nil {
+		takeBack()
+		return "", fmt.Errorf("read the account: %w", err)
+	}
+	right, err := s.passwords.matches(r.Context(), hash, password)
+	if err != nil {
+		takeBack() // it was not checked, so nobody has learned anything
+		return "", err
+	}
+	if !right {
+		return "", passwordIncorrect()
+	}
+	takeBack()
+	return hash, nil
+}

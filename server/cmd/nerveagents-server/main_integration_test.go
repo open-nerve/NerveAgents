@@ -44,20 +44,26 @@ func listeningAddress(log string) string {
 	return ""
 }
 
+func waitUntilListening(t *testing.T, log *testutil.Log) (address string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		address = listeningAddress(log.String())
+		return address != ""
+	}, 30*time.Second, 10*time.Millisecond, "server did not start listening")
+	return address
+}
+
 func TestRun_Starts_ServesHealth_AndStopsWhenCancelled(t *testing.T) {
 	databaseURL, redisURL := testutil.EmptyDB(t), testutil.StartRedis(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var log syncBuffer
+	testutil.RestoreLog(t)
+	var log testutil.Log
 	exited := make(chan int, 1)
 	go func() { exited <- run(ctx, serverEnv(databaseURL, redisURL, "127.0.0.1:0"), &log) }()
 
-	var address string
-	require.Eventually(t, func() bool {
-		address = listeningAddress(log.String())
-		return address != ""
-	}, 30*time.Second, 10*time.Millisecond, "server did not start listening")
+	address := waitUntilListening(t, &log)
 
 	res, err := http.Get("http://" + address + "/healthz")
 	require.NoError(t, err)
@@ -76,7 +82,7 @@ func TestRun_Starts_ServesHealth_AndStopsWhenCancelled(t *testing.T) {
 
 	// A second server on the same address cannot start.
 	var second bytes.Buffer
-	assert.Equal(t, 1, run(context.Background(), serverEnv(databaseURL, redisURL, address), &second))
+	assert.Equal(t, 1, runServer(t, serverEnv(databaseURL, redisURL, address), &second))
 	assertStartupFailure(t, second.String(), "cannot listen for HTTP requests", "NA_LISTEN_ADDR")
 
 	cancel()
@@ -88,11 +94,90 @@ func TestRun_Starts_ServesHealth_AndStopsWhenCancelled(t *testing.T) {
 	}
 }
 
+func TestRun_SignInWithTheInitialPassword_WhichStaysOutOfTheLog(t *testing.T) {
+	testutil.RestoreLog(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	env := serverEnv(testutil.EmptyDB(t), testutil.StartRedis(t), "127.0.0.1:0")
+	var log testutil.Log
+	exited := make(chan int, 1)
+	go func() {
+		exited <- run(ctx, func(name string) string {
+			switch name {
+			case "NA_PUBLIC_URL":
+				return "http://localhost:8080/nerve"
+			case "NA_LOG_LEVEL":
+				return "debug"
+			}
+			return env(name)
+		}, &log)
+	}()
+	address := waitUntilListening(t, &log)
+
+	login := func(password string) *http.Response {
+		r, err := http.NewRequest("POST", "http://"+address+"/nerve/api/login", strings.NewReader(`{"password":"`+password+`"}`))
+		require.NoError(t, err)
+		r.Header.Set("Origin", "http://localhost:8080")
+		res, err := http.DefaultClient.Do(r)
+		require.NoError(t, err)
+		require.NoError(t, res.Body.Close())
+		return res
+	}
+	assert.Equal(t, http.StatusForbidden, login("wrong-secret").StatusCode)
+	res := login("initial-secret")
+	require.Equal(t, http.StatusOK, res.StatusCode)
+	require.Len(t, res.Cookies(), 1)
+
+	cancel()
+	assert.Equal(t, 0, <-exited)
+	for _, secret := range []string{"initial-secret", "wrong-secret", res.Cookies()[0].Value} {
+		assert.NotContains(t, log.String(), secret)
+	}
+}
+
+func TestRun_WeakInitialPassword_NamesTheVariableOnly(t *testing.T) {
+	env := serverEnv(testutil.EmptyDB(t), testutil.StartRedis(t), "127.0.0.1:0")
+	var stderr bytes.Buffer
+	code := runServer(t, func(name string) string {
+		if name == "NA_INITIAL_PASSWORD" {
+			return "tooshort"
+		}
+		return env(name)
+	}, &stderr)
+
+	assert.Equal(t, 1, code)
+	assertStartupFailure(t, stderr.String(), "the initial password is too weak", "NA_INITIAL_PASSWORD")
+	assert.NotContains(t, stderr.String(), "tooshort")
+}
+
+// For example while one container takes over from another.
+func TestRun_TwoServersThatStartTogether_BothRun(t *testing.T) {
+	testutil.RestoreLog(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	env := serverEnv(testutil.EmptyDB(t), testutil.StartRedis(t), "127.0.0.1:0")
+	var logs [2]testutil.Log
+	exited := make(chan int, len(logs))
+	for i := range logs {
+		go func() { exited <- run(ctx, env, &logs[i]) }()
+	}
+	// Both use the default logger, so either of them may have written it.
+	require.Eventually(t, func() bool {
+		both := logs[0].String() + logs[1].String()
+		return strings.Count(both, `"server listening"`) == 2 || len(exited) > 0
+	}, 30*time.Second, 10*time.Millisecond)
+	assert.Empty(t, exited, logs[0].String()+logs[1].String())
+	cancel()
+	for range logs {
+		assert.Equal(t, 0, <-exited)
+	}
+}
+
 func TestRun_RedisUnreachable_SaysWhatHappenedAndWhatToDo(t *testing.T) {
 	env := serverEnv(testutil.EmptyDB(t), "redis://127.0.0.1:1/0", "127.0.0.1:0")
 
 	var stderr bytes.Buffer
-	code := run(context.Background(), env, &stderr)
+	code := runServer(t, env, &stderr)
 
 	assert.Equal(t, 1, code)
 	assertStartupFailure(t, stderr.String(), "cannot connect to redis", "NA_REDIS_URL")
@@ -108,7 +193,7 @@ func TestRun_DatabaseNewerThanProgram_TellsToUpgrade(t *testing.T) {
 	require.NoError(t, err)
 
 	var stderr bytes.Buffer
-	code := run(ctx, serverEnv(databaseURL, "redis://127.0.0.1:1/0", "127.0.0.1:0"), &stderr)
+	code := runServer(t, serverEnv(databaseURL, "redis://127.0.0.1:1/0", "127.0.0.1:0"), &stderr)
 
 	assert.Equal(t, 1, code)
 	assertStartupFailure(t, stderr.String(), "the database is newer than this program", "upgrade nerveagents-server")

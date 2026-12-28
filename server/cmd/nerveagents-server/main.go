@@ -18,9 +18,11 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/open-nerve/nerveagents/server/internal/apierr"
+	"github.com/open-nerve/nerveagents/server/internal/app"
 	"github.com/open-nerve/nerveagents/server/internal/config"
 	"github.com/open-nerve/nerveagents/server/internal/db"
-	"github.com/open-nerve/nerveagents/server/internal/httpapi"
+	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
 
 // version is set at build time: -ldflags "-X main.version=1.2.3".
@@ -121,19 +123,29 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 		}
 	}()
 
+	application, err := app.New(ctx, app.Deps{Config: cfg, Pool: pool, Redis: redisClient, Version: version, Now: time.Now})
+	if err != nil {
+		var refused *apierr.Error
+		if errors.As(err, &refused) && refused.Code == protocol.ErrorCodePasswordTooWeak {
+			return &startupError{
+				"the initial password is too weak",
+				"set NA_INITIAL_PASSWORD to 12 characters or more, at most 1,024 bytes of UTF-8 and not one character repeated, then start the server again",
+				err,
+			}
+		}
+		return &startupError{"cannot prepare the server", "fix the cause in the error, then start the server again", err}
+	}
+
 	listener, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		return &startupError{"cannot listen for HTTP requests", "free the address, or set NA_LISTEN_ADDR to another one", err}
 	}
 	slog.Info("server listening", "address", listener.Addr().String(), "version", version)
 
-	return serve(ctx, listener, httpapi.NewRouter(httpapi.Deps{
-		Version: version,
-		Checks: map[string]httpapi.Check{
-			"database": pool.Ping,
-			"redis":    func(ctx context.Context) error { return redisClient.Ping(ctx).Err() },
-		},
-	}))
+	err = serve(ctx, listener, application.Handler())
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+	defer cancel()
+	return errors.Join(err, application.Close(closeCtx))
 }
 
 // The redis client library prints its own messages as plain text unless it is

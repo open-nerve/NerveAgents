@@ -1,0 +1,145 @@
+//go:build integration
+
+package app
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/open-nerve/nerveagents/server/internal/apierr"
+	"github.com/open-nerve/nerveagents/server/internal/auth"
+	"github.com/open-nerve/nerveagents/server/internal/config"
+	"github.com/open-nerve/nerveagents/server/internal/httpx"
+	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/testutil"
+)
+
+func TestMain(m *testing.M) { os.Exit(testutil.Main(m)) }
+
+const password = "initial-secret"
+
+func newApp(t *testing.T, publicURL string) *App {
+	t.Helper()
+	// Nothing answers there, and only the health check notices.
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
+	t.Cleanup(func() { _ = client.Close() })
+	a, err := New(t.Context(), Deps{
+		Config:  config.Config{PublicURL: publicURL, InitialPassword: password},
+		Pool:    testutil.NewDB(t),
+		Redis:   client,
+		Version: "1.2.3",
+		Now:     time.Now,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, a.Close(t.Context())) })
+	return a
+}
+
+func send(h http.Handler, method, path, body string, headers ...string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	for _, header := range headers {
+		name, value, _ := strings.Cut(header, ": ")
+		r.Header.Set(name, value)
+	}
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, r)
+	return res
+}
+
+func requireError(t *testing.T, res *httptest.ResponseRecorder, status int, code protocol.ErrorCode) {
+	t.Helper()
+	require.Equal(t, status, res.Code, res.Body.String())
+	assert.Equal(t, "application/json", res.Header().Get("Content-Type"))
+	body, err := protocol.Decode[protocol.ErrorBody]("ErrorBody", res.Body.Bytes())
+	require.NoError(t, err)
+	assert.Equal(t, code, body.Error.Code)
+}
+
+func TestApp_EverythingIsBelowThePathOfThePublicURL(t *testing.T) {
+	testutil.CaptureLog(t)
+	h := newApp(t, "https://example.com/nerve").Handler()
+
+	login := send(h, "POST", "/nerve/api/login", `{"password":"`+password+`"}`, "Origin: https://example.com")
+	require.Equal(t, http.StatusOK, login.Code, login.Body.String())
+	require.NoError(t, protocol.Validate("Me", login.Body.Bytes()))
+	cookie, _, _ := strings.Cut(login.Header().Get("Set-Cookie"), ";")
+	assert.Equal(t, http.StatusOK, send(h, "GET", "/nerve/api/me", "", "Cookie: "+cookie).Code)
+
+	for _, path := range []string{"/", "/api", "/api/me", "/nerve", "/nerve/", "/nerve/me", "/nerve/api", "/nerve/api/", "/nerve/api/other", "/nerve/nerve/api/me", "/nervex/api/me", "/NERVE/api/me"} {
+		requireError(t, send(h, "GET", path, "", "Cookie: "+cookie), 404, protocol.ErrorCodeInvalidRequest)
+	}
+	requireError(t, send(h, "GET", "/nerve/api/login", ""), 405, protocol.ErrorCodeInvalidRequest)
+
+	for _, path := range []string{"/healthz", "/nerve/healthz"} {
+		res := send(h, "GET", path, "")
+		assert.Equal(t, http.StatusServiceUnavailable, res.Code)
+		assert.JSONEq(t, `{"status":"degraded","version":"1.2.3","components":{"database":"ok","redis":"down"}}`, res.Body.String())
+	}
+}
+
+func TestApp_WithoutAPath(t *testing.T) {
+	testutil.CaptureLog(t)
+	h := newApp(t, "https://na.example").Handler()
+	requireError(t, send(h, "GET", "/api/me", ""), 401, protocol.ErrorCodeUnauthorized)
+	requireError(t, send(h, "GET", "/nerve/api/me", ""), 404, protocol.ErrorCodeInvalidRequest)
+	assert.Equal(t, http.StatusServiceUnavailable, send(h, "GET", "/healthz", "").Code)
+
+	body := `{"password":"` + password + `"}`
+	requireError(t, send(h, "POST", "/api/login", body), 403, protocol.ErrorCodeOriginMismatch)
+	requireError(t, send(h, "POST", "/api/login", body, "Origin: https://evil.example"), 403, protocol.ErrorCodeOriginMismatch)
+	requireError(t, send(h, "POST", "/api/logout", "", "Origin: https://evil.example"), 403, protocol.ErrorCodeOriginMismatch)
+	assert.Equal(t, http.StatusOK, send(h, "POST", "/api/login", body, "Origin: https://na.example").Code)
+}
+
+// Whatever later parts of the server add for the web page needs a login and, to
+// change something, the right origin. What they add for edge programs does not.
+func TestRouter_GuardsTheRoutesOfTheWebPageOnly(t *testing.T) {
+	logged := testutil.CaptureLog(t)
+	a := newApp(t, "https://na.example")
+	ok := func(w http.ResponseWriter, r *http.Request) { httpx.WriteJSON(w, 200, auth.WebSessionID(r.Context())) }
+	h := newRouter("", http.NotFound, a.auth,
+		func(r chi.Router) {
+			r.Get("/things", ok)
+			r.Post("/things", ok)
+			r.Get("/broken", func(http.ResponseWriter, *http.Request) { panic("my secret") })
+		},
+		func(r chi.Router) { r.Post("/edge/things", ok) })
+
+	const origin = "https://na.example"
+	assert.Equal(t, http.StatusOK, send(h, "POST", "/api/edge/things", "").Code)
+	assert.Equal(t, http.StatusOK, send(h, "POST", "/api/edge/things", "", "Origin: null").Code)
+
+	requireError(t, send(h, "GET", "/api/things", ""), 401, protocol.ErrorCodeUnauthorized)
+	requireError(t, send(h, "POST", "/api/things", "", "Origin: "+origin), 401, protocol.ErrorCodeUnauthorized)
+
+	login := send(h, "POST", "/api/login", `{"password":"`+password+`"}`, "Origin: "+origin)
+	require.Equal(t, http.StatusOK, login.Code)
+	cookie, _, _ := strings.Cut(login.Header().Get("Set-Cookie"), ";")
+	assert.Equal(t, http.StatusOK, send(h, "GET", "/api/things", "", "Cookie: "+cookie).Code)
+	assert.Equal(t, http.StatusOK, send(h, "POST", "/api/things", "", "Cookie: "+cookie, "Origin: "+origin).Code)
+	requireError(t, send(h, "POST", "/api/things", "", "Cookie: "+cookie), 403, protocol.ErrorCodeOriginMismatch)
+	requireError(t, send(h, "DELETE", "/api/things", "", "Cookie: "+cookie), 405, protocol.ErrorCodeInvalidRequest)
+
+	requireError(t, send(h, "GET", "/api/broken", "", "Cookie: "+cookie), 500, protocol.ErrorCodeInternal)
+	assert.Contains(t, logged.String(), "app_integration_test.go")
+	assert.NotContains(t, logged.String(), "my secret")
+}
+
+func TestNew_WeakInitialPassword_IsReportedAsSuch(t *testing.T) {
+	_, err := New(t.Context(), Deps{
+		Config: config.Config{PublicURL: "https://na.example", InitialPassword: "too-short"},
+		Pool:   testutil.NewDB(t), Version: "1.2.3", Now: time.Now,
+	})
+	var weak *apierr.Error
+	require.ErrorAs(t, err, &weak)
+	assert.Equal(t, protocol.ErrorCodePasswordTooWeak, weak.Code)
+}

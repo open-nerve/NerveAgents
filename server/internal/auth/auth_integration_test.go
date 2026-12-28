@@ -1,0 +1,774 @@
+//go:build integration
+
+package auth_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/open-nerve/nerveagents/server/internal/apierr"
+	"github.com/open-nerve/nerveagents/server/internal/auth"
+	"github.com/open-nerve/nerveagents/server/internal/ids"
+	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/store"
+	"github.com/open-nerve/nerveagents/server/internal/testutil"
+)
+
+func TestMain(m *testing.M) { os.Exit(testutil.Main(m)) }
+
+const (
+	publicURL = "https://na.example"
+	password  = "initial-secret"
+	timeout   = 20 * time.Second // ends a test that would otherwise hang
+
+	day = 24 * time.Hour
+)
+
+// site is a server with only the routes of the account.
+type site struct {
+	t       *testing.T
+	pool    *pgxpool.Pool
+	auth    *auth.Service
+	handler http.Handler
+	log     *testutil.Log
+
+	mu      sync.Mutex
+	now     time.Time
+	revoked [][]string
+}
+
+func newSite(t *testing.T, publicURL string) *site {
+	t.Helper()
+	s := &site{t: t, pool: testutil.NewDB(t), log: testutil.CaptureLog(t), now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
+	s.auth = auth.New(store.New(s.pool, testutil.NewRecorder(t)), publicURL, "1.2.3", s.clock)
+	s.auth.MakeHashesCheap()
+	s.auth.OnRevoked(func(ids []string) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.revoked = append(s.revoked, ids)
+	})
+	require.NoError(t, s.auth.EnsureInitialAccount(t.Context(), password))
+
+	r := chi.NewRouter()
+	r.Use(s.auth.RequireSameOrigin)
+	s.auth.Routes(r)
+	r.With(s.auth.RequireLogin).Get("/web-session-id", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(auth.WebSessionID(r.Context())))
+	})
+	s.handler = r
+	return s
+}
+
+func (s *site) clock() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.now
+}
+
+func (s *site) wait(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.now = s.now.Add(d)
+}
+
+func (s *site) allRevoked() [][]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revoked
+}
+
+type option func(*http.Request)
+
+func from(address string) option { return func(r *http.Request) { r.RemoteAddr = address + ":5000" } }
+
+func with(name, value string) option {
+	return func(r *http.Request) { r.Header.Set(name, value) }
+}
+
+func signedInWith(cookie *http.Cookie) option { return func(r *http.Request) { r.AddCookie(cookie) } }
+
+// send makes a request as the web page would, and checks that the answer has
+// the format of the protocol.
+func (s *site) send(method, path, body string, options ...option) *httptest.ResponseRecorder {
+	s.t.Helper()
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set("Origin", publicURL)
+	for _, o := range options {
+		o(r)
+	}
+	res := httptest.NewRecorder()
+	s.handler.ServeHTTP(res, r)
+
+	switch {
+	case res.Code >= 400:
+		assert.NoError(s.t, protocol.Validate("ErrorBody", res.Body.Bytes()), "%s %s: %s", method, path, res.Body)
+	case res.Code == http.StatusNoContent:
+		assert.Empty(s.t, res.Body.String())
+	case path != "/web-session-id":
+		assert.NoError(s.t, protocol.Validate("Me", res.Body.Bytes()), "%s %s: %s", method, path, res.Body)
+	}
+	return res
+}
+
+func (s *site) login(password string, options ...option) *httptest.ResponseRecorder {
+	s.t.Helper()
+	body, err := json.Marshal(protocol.LoginRequest{Password: password})
+	require.NoError(s.t, err)
+	return s.send("POST", "/login", string(body), options...)
+}
+
+func (s *site) changePassword(current, next string, options ...option) *httptest.ResponseRecorder {
+	s.t.Helper()
+	body, err := json.Marshal(protocol.ChangePasswordRequest{CurrentPassword: current, NewPassword: next})
+	require.NoError(s.t, err)
+	return s.send("POST", "/password", string(body), options...)
+}
+
+// cookieOf returns the one cookie that the answer sets.
+func cookieOf(t *testing.T, res *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	cookies := res.Result().Cookies()
+	require.Len(t, cookies, 1)
+	return cookies[0]
+}
+
+// signIn returns the cookie of a new login, and its id.
+func (s *site) signIn(options ...option) (*http.Cookie, string) {
+	s.t.Helper()
+	res := s.login(password, options...)
+	require.Equal(s.t, http.StatusOK, res.Code, res.Body.String())
+	cookie := cookieOf(s.t, res)
+	return cookie, s.send("GET", "/web-session-id", "", signedInWith(cookie)).Body.String()
+}
+
+func (s *site) signedIn(cookie *http.Cookie) bool {
+	s.t.Helper()
+	res := s.send("GET", "/me", "", signedInWith(cookie))
+	if res.Code != http.StatusOK {
+		requireError(s.t, res, http.StatusUnauthorized, protocol.ErrorCodeUnauthorized)
+	}
+	return res.Code == http.StatusOK
+}
+
+func (s *site) countWebSessions() (n int) {
+	s.t.Helper()
+	require.NoError(s.t, s.pool.QueryRow(s.t.Context(), `SELECT count(*) FROM web_session`).Scan(&n))
+	return n
+}
+
+func requireError(t *testing.T, res *httptest.ResponseRecorder, status int, code protocol.ErrorCode) {
+	t.Helper()
+	require.Equal(t, status, res.Code, res.Body.String())
+	var body protocol.ErrorBody
+	require.NoError(t, json.Unmarshal(res.Body.Bytes(), &body))
+	assert.Equal(t, code, body.Error.Code)
+}
+
+func TestInitialAccount_OnlyTheFirstStartUsesTheVariable(t *testing.T) {
+	s := newSite(t, publicURL)
+	require.NoError(t, s.auth.EnsureInitialAccount(t.Context(), "another-secret"))
+	require.NoError(t, s.auth.EnsureInitialAccount(t.Context(), "weak"), "it is not looked at any more")
+	assert.Equal(t, http.StatusOK, s.login(password).Code)
+	requireError(t, s.login("another-secret"), 403, protocol.ErrorCodePasswordIncorrect)
+}
+
+func TestInitialAccount_WeakPassword_IsRefused(t *testing.T) {
+	pool := testutil.NewDB(t)
+	service := auth.New(store.New(pool, testutil.NewRecorder(t)), publicURL, "1.2.3", time.Now)
+	err := service.EnsureInitialAccount(t.Context(), "too-short")
+	var weak *apierr.Error
+	require.ErrorAs(t, err, &weak)
+	assert.Equal(t, protocol.ErrorCodePasswordTooWeak, weak.Code)
+	assert.NotContains(t, err.Error(), "too-short")
+
+	var accounts int
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT count(*) FROM account`).Scan(&accounts))
+	assert.Zero(t, accounts)
+}
+
+func TestInitialAccount_ServersThatStartTogether_AgreeOnOne(t *testing.T) {
+	pool := testutil.NewDB(t)
+	const servers = 8
+	var hashing sync.WaitGroup // all have seen that there is no account
+	hashing.Add(servers)
+	errs := make(chan error, servers)
+	for i := range servers {
+		service := auth.New(store.New(pool, testutil.NewRecorder(t)), publicURL, "1.2.3", time.Now)
+		service.MakeHashesCheap()
+		service.AroundHashes(func(compute func()) { hashing.Done(); hashing.Wait(); compute() })
+		go func() { errs <- service.EnsureInitialAccount(t.Context(), fmt.Sprintf("password-of-%d", i)) }()
+	}
+	for range servers {
+		require.NoError(t, <-errs)
+	}
+	var accounts int
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT count(*) FROM account`).Scan(&accounts))
+	assert.Equal(t, 1, accounts)
+}
+
+func TestLogin_FromSigningInToSigningOut(t *testing.T) {
+	s := newSite(t, publicURL)
+	requireError(t, s.send("GET", "/me", ""), 401, protocol.ErrorCodeUnauthorized)
+	requireError(t, s.send("POST", "/logout", ""), 401, protocol.ErrorCodeUnauthorized)
+	requireError(t, s.changePassword(password, "a-new-password"), 401, protocol.ErrorCodeUnauthorized)
+
+	res := s.login(password)
+	require.Equal(t, http.StatusOK, res.Code)
+	assert.JSONEq(t, `{"serverVersion":"1.2.3","edgeVersion":"1.2.3"}`, res.Body.String())
+	cookie := cookieOf(t, res)
+	id := s.send("GET", "/web-session-id", "", signedInWith(cookie)).Body.String()
+	assert.True(t, ids.Valid(id), id)
+
+	me := s.send("GET", "/me", "", signedInWith(cookie))
+	assert.Equal(t, http.StatusOK, me.Code)
+	assert.JSONEq(t, res.Body.String(), me.Body.String())
+	assert.Empty(t, me.Result().Cookies())
+
+	other, _ := s.signIn()
+	out := s.send("POST", "/logout", "", signedInWith(cookie))
+	assert.Equal(t, http.StatusNoContent, out.Code)
+	removed := cookieOf(t, out)
+	assert.Equal(t, cookie.Name, removed.Name)
+	assert.Equal(t, cookie.Path, removed.Path)
+	assert.Empty(t, removed.Value)
+	assert.Negative(t, removed.MaxAge)
+
+	assert.False(t, s.signedIn(cookie))
+	assert.True(t, s.signedIn(other), "another browser")
+	assert.Equal(t, [][]string{{id}}, s.allRevoked())
+}
+
+func TestLogin_WrongPassword(t *testing.T) {
+	s := newSite(t, publicURL)
+	for _, wrong := range []string{"wrong", password + " ", strings.ToUpper(password), strings.Repeat("x", 5000)} {
+		res := s.login(wrong, from("203.0.113.1"))
+		requireError(t, res, 403, protocol.ErrorCodePasswordIncorrect)
+		assert.Empty(t, res.Result().Cookies())
+	}
+	assert.Zero(t, s.countWebSessions())
+}
+
+func TestLogin_InvalidBody_IsNotAFailure(t *testing.T) {
+	s := newSite(t, publicURL)
+	requireError(t, s.send("POST", "/login", `{"password":1}`), 400, protocol.ErrorCodeInvalidRequest)
+	requireError(t, s.send("POST", "/login", `{"password":"`+strings.Repeat("x", 1<<20)+`"}`), 413, protocol.ErrorCodeInvalidRequest)
+	assert.Zero(t, s.auth.CountedFailures())
+	// The last one is the one that is checked and used.
+	assert.Equal(t, 200, s.send("POST", "/login", `{"password":"wrong","password":"`+password+`"}`).Code)
+}
+
+func TestLogin_MadeUpCookies_AreRefused(t *testing.T) {
+	s := newSite(t, publicURL)
+	cookie, id := s.signIn()
+	var hash []byte
+	require.NoError(t, s.pool.QueryRow(t.Context(), `SELECT token_hash FROM web_session`).Scan(&hash))
+	for _, value := range []string{"", "x", id, string(hash), cookie.Value + "x", cookie.Value[1:], strings.ToLower(cookie.Value)} {
+		assert.False(t, s.signedIn(&http.Cookie{Name: cookie.Name, Value: value}), "%q", value)
+	}
+	assert.False(t, s.signedIn(&http.Cookie{Name: "other", Value: cookie.Value}))
+}
+
+func TestCookie_Attributes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		publicURL, path string
+		secure          bool
+	}{
+		"https":               {"https://na.example", "/", true},
+		"http":                {"http://192.168.1.5:8080", "/", false},
+		"https below a path":  {"https://example.com/nerve", "/nerve", true},
+		"http below a path":   {"http://example.com/a/B", "/a/B", false},
+		"https in upper case": {"HTTPS://na.example", "/", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSite(t, tc.publicURL)
+			origin := with("Origin", strings.Join(strings.SplitN(tc.publicURL, "/", 4)[:3], "/"))
+			res := s.login(password, origin)
+			require.Equal(t, http.StatusOK, res.Code)
+			cookie := cookieOf(t, res)
+			assert.Equal(t, "nerveagents_session", cookie.Name)
+			assert.Len(t, cookie.Value, 43)
+			assert.Equal(t, tc.path, cookie.Path)
+			assert.Equal(t, 30*24*60*60, cookie.MaxAge)
+			assert.True(t, cookie.HttpOnly)
+			assert.Equal(t, http.SameSiteStrictMode, cookie.SameSite)
+			assert.Equal(t, tc.secure, cookie.Secure)
+			assert.Empty(t, cookie.Domain, "other hosts must not get it")
+
+			// Browsers only remove a cookie if it is described the same way.
+			removed := cookieOf(t, s.send("POST", "/logout", "", origin, signedInWith(cookie)))
+			assert.Equal(t, []any{tc.path, tc.secure, true, http.SameSiteStrictMode},
+				[]any{removed.Path, removed.Secure, removed.HttpOnly, removed.SameSite})
+		})
+	}
+}
+
+func TestLogin_EndsAfter30DaysWithoutUse(t *testing.T) {
+	s := newSite(t, publicURL)
+	cookie, _ := s.signIn()
+	s.wait(30*day - time.Second)
+	untouched, _ := s.signIn(from("203.0.113.9")) // removes only what has expired
+	assert.True(t, s.signedIn(cookie))            // renews it
+	s.wait(30*day - time.Second)
+	assert.True(t, s.signedIn(cookie))
+	s.wait(30 * day)
+	assert.False(t, s.signedIn(cookie))
+	assert.False(t, s.signedIn(untouched))
+}
+
+func TestLogin_IsRenewedAtMostOncePerHour(t *testing.T) {
+	s := newSite(t, publicURL)
+	cookie, _ := s.signIn()
+	expiresAt := func() (at time.Time) {
+		require.NoError(t, s.pool.QueryRow(t.Context(), `SELECT expires_at FROM web_session`).Scan(&at))
+		return at.UTC()
+	}
+	first := expiresAt()
+	assert.Equal(t, s.clock().Add(30*day), first)
+
+	s.wait(time.Hour)
+	assert.Empty(t, s.send("GET", "/me", "", signedInWith(cookie)).Result().Cookies())
+	assert.Equal(t, first, expiresAt())
+
+	s.wait(time.Second)
+	again := cookieOf(t, s.send("GET", "/me", "", signedInWith(cookie)))
+	assert.Equal(t, cookie.Raw, again.Raw)
+	assert.Equal(t, s.clock().Add(30*day), expiresAt())
+
+	assert.Empty(t, s.send("GET", "/me", "", signedInWith(cookie)).Result().Cookies())
+
+	// Signing out after an hour must not renew the cookie as well.
+	s.wait(2 * time.Hour)
+	assert.Negative(t, cookieOf(t, s.send("POST", "/logout", "", signedInWith(cookie))).MaxAge)
+}
+
+func TestLogin_EndedWhileItIsRenewed_IsNotValid(t *testing.T) {
+	s := newSite(t, publicURL)
+	cookie, id := s.signIn()
+	s.wait(2 * time.Hour)
+	tx, err := s.pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	_, err = tx.Exec(t.Context(), `DELETE FROM web_session WHERE id = $1`, id)
+	require.NoError(t, err)
+
+	answer := make(chan *httptest.ResponseRecorder, 1)
+	go func() { answer <- s.send("GET", "/me", "", signedInWith(cookie)) }()
+	require.Eventually(t, func() (waits bool) {
+		err := s.pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waits)
+		return err == nil && waits
+	}, timeout, time.Millisecond)
+	require.NoError(t, tx.Commit(t.Context()))
+
+	res := <-answer
+	requireError(t, res, 401, protocol.ErrorCodeUnauthorized)
+	assert.Empty(t, res.Result().Cookies())
+}
+
+func TestLogin_ReplacesTheLoginOfTheSameBrowser_AndRemovesExpiredOnes(t *testing.T) {
+	s := newSite(t, publicURL)
+	_, expired := s.signIn()
+	s.wait(29 * day)
+	otherBrowser, _ := s.signIn()
+	previous, previousID := s.signIn()
+	s.wait(day)
+
+	requireError(t, s.login("wrong", signedInWith(previous)), 403, protocol.ErrorCodePasswordIncorrect)
+	assert.True(t, s.signedIn(previous), "a wrong password changes nothing")
+	assert.Equal(t, 3, s.countWebSessions())
+
+	current, _ := s.signIn(signedInWith(previous))
+	assert.NotEqual(t, previous.Value, current.Value)
+	assert.False(t, s.signedIn(previous))
+	assert.True(t, s.signedIn(current))
+	assert.True(t, s.signedIn(otherBrowser))
+	assert.Equal(t, 2, s.countWebSessions())
+	require.Len(t, s.allRevoked(), 1)
+	assert.ElementsMatch(t, []string{expired, previousID}, s.allRevoked()[0])
+}
+
+func TestChangePassword_EndsAllOtherLogins(t *testing.T) {
+	s := newSite(t, publicURL)
+	current, _ := s.signIn()
+	second, secondID := s.signIn()
+	third, thirdID := s.signIn()
+
+	requireError(t, s.changePassword("wrong", "a-new-password", signedInWith(current)), 403, protocol.ErrorCodePasswordIncorrect)
+	requireError(t, s.changePassword(password, "too-short", signedInWith(current)), 422, protocol.ErrorCodePasswordTooWeak)
+	assert.True(t, s.signedIn(second))
+	assert.Empty(t, s.allRevoked())
+
+	res := s.changePassword(password, "a-new-password", signedInWith(current))
+	assert.Equal(t, http.StatusNoContent, res.Code, res.Body.String())
+	assert.True(t, s.signedIn(current))
+	assert.False(t, s.signedIn(second))
+	assert.False(t, s.signedIn(third))
+	require.Len(t, s.allRevoked(), 1)
+	assert.ElementsMatch(t, []string{secondID, thirdID}, s.allRevoked()[0])
+
+	requireError(t, s.login(password), 403, protocol.ErrorCodePasswordIncorrect)
+	assert.Equal(t, http.StatusOK, s.login("a-new-password").Code)
+}
+
+// Somebody signs in with the old password while it is being changed: that login
+// must not survive the change.
+func TestChangePassword_WhileSomebodySignsIn_LeavesNoLoginWithTheOldOne(t *testing.T) {
+	s := newSite(t, publicURL)
+	owner, _ := s.signIn()
+
+	computed, proceed := make(chan struct{}), make(chan struct{})
+	var later atomic.Bool
+	s.auth.AroundHashes(func(compute func()) {
+		compute()
+		if !later.Swap(true) { // only the login below, which comes first
+			close(computed)
+			<-proceed
+		}
+	})
+	late := make(chan *httptest.ResponseRecorder, 1)
+	go func() { late <- s.login(password) }()
+	<-computed // and right, but the login is not stored yet
+
+	require.Equal(t, http.StatusNoContent, s.changePassword(password, "a-new-password", signedInWith(owner)).Code)
+	close(proceed)
+	res := <-late
+	requireError(t, res, 403, protocol.ErrorCodePasswordIncorrect)
+	assert.Empty(t, res.Result().Cookies())
+	assert.Equal(t, 1, s.countWebSessions())
+}
+
+// The same without control over the order, for the moments in between.
+func TestChangePassword_AndSigningInAtTheSameTime(t *testing.T) {
+	s := newSite(t, publicURL)
+	owner, _ := s.signIn()
+	current := password
+	for i := range 30 {
+		next := fmt.Sprintf("password-number-%d", i)
+		logins := make(chan *httptest.ResponseRecorder, 4)
+		for range cap(logins) {
+			go func() { logins <- s.login(current, from(fmt.Sprintf("203.0.113.%d", i))) }()
+		}
+		require.Equal(t, http.StatusNoContent, s.changePassword(current, next, signedInWith(owner)).Code)
+		for range cap(logins) {
+			if res := <-logins; res.Code == http.StatusOK {
+				assert.False(t, s.signedIn(cookieOf(t, res)))
+			}
+		}
+		current = next
+		s.wait(time.Minute)
+	}
+}
+
+func TestChangePassword_TwoAtTheSameTime_OneWins(t *testing.T) {
+	s := newSite(t, publicURL)
+	first, _ := s.signIn()
+	second, _ := s.signIn()
+
+	var checked sync.WaitGroup // both have found the current password right
+	checked.Add(2)
+	var hashes int
+	var mu sync.Mutex
+	s.auth.AroundHashes(func(compute func()) {
+		compute()
+		mu.Lock()
+		hashes++
+		check := hashes <= 2
+		mu.Unlock()
+		if check {
+			checked.Done()
+			checked.Wait()
+		}
+	})
+	codes := make(chan int, 2)
+	for i, cookie := range []*http.Cookie{first, second} {
+		go func() {
+			codes <- s.changePassword(password, fmt.Sprintf("password-number-%d", i), signedInWith(cookie)).Code
+		}()
+	}
+	assert.ElementsMatch(t, []int{http.StatusNoContent, http.StatusForbidden}, []int{<-codes, <-codes})
+	assert.Equal(t, 1, s.countWebSessions())
+}
+
+func TestFailures_SixthAttemptIsLocked_ForAMinute(t *testing.T) {
+	s := newSite(t, publicURL)
+	owner, _ := s.signIn(from("203.0.113.2"))
+	for range 5 {
+		requireError(t, s.login("wrong", from("203.0.113.1")), 403, protocol.ErrorCodePasswordIncorrect)
+	}
+	s.wait(500 * time.Millisecond)
+	res := s.login(password, from("203.0.113.1"))
+	requireError(t, res, 429, protocol.ErrorCodeRateLimited)
+	assert.Equal(t, "60", res.Header().Get("Retry-After"), "rounded up")
+	requireError(t, s.changePassword(password, "a-new-password", from("203.0.113.1"), signedInWith(owner)), 429, protocol.ErrorCodeRateLimited)
+	assert.Equal(t, http.StatusOK, s.login(password, from("203.0.113.2")).Code)
+	assert.True(t, s.signedIn(owner))
+
+	s.wait(time.Minute)
+	assert.Equal(t, http.StatusOK, s.login(password, from("203.0.113.1")).Code)
+}
+
+func TestFailures_WrongCurrentPassword_CountsToo(t *testing.T) {
+	s := newSite(t, publicURL)
+	owner, _ := s.signIn()
+	for range 3 {
+		requireError(t, s.changePassword("wrong", "a-new-password", signedInWith(owner)), 403, protocol.ErrorCodePasswordIncorrect)
+	}
+	for range 2 {
+		requireError(t, s.login("wrong"), 403, protocol.ErrorCodePasswordIncorrect)
+	}
+	requireError(t, s.changePassword(password, "a-new-password", signedInWith(owner)), 429, protocol.ErrorCodeRateLimited)
+	requireError(t, s.login(password), 429, protocol.ErrorCodeRateLimited)
+}
+
+// All requests come from the address of the proxy. Somebody outside who guesses
+// passwords must not lock out the owner.
+func TestFailures_BehindAProxy_AreCountedPerClient(t *testing.T) { // 重点检查 5
+	s := newSite(t, publicURL)
+	proxied := func(client string) []option {
+		return []option{from("172.18.0.2"), with("X-Forwarded-For", client)}
+	}
+	for range 5 {
+		requireError(t, s.login("wrong", proxied("198.51.100.7")...), 403, protocol.ErrorCodePasswordIncorrect)
+	}
+	// What the attacker writes into the header comes before what the proxy adds.
+	requireError(t, s.login(password, proxied("203.0.113.1, 198.51.100.7")...), 429, protocol.ErrorCodeRateLimited)
+	assert.Equal(t, http.StatusOK, s.login(password, proxied("203.0.113.1")...).Code)
+}
+
+func TestFailures_HeaderOfAPublicPeer_IsIgnored(t *testing.T) {
+	s := newSite(t, publicURL)
+	for i := range 5 {
+		res := s.login("wrong", from("198.51.100.7"), with("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i)))
+		requireError(t, res, 403, protocol.ErrorCodePasswordIncorrect)
+	}
+	requireError(t, s.login(password, from("198.51.100.7"), with("X-Forwarded-For", "203.0.113.99")), 429, protocol.ErrorCodeRateLimited)
+}
+
+func TestFailures_ForgedHeaderFromTheLocalNetwork_IsLockedAfter60(t *testing.T) {
+	s := newSite(t, publicURL)
+	forged := func(i int) []option {
+		return []option{from("192.168.1.9"), with("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i))}
+	}
+	for i := range 60 {
+		requireError(t, s.login("wrong", forged(i)...), 403, protocol.ErrorCodePasswordIncorrect)
+	}
+	requireError(t, s.login(password, forged(60)...), 429, protocol.ErrorCodeRateLimited)
+}
+
+func TestFailures_AttemptsAtTheSameTime_CannotPassTheLimit(t *testing.T) {
+	s := newSite(t, publicURL)
+	release := make(chan struct{})
+	s.auth.AroundHashes(func(compute func()) { <-release; compute() })
+	answers := make(chan int, 20)
+	for range cap(answers) {
+		go func() { answers <- s.login("wrong").Code }()
+	}
+	// None has been found wrong yet.
+	for range 15 {
+		select {
+		case code := <-answers:
+			require.Equal(t, http.StatusTooManyRequests, code)
+		case <-time.After(timeout):
+			close(release)
+			t.Fatal("more than five attempts are being checked")
+		}
+	}
+	close(release)
+	for range 5 {
+		assert.Equal(t, http.StatusForbidden, <-answers)
+	}
+}
+
+func TestLogin_20AtTheSameTime_ComputesAtMostTwoHashes(t *testing.T) {
+	s := newSite(t, publicURL)
+	var mu sync.Mutex
+	running, most := 0, 0
+	release := make(chan struct{})
+	s.auth.AroundHashes(func(compute func()) {
+		mu.Lock()
+		running++
+		most = max(most, running)
+		mu.Unlock()
+		<-release
+		compute()
+		mu.Lock()
+		running--
+		mu.Unlock()
+	})
+	runningNow := func() int { mu.Lock(); defer mu.Unlock(); return running }
+
+	answers := make(chan int, 20)
+	for i := range cap(answers) {
+		go func() { answers <- s.login(password, from(fmt.Sprintf("203.0.113.%d", i))).Code }()
+	}
+	// Each attempt counts from before its hash until it was found right.
+	require.Eventually(t, func() bool { return s.auth.CountedFailures() == 20 && runningNow() >= 2 }, timeout, time.Millisecond)
+	for range cap(answers) {
+		release <- struct{}{} // one after the other, so that the rest has every chance to start too early
+	}
+	for range cap(answers) {
+		assert.Equal(t, http.StatusOK, <-answers)
+	}
+	assert.Equal(t, 2, most)
+	assert.Zero(t, s.auth.CountedFailures())
+}
+
+// Whoever has gone away must not keep a place in the queue.
+func TestLogin_ClientGoesAwayWhileWaiting_LeavesTheQueue(t *testing.T) {
+	s := newSite(t, publicURL)
+	release := make(chan struct{})
+	started := make(chan struct{}, 3)
+	s.auth.AroundHashes(func(compute func()) { started <- struct{}{}; <-release; compute() })
+	var busy sync.WaitGroup
+	defer busy.Wait()
+	defer close(release)
+	for i := range 2 {
+		busy.Go(func() { s.login(password, from(fmt.Sprintf("203.0.113.%d", i))) })
+		<-started
+	}
+
+	ended := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.handler.ServeHTTP(w, r)
+		close(ended)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, "POST", server.URL+"/login", strings.NewReader(`{"password":"wrong"}`))
+	require.NoError(t, err)
+	r.Header.Set("Origin", publicURL)
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		if res, err := http.DefaultClient.Do(r); err == nil {
+			_ = res.Body.Close()
+		}
+	}()
+	require.Eventually(t, func() bool { return s.auth.CountedFailures() == 4 }, timeout, time.Millisecond) // 2 + source and proxy
+	cancel()
+	<-gone
+	select {
+	case <-ended:
+	case <-time.After(timeout):
+		t.Fatal("the request is still waiting")
+	}
+	assert.Equal(t, 2, s.auth.CountedFailures(), "its password was not checked")
+}
+
+func TestSameOrigin(t *testing.T) {
+	for name, tc := range map[string]struct {
+		publicURL string
+		origin    []string
+		same      bool
+	}{
+		"same":                    {"https://na.example", []string{"https://na.example"}, true},
+		"upper case":              {"https://na.example", []string{"HTTPS://NA.Example"}, true},
+		"upper case on our side":  {"HTTPS://NA.Example", []string{"https://na.example"}, true},
+		"default port written":    {"https://na.example", []string{"https://na.example:443"}, true},
+		"default port left out":   {"http://na.example:80", []string{"http://na.example"}, true},
+		"other port on both":      {"http://na.example:8080", []string{"http://na.example:8080"}, true},
+		"we are below a path":     {"https://na.example/nerve", []string{"https://na.example"}, true},
+		"IPv6":                    {"http://[::1]:8080", []string{"http://[::1]:8080"}, true},
+		"none":                    {"https://na.example", nil, false},
+		"empty":                   {"https://na.example", []string{""}, false},
+		"null":                    {"https://na.example", []string{"null"}, false},
+		"http instead of https":   {"https://na.example", []string{"http://na.example"}, false},
+		"the same port, but http": {"https://na.example", []string{"http://na.example:443"}, false},
+		"other port":              {"https://na.example", []string{"https://na.example:8443"}, false},
+		"port missing":            {"http://na.example:8080", []string{"http://na.example"}, false},
+		"subdomain":               {"https://na.example", []string{"https://x.na.example"}, false},
+		"longer name":             {"https://na.example", []string{"https://na.example.evil.example"}, false},
+		"our name as user":        {"https://na.example", []string{"https://na.example@evil.example"}, false},
+		"with a path":             {"https://na.example", []string{"https://na.example/"}, false},
+		"our path":                {"https://na.example/nerve", []string{"https://na.example/nerve"}, false},
+		"two headers":             {"https://na.example", []string{"https://na.example", "https://evil.example"}, false},
+		"two in one":              {"https://na.example", []string{"https://na.example https://evil.example"}, false},
+		"we have no valid URL":    {"nonsense", []string{"null"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			service := auth.New(nil, tc.publicURL, "1.2.3", time.Now)
+			passed := false
+			h := service.RequireSameOrigin(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { passed = true }))
+			for _, method := range []string{"POST", "PUT", "PATCH", "DELETE", "OPTIONS", "GET", "HEAD"} {
+				r := httptest.NewRequest(method, "/", nil)
+				r.Header["Origin"] = tc.origin
+				assert.Equal(t, tc.same, service.SameOrigin(r), "SameOrigin looks at every method")
+
+				passed = false
+				res := httptest.NewRecorder()
+				h.ServeHTTP(res, r)
+				reads := method == "GET" || method == "HEAD"
+				assert.Equal(t, tc.same || reads, passed, method)
+				if !passed {
+					requireError(t, res, 403, protocol.ErrorCodeOriginMismatch)
+				}
+			}
+		})
+	}
+}
+
+func TestLogin_FromAnotherWebsite_IsRefusedBeforeThePasswordIsChecked(t *testing.T) {
+	s := newSite(t, publicURL)
+	for range 10 {
+		res := s.login("wrong", with("Origin", "https://evil.example"))
+		requireError(t, res, 403, protocol.ErrorCodeOriginMismatch)
+	}
+	assert.Zero(t, s.auth.CountedFailures())
+}
+
+func TestDatabaseDown_IsNeitherUnauthorizedNorAFailure(t *testing.T) {
+	s := newSite(t, publicURL)
+	cookie, _ := s.signIn()
+	s.pool.Close()
+	// 401 would make the web page forget that the user is signed in.
+	requireError(t, s.send("GET", "/me", "", signedInWith(cookie)), 500, protocol.ErrorCodeInternal)
+	for range 6 {
+		requireError(t, s.login(password), 500, protocol.ErrorCodeInternal)
+	}
+	assert.Zero(t, s.auth.CountedFailures())
+	assert.Contains(t, s.log.String(), "closed pool")
+}
+
+func TestSecrets_AreNeitherLoggedNorStored(t *testing.T) {
+	s := newSite(t, publicURL)
+	const next, wrong = "the-new-password", "a-wrong-password"
+	cookie, _ := s.signIn()
+	s.login(wrong)
+	s.changePassword(wrong, next, signedInWith(cookie))
+	require.Equal(t, http.StatusNoContent, s.changePassword(password, next, signedInWith(cookie)).Code)
+	s.wait(2 * time.Hour)
+	require.True(t, s.signedIn(cookie))
+	s.send("POST", "/login", `{"password":"`+wrong+`","x":1}`)
+
+	var stored string
+	require.NoError(t, s.pool.QueryRow(t.Context(),
+		`SELECT (SELECT string_agg(a::text, '') FROM account a) || (SELECT string_agg(w::text, '') FROM web_session w)`).Scan(&stored))
+	require.Contains(t, stored, "$argon2id$")
+	assert.Contains(t, stored, fmt.Sprintf("%x", ids.Hash(cookie.Value)))
+	s.pool.Close()
+	s.login(next)
+	s.send("GET", "/me", "", signedInWith(cookie))
+
+	require.NotEmpty(t, s.log.String())
+	for _, secret := range []string{password, next, wrong, cookie.Value, fmt.Sprintf("%x", cookie.Value), "argon2id"} {
+		assert.NotContains(t, s.log.String(), secret)
+		if secret != "argon2id" {
+			assert.NotContains(t, stored, secret)
+		}
+	}
+}
