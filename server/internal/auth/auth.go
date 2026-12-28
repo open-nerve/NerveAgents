@@ -105,17 +105,11 @@ func (s *Service) EnsureInitialAccount(ctx context.Context, initialPassword stri
 }
 
 // endLogins runs change in a transaction and reports the logins that it has
-// ended. Once it has begun, it does not stop when the client goes away: the
-// database could have carried it out, and nobody would be told. Instead it has a
-// time limit.
+// ended. Once it has begun, it does not stop when the client goes away, see
+// store.TxToEnd.
 func (s *Service) endLogins(ctx context.Context, change func(context.Context, *store.Tx) (ended []string, err error)) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.writeTimeout)
-	defer cancel()
 	var ended []string
-	err := s.store.Tx(ctx, func(tx *store.Tx) (err error) {
+	err := s.store.TxToEnd(ctx, s.writeTimeout, func(ctx context.Context, tx *store.Tx) (err error) {
 		ended, err = change(ctx, tx)
 		return err
 	})

@@ -81,6 +81,19 @@ func (s *Store) Tx(ctx context.Context, fn func(*Tx) error) error {
 	return nil
 }
 
+// TxToEnd is Tx for changes that have to be followed up, such as by closing a
+// connection. Once it has begun, it does not stop when ctx is cancelled: the
+// database could have carried the change out, and nobody would be told. Instead
+// it has limit, and fn has to use the context that it is given.
+func (s *Store) TxToEnd(ctx context.Context, limit time.Duration, fn func(context.Context, *Tx) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
+	defer cancel()
+	return s.Tx(ctx, func(tx *Tx) error { return fn(ctx, tx) })
+}
+
 // commit returns after the connection is back in the pool.
 func (s *Store) commit(ctx context.Context, fn func(*Tx) error) (*Tx, error) {
 	conn, err := s.pool.Begin(ctx)

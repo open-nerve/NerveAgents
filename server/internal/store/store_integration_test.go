@@ -425,3 +425,28 @@ func TestPublish_WithoutATransaction(t *testing.T) {
 	store.New(nil, publisherFunc(published.add)).Publish(push.Event{Message: 1}, push.Event{Message: 2})
 	assert.Equal(t, []any{1, 2}, published.list)
 }
+
+func TestTxToEnd_OnceBegun_DoesNotStopWithItsCaller(t *testing.T) {
+	pool := testutil.NewDB(t)
+	st := store.New(pool, testutil.NewRecorder(t))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	require.NoError(t, st.TxToEnd(ctx, time.Minute, func(ctx context.Context, tx *store.Tx) error {
+		cancel()
+		return tx.CreateAccount(ctx, dbgen.CreateAccountParams{PasswordHash: "h", Now: time.Now()})
+	}))
+	_, err := st.Read().GetPasswordHash(t.Context())
+	require.NoError(t, err)
+
+	err = st.TxToEnd(ctx, time.Minute, func(context.Context, *store.Tx) error {
+		t.Error("begins although the caller is gone")
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+
+	err = st.TxToEnd(t.Context(), 50*time.Millisecond, func(ctx context.Context, _ *store.Tx) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}

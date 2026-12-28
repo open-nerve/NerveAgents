@@ -159,7 +159,41 @@ func TestApp_EveryRouteOfTheWebPageNeedsALogin(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
-	assert.Subset(t, checked, []string{"POST /api/login", "POST /api/logout", "GET /api/me", "POST /api/password"})
+	assert.Subset(t, checked, []string{
+		"POST /api/login", "POST /api/logout", "GET /api/me", "POST /api/password",
+		"GET /api/enroll-codes", "POST /api/enroll-codes", "DELETE /api/enroll-codes/{id}",
+		"GET /api/machines", "GET /api/machines/{id}", "PATCH /api/machines/{id}", "DELETE /api/machines/{id}",
+	})
+}
+
+func TestApp_MachineJoinsWithACodeFromThePage(t *testing.T) {
+	testutil.CaptureLog(t)
+	h := newApp(t, "https://example.com/nerve").Handler()
+	const origin = "Origin: https://example.com"
+	login := send(h, "POST", "/nerve/api/login", `{"password":"`+password+`"}`, origin)
+	require.Equal(t, http.StatusOK, login.Code)
+	name, _, _ := strings.Cut(login.Header().Get("Set-Cookie"), ";")
+	cookie := "Cookie: " + name
+
+	res := send(h, "POST", "/nerve/api/enroll-codes", "", cookie, origin)
+	require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+	created, err := protocol.Decode[protocol.CreatedEnrollCode]("CreatedEnrollCode", res.Body.Bytes())
+	require.NoError(t, err)
+	assert.Contains(t, created.InstallCommand, "--server 'https://example.com/nerve' ")
+
+	// The edge program sends neither a cookie nor an origin.
+	res = send(h, "POST", "/nerve/api/edge/enroll",
+		`{"code":"`+created.Code+`","hostname":"build-box","platform":"linux","arch":"x64"}`)
+	require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+	require.NoError(t, protocol.Validate("EnrollResponse", res.Body.Bytes()))
+
+	res = send(h, "GET", "/nerve/api/machines", "", cookie)
+	require.Equal(t, http.StatusOK, res.Code)
+	list, err := protocol.Decode[protocol.MachineList]("MachineList", res.Body.Bytes())
+	require.NoError(t, err)
+	require.Len(t, list.Items, 1)
+	assert.Equal(t, "build-box", list.Items[0].Name)
+	assert.Equal(t, protocol.MachineStateOffline, list.Items[0].Status)
 }
 
 func TestApp_SlowBody_IsCutOff(t *testing.T) {

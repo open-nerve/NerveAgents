@@ -12,8 +12,10 @@ import (
 
 	"github.com/open-nerve/nerveagents/server/internal/auth"
 	"github.com/open-nerve/nerveagents/server/internal/config"
+	"github.com/open-nerve/nerveagents/server/internal/enroll"
 	"github.com/open-nerve/nerveagents/server/internal/httpapi"
 	"github.com/open-nerve/nerveagents/server/internal/httpx"
+	"github.com/open-nerve/nerveagents/server/internal/machines"
 	"github.com/open-nerve/nerveagents/server/internal/push"
 	"github.com/open-nerve/nerveagents/server/internal/store"
 )
@@ -47,6 +49,11 @@ func New(ctx context.Context, d Deps) (*App, error) {
 		return nil, err
 	}
 
+	// Until machines can connect, none of them is online.
+	offline := func(string) bool { return false }
+	workers := machines.New(st, offline, d.Now)
+	enrolment := enroll.New(st, d.Config.PublicURL, d.Now, workers)
+
 	health := httpapi.Health(d.Version, map[string]httpapi.Check{
 		"database": d.Pool.Ping,
 		"redis":    func(ctx context.Context) error { return d.Redis.Ping(ctx).Err() },
@@ -54,11 +61,14 @@ func New(ctx context.Context, d Deps) (*App, error) {
 	return &App{
 		auth: account,
 		handler: newRouter(routing{
-			base:        config.BasePath(d.Config.PublicURL),
-			health:      health,
-			account:     account,
-			webRoutes:   func(chi.Router) {},
-			edgeRoutes:  func(chi.Router) {},
+			base:    config.BasePath(d.Config.PublicURL),
+			health:  health,
+			account: account,
+			webRoutes: func(r chi.Router) {
+				enrolment.Routes(r)
+				workers.Routes(r)
+			},
+			edgeRoutes:  enrolment.EdgeRoutes,
 			bodyTimeout: bodyTimeout,
 		}),
 	}, nil
