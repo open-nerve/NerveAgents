@@ -3,6 +3,7 @@
 package app
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -41,7 +42,7 @@ func newApp(t *testing.T, publicURL string) *App {
 		Now:     time.Now,
 	})
 	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, a.Close(t.Context())) })
+	t.Cleanup(func() { assert.NoError(t, a.Close(context.Background())) })
 	return a
 }
 
@@ -108,7 +109,7 @@ func TestRouter_GuardsTheRoutesOfTheWebPageOnly(t *testing.T) {
 	a := newApp(t, "https://na.example")
 	ok := func(w http.ResponseWriter, r *http.Request) { httpx.WriteJSON(w, 200, auth.WebSessionID(r.Context())) }
 	h := newRouter(routing{
-		health: http.NotFound, account: a.auth,
+		around: a.track, health: http.NotFound, account: a.auth, pages: http.NotFoundHandler(),
 		webRoutes: func(r chi.Router) {
 			r.Get("/things", ok)
 			r.Post("/things", ok)
@@ -166,7 +167,7 @@ func TestApp_EveryRouteOfTheWebPageNeedsALogin(t *testing.T) {
 		"GET /api/projects/{id}/sessions", "POST /api/projects/{id}/sessions",
 		"GET /api/sessions/{id}", "PATCH /api/sessions/{id}", "DELETE /api/sessions/{id}", "GET /api/sessions/{id}/records",
 		"POST /api/sessions/{id}/prompt", "POST /api/sessions/{id}/cancel", "POST /api/sessions/{id}/options",
-		"POST /api/sessions/{id}/approvals/{approvalId}/answer",
+		"POST /api/sessions/{id}/approvals/{approvalId}/answer", "GET /api/ws",
 	})
 }
 

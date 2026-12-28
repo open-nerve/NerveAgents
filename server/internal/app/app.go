@@ -3,6 +3,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -18,12 +19,14 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/httpapi"
 	"github.com/open-nerve/nerveagents/server/internal/httpx"
 	"github.com/open-nerve/nerveagents/server/internal/idempotency"
+	"github.com/open-nerve/nerveagents/server/internal/live"
 	"github.com/open-nerve/nerveagents/server/internal/machines"
 	"github.com/open-nerve/nerveagents/server/internal/projects"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
-	"github.com/open-nerve/nerveagents/server/internal/push"
 	"github.com/open-nerve/nerveagents/server/internal/sessions"
+	"github.com/open-nerve/nerveagents/server/internal/stopping"
 	"github.com/open-nerve/nerveagents/server/internal/store"
+	"github.com/open-nerve/nerveagents/server/internal/webws"
 )
 
 // Deps is what the server is made from. Whoever opened the connections closes
@@ -31,66 +34,169 @@ import (
 type Deps struct {
 	Config  config.Config
 	Pool    *pgxpool.Pool // of a database with the latest schema
-	Redis   *redis.Client
+	Redis   *redis.Client // with ContextTimeoutEnabled
 	Version string
 	Now     func() time.Time
 }
 
+// limits are the times that nobody but a test changes.
+type limits struct {
+	sweeps    time.Duration // between two sweeps
+	connected time.Duration // for a machine that has just connected to be put in order, less than edgegw.Options.PongTimeout
+	callback  time.Duration // for those callbacks of the gateway that have no limit
+	grace     time.Duration // for what is going on when the server stops, before it is cut off
+	answer    time.Duration // after that, for a client to take its answer
+
+	machines edgegw.Options
+	pages    webws.Options
+}
+
+func defaults() limits {
+	return limits{
+		sweeps: time.Hour, connected: 25 * time.Second, callback: 10 * time.Second,
+		grace: 5 * time.Second, answer: 5 * time.Second,
+	}
+}
+
 // App is the server without the process around it.
 type App struct {
-	auth    *auth.Service
+	limits  limits
 	handler http.Handler
+	auth    *auth.Service
+
+	gateway *edgegw.Gateway
+	pages   *webws.Hub
+	live    *live.Relay
+
+	endSweeps context.CancelFunc
+	swept     chan struct{} // closed when there are no more sweeps
+
+	requests *requests
+	stopped  context.Context // the signal of package stopping, which stop gives
+	stop     context.CancelFunc
 }
 
 // New returns the server, ready to answer requests. With a new database, it
 // first creates the account; an initial password that is too weak is reported as
-// an *apierr.Error with the code password_too_weak.
-func New(ctx context.Context, d Deps) (*App, error) {
-	st := store.New(d.Pool, noPages{})
-	account := auth.New(st, d.Config.PublicURL, d.Version, d.Now)
-	if err := account.EnsureInitialAccount(ctx, d.Config.InitialPassword); err != nil {
+// an *apierr.Error with the code password_too_weak. Without an error, Close has to
+// be called in the end.
+func New(ctx context.Context, d Deps) (*App, error) { return start(ctx, d, defaults()) }
+
+func start(ctx context.Context, d Deps, l limits) (*App, error) {
+	a := &App{limits: l, swept: make(chan struct{}), requests: newRequests()}
+	a.stopped, a.stop = context.WithCancel(context.Background())
+
+	// Two circles: the gateway calls the packages that send through it, and the hub asks
+	// those that publish through it. Nobody calls either before there are requests.
+	machinery := &edge{stop: a.stopped, limits: l}
+	l.machines.ServerVersion = d.Version
+	a.gateway = edgegw.New(machinery, l.machines)
+	var conversations *sessions.Service
+	a.pages = webws.New(webws.Deps{
+		LoginValid: func(ctx context.Context, webSessionID string) (bool, error) {
+			ctx, done := stopping.With(ctx, a.stopped)
+			defer done()
+			return a.auth.SessionValid(ctx, webSessionID)
+		},
+		Session: func(ctx context.Context, sessionID string, answer func(protocol.Session, string)) error {
+			ctx, done := stopping.With(ctx, a.stopped)
+			defer done()
+			return conversations.Subscribe(ctx, sessionID, answer)
+		},
+		Watch: a.watch,
+	}, l.pages)
+
+	st := store.New(d.Pool, a.pages)
+	a.auth = auth.New(st, d.Config.PublicURL, d.Version, d.Now)
+	a.auth.OnRevoked(a.pages.CloseWebSessions)
+	workers := machines.New(st, a.gateway.Online, d.Now)
+	enrolment := enroll.New(st, d.Config.PublicURL, d.Now, workers)
+	cmds := commands.New(st, a.gateway, d.Now, commands.Options{})
+	workers.OnRemoved(func(machineID string) {
+		a.gateway.Disconnect(machineID)
+		cmds.MachineRemoved(machineID)
+	})
+	conversations = sessions.New(st, cmds, d.Now, sessions.Options{})
+	directories := projects.New(st, cmds, conversations, d.Now)
+	repeated := idempotency.New(st, d.Now)
+
+	if err := a.auth.EnsureInitialAccount(ctx, d.Config.InitialPassword); err != nil {
+		return nil, err
+	}
+	// Before a machine can say what has become of its commands, and before there are new
+	// ones.
+	if err := cmds.Recover(ctx); err != nil {
 		return nil, err
 	}
 
-	workers := machines.New(st, noMachines{}.Online, d.Now)
-	enrolment := enroll.New(st, d.Config.PublicURL, d.Now, workers)
-	cmds := commands.New(st, noMachines{}, d.Now, commands.Options{})
-	conversations := sessions.New(st, cmds, d.Now, sessions.Options{})
-	directories := projects.New(st, cmds, conversations, d.Now)
-	once := idempotency.New(st, d.Now).Wrap
-
-	health := httpapi.Health(d.Version, map[string]httpapi.Check{
-		"database": d.Pool.Ping,
-		"redis":    func(ctx context.Context) error { return d.Redis.Ping(ctx).Err() },
-	})
-	return &App{
-		auth: account,
-		handler: newRouter(routing{
-			base:    config.BasePath(d.Config.PublicURL),
-			health:  health,
-			account: account,
-			webRoutes: func(r chi.Router) {
-				enrolment.Routes(r)
-				workers.Routes(r)
-				directories.Routes(r, once)
-				conversations.Routes(r, once)
-			},
-			edgeRoutes: enrolment.EdgeRoutes,
+	// From here on nothing fails, and Close ends what begins.
+	a.live = live.New(d.Redis, a.pages.PublishLive)
+	machinery.gateway, machinery.pages, machinery.live = a.gateway, a.pages, a.live
+	machinery.machines, machinery.commands, machinery.sessions = workers, cmds, conversations
+	var sweeping context.Context
+	sweeping, a.endSweeps = context.WithCancel(context.Background())
+	go func() {
+		defer close(a.swept)
+		every(sweeping, l.sweeps, conversations.Sweep, repeated.Sweep)
+	}()
+	a.handler = newRouter(routing{
+		base:   config.BasePath(d.Config.PublicURL),
+		around: a.track,
+		health: httpapi.Health(d.Version, map[string]httpapi.Check{
+			"database": d.Pool.Ping,
+			"redis":    func(ctx context.Context) error { return d.Redis.Ping(ctx).Err() },
 		}),
-	}, nil
+		account: a.auth,
+		pages:   a.pages,
+		webRoutes: func(r chi.Router) {
+			enrolment.Routes(r)
+			workers.Routes(r)
+			directories.Routes(r, repeated.Wrap)
+			conversations.Routes(r, repeated.Wrap)
+		},
+		edgeRoutes: func(r chi.Router) {
+			enrolment.EdgeRoutes(r)
+			r.Method(http.MethodGet, "/edge/ws", a.gateway)
+		},
+	})
+	return a, nil
 }
 
 // Handler answers all requests to the server.
 func (a *App) Handler() http.Handler { return a.handler }
 
-// Close stops what New has started. No requests may be in progress.
-func (a *App) Close(context.Context) error { return nil }
+// watch tells a machine whether a page watches the session. A machine that is not
+// connected learns it when it is, see edge.Connected.
+func (a *App) watch(machineID, sessionID string, on bool) {
+	err := a.gateway.Send(machineID, &protocol.Watch{Type: protocol.WatchTypeWatch, SessionID: sessionID, On: on})
+	if err != nil && !errors.Is(err, edgegw.ErrOffline) {
+		logFault("cannot tell a machine whether a session is watched", machineID, err)
+	}
+}
+
+// every does the work now and then again after each interval, until ctx ends.
+func every(ctx context.Context, interval time.Duration, work ...func(context.Context)) {
+	next := time.NewTicker(interval)
+	defer next.Stop()
+	for {
+		for _, do := range work {
+			do(ctx)
+		}
+		select {
+		case <-next.C:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
 
 // routing is what the paths of the server lead to.
 type routing struct {
 	base    string // the path of the public URL; everything is below it
+	around  func(http.Handler) http.Handler
 	health  http.HandlerFunc
 	account *auth.Service
+	pages   http.Handler // the web sockets of the pages
 	// Whatever webRoutes adds needs a login and, except for GET and HEAD, our own
 	// origin.
 	webRoutes func(chi.Router)
@@ -101,7 +207,7 @@ type routing struct {
 
 func newRouter(to routing) http.Handler {
 	r := chi.NewRouter()
-	r.Use(httpx.Recover)
+	r.Use(to.around, httpx.Recover)
 	r.NotFound(httpx.NotFound)
 	r.MethodNotAllowed(httpx.MethodNotAllowed)
 
@@ -112,6 +218,7 @@ func newRouter(to routing) http.Handler {
 	}
 	r.Route(to.base+"/api", func(r chi.Router) {
 		r.Group(to.edgeRoutes)
+		r.With(to.account.RequireSameOriginForWebSocket, to.account.RequireLogin).Method(http.MethodGet, "/ws", to.pages)
 		r.Group(func(r chi.Router) {
 			r.Use(to.account.RequireSameOrigin)
 			to.account.Routes(r)
@@ -123,16 +230,3 @@ func newRouter(to routing) http.Handler {
 	})
 	return r
 }
-
-// noMachines stands for the connections of the machines. Until they can connect,
-// none of them is online.
-type noMachines struct{}
-
-func (noMachines) Send(string, protocol.CenterToEdge) error { return edgegw.ErrOffline }
-
-func (noMachines) Online(string) bool { return false }
-
-// noPages drops the events for the web pages, which cannot connect yet.
-type noPages struct{}
-
-func (noPages) Publish(...push.Event) {}
