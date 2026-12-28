@@ -37,13 +37,18 @@ func TestDecode_EveryExampleOfAnObject_KeepsItsContent(t *testing.T) {
 	}
 }
 
-func TestDecode_MemberOfAUnion(t *testing.T) {
-	data := []byte(`{"type":"session_removed","sessionId":"s1"}`)
-	push, err := protocol.Decode[protocol.SessionRemovedPush]("CenterToWeb", data)
-	require.NoError(t, err)
-	assert.Equal(t, protocol.SessionRemovedPush{
-		Type: protocol.SessionRemovedPushTypeSessionRemoved, SessionID: "s1",
-	}, push)
+// Unknown names could not be left out, and encoding/json would take
+// "machineid" for the machine id.
+func TestDecode_NameOfAUnion_IsAMistakeInTheProgram(t *testing.T) {
+	hello, err := protocol.Decode[protocol.Hello]("EdgeToCenter", []byte(`{"type":"hello","protocolVersion":1,`+
+		`"edgeVersion":"0.1.0","machineId":"m1","credential":"c","machineid":"other"}`))
+	require.ErrorContains(t, err, "EdgeToCenter")
+	assert.Zero(t, hello)
+
+	// It does not look like a fault of the message, whatever the message is.
+	_, err = protocol.Decode[protocol.Hello]("EdgeToCenter", []byte(`{`))
+	var fault *protocol.Error
+	assert.NotErrorAs(t, err, &fault)
 }
 
 func TestDecode_Refusals(t *testing.T) {

@@ -21,6 +21,7 @@ NerveAgents 是一个自己部署的网页控制台：在一个页面里，把�
 - Node `^22.22.2 || ^24.15.0 || >=26.0.0`
 - pnpm 12.28.0
 - Docker（带 compose）
+- C 编译器，例如 gcc 或 clang（Go 的测试带 `-race`）
 
 安装依赖，运行全部检查（集成测试要用 Docker）：
 
@@ -29,7 +30,7 @@ make setup
 make check
 ```
 
-消息的定义在 `protocol/schema/`。改了定义之后运行 `make gen`，把重新生成的类型和代码一起提交；否则 `make check` 会失败。
+消息的定义在 `protocol/schema/`，数据库的迁移和查询在 `server/internal/db/` 的 `migrations/` 和 `queries/`。改了其中任何一处之后运行 `make gen`，把重新生成的类型和代码一起提交；否则 `make check` 会失败。删掉查询文件或改它的名字时，`dbgen/` 里原来那个 `.sql.go` 要手工删掉，漏了 `make check` 会指出是哪一个。
 
 启动开发用的数据库。PostgreSQL 在 `127.0.0.1:55432`，Redis 在 `127.0.0.1:56379`：
 

@@ -99,6 +99,27 @@ func assertUsable(t *testing.T, st *store.Store, session string) {
 	assert.NoError(t, st.InSession(testContext(t), session, func(*store.Tx, dbgen.Session) error { return nil }))
 }
 
+// assertTaken checks that a writer has the session: another one waits for it,
+// and gives up at once when it is cancelled.
+func assertTaken(t *testing.T, st *store.Store, session, by string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(testContext(t))
+	defer cancel()
+	ended := make(chan error, 1)
+	go func() {
+		ended <- st.InSession(ctx, session, func(*store.Tx, dbgen.Session) error { return nil })
+	}()
+	assert.Eventually(t, func() bool { return st.Writers(session) == 2 || len(ended) > 0 },
+		timeout, time.Millisecond, "%s: nobody waits", by)
+	cancel()
+	select {
+	case err := <-ended:
+		assert.ErrorIs(t, err, context.Canceled, "%s: the session was free", by)
+	case <-time.After(timeout):
+		t.Errorf("%s: a cancelled writer still waits", by)
+	}
+}
+
 // occupy starts a writer that has the session until release is called.
 func occupy(t *testing.T, st *store.Store, session string) (release func()) {
 	t.Helper()
@@ -168,11 +189,7 @@ func TestInSession_AfterTheCommit_PublishesThenRunsAfterCommit_AndOnlyThenLetsTh
 	step := func(name string) {
 		steps = append(steps, name)
 		assert.Equal(t, "written", title(t, dbgen.New(pool), "s"), "%s before the commit", name)
-		// Whoever wants the session now has to wait.
-		brief, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-		defer cancel()
-		err := st.InSession(brief, "s", func(*store.Tx, dbgen.Session) error { return nil })
-		assert.ErrorIs(t, err, context.DeadlineExceeded, "%s without the lock", name)
+		assertTaken(t, st, "s", name)
 	}
 	st = store.New(pool, publisherFunc(func(message any) { step(message.(string)) }))
 
@@ -317,6 +334,32 @@ func TestInSession_CancelledOnceTheWorkIsDone_StillFinishes(t *testing.T) {
 	assert.Equal(t, "written", title(t, st.Read(), "s"))
 }
 
+func TestInSession_CommitThatHangs_IsGivenUp(t *testing.T) {
+	ctx, pool := testContext(t), testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	// A deferred trigger runs as part of the commit. It sleeps for less than the
+	// usual limit, so that the commit succeeds if the one set here is ignored.
+	_, err := pool.Exec(ctx, `
+		CREATE FUNCTION hang() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(5); RETURN NULL; END';
+		CREATE CONSTRAINT TRIGGER hang AFTER UPDATE ON session
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hang()`)
+	require.NoError(t, err)
+	var published messages
+	st := store.New(withOneConnection(t, pool), publisherFunc(published.add))
+
+	st.SetEndTimeout(50 * time.Millisecond)
+	err = st.InSession(ctx, "s", func(tx *store.Tx, _ dbgen.Session) error {
+		tx.Publish(push.Event{Message: "event"})
+		tx.AfterCommit(func() { published.add("after commit") })
+		return setTitle(ctx, tx, "s", "written")
+	})
+
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Empty(t, published.list)
+	st.SetEndTimeout(timeout) // the next commit does not hang, but may be slow
+	assertUsable(t, st, "s")
+}
+
 func TestInSession_NoSuchSession(t *testing.T) {
 	st := store.New(testutil.NewDB(t), publisherFunc(ignore))
 	err := st.InSession(testContext(t), "s", func(*store.Tx, dbgen.Session) error {
@@ -347,13 +390,7 @@ func TestInSession_CancelledWhileAnotherWriterHasTheSession_ReturnsAtOnce(t *tes
 	st := store.New(pool, publisherFunc(ignore))
 
 	release := occupy(t, st, "s")
-	ctx, cancel := context.WithCancel(testContext(t))
-	time.AfterFunc(10*time.Millisecond, cancel)
-	err := st.InSession(ctx, "s", func(*store.Tx, dbgen.Session) error {
-		t.Error("two writers have the session")
-		return nil
-	})
-	assert.ErrorIs(t, err, context.Canceled)
+	assertTaken(t, st, "s", "first writer")
 	release()
 	assertUsable(t, st, "s")
 }

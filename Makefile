@@ -32,6 +32,8 @@ gen:
 	cd server && $(SQLC) generate
 gen-check:
 	pnpm --filter @nerveagents/protocol gen --check
+	@cd server/internal/db/dbgen && for f in *.sql.go; do test -f "../queries/$${f%.go}" || \
+		{ echo "server/internal/db/dbgen/$$f: its query file is gone, delete it too"; exit 1; }; done
 	cd server && $(SQLC) diff
 
 .PHONY: setup lint typecheck test test-integration build check

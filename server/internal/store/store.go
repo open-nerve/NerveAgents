@@ -20,19 +20,18 @@ import (
 // ErrNotFound means that there is no such row.
 var ErrNotFound = errors.New("not found")
 
-// endTimeout is how long ending a transaction may take.
-const endTimeout = 10 * time.Second
-
 // Store gives access to the database and passes events on once they are true.
 type Store struct {
 	pool      *pgxpool.Pool
 	publisher push.Publisher
 	sessions  sessionLocks
+
+	endTimeout time.Duration // how long a commit or a rollback may take
 }
 
 // New returns a Store that publishes through publisher.
 func New(pool *pgxpool.Pool, publisher push.Publisher) *Store {
-	return &Store{pool: pool, publisher: publisher}
+	return &Store{pool: pool, publisher: publisher, endTimeout: 10 * time.Second}
 }
 
 // Read returns the queries for use without a transaction.
@@ -56,8 +55,9 @@ func (tx *Tx) Publish(events ...push.Event) { tx.events = append(tx.events, even
 // AfterCommit has fn called once the transaction is committed and its events
 // are published. The functions run one after the other, in this order. By then
 // the transaction has given its connection back, but in InSession the session
-// is still locked: fn must not call InSession for it, nor take long. The context
-// of the caller may be cancelled by then.
+// is still locked: fn must not take long, and must not call InSession for any
+// session, as two writers could each wait for the session that the other has.
+// The context of the caller may be cancelled by then.
 func (tx *Tx) AfterCommit(fn func()) { tx.afterCommit = append(tx.afterCommit, fn) }
 
 // Tx runs fn in a transaction. It is committed if fn returns nil; otherwise it
@@ -90,7 +90,7 @@ func (s *Store) commit(ctx context.Context, fn func(*Tx) error) (*Tx, error) {
 	// If ctx were cancelled during the commit, nobody would know its outcome,
 	// and rolling back would cost the connection.
 	end := func(how func(context.Context) error) error {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), endTimeout)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.endTimeout)
 		defer cancel()
 		return how(ctx)
 	}
@@ -116,7 +116,8 @@ func (s *Store) commit(ctx context.Context, fn func(*Tx) error) (*Tx, error) {
 //
 // It returns ErrNotFound if there is no such session. fn may delete the session.
 // Neither fn nor whoever else is in a transaction may call InSession: it would
-// wait for a session while holding a connection.
+// wait for a session while holding a connection. For AfterCommit functions see
+// there.
 func (s *Store) InSession(ctx context.Context, sessionID string, fn func(*Tx, dbgen.Session) error) error {
 	// The lock in memory comes first, so that those who wait have no connection,
 	// and lasts longer than the lock on the row, which ends with the commit.

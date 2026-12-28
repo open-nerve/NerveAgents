@@ -56,14 +56,20 @@ func Validate(definition string, data []byte) error {
 }
 
 // Decode checks data against the definition of that name, as Validate does, and
-// fills a T from the value that was checked.
+// fills a T from the value that was checked. It does not take the name of a
+// union: which member is meant, and so which names are unknown, only shows in the
+// message. Asking for one is a mistake in the program and, like the name of no
+// definition, reported as an error that is not an *Error.
 func Decode[T any](definition string, data []byte) (T, error) {
 	var filled, none T
+	set := definitions()
+	if def, ok := set[definition]; ok && len(def.members) > 0 {
+		return none, fmt.Errorf("protocol: cannot decode %q, which is a union", definition)
+	}
 	value, err := parse(data)
 	if err != nil {
 		return none, err
 	}
-	set := definitions()
 	if err := set.check(definition, value); err != nil {
 		return none, err
 	}

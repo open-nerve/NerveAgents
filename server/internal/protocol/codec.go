@@ -99,13 +99,13 @@ func decode[T any](data []byte, union string, messages map[string]func() T) (T, 
 }
 
 // fill sets target, a pointer, to a value that was checked against the
-// definition of that name.
+// definition of that name, which must not be a union.
 func (s definitionSet) fill(target any, name string, value any) error {
 	// The Go type is filled from the value that was checked, not from the bytes
 	// of the message: encoding/json ignores the case of names and merges
 	// repeated ones. The handshake accepts unknown names, which therefore are
 	// left out.
-	if object, ok := value.(map[string]any); ok && len(s[name].members) == 0 {
+	if object, ok := value.(map[string]any); ok {
 		declared := maps.Clone(object)
 		maps.DeleteFunc(declared, func(key string, _ any) bool {
 			return !slices.Contains(s[name].properties, key)
