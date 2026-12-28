@@ -960,7 +960,7 @@ type PromptParams struct {
 	// Cwd corresponds to the JSON schema field "cwd".
 	Cwd string `json:"cwd"`
 
-	// 中心已有的最大 seq，没有则为 0。边缘给新记录编的号，是本机记得的最大号和它两者中较大的那个加一
+	// 中心处理到的最大 seq，跳过的也算，没有则为 0。边缘给新记录编的号，是本机记得的最大号和它两者中较大的那个加一
 	LastSeq int `json:"lastSeq"`
 
 	// null 表示这是会话的第一条消息
