@@ -21,6 +21,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/httpx"
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/store"
 	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
 
@@ -124,6 +125,20 @@ func TestWriteError_AnyOtherError_IsLoggedAndNotShown(t *testing.T) {
 	assert.Contains(t, logged.String(), "connection refused")
 	assert.Contains(t, logged.String(), "/things/{id}")
 	assert.NotContains(t, logged.String(), "some-content")
+}
+
+// A 500 says that nothing has changed, which nobody knows here. Whatever else the error
+// says does not count.
+func TestWriteError_OutcomeUnknown_IsNoFailure(t *testing.T) {
+	logged := testutil.CaptureLog(t)
+	unknown := fmt.Errorf("commit: %w: %s", store.ErrOutcomeUnknown, "connection refused")
+	for _, err := range []error{unknown, errors.Join(apierr.New(protocol.ErrorCodeSessionNotFound, "no"), unknown)} {
+		res := serve(failWith(err), "GET", "/", "")
+		requireError(t, res, 504, protocol.ErrorCodeCommandResultUnknown)
+		assert.NotContains(t, res.Body.String(), "refused")
+	}
+	assert.Contains(t, logged.String(), `"level":"ERROR"`)
+	assert.Contains(t, logged.String(), "connection refused")
 }
 
 // PostgreSQL quotes the value that it does not like.

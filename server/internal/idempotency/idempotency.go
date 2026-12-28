@@ -75,6 +75,8 @@ func New(st *store.Store, now func() time.Time) *Service {
 // The context does end when the server stops, see package stopping. What next has made
 // of that is not known: a command can be on its way to a machine. So instead of a 500
 // the answer is command_result_unknown then, now and whenever the request comes again.
+// It is the same if the database is lost during a commit, see store.ErrOutcomeUnknown:
+// a 500 says that nothing has changed.
 func (s *Service) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key, err := keyOf(r)
@@ -225,7 +227,7 @@ func (s *Service) begin(ctx context.Context, key string, request []byte) (*answe
 	case !bytes.Equal(row.RequestHash, request):
 		return nil, otherRequest()
 	case row.Status == nil:
-		return nil, apierr.New(protocol.ErrorCodeCommandResultUnknown, "the server stopped before it had answered this request")
+		return nil, apierr.New(protocol.ErrorCodeCommandResultUnknown, "the server could not keep the answer to this request, so nobody knows what has become of it")
 	default:
 		return &answer{int(*row.Status), row.Body}, nil
 	}

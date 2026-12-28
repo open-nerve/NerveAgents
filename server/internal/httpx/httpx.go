@@ -18,6 +18,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/store"
 )
 
 // maxBody is the size of the largest request body, in bytes.
@@ -56,12 +57,16 @@ func WriteEncoded(w http.ResponseWriter, status int, body []byte) {
 // WriteError answers with err. An *apierr.Error is for the user, and its code
 // decides about the status. Any other error is a fault of the server: it goes to
 // the log, and the user learns no more than that it happened.
+//
+// Clients take a 500 for a request that has changed nothing, and repeat it. So
+// store.ErrOutcomeUnknown is answered with command_result_unknown.
 func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 	var (
 		forUser  *apierr.Error
 		specific *statusError
 	)
-	if !errors.As(err, &forUser) {
+	unknown := errors.Is(err, store.ErrOutcomeUnknown)
+	if unknown || !errors.As(err, &forUser) {
 		level := slog.LevelError
 		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
 			level = slog.LevelDebug // the client did not wait for the answer, or the server stops
@@ -69,6 +74,9 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 		// The pattern of the path, as the path itself is content.
 		slog.Log(r.Context(), level, "a request failed", "method", r.Method, "route", r.Pattern, "error", logsafe.Error(err))
 		forUser = internalError()
+		if unknown {
+			forUser = apierr.New(protocol.ErrorCodeCommandResultUnknown, "the server has lost its database, and cannot tell whether this was carried out")
+		}
 	}
 	status := statusOf(forUser.Code)
 	if errors.As(err, &specific) {

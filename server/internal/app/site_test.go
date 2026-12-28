@@ -44,6 +44,7 @@ type center struct {
 	pool    *pgxpool.Pool // of the test, not of the server
 	limits  limits        // of the next start
 	network *testutil.HeldNetwork
+	line    testutil.DatabaseLine
 
 	mu      sync.Mutex
 	current *process
@@ -99,7 +100,8 @@ func (c *center) open() (*process, Deps) {
 	c.t.Helper()
 	pool, err := db.Open(context.Background(), c.pool.Config().ConnString())
 	require.NoError(c.t, err)
-	p := &process{pool: pool, redis: testutil.SharedRedis(c.t)}
+	defer pool.Close()
+	p := &process{pool: c.line.Pool(c.t, pool, pool.Config().MaxConns), redis: testutil.SharedRedis(c.t)}
 	return p, Deps{Config: config.Config{PublicURL: origin + base}, Pool: p.pool, Redis: p.redis, Version: "test", Now: time.Now}
 }
 

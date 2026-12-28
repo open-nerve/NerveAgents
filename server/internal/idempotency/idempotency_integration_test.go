@@ -4,6 +4,7 @@ package idempotency_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -443,6 +444,21 @@ func TestWrap_AllConnectionsToTheDatabaseAreGone_TheAnswerIsKeptAllTheSame(t *te
 	assert.Equal(t, first.Body.String(), again.Body.String())
 	assert.Equal(t, http.StatusCreated, s.post("failed", "x").Code, "it can be tried again")
 	assert.NotContains(t, s.log.String(), "cannot keep the answer")
+}
+
+// It may have taken effect, so it must not be carried out again.
+func TestWrap_NobodyKnowsWhetherItWasCarriedOut_IsUnknownForEver(t *testing.T) {
+	s := newEcho(t)
+	s.does(func(w http.ResponseWriter, r *http.Request) {
+		httpx.WriteError(w, r, fmt.Errorf("store it: %w", store.ErrOutcomeUnknown))
+	})
+	first := s.post("k", "x")
+	testutil.RequireError(t, first, http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
+	s.does(status(http.StatusCreated, "yes"))
+	assert.Equal(t, first.Body.String(), s.post("k", "x").Body.String())
+	s.restart()
+	assert.Equal(t, first.Body.String(), s.post("k", "x").Body.String())
+	assert.Equal(t, 1, s.called())
 }
 
 // A command may be on its way to the machine, whatever the request has come to.

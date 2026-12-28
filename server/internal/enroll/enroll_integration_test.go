@@ -293,6 +293,24 @@ func TestRevoke(t *testing.T) {
 	}, statuses)
 }
 
+// Whoever revokes a code may have lost it, so they must not be told that it is still good
+// when it is not, nor the other way round.
+func TestRevoke_TheDatabaseIsLostDuringTheCommit(t *testing.T) {
+	s := newSite(t, publicURL)
+	var line testutil.DatabaseLine
+	st := store.New(line.Pool(t, s.pool, 2), s.recorder)
+	st.SetEndTimeout(100 * time.Millisecond)
+	service := enroll.New(st, publicURL, s.clock, s.machines)
+
+	line.BreakAtCommit(true, false)
+	require.NoError(t, service.Revoke(t.Context(), s.create().ID), "the database has carried it out")
+	line.BreakAtCommit(true, true)
+	require.ErrorIs(t, service.Revoke(t.Context(), s.create().ID), store.ErrOutcomeUnknown)
+	for _, code := range s.list() {
+		assert.Equal(t, protocol.EnrollCodeStatusRevoked, code.Status)
+	}
+}
+
 func TestList_TheCodesOfTheLastDay_NewestFirst(t *testing.T) {
 	s := newSite(t, publicURL)
 	assert.JSONEq(t, `{"items":[]}`, s.send("GET", "/enroll-codes", "").Body.String())

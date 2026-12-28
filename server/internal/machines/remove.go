@@ -49,7 +49,7 @@ func (s *Service) revoke(ctx context.Context, id string) error {
 		found = true
 		return nil
 	})
-	// Also if the commit failed, as its outcome is unknown then: a machine whose
+	// Also after an error, as it can be store.ErrOutcomeUnknown: a machine whose
 	// credential is still valid just connects again.
 	if found {
 		for _, fn := range s.onRemoved {
@@ -79,7 +79,7 @@ func (s *Service) delete(ctx context.Context, id string) error {
 	})
 	if err != nil {
 		// The pages learn what is true now: the machine is still there, offline,
-		// or the commit that reported an error was carried out after all.
+		// or it is gone although nobody could tell (store.ErrOutcomeUnknown).
 		if _, lookErr := s.publishCurrent(ctx, id, true); lookErr != nil {
 			logNotAnnounced(id, lookErr)
 		}

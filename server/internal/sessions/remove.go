@@ -100,10 +100,9 @@ func (s *Service) markRemoved(ctx context.Context, c *change, machineID string) 
 // had their turn, or ctx ends. It can run beside everything else: what somebody else
 // is deleting is left to them.
 //
-// The pages are told again which sessions are gone. Remove has not told them if its
-// first step was reported as failed although it was carried out, as when the
-// connection to the database breaks at the wrong moment. To a page that knows it
-// already it means nothing.
+// The pages are told again which sessions are gone. Remove has not told them if nobody
+// could tell whether its first step was carried out, see store.ErrOutcomeUnknown. To a
+// page that knows it already it means nothing.
 func (s *Service) Sweep(ctx context.Context) {
 	reading, cancel := context.WithTimeout(ctx, s.options.Timeout)
 	defer cancel()

@@ -27,6 +27,12 @@ var ErrNotFound = errors.New("not found")
 // is being removed.
 var ErrMachineRemoved = fmt.Errorf("the machine is being removed: %w", ErrNotFound)
 
+// ErrOutcomeUnknown means that nobody knows whether a transaction was carried out: the
+// commit had no answer, and the database could not be asked for it either. So this is
+// neither a refusal nor a failure after which something can be tried again. After every
+// other error of a transaction, nothing has changed.
+var ErrOutcomeUnknown = errors.New("nobody knows whether this was carried out")
+
 // Store gives access to the database and passes events on once they are true.
 type Store struct {
 	pool      *pgxpool.Pool
@@ -41,7 +47,13 @@ func New(pool *pgxpool.Pool, publisher push.Publisher) *Store {
 	return &Store{pool: pool, publisher: publisher, endTimeout: 10 * time.Second}
 }
 
-// Read returns the queries for use without a transaction.
+// SetEndTimeout changes how long a commit or a rollback may take, and after that finding
+// out what has become of a commit: 10 seconds each. It is not safe to call it once the
+// Store is in use.
+func (s *Store) SetEndTimeout(limit time.Duration) { s.endTimeout = limit }
+
+// Read returns the queries for use without a transaction. A change that is made with them
+// can be carried out although it returns an error.
 func (s *Store) Read() *dbgen.Queries { return dbgen.New(s.pool) }
 
 // Publish passes on events that do not depend on a transaction.
@@ -73,8 +85,8 @@ func (tx *Tx) AfterCommit(fn func()) { tx.afterCommit = append(tx.afterCommit, f
 //
 // Once fn has returned nil, cancelling ctx no longer stops anything. If the
 // connection breaks during the commit, Tx asks the database what has become of it.
-// So an error means that nothing has changed, unless the database cannot be asked
-// either: then it is unknown, and nothing is published.
+// So an error means that nothing has changed, unless it is ErrOutcomeUnknown. Nothing
+// is published then.
 func (s *Store) Tx(ctx context.Context, fn func(*Tx) error) error {
 	tx, err := s.commit(ctx, fn)
 	if err != nil {
@@ -132,35 +144,48 @@ func (s *Store) commit(ctx context.Context, fn func(*Tx) error) (*Tx, error) {
 		return nil, fmt.Errorf("get the id of the transaction: %w", err)
 	}
 	if err := end(conn.Commit); err != nil {
-		if id == "" || !s.isCommitted(ctx, id) {
+		if id == "" { // it has not changed anything
 			return nil, fmt.Errorf("commit: %w", err)
 		}
-		slog.Warn("a commit was carried out, but its answer was lost", "error", logsafe.Error(err))
+		switch s.outcomeOf(ctx, id) {
+		case committed:
+			slog.Warn("a commit was carried out, but its answer was lost", "error", logsafe.Error(err))
+		case aborted:
+			return nil, fmt.Errorf("commit: %w", err)
+		default:
+			// Only the text of the cause. Callers look for refusals in an error, and for
+			// the end of a context, and must not find one here.
+			return nil, fmt.Errorf("commit: %w: %s", ErrOutcomeUnknown, logsafe.Error(err))
+		}
 	}
 	return tx, nil
 }
 
-// isCommitted asks for a transaction whose commit had no answer. The database may still be
-// busy with it, or start again. When the server stops, it is asked only once.
+// What PostgreSQL says of a transaction that has ended.
+const (
+	committed = "committed"
+	aborted   = "aborted"
+)
+
+// outcomeOf asks for a transaction whose commit had no answer, and returns committed,
+// aborted, or anything else if that cannot be found out. The database may still be busy
+// with it, or start again. When the server stops, it is asked only once.
 //
 // Without this, a request that has been carried out would be answered with an error, and
 // carried out a second time when the client repeats it. What it has changed would not be
 // published, and its command not be sent.
-func (s *Store) isCommitted(ctx context.Context, id string) bool {
+func (s *Store) outcomeOf(ctx context.Context, id string) string {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.endTimeout)
 	defer cancel()
 	for {
 		status, err := s.Read().GetTransactionStatus(ctx, id)
-		if err == nil && status != "in progress" {
-			return status == "committed"
-		}
-		if stopping.Now(ctx) {
-			return false
+		if err == nil && (status == committed || status == aborted) || stopping.Now(ctx) {
+			return status
 		}
 		select {
 		case <-time.After(20 * time.Millisecond):
 		case <-ctx.Done():
-			return false
+			return ""
 		}
 	}
 }

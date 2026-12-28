@@ -95,15 +95,19 @@ func (s *Service) Revoke(ctx context.Context, id string) error {
 		return refusal(protocol.ErrorCodeEnrollCodeInvalid)
 	}
 	now := s.now()
-	n, err := s.store.Read().RevokeEnrollCode(ctx, dbgen.RevokeEnrollCodeParams{ID: id, Now: now})
-	if err != nil {
-		return fmt.Errorf("revoke the code: %w", err)
-	}
-	if n > 0 {
-		return nil
-	}
-	row, err := s.store.Read().GetEnrollCode(ctx, id)
-	return whyNot(row, err, now)
+	// Outside a transaction, nobody would find out what has become of it if the answer of
+	// the database got lost.
+	return s.store.Tx(ctx, func(tx *store.Tx) error {
+		n, err := tx.RevokeEnrollCode(ctx, dbgen.RevokeEnrollCodeParams{ID: id, Now: now})
+		if err != nil {
+			return fmt.Errorf("revoke the code: %w", err)
+		}
+		if n > 0 {
+			return nil
+		}
+		row, err := tx.GetEnrollCode(ctx, id)
+		return whyNot(row, err, now)
+	})
 }
 
 // Redeem makes a machine for whoever has a code that can still be used, and

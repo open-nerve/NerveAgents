@@ -113,7 +113,7 @@ func (s *Service) endLogins(ctx context.Context, change func(context.Context, *s
 		ended, err = change(ctx, tx)
 		return err
 	})
-	// Also if the commit failed, as its outcome is unknown then.
+	// Also after an error, as it can be store.ErrOutcomeUnknown.
 	s.revoked(ended)
 	return err
 }

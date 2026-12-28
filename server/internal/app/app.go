@@ -48,6 +48,7 @@ type limits struct {
 	callback  time.Duration // for those callbacks of the gateway that have no limit of their own
 	grace     time.Duration // for what is going on when the server stops, before it is cut off
 	answer    time.Duration // after that, for a client to take its answer
+	commit    time.Duration // for a commit, and then once more for finding out what has become of it
 
 	machines edgegw.Options
 	pages    webws.Options
@@ -56,7 +57,7 @@ type limits struct {
 func defaults() limits {
 	return limits{
 		sweeps: time.Hour, connected: 25 * time.Second, callback: 10 * time.Second,
-		grace: 5 * time.Second, answer: 5 * time.Second,
+		grace: 5 * time.Second, answer: 5 * time.Second, commit: 10 * time.Second,
 	}
 }
 
@@ -109,6 +110,7 @@ func start(ctx context.Context, d Deps, l limits) (*App, error) {
 	}, l.pages)
 
 	st := store.New(d.Pool, a.pages)
+	st.SetEndTimeout(l.commit)
 	a.auth = auth.New(st, d.Config.PublicURL, d.Version, d.Now)
 	a.auth.OnRevoked(a.pages.CloseWebSessions)
 	workers := machines.New(st, a.gateway.Online, d.Now)

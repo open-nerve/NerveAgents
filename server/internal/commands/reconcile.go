@@ -21,8 +21,9 @@ const maxPending = 1000
 
 // HandleResult stores the result of a command, then confirms it to the machine.
 // A machine that reports something else than one of its open commands only gets
-// the confirmation. An error means that nothing is stored or confirmed: the
-// connection has to be closed, so that the machine reports it again.
+// the confirmation. An error means that nothing is confirmed, as nothing is stored, or
+// nobody knows whether it is: the connection has to be closed, so that the machine
+// reports it again.
 //
 // For one machine, HandleResult, HandleState, Connected and Disconnected must be
 // called one after the other, as the gateway does.
