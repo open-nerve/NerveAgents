@@ -85,7 +85,9 @@ func (c *conn) writeText(data []byte) error {
 }
 
 // inTime gives write the limit WriteTimeout. It may stay behind, as the next write
-// sets its own.
+// sets its own. The close frame of the library does not. That is harmless as long
+// as PingInterval is shorter than WriteTimeout: the pings keep moving the limit,
+// so it has never passed by then.
 func (c *conn) inTime(write func() error) error {
 	if err := c.raw.SetWriteDeadline(time.Now().Add(c.options.WriteTimeout)); err != nil {
 		return err

@@ -140,8 +140,8 @@ func TestHeartbeat_LongMessageToTheMachine_StaysConnected(t *testing.T) {
 	assert.Equal(t, []string{"hello", "connected", "online"}, s.of("m1"))
 }
 
-// What arrives during a message counts from when it arrives. The time that the
-// message takes is not given to the machine on top of that.
+// What arrives during a message counts from the end of the message. The time that
+// the message takes is not given to the machine on top of that.
 func TestHeartbeat_NoAnswerAfterALongMessage_Disconnects(t *testing.T) {
 	const limit, message = time.Second, 2500 * time.Millisecond
 	s := newSite(t, beating(10*time.Millisecond, limit))
