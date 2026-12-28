@@ -38,12 +38,22 @@ func WriteJSON(w http.ResponseWriter, status int, body any) {
 		status = http.StatusInternalServerError
 		_ = encoder.Encode(protocol.ErrorBody{Error: internalError().Detail()}) // texts only, which cannot fail
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
+	WriteEncoded(w, status, encoded.Bytes())
+}
+
+// WriteEncoded answers with body, which is JSON already, or empty.
+func WriteEncoded(w http.ResponseWriter, status int, body []byte) {
+	if len(body) > 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+	}
 	// Answers are private, and may carry the cookie of the login.
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	if _, err := w.Write(encoded.Bytes()); err != nil {
+	if len(body) == 0 {
+		return // some statuses do not allow one
+	}
+	if _, err := w.Write(body); err != nil {
 		// The status is already sent; all that is left is to record it.
 		slog.Debug("writing the response failed", "error", err)
 	}
@@ -117,18 +127,27 @@ func invalidRequest(status int, message string) error {
 	return &statusError{apierr.New(protocol.ErrorCodeInvalidRequest, message), status}
 }
 
+// ReadBytes reads the body of the request. Its errors are for WriteError.
+func ReadBytes(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		return nil, invalidRequest(http.StatusRequestEntityTooLarge, fmt.Sprintf("the request body is larger than %d bytes", maxBody))
+	case err != nil:
+		return nil, invalidRequest(http.StatusBadRequest, "the request body ended early")
+	}
+	return data, nil
+}
+
 // ReadBody reads the body of the request, checks it against the definition of
 // the protocol with that name, and fills a T from it. Its errors are for
 // WriteError and quote nothing of the body.
 func ReadBody[T any](w http.ResponseWriter, r *http.Request, definition string) (T, error) {
 	var none T
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	data, err := ReadBytes(w, r)
 	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			return none, invalidRequest(http.StatusRequestEntityTooLarge, fmt.Sprintf("the request body is larger than %d bytes", maxBody))
-		}
-		return none, invalidRequest(http.StatusBadRequest, "the request body ended early")
+		return none, err
 	}
 	body, err := protocol.Decode[T](definition, data)
 	var invalid *protocol.Error

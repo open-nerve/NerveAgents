@@ -1,0 +1,247 @@
+// Package idempotency lets clients repeat a request whose answer they have not
+// got, without having it carried out twice.
+package idempotency
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/open-nerve/nerveagents/server/internal/apierr"
+	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
+	"github.com/open-nerve/nerveagents/server/internal/httpx"
+	"github.com/open-nerve/nerveagents/server/internal/logsafe"
+	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/store"
+)
+
+const (
+	header    = "Idempotency-Key"
+	maxLength = 128
+	kept      = 24 * time.Hour
+)
+
+// Service keeps the answers to requests by the keys that the clients gave them.
+type Service struct {
+	store   *store.Store
+	now     func() time.Time
+	timeout time.Duration // for each access to the database
+
+	mu      sync.Mutex
+	working map[string]*work // by key; what is stored without an answer and not here was left behind by a stopped server
+}
+
+// work is the first request with a key, while it is being answered.
+type work struct {
+	request []byte        // see fingerprint
+	done    chan struct{} // closed when the answer is set
+	answer  answer
+}
+
+// answer is what is repeated of an answer: neither the cookies nor any other
+// header.
+type answer struct {
+	status int
+	body   []byte
+}
+
+// New returns a Service.
+func New(st *store.Store, now func() time.Time) *Service {
+	return &Service{store: st, now: now, timeout: 10 * time.Second, working: map[string]*work{}}
+}
+
+// Wrap has next answer each request once. All requests need a key in the header
+// Idempotency-Key. One that comes again gets the answer of the first time, and
+// waits for it if necessary; if its content is another, it is refused. Keys are
+// kept for a day.
+//
+// The context of next does not end when the client goes away, nor at any other
+// time: the answer is for the client that comes back. An answer with the status
+// 500 is not kept, nor is a panic, so that the client can try again. next has to
+// answer with JSON, or nothing.
+func (s *Service) Wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key, err := keyOf(r)
+		if err != nil {
+			httpx.WriteError(w, r, err)
+			return
+		}
+		body, err := httpx.ReadBytes(w, r)
+		if err != nil {
+			httpx.WriteError(w, r, err)
+			return
+		}
+		request := fingerprint(r, body)
+		found, first := s.join(key, request)
+		if first {
+			r := r.WithContext(context.WithoutCancel(r.Context()))
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			s.carryOut(&recorder{header: w.Header()}, r, key, found, next)
+			w.WriteHeader(found.answer.status)
+			if len(found.answer.body) > 0 { // some statuses do not allow one
+				_, _ = w.Write(found.answer.body) // the client may be gone
+			}
+			return
+		}
+		if !bytes.Equal(found.request, request) {
+			httpx.WriteError(w, r, otherRequest())
+			return
+		}
+		select {
+		case <-found.done:
+			httpx.WriteEncoded(w, found.answer.status, found.answer.body)
+		case <-r.Context().Done():
+			httpx.WriteError(w, r, r.Context().Err())
+		}
+	})
+}
+
+func keyOf(r *http.Request) (string, error) {
+	keys := r.Header.Values(header)
+	valid := len(keys) == 1 && len(keys[0]) >= 1 && len(keys[0]) <= maxLength
+	for i := 0; valid && i < len(keys[0]); i++ {
+		valid = keys[0][i] > ' ' && keys[0][i] <= '~'
+	}
+	if !valid {
+		return "", apierr.New(protocol.ErrorCodeInvalidRequest,
+			fmt.Sprintf("the request needs one %s of 1 to %d visible ASCII characters", header, maxLength))
+	}
+	return keys[0], nil
+}
+
+func otherRequest() error {
+	return apierr.New(protocol.ErrorCodeInvalidRequest, "this "+header+" belongs to another request")
+}
+
+// fingerprint tells requests apart by their method, path and body.
+func fingerprint(r *http.Request, body []byte) []byte {
+	sum := sha256.New()
+	// Neither a method nor an escaped path contains a line break.
+	_, _ = fmt.Fprintf(sum, "%s\n%s\n", r.Method, r.URL.EscapedPath())
+	_, _ = sum.Write(body)
+	return sum.Sum(nil)
+}
+
+// join returns the work with this key. If there is none, it begins, and the caller
+// is the first.
+func (s *Service) join(key string, request []byte) (found *work, first bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if found := s.working[key]; found != nil {
+		return found, false
+	}
+	begun := &work{request: request, done: make(chan struct{})}
+	s.working[key] = begun
+	return begun, true
+}
+
+// carryOut answers the first request with a key into response. It may have been
+// answered before, if it is not in the memory of this server any more.
+func (s *Service) carryOut(response *recorder, r *http.Request, key string, current *work, next http.Handler) {
+	defer func() {
+		current.answer = response.answer()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.working, key)
+		close(current.done)
+	}()
+	earlier, err := s.begin(r.Context(), key, current.request)
+	if err != nil {
+		httpx.WriteError(response, r, err)
+		return
+	}
+	if earlier != nil {
+		httpx.WriteEncoded(response, earlier.status, earlier.body)
+		return
+	}
+	panicked := true
+	defer func() {
+		if panicked { // which goes on after this, and is answered further out
+			*response = recorder{header: http.Header{}}
+			httpx.WriteError(response, r, errors.New("the handler has panicked"))
+		}
+		s.end(r.Context(), key, response.answer())
+	}()
+	next.ServeHTTP(response, r)
+	panicked = false
+}
+
+// begin stores the key, or returns the answer that is stored with it.
+func (s *Service) begin(ctx context.Context, key string, request []byte) (*answer, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	now := s.now()
+	forgotten := now.Add(-kept)
+	row, err := s.store.Read().FindIdempotencyKey(ctx, dbgen.FindIdempotencyKeyParams{Key: key, After: forgotten})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+	case err != nil:
+		return nil, fmt.Errorf("look for the key of a request: %w", err)
+	case !bytes.Equal(row.RequestHash, request):
+		return nil, otherRequest()
+	case row.Status == nil:
+		return nil, apierr.New(protocol.ErrorCodeCommandResultUnknown, "the server stopped before it had answered this request")
+	default:
+		return &answer{int(*row.Status), row.Body}, nil
+	}
+	if err := s.store.Read().DeleteOldIdempotencyKeys(ctx, forgotten); err != nil {
+		return nil, fmt.Errorf("delete the old keys of requests: %w", err)
+	}
+	err = s.store.Read().CreateIdempotencyKey(ctx, dbgen.CreateIdempotencyKeyParams{Key: key, RequestHash: request, CreatedAt: now})
+	if err != nil {
+		return nil, fmt.Errorf("store the key of a request: %w", err)
+	}
+	return nil, nil
+}
+
+// end stores the answer with the key. If that fails, the request counts as one
+// whose outcome is unknown.
+func (s *Service) end(ctx context.Context, key string, a answer) {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	var err error
+	if a.status == http.StatusInternalServerError {
+		err = s.store.Read().DeleteIdempotencyKey(ctx, key)
+	} else {
+		err = s.store.Read().StoreIdempotentAnswer(ctx, dbgen.StoreIdempotentAnswerParams{
+			Key: key, Status: int32(a.status), Body: a.body, //nolint:gosec // three digits
+		})
+	}
+	if err != nil {
+		slog.Error("cannot keep the answer to a request", "status", a.status, "error", logsafe.Error(err))
+	}
+}
+
+// recorder holds back an answer, until it is stored.
+type recorder struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func (r *recorder) Header() http.Header { return r.header }
+
+func (r *recorder) WriteHeader(status int) {
+	if r.status == 0 {
+		r.status = status
+	}
+}
+
+func (r *recorder) Write(p []byte) (int, error) {
+	r.WriteHeader(http.StatusOK)
+	return r.body.Write(p)
+}
+
+func (r *recorder) answer() answer {
+	return answer{cmp.Or(r.status, http.StatusOK), r.body.Bytes()}
+}
