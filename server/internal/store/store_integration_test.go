@@ -378,7 +378,7 @@ func TestInSession_RemovedSession_IsNotThere_AndNobodyWaitsForItsDeletion(t *tes
 		return tx.MarkSessionRemoved(ctx, dbgen.MarkSessionRemovedParams{ID: "s", Now: time.Now()})
 	}))
 	require.NoError(t, st.Tx(ctx, func(tx *store.Tx) error {
-		err := tx.DeleteSession(ctx, "s")
+		_, err := tx.DeleteSession(ctx, "s")
 		assert.ErrorIs(t, st.InSession(ctx, "s", func(*store.Tx, dbgen.Session) error {
 			t.Error("called for a removed session")
 			return nil
@@ -466,7 +466,8 @@ func TestInSession_MayDeleteTheSession(t *testing.T) {
 	st := store.New(pool, publisherFunc(published.add))
 	remove := func(tx *store.Tx, _ dbgen.Session) error {
 		tx.Publish(push.Event{Message: "removed"})
-		return tx.DeleteSession(ctx, "s")
+		_, err := tx.DeleteSession(ctx, "s")
+		return err
 	}
 
 	require.NoError(t, st.InSession(ctx, "s", remove))

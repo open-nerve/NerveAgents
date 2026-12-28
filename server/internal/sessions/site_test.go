@@ -153,7 +153,7 @@ func (p *pages) Publish(events ...push.Event) {
 				[]any{m.Session.ID, m.Session.Title, current, m.Session.UpdatedAt}
 		case protocol.SessionRemovedPush:
 			object = "removal " + m.SessionID
-			stored, args = `SELECT count(*) = 1 FROM session WHERE id = $1 AND removed_at IS NOT NULL`, []any{m.SessionID}
+			stored, args = `SELECT count(*) = 0 FROM session WHERE id = $1 AND removed_at IS NULL`, []any{m.SessionID}
 		default:
 			continue
 		}

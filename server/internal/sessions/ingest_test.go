@@ -524,7 +524,8 @@ func TestRecords_SessionIsDeletedMeanwhile_IsGone(t *testing.T) {
 			reported <- result{answer, err}
 		}()
 		testutil.MustWait(t, reported)
-		return tx.DeleteSession(ctx, s.session)
+		_, err := tx.DeleteSession(ctx, s.session)
+		return err
 	})
 	got := testutil.Receive(t, "the answer", reported)
 	require.NoError(t, got.err)

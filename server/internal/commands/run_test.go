@@ -247,7 +247,8 @@ func TestRun_SessionIsDeleted_ReturnsThat(t *testing.T) {
 	}
 	remove := func(s *site) {
 		require.NoError(t, s.store.InSession(t.Context(), s.session, func(tx *store.Tx, _ dbgen.Session) error {
-			return tx.DeleteSession(t.Context(), s.session)
+			_, err := tx.DeleteSession(t.Context(), s.session)
+			return err
 		}))
 	}
 	t.Run("when the result comes", func(t *testing.T) {

@@ -51,7 +51,8 @@ func (s *Service) Remove(ctx context.Context, sessionID string) error {
 		}
 	}
 	err = s.store.TxToEnd(ctx, s.options.DeleteTimeout, func(ctx context.Context, tx *store.Tx) error {
-		return tx.DeleteSession(ctx, sessionID)
+		_, err := tx.DeleteSession(ctx, sessionID)
+		return err
 	})
 	if err != nil {
 		logNotDeleted(sessionID, err)
@@ -70,9 +71,7 @@ func (s *Service) markRemoved(ctx context.Context, c *change, machineID string) 
 	if err := c.tx.DeleteIdempotencyKeysOfSession(ctx, c.sessionID); err != nil {
 		return false, fmt.Errorf("forget the answers about the session: %w", err)
 	}
-	c.tx.Publish(push.Event{Message: protocol.SessionRemovedPush{
-		Type: protocol.SessionRemovedPushTypeSessionRemoved, SessionID: c.sessionID,
-	}})
+	publishRemoved(c.tx, c.sessionID)
 	c.logLater(slog.LevelInfo, "a session has been removed", "machine", machineID)
 
 	known, err := c.tx.HasTurns(ctx, c.sessionID)
@@ -99,6 +98,11 @@ func (s *Service) markRemoved(ctx context.Context, c *change, machineID string) 
 // cut short when the server stopped, one after the other. It returns when all have
 // had their turn, or ctx ends. It can run beside everything else: what somebody else
 // is deleting is left to them.
+//
+// The pages are told again which sessions are gone. Remove has not told them if its
+// first step was reported as failed although it was carried out, as when the
+// connection to the database breaks at the wrong moment. To a page that knows it
+// already it means nothing.
 func (s *Service) Sweep(ctx context.Context) {
 	reading, cancel := context.WithTimeout(ctx, s.options.Timeout)
 	defer cancel()
@@ -118,7 +122,20 @@ func (s *Service) Sweep(ctx context.Context) {
 func (s *Service) sweepOne(ctx context.Context, sessionID string) error {
 	ctx, cancel := context.WithTimeout(ctx, s.options.DeleteTimeout)
 	defer cancel()
-	return s.store.Tx(ctx, func(tx *store.Tx) error { return tx.DeleteSession(ctx, sessionID) })
+	return s.store.Tx(ctx, func(tx *store.Tx) error {
+		deleted, err := tx.DeleteSession(ctx, sessionID)
+		if deleted > 0 {
+			publishRemoved(tx, sessionID)
+		}
+		return err
+	})
+}
+
+// publishRemoved tells every page that the session is gone, once tx is committed.
+func publishRemoved(tx *store.Tx, sessionID string) {
+	tx.Publish(push.Event{Message: protocol.SessionRemovedPush{
+		Type: protocol.SessionRemovedPushTypeSessionRemoved, SessionID: sessionID,
+	}})
 }
 
 func logNotDeleted(sessionID string, err error) {

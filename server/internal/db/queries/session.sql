@@ -52,14 +52,14 @@ UPDATE session SET removed_at = @now::timestamptz WHERE id = @id;
 -- name: ListRemovedSessions :many
 SELECT id FROM session WHERE removed_at IS NOT NULL ORDER BY removed_at, id;
 
--- Deletes the session with all of its data. Does nothing if somebody else is
--- deleting it already, or its machine, with which it goes too. The deletion of the
--- machine waits for this one: it deletes the commands first and then the sessions,
--- so that each could otherwise wait for what the other has.
+-- Deletes the session with all of its data. Does nothing, and returns 0, if somebody
+-- else is deleting it already, or its machine, with which it goes too. The deletion
+-- of the machine waits for this one: it deletes the commands first and then the
+-- sessions, so that each could otherwise wait for what the other has.
 --
 -- The lock is the weakest that no two can have, so that those who only refer to the
 -- session, which takes no time, are waited for and do not count as deleting it.
--- name: DeleteSession :exec
+-- name: DeleteSession :execrows
 DELETE FROM session WHERE id IN (
     SELECT s.id FROM session s JOIN project p ON p.id = s.project_id JOIN machine m ON m.id = p.machine_id
     WHERE s.id = $1 FOR NO KEY UPDATE OF s SKIP LOCKED FOR KEY SHARE OF m SKIP LOCKED

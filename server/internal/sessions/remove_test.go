@@ -252,7 +252,7 @@ func TestRemove_WhileTheDataIsDeleted_TheSessionIsGoneForEverybody_AndNobodyWait
 	require.NoError(t, err)
 	assert.Empty(t, found)
 	s.answeredAtOnce(turn, open)
-	s.sweptAtOnce() // it is left to the one that is at it
+	assert.Empty(t, s.pushes(s.sweptAtOnce), "it is left to the one that is at it")
 	testutil.MustWait(t, done)
 
 	release()
@@ -274,13 +274,36 @@ func TestRemove_DataCannotBeDeleted_IsNoErrorAndTheNextSweepDoesIt(t *testing.T)
 	s.requireNoSession(s.session)
 	assert.Empty(t, s.list())
 	s.answeredAtOnce(turn, open)
-	s.sweptAtOnce() // fails too
+	assert.Empty(t, s.pushes(s.sweptAtOnce), "fails too")
 	assert.Equal(t, 1, s.Number(`SELECT count(*) FROM session`))
 
 	release()
 	s.sessions.SetDeleteTimeout(timeout)
-	assert.Empty(t, s.pushes(func() { s.sessions.Sweep(t.Context()) }))
+	assert.Equal(t, []string{"session removed"}, s.pushes(func() { s.sessions.Sweep(t.Context()) }))
 	s.assertNothingLeft()
+	assert.Empty(t, s.pushes(func() { s.sessions.Sweep(t.Context()) }))
+}
+
+// sweepTells returns the sessions of which the pages learn by a sweep that they are gone.
+func (s *site) sweepTells() (list []string) {
+	s.t.Helper()
+	before := len(s.recorder.Events())
+	s.sessions.Sweep(s.t.Context())
+	for _, event := range s.recorder.Events()[before:] {
+		list = append(list, event.Message.(protocol.SessionRemovedPush).SessionID)
+	}
+	return list
+}
+
+// If the server does not learn that a session was marked as removed, it tells nobody,
+// and pages go on watching it.
+func TestSweep_TellsThePagesWhichSessionsAreGone(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	other := s.addSession(s.machine.id)
+	s.addSession(s.machine.id) // stays
+	s.Execute(`UPDATE session SET removed_at = now() WHERE id IN ($1, $2)`, s.session, other)
+	assert.ElementsMatch(t, []string{s.session, other}, s.sweepTells())
+	assert.Equal(t, 1, s.Number(`SELECT count(*) FROM session`))
 }
 
 func TestSweep_OldestFirst_OneThatFailsDoesNotStopTheOthers(t *testing.T) {
@@ -297,7 +320,7 @@ func TestSweep_OldestFirst_OneThatFailsDoesNotStopTheOthers(t *testing.T) {
 		s.Execute(`UPDATE session SET removed_at = $2::timestamptz - make_interval(mins => $3), title = CASE WHEN $3 = 2 THEN 'broken' END WHERE id = $1`, id, s.clock(), i)
 		removed = append(removed, id)
 	}
-	s.sessions.Sweep(t.Context())
+	assert.Equal(t, []string{removed[3], removed[1], removed[0]}, s.sweepTells())
 	assert.Equal(t, fmt.Sprintf(`{%s,%s,%s}`, removed[3], removed[1], removed[0]), s.Text(`SELECT array_agg(id ORDER BY n)::text FROM deleted`))
 	assert.Equal(t, 2, s.Number(`SELECT count(*) FROM session WHERE id IN ($1, $2)`, kept, removed[2]))
 	assert.Contains(t, s.log.String(), removed[2])
@@ -329,7 +352,7 @@ func TestRemove_ManyAtOnce_OneRemovesIt(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	s.work()
 	all := make([]*httptest.ResponseRecorder, 10)
-	assert.Equal(t, []string{"session removed"}, s.pushes(func() {
+	told := s.pushes(func() {
 		atOnce(len(all)+2, func(i int) {
 			if i < len(all) {
 				all[i] = s.remove()
@@ -337,7 +360,8 @@ func TestRemove_ManyAtOnce_OneRemovesIt(t *testing.T) {
 				s.sessions.Sweep(context.Background())
 			}
 		})
-	}))
+	})
+	assert.Contains(t, [][]string{{"session removed"}, {"session removed", "session removed"}}, told, "again if a sweep has deleted the data")
 	assert.Equal(t, 1, count(all, http.StatusNoContent))
 	assert.Equal(t, len(all)-1, count(all, http.StatusNotFound))
 	s.assertNothingLeft()
@@ -422,7 +446,7 @@ func TestSweep_WhileTheMachineIsDeleted_DoesNotWait(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	s.Execute(`UPDATE session SET removed_at = now()`)
 	release := s.Lock(`DELETE FROM machine`)
-	s.sweptAtOnce()
+	assert.Empty(t, s.pushes(s.sweptAtOnce), "machine_removed says it")
 	release()
 	assert.NotContains(t, s.log.String(), "ERROR")
 }

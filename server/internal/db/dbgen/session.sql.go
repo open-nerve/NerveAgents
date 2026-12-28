@@ -51,23 +51,26 @@ func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) er
 	return err
 }
 
-const deleteSession = `-- name: DeleteSession :exec
+const deleteSession = `-- name: DeleteSession :execrows
 DELETE FROM session WHERE id IN (
     SELECT s.id FROM session s JOIN project p ON p.id = s.project_id JOIN machine m ON m.id = p.machine_id
     WHERE s.id = $1 FOR NO KEY UPDATE OF s SKIP LOCKED FOR KEY SHARE OF m SKIP LOCKED
 )
 `
 
-// Deletes the session with all of its data. Does nothing if somebody else is
-// deleting it already, or its machine, with which it goes too. The deletion of the
-// machine waits for this one: it deletes the commands first and then the sessions,
-// so that each could otherwise wait for what the other has.
+// Deletes the session with all of its data. Does nothing, and returns 0, if somebody
+// else is deleting it already, or its machine, with which it goes too. The deletion
+// of the machine waits for this one: it deletes the commands first and then the
+// sessions, so that each could otherwise wait for what the other has.
 //
 // The lock is the weakest that no two can have, so that those who only refer to the
 // session, which takes no time, are waited for and do not count as deleting it.
-func (q *Queries) DeleteSession(ctx context.Context, id string) error {
-	_, err := q.db.Exec(ctx, deleteSession, id)
-	return err
+func (q *Queries) DeleteSession(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteSession, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const getOptionsForPrompt = `-- name: GetOptionsForPrompt :one

@@ -111,7 +111,7 @@ func TestRemove_Meanwhile_TheProjectGetsNoNewSessions(t *testing.T) {
 func TestRemove_SessionWhoseDataIsStillThere_GoesWithTheProject(t *testing.T) {
 	s := newSite(t)
 	project := s.project("/a")
-	s.session(project.ID)
+	session := s.session(project.ID)
 	s.Execute(`UPDATE session SET removed_at = now()`)
 	release := s.holdData()
 	swept := make(chan struct{})
@@ -125,7 +125,7 @@ func TestRemove_SessionWhoseDataIsStillThere_GoesWithTheProject(t *testing.T) {
 	release()
 	testutil.Receive(t, "the sweep", swept)
 	assert.Equal(t, http.StatusNoContent, testutil.Receive(t, "the removal", removed).Code)
-	assert.Empty(t, s.removedSessions())
+	assert.Equal(t, []string{session}, s.removedSessions(), "by the sweep, not by the project")
 	s.assertOnlyLeft()
 	assert.NotContains(t, s.log.String(), "ERROR")
 }

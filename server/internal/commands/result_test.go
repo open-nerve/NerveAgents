@@ -273,7 +273,8 @@ func TestResult_SessionIsDeleted_IsOnlyConfirmed(t *testing.T) {
 		deleted <- s.store.InSession(context.Background(), s.session, func(tx *store.Tx, _ dbgen.Session) error {
 			close(inside)
 			<-proceed
-			return tx.DeleteSession(context.Background(), s.session)
+			_, err := tx.DeleteSession(context.Background(), s.session)
+			return err
 		})
 	}()
 	testutil.Receive(t, "the deletion begins", inside)
