@@ -8,15 +8,18 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/open-nerve/nerveagents/server/internal/db"
+	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
 
@@ -61,7 +64,7 @@ func TestRun_Starts_ServesHealth_AndStopsWhenCancelled(t *testing.T) {
 	testutil.RestoreLog(t)
 	var log testutil.Log
 	exited := make(chan int, 1)
-	go func() { exited <- run(ctx, serverEnv(databaseURL, redisURL, "127.0.0.1:0"), &log) }()
+	go func() { exited <- run(ctx, serverEnv(databaseURL, redisURL, "127.0.0.1:0"), &log, stopTimeout) }()
 
 	address := waitUntilListening(t, &log)
 
@@ -84,6 +87,7 @@ func TestRun_Starts_ServesHealth_AndStopsWhenCancelled(t *testing.T) {
 	var second bytes.Buffer
 	assert.Equal(t, 1, runServer(t, serverEnv(databaseURL, redisURL, address), &second))
 	assertStartupFailure(t, second.String(), "cannot listen for HTTP requests", "NA_LISTEN_ADDR")
+	assert.Contains(t, second.String(), "the server ends its work", "it has begun already")
 
 	cancel()
 	select {
@@ -110,7 +114,7 @@ func TestRun_SignInWithTheInitialPassword_WhichStaysOutOfTheLog(t *testing.T) {
 				return "debug"
 			}
 			return env(name)
-		}, &log)
+		}, &log, stopTimeout)
 	}()
 	address := waitUntilListening(t, &log)
 
@@ -160,7 +164,7 @@ func TestRun_TwoServersThatStartTogether_BothRun(t *testing.T) {
 	var logs [2]testutil.Log
 	exited := make(chan int, len(logs))
 	for i := range logs {
-		go func() { exited <- run(ctx, env, &logs[i]) }()
+		go func() { exited <- run(ctx, env, &logs[i], stopTimeout) }()
 	}
 	// Both use the default logger, so either of them may have written it.
 	require.Eventually(t, func() bool {
@@ -198,4 +202,53 @@ func TestRun_DatabaseNewerThanProgram_TellsToUpgrade(t *testing.T) {
 
 	assert.Equal(t, 1, code)
 	assertStartupFailure(t, stderr.String(), "the database is newer than this program", "upgrade nerveagents-server")
+}
+
+// busyServer runs the whole program with a machine, a page, and a request that waits
+// for the machine.
+func busyServer(t *testing.T, stopTime time.Duration) (stop func(), exited <-chan int, waiting <-chan *httptest.ResponseRecorder, log *testutil.Log) {
+	t.Helper()
+	testutil.RestoreLog(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	env := serverEnv(testutil.EmptyDB(t), testutil.StartRedis(t), "127.0.0.1:0")
+	log = &testutil.Log{}
+	code := make(chan int, 1)
+	go func() { code <- run(ctx, env, log, stopTime) }()
+	address := waitUntilListening(t, log)
+
+	page := testutil.NewBrowser(t, "http://localhost:8080", func() string { return "http://" + address + "/api" })
+	page.SignIn("initial-secret")
+	id, credential := page.Enroll("build-box")
+	socket := page.Connect()
+	edge := testutil.DialEdge(t, "http://"+address+"/api/edge/ws")
+	edge.Hello(id, credential)
+	assert.Equal(t, protocol.MachineStateOnline, testutil.Pushed[protocol.MachinePush](socket).Machine.Status)
+	waiting = page.Sending("POST", "/machines/"+id+"/projects", `{"path":"/a"}`)
+	testutil.Expect[*protocol.Command](edge)
+	return func() {
+		cancel()
+		edge.ExpectClosed()
+		assert.Equal(t, websocket.StatusGoingAway, socket.ExpectClosed())
+	}, code, waiting, log
+}
+
+func TestRun_StopsWhileARequestWaitsForAMachine(t *testing.T) {
+	stop, exited, waiting, log := busyServer(t, stopTimeout)
+	begun := time.Now()
+	stop()
+	assert.Less(t, time.Since(begun), 4*time.Second, "web sockets do not wait for the requests")
+	testutil.RequireError(t, testutil.Receive(t, "the answer", waiting), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
+	assert.Equal(t, 0, testutil.Receive(t, "the end of the program", exited), log.String())
+	assert.Contains(t, log.String(), `"msg":"server stopped"`)
+}
+
+func TestRun_DoesNotStopInTime_SaysWhyAndEndsAllTheSame(t *testing.T) {
+	stop, exited, waiting, log := busyServer(t, time.Second)
+	stop()
+	assert.Equal(t, 1, testutil.Receive(t, "the end of the program", exited))
+	assert.Contains(t, log.String(), "the requests have not ended")
+	// It is cut off now. Whether the answer still gets out is a matter of luck.
+	assert.Contains(t, []int{http.StatusGatewayTimeout, testutil.NoAnswer}, testutil.Receive(t, "the answer", waiting).Code)
+	testutil.NothingRunning(t, "internal/commands.") // which only a test can wait for
 }

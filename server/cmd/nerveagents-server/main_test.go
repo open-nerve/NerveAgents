@@ -31,7 +31,7 @@ import (
 func runServer(t *testing.T, getenv func(string) string, stderr io.Writer) int {
 	t.Helper()
 	testutil.RestoreLog(t)
-	return run(context.Background(), getenv, stderr)
+	return run(context.Background(), getenv, stderr, stopTimeout)
 }
 
 func TestRunServer_DoesNotAffectOtherTests(t *testing.T) {
@@ -227,7 +227,7 @@ func TestServe_Cancelled_FinishesRequestsInFlight(t *testing.T) {
 	require.NoError(t, err)
 
 	served := make(chan error, 1)
-	go func() { served <- serve(ctx, listener, newServer(handler)) }()
+	go func() { served <- serveOnly(ctx, listener, newServer(handler)) }()
 
 	type reply struct {
 		body string
@@ -245,7 +245,13 @@ func TestServe_Cancelled_FinishesRequestsInFlight(t *testing.T) {
 		replies <- reply{string(body), err}
 	}()
 
-	<-entered
+	select {
+	case <-entered:
+	case got := <-replies:
+		t.Fatalf("the request has not arrived: %v", got.err)
+	case err := <-served:
+		t.Fatalf("serve returned at once: %v", err)
+	}
 	cancel()
 	// Shutting down starts by closing the listener; wait for that, then check
 	// that serve is still waiting for the request.
@@ -263,10 +269,173 @@ func TestServe_Cancelled_FinishesRequestsInFlight(t *testing.T) {
 	}
 	close(release)
 
-	got := <-replies
+	got := testutil.Receive(t, "the answer", replies)
 	require.NoError(t, got.err)
 	assert.Equal(t, "done", got.body)
-	require.NoError(t, <-served)
+	require.NoError(t, testutil.Receive(t, "the end of the server", served))
+}
+
+// serveOnly is serve for a handler that leaves nothing to end.
+func serveOnly(ctx context.Context, listener net.Listener, server *http.Server) error {
+	return serve(ctx, context.Background(), listener, server, func() error { return nil })
+}
+
+func listen(t *testing.T) net.Listener {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	return listener
+}
+
+// get makes a request, and returns the error once there is an answer or none.
+func get(address string) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		res, err := http.Get("http://" + address)
+		if err == nil {
+			err = res.Body.Close()
+		}
+		done <- err
+	}()
+	return done
+}
+
+// If one waited for the other, requests that only the application can end would use up
+// all of the time.
+func TestServe_Cancelled_EndsRequestsAndTheApplicationTogether(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	closing := make(chan struct{})
+	listener := listen(t)
+	served := make(chan error, 1)
+	go func() {
+		served <- serve(ctx, context.Background(), listener, newServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			cancel()
+			<-closing
+		})), func() error { close(closing); return assert.AnError })
+	}()
+	require.NoError(t, testutil.Receive(t, "the answer", get(listener.Addr().String())))
+	assert.ErrorIs(t, testutil.Receive(t, "the end of the server", served), assert.AnError)
+}
+
+type failingListener struct {
+	net.Listener
+	failed chan struct{}
+}
+
+func (l failingListener) Accept() (net.Conn, error) {
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if conn, err := l.Listener.Accept(); err == nil {
+			accepted <- conn
+		}
+	}()
+	select {
+	case conn := <-accepted:
+		return conn, nil
+	case <-l.failed:
+		return nil, assert.AnError
+	}
+}
+
+func TestServe_TheListenerFails_EndsInOrder(t *testing.T) {
+	listener := failingListener{listen(t), make(chan struct{})}
+	closing := make(chan struct{})
+	served := make(chan error, 1)
+	go func() {
+		served <- serve(t.Context(), context.Background(), listener, newServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			close(listener.failed)
+			<-closing
+		})), func() error { close(closing); return nil })
+	}()
+	require.NoError(t, testutil.Receive(t, "the answer", get(listener.Addr().String())), "a request in progress is answered")
+	err := testutil.Receive(t, "the end of the server", served)
+	require.ErrorIs(t, err, assert.AnError)
+	assert.ErrorContains(t, err, "serve")
+}
+
+func TestServe_TimeIsOver_ClosesByForce(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	over, end := context.WithCancel(t.Context())
+	release := make(chan struct{})
+	defer close(release)
+	listener := listen(t)
+	served := make(chan error, 1)
+	go func() {
+		served <- serve(ctx, over, listener, newServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			cancel()
+			<-release
+		})), func() error { return nil })
+	}()
+	answered := get(listener.Addr().String())
+	<-ctx.Done()
+	testutil.MustWait(t, served)
+	end()
+	assert.ErrorContains(t, testutil.Receive(t, "the end of the server", served), "HTTP connections have not ended")
+	assert.Error(t, testutil.Receive(t, "the end of the request", answered))
+}
+
+func TestServe_CancelledBeforeItBegins_EndsAtOnce(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	listener := listen(t)
+	served := make(chan error, 1)
+	go func() { served <- serveOnly(ctx, listener, newServer(http.NotFoundHandler())) }()
+	require.NoError(t, testutil.Receive(t, "the end of the server", served))
+	require.Eventually(t, func() bool {
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		if err == nil {
+			_ = conn.Close()
+		}
+		return err != nil
+	}, 5*time.Second, time.Millisecond, "the listener is still open")
+}
+
+// The HTTP server would wait for them for five seconds, as a request could come.
+func TestServe_ConnectionsWithoutARequest_DoNotDelayTheEnd(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	listener := listen(t)
+	served := make(chan error, 1)
+	over, end := context.WithCancel(t.Context())
+	defer end()
+	go func() {
+		served <- serve(ctx, over, listener, newServer(http.NotFoundHandler()), func() error { return nil })
+	}()
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	require.NoError(t, testutil.Receive(t, "the answer", get(listener.Addr().String()))) // so the first one is accepted
+	cancel()
+	defer time.AfterFunc(4*time.Second, end).Stop()
+	assert.NoError(t, testutil.Receive(t, "the end of the server", served))
+}
+
+func TestWithin(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	assert.NoError(t, within(ctx, "things", func() {}))
+	release := make(chan struct{})
+	defer close(release)
+	ended := make(chan error, 1)
+	go func() { ended <- within(ctx, "things", func() { <-release }) }()
+	testutil.MustWait(t, ended)
+	cancel()
+	assert.ErrorContains(t, testutil.Receive(t, "the end", ended), "things have not ended")
+}
+
+func TestRun_ToldToStopBeforeItHasStarted_IsNoFailure(t *testing.T) {
+	testutil.RestoreLog(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	env := map[string]string{
+		"NA_PUBLIC_URL":       "http://localhost:8080",
+		"NA_DATABASE_URL":     "postgres://na:na@127.0.0.1:1/na?connect_timeout=1",
+		"NA_REDIS_URL":        "redis://127.0.0.1:1/0",
+		"NA_INITIAL_PASSWORD": "initial-secret",
+	}
+	var stderr bytes.Buffer
+	assert.Equal(t, 0, run(ctx, func(k string) string { return env[k] }, &stderr, stopTimeout))
+	assert.Contains(t, stderr.String(), "stopped before it had started")
+	assert.NotContains(t, stderr.String(), "ERROR")
 }
 
 // The HTTP server reports a panic in a handler through its error log. That must
@@ -282,7 +451,7 @@ func TestServe_HandlerPanic_IsLoggedAsErrorAtWarnLevel(t *testing.T) {
 	require.NoError(t, err)
 	served := make(chan error, 1)
 	go func() {
-		served <- serve(ctx, listener, newServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		served <- serveOnly(ctx, listener, newServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 			panic("handler broke")
 		})))
 	}()
@@ -315,7 +484,7 @@ func timed(t *testing.T, limit time.Duration, handler http.Handler) (address str
 	server.ReadTimeout = limit
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
-	go func() { served <- serve(ctx, listener, server) }()
+	go func() { served <- serveOnly(ctx, listener, server) }()
 	t.Cleanup(func() {
 		cancel()
 		assert.NoError(t, testutil.Receive(t, "the end of the server", served))

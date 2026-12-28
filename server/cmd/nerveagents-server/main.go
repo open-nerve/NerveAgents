@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -33,7 +34,10 @@ const (
 	connectTimeout    = 10 * time.Second
 	readHeaderTimeout = 10 * time.Second
 	readTimeout       = 60 * time.Second // for a whole request with its body
-	shutdownTimeout   = 30 * time.Second
+
+	// From the signal, or from what else ends the server, until nothing is left. One
+	// second less than what we promise, for the last words and the end of the process.
+	stopTimeout = 29 * time.Second
 
 	// Longer than common proxies keep an idle connection, so that none of them sends a
 	// request into one that is just being closed.
@@ -44,7 +48,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	// After the first signal, a second one ends the process at once.
 	context.AfterFunc(ctx, stop)
-	code := run(ctx, os.Getenv, os.Stderr)
+	code := run(ctx, os.Getenv, os.Stderr, stopTimeout)
 	stop()
 	os.Exit(code)
 }
@@ -61,16 +65,20 @@ func (e *startupError) Error() string { return e.problem + ": " + e.err.Error() 
 
 func (e *startupError) Unwrap() error { return e.err }
 
-// run starts the server and blocks until ctx is cancelled. It returns the exit
-// code of the process.
-func run(ctx context.Context, getenv func(string) string, stderr io.Writer) int {
+// run starts the server and blocks until ctx is cancelled, and then until everything
+// has ended, for which there is stopTime. It returns the exit code of the process; if
+// that is not 0, something may still be going on.
+func run(ctx context.Context, getenv func(string) string, stderr io.Writer, stopTime time.Duration) int {
 	level := new(slog.LevelVar)
 	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(logger)
 
-	err := start(ctx, getenv, level)
+	err := start(ctx, getenv, level, stopTime)
 	var failed *startupError
 	switch {
+	case errors.As(err, &failed) && ctx.Err() != nil:
+		logger.Info("server stopped before it had started", "error", failed)
+		return 0
 	case errors.As(err, &failed):
 		logger.Error(failed.problem, "impact", "the server did not start", "remedy", failed.remedy, "error", failed.err)
 		return 1
@@ -84,7 +92,7 @@ func run(ctx context.Context, getenv func(string) string, stderr io.Writer) int 
 
 // start reads the settings, connects to the dependencies and serves until ctx
 // is cancelled. A failure before it serves is a *startupError.
-func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar) error {
+func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar, stopTime time.Duration) (err error) {
 	const fixConfig = "correct the environment variables named in the error, then start the server again"
 	cfg, err := config.Load(getenv)
 	if err != nil {
@@ -94,6 +102,12 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 		return &startupError{"invalid configuration", fixConfig, err}
 	}
 
+	// There is one time for all that has to end, and it begins once.
+	over, end := context.WithCancel(context.Background())
+	defer end()
+	begin := sync.OnceFunc(func() { time.AfterFunc(stopTime, end) })
+	defer context.AfterFunc(ctx, begin)()
+
 	connectCtx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
 
@@ -102,7 +116,10 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 	if err != nil {
 		return &startupError{"cannot connect to the database", fixDatabase, err}
 	}
-	defer pool.Close()
+	defer func() {
+		begin()
+		err = errors.Join(err, within(over, "the connections to the database", pool.Close))
+	}()
 
 	if err := db.Migrate(ctx, pool); err != nil {
 		if errors.Is(err, db.ErrDatabaseNewer) {
@@ -144,14 +161,17 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 
 	listener, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
-		return &startupError{"cannot listen for HTTP requests", "free the address, or set NA_LISTEN_ADDR to another one", err}
+		begin()
+		return errors.Join(
+			&startupError{"cannot listen for HTTP requests", "free the address, or set NA_LISTEN_ADDR to another one", err},
+			application.Close(over))
 	}
 	slog.Info("server listening", "address", listener.Addr().String(), "version", version)
 
-	err = serve(ctx, listener, newServer(application.Handler()))
-	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
-	defer cancel()
-	return errors.Join(err, application.Close(closeCtx))
+	return serve(ctx, over, listener, newServer(application.Handler()), func() error {
+		begin() // if it is not the signal that ends the server
+		return application.Close(over)
+	})
 }
 
 func init() { redis.SetLogger(logsafe.RedisLogger{}) }
@@ -200,25 +220,4 @@ func newServer(handler http.Handler) *http.Server {
 		// logged as information and lost at the higher log levels.
 		ErrorLog: slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
 	}
-}
-
-// serve answers requests on listener until ctx is cancelled, then waits for the
-// requests in flight to finish.
-func serve(ctx context.Context, listener net.Listener, server *http.Server) error {
-	failed := make(chan error, 1)
-	go func() { failed <- server.Serve(listener) }()
-
-	select {
-	case err := <-failed:
-		return fmt.Errorf("serve: %w", err)
-	case <-ctx.Done():
-	}
-
-	slog.Info("shutting down")
-	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
-	defer cancel()
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("shut down: %w", err)
-	}
-	return nil
 }
