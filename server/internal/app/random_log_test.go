@@ -183,8 +183,8 @@ func (l *life) explains(line logLine, skipped map[written]bool) bool {
 	case brokenConnection.MatchString(line.text) && slices.ContainsFunc(l.broken, line.time.After):
 		// A connection to the database has broken.
 		return true
-	case line.text == settledAnew && l.wasWithoutDatabase():
-		// It was without its database for too long.
+	case line.text == settledAnew && (l.wasWithoutDatabase() || ending):
+		// It was without its database for too long, or was stopping, when it asks only once.
 		return true
 	case line.text == cutInTwo && l.server.round.wire.Split() > 0:
 		// The connection was cut in the middle of a message, just between two reads of the
