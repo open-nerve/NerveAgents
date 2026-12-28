@@ -31,7 +31,7 @@ import (
 func runServer(t *testing.T, getenv func(string) string, stderr io.Writer) int {
 	t.Helper()
 	testutil.RestoreLog(t)
-	return run(context.Background(), getenv, stderr, stopTimeout)
+	return run(context.Background(), getenv, stderr, defaults())
 }
 
 func TestRunServer_DoesNotAffectOtherTests(t *testing.T) {
@@ -277,7 +277,7 @@ func TestServe_Cancelled_FinishesRequestsInFlight(t *testing.T) {
 
 // serveOnly is serve for a handler that leaves nothing to end.
 func serveOnly(ctx context.Context, listener net.Listener, server *http.Server) error {
-	return serve(ctx, context.Background(), listener, server, func() error { return nil })
+	return serve(ctx, context.Background(), time.Hour, listener, server, func() error { return nil })
 }
 
 func listen(t *testing.T) net.Listener {
@@ -308,7 +308,7 @@ func TestServe_Cancelled_EndsRequestsAndTheApplicationTogether(t *testing.T) {
 	listener := listen(t)
 	served := make(chan error, 1)
 	go func() {
-		served <- serve(ctx, context.Background(), listener, newServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		served <- serve(ctx, context.Background(), time.Hour, listener, newServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 			cancel()
 			<-closing
 		})), func() error { close(closing); return assert.AnError })
@@ -342,7 +342,7 @@ func TestServe_TheListenerFails_EndsInOrder(t *testing.T) {
 	closing := make(chan struct{})
 	served := make(chan error, 1)
 	go func() {
-		served <- serve(t.Context(), context.Background(), listener, newServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		served <- serve(t.Context(), context.Background(), time.Hour, listener, newServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 			close(listener.failed)
 			<-closing
 		})), func() error { close(closing); return nil })
@@ -361,16 +361,16 @@ func TestServe_TimeIsOver_ClosesByForce(t *testing.T) {
 	listener := listen(t)
 	served := make(chan error, 1)
 	go func() {
-		served <- serve(ctx, over, listener, newServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		served <- serve(ctx, over, time.Hour, listener, newServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 			cancel()
 			<-release
-		})), func() error { return nil })
+		})), func() error { <-over.Done(); return assert.AnError })
 	}()
 	answered := get(listener.Addr().String())
 	<-ctx.Done()
 	testutil.MustWait(t, served)
 	end()
-	assert.ErrorContains(t, testutil.Receive(t, "the end of the server", served), "HTTP connections have not ended")
+	assert.ErrorIs(t, testutil.Receive(t, "the end of the server", served), assert.AnError)
 	assert.Error(t, testutil.Receive(t, "the end of the request", answered))
 }
 
@@ -399,7 +399,7 @@ func TestServe_ConnectionsWithoutARequest_DoNotDelayTheEnd(t *testing.T) {
 	over, end := context.WithCancel(t.Context())
 	defer end()
 	go func() {
-		served <- serve(ctx, over, listener, newServer(http.NotFoundHandler()), func() error { return nil })
+		served <- serve(ctx, over, time.Hour, listener, newServer(http.NotFoundHandler()), func() error { return nil })
 	}()
 	conn, err := net.Dial("tcp", listener.Addr().String())
 	require.NoError(t, err)
@@ -408,6 +408,55 @@ func TestServe_ConnectionsWithoutARequest_DoNotDelayTheEnd(t *testing.T) {
 	cancel()
 	defer time.AfterFunc(4*time.Second, end).Stop()
 	assert.NoError(t, testutil.Receive(t, "the end of the server", served))
+}
+
+// Anybody can make such connections, without a login. The requests have been answered as
+// far as the handler is concerned.
+func TestServe_AClientNeitherSendsNorTakesAnything_IsNotWaitedForLong(t *testing.T) {
+	for name, tc := range map[string]struct {
+		request string
+		held    bool
+	}{
+		"the rest of the request does not come": {"POST / HTTP/1.1\r\nHost: na.example\r\nContent-Length: 1000\r\n\r\nx", false},
+		"it does not take the answer":           {"GET / HTTP/1.1\r\nHost: na.example\r\n\r\n", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logged := testutil.CaptureLog(t)
+			network := &testutil.HeldNetwork{}
+			if tc.held {
+				network.Lock()
+				defer network.Unlock()
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			listener := listen(t)
+			served, handled, closed := make(chan error, 1), make(chan struct{}), make(chan struct{})
+			go func() {
+				served <- serve(ctx, context.Background(), 10*time.Millisecond, network.Listen(listener),
+					newServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { close(handled) })),
+					func() error { <-closed; return nil })
+			}()
+			send(t, listener.Addr().String(), tc.request)
+			testutil.Receive(t, "the request", handled)
+
+			cancel()
+			testutil.MustWait(t, served) // the application may still be answering others
+			close(closed)
+			assert.NoError(t, testutil.Receive(t, "the end of the server", served))
+			assert.Contains(t, logged.String(), "connections are closed")
+			assert.NotContains(t, logged.String(), "ERROR")
+		})
+	}
+}
+
+// send sends text to the address, and leaves the connection open until the test ends.
+func send(t *testing.T, address, text string) {
+	t.Helper()
+	conn, err := net.Dial("tcp", address)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = io.WriteString(conn, text)
+	require.NoError(t, err)
 }
 
 func TestWithin(t *testing.T) {
@@ -433,7 +482,7 @@ func TestRun_ToldToStopBeforeItHasStarted_IsNoFailure(t *testing.T) {
 		"NA_INITIAL_PASSWORD": "initial-secret",
 	}
 	var stderr bytes.Buffer
-	assert.Equal(t, 0, run(ctx, func(k string) string { return env[k] }, &stderr, stopTimeout))
+	assert.Equal(t, 0, run(ctx, func(k string) string { return env[k] }, &stderr, defaults()))
 	assert.Contains(t, stderr.String(), "stopped before it had started")
 	assert.NotContains(t, stderr.String(), "ERROR")
 }

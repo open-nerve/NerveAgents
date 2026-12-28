@@ -35,20 +35,26 @@ const (
 	readHeaderTimeout = 10 * time.Second
 	readTimeout       = 60 * time.Second // for a whole request with its body
 
-	// From the signal, or from what else ends the server, until nothing is left. One
-	// second less than what we promise, for the last words and the end of the process.
-	stopTimeout = 29 * time.Second
-
 	// Longer than common proxies keep an idle connection, so that none of them sends a
 	// request into one that is just being closed.
 	idleTimeout = 3 * time.Minute
 )
 
+// limits are the times for stopping, which nobody but a test changes.
+type limits struct {
+	stop   time.Duration // from the signal, or from what else ends the server, until nothing is left
+	linger time.Duration // of that, for connections on which no request is being answered any more
+}
+
+// defaults keep what we promise, which is 30 seconds. One second is for the last words
+// and the end of the process.
+func defaults() limits { return limits{stop: 29 * time.Second, linger: 3 * time.Second} }
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	// After the first signal, a second one ends the process at once.
 	context.AfterFunc(ctx, stop)
-	code := run(ctx, os.Getenv, os.Stderr, stopTimeout)
+	code := run(ctx, os.Getenv, os.Stderr, defaults())
 	stop()
 	os.Exit(code)
 }
@@ -66,14 +72,14 @@ func (e *startupError) Error() string { return e.problem + ": " + e.err.Error() 
 func (e *startupError) Unwrap() error { return e.err }
 
 // run starts the server and blocks until ctx is cancelled, and then until everything
-// has ended, for which there is stopTime. It returns the exit code of the process; if
+// has ended, for which there is l.stop. It returns the exit code of the process; if
 // that is not 0, something may still be going on.
-func run(ctx context.Context, getenv func(string) string, stderr io.Writer, stopTime time.Duration) int {
+func run(ctx context.Context, getenv func(string) string, stderr io.Writer, l limits) int {
 	level := new(slog.LevelVar)
 	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(logger)
 
-	err := start(ctx, getenv, level, stopTime)
+	err := start(ctx, getenv, level, l)
 	var failed *startupError
 	switch {
 	case errors.As(err, &failed) && ctx.Err() != nil:
@@ -92,7 +98,7 @@ func run(ctx context.Context, getenv func(string) string, stderr io.Writer, stop
 
 // start reads the settings, connects to the dependencies and serves until ctx
 // is cancelled. A failure before it serves is a *startupError.
-func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar, stopTime time.Duration) (err error) {
+func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar, l limits) (err error) {
 	const fixConfig = "correct the environment variables named in the error, then start the server again"
 	cfg, err := config.Load(getenv)
 	if err != nil {
@@ -105,7 +111,7 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 	// There is one time for all that has to end, and it begins once.
 	over, end := context.WithCancel(context.Background())
 	defer end()
-	begin := sync.OnceFunc(func() { time.AfterFunc(stopTime, end) })
+	begin := sync.OnceFunc(func() { time.AfterFunc(l.stop, end) })
 	defer context.AfterFunc(ctx, begin)()
 
 	connectCtx, cancel := context.WithTimeout(ctx, connectTimeout)
@@ -168,7 +174,7 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 	}
 	slog.Info("server listening", "address", listener.Addr().String(), "version", version)
 
-	return serve(ctx, over, listener, newServer(application.Handler()), func() error {
+	return serve(ctx, over, l.linger, listener, newServer(application.Handler()), func() error {
 		begin() // if it is not the signal that ends the server
 		return application.Close(over)
 	})

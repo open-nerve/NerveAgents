@@ -64,7 +64,7 @@ func TestRun_Starts_ServesHealth_AndStopsWhenCancelled(t *testing.T) {
 	testutil.RestoreLog(t)
 	var log testutil.Log
 	exited := make(chan int, 1)
-	go func() { exited <- run(ctx, serverEnv(databaseURL, redisURL, "127.0.0.1:0"), &log, stopTimeout) }()
+	go func() { exited <- run(ctx, serverEnv(databaseURL, redisURL, "127.0.0.1:0"), &log, defaults()) }()
 
 	address := waitUntilListening(t, &log)
 
@@ -114,7 +114,7 @@ func TestRun_SignInWithTheInitialPassword_WhichStaysOutOfTheLog(t *testing.T) {
 				return "debug"
 			}
 			return env(name)
-		}, &log, stopTimeout)
+		}, &log, defaults())
 	}()
 	address := waitUntilListening(t, &log)
 
@@ -164,7 +164,7 @@ func TestRun_TwoServersThatStartTogether_BothRun(t *testing.T) {
 	var logs [2]testutil.Log
 	exited := make(chan int, len(logs))
 	for i := range logs {
-		go func() { exited <- run(ctx, env, &logs[i], stopTimeout) }()
+		go func() { exited <- run(ctx, env, &logs[i], defaults()) }()
 	}
 	// Both use the default logger, so either of them may have written it.
 	require.Eventually(t, func() bool {
@@ -216,7 +216,7 @@ type busyServer struct {
 	waiting <-chan *httptest.ResponseRecorder
 }
 
-func newBusyServer(t *testing.T, stopTime time.Duration) *busyServer {
+func newBusyServer(t *testing.T, l limits) *busyServer {
 	t.Helper()
 	testutil.RestoreLog(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -224,7 +224,7 @@ func newBusyServer(t *testing.T, stopTime time.Duration) *busyServer {
 	env := serverEnv(testutil.EmptyDB(t), testutil.StartRedis(t), "127.0.0.1:0")
 	log := &testutil.Log{}
 	exited := make(chan int, 1)
-	go func() { exited <- run(ctx, env, log, stopTime) }()
+	go func() { exited <- run(ctx, env, log, l) }()
 	address := waitUntilListening(t, log)
 
 	browser := testutil.NewBrowser(t, "http://localhost:8080", func() string { return "http://" + address + "/api" })
@@ -239,7 +239,7 @@ func newBusyServer(t *testing.T, stopTime time.Duration) *busyServer {
 }
 
 func TestRun_StopsWhileARequestWaitsForAMachine(t *testing.T) {
-	s := newBusyServer(t, stopTimeout)
+	s := newBusyServer(t, defaults())
 	begun := time.Now()
 	s.stop()
 	assert.Equal(t, websocket.StatusGoingAway, s.page.ExpectClosed())
@@ -253,7 +253,7 @@ func TestRun_StopsWhileARequestWaitsForAMachine(t *testing.T) {
 }
 
 func TestRun_TheMachineAnswersWhileTheServerStops_EndsSoonAfter(t *testing.T) {
-	s := newBusyServer(t, stopTimeout)
+	s := newBusyServer(t, defaults())
 	begun := time.Now()
 	s.stop()
 	s.page.ExpectClosed()
@@ -265,8 +265,27 @@ func TestRun_TheMachineAnswersWhileTheServerStops_EndsSoonAfter(t *testing.T) {
 	s.machine.ExpectClosed()
 }
 
+func TestRun_AStrangerNeverEndsARequest_StopsAllTheSame(t *testing.T) {
+	testutil.RestoreLog(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	env := serverEnv(testutil.EmptyDB(t), testutil.StartRedis(t), "127.0.0.1:0")
+	var log testutil.Log
+	exited := make(chan int, 1)
+	l := defaults()
+	l.linger = 10 * time.Millisecond
+	go func() { exited <- run(ctx, env, &log, l) }()
+	address := waitUntilListening(t, &log)
+	send(t, address, "POST /api/login HTTP/1.1\r\nHost: na.example\r\nOrigin: https://evil.example\r\nContent-Length: 1000\r\n\r\n{")
+	require.NoError(t, testutil.Receive(t, "another answer", get(address))) // so the first one has come too
+	cancel()
+	assert.Equal(t, 0, testutil.Receive(t, "the end of the program", exited), log.String())
+	assert.Contains(t, log.String(), "connections are closed")
+	assert.NotContains(t, log.String(), "ERROR")
+}
+
 func TestRun_DoesNotStopInTime_SaysWhyAndEndsAllTheSame(t *testing.T) {
-	s := newBusyServer(t, time.Second)
+	s := newBusyServer(t, limits{stop: time.Second, linger: time.Second})
 	s.stop()
 	assert.Equal(t, 1, testutil.Receive(t, "the end of the program", s.exited))
 	assert.Contains(t, s.log.String(), "the requests have not ended")

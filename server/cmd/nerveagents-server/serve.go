@@ -8,21 +8,26 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"time"
 )
 
 // serve answers requests on listener until ctx is cancelled or the listener fails. Then
-// it accepts nothing more, has closeApp end what the server does, and returns when all
-// requests have been answered. When over ends, it closes the connections that are left.
+// it accepts nothing more, has closeApp end what the server does, which includes every
+// request, and returns when all connections are closed. When over ends, that is at once.
 //
-// Both go on at the same time: the HTTP server knows nothing of the web sockets, and
-// waits for requests that only the application can end.
-func serve(ctx, over context.Context, listener net.Listener, server *http.Server, closeApp func() error) error {
+// closeApp and the HTTP server end at the same time: the latter knows nothing of the web
+// sockets, and waits for requests that only the application can end.
+//
+// Once closeApp has returned, a connection can only be open because its client does not
+// send the rest of a request or does not take the rest of an answer. Anybody can make such
+// connections. So after linger they are closed, and that is no failure.
+func serve(ctx, over context.Context, linger time.Duration, listener net.Listener, server *http.Server, closeApp func() error) error {
 	unused := &unusedConns{open: map[net.Conn]struct{}{}}
 	server.ConnState = unused.note
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
 
-	var failed, notShut, notClosed error
+	var failed, notClosed error
 	select {
 	case err := <-served:
 		failed = fmt.Errorf("serve: %w", err)
@@ -31,17 +36,22 @@ func serve(ctx, over context.Context, listener net.Listener, server *http.Server
 		slog.Info("shutting down")
 	}
 
+	waiting, giveUp := context.WithCancel(over)
+	defer giveUp()
 	var ending sync.WaitGroup
-	ending.Go(func() { notClosed = closeApp() })
 	ending.Go(func() {
-		if err := server.Shutdown(over); err != nil {
-			notShut = fmt.Errorf("HTTP connections have not ended: %w", err)
+		notClosed = closeApp()
+		time.AfterFunc(linger, giveUp)
+	})
+	ending.Go(func() {
+		if server.Shutdown(waiting) != nil {
+			slog.Info("the remaining HTTP connections are closed")
 			_ = server.Close()
 		}
 	})
 	unused.close()
 	ending.Wait()
-	return errors.Join(failed, notClosed, notShut)
+	return errors.Join(failed, notClosed)
 }
 
 // unusedConns are the connections on which no request has come yet. Browsers open some
