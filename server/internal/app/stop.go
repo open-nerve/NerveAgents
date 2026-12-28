@@ -31,6 +31,7 @@ func (a *App) Close(ctx context.Context) error {
 	a.endSweeps()
 	inTime := time.AfterFunc(a.limits.grace, func() {
 		slog.Warn("what is still going on is cut off", "open", a.requests.count())
+		a.gateway.End() // before the signal, so that what that cuts off there is not logged as a fault
 		a.stop()
 	})
 	defer inTime.Stop()

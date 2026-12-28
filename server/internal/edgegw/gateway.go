@@ -209,11 +209,11 @@ func (g *Gateway) Disconnect(machineID string) {
 	}
 }
 
-// Close ends all connections, refuses new ones, and waits until the callbacks
-// have returned. If ctx ends before that, it returns the error of ctx; callbacks
-// that are still running then are left alone, but none begins any more.
-func (g *Gateway) Close(ctx context.Context) error {
+// End ends all connections and refuses new ones, and does not wait for that. What fails
+// in a callback from then on does not count as a fault.
+func (g *Gateway) End() {
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	if !g.stopping {
 		g.stopping = true
 		if len(g.conns) == 0 {
@@ -223,8 +223,13 @@ func (g *Gateway) Close(ctx context.Context) error {
 	for c := range g.conns {
 		c.end(errStopping)
 	}
-	g.mu.Unlock()
+}
 
+// Close is End, and waits until the callbacks have returned. If ctx ends before that,
+// it returns the error of ctx; callbacks that are still running then are left alone, but
+// none begins any more.
+func (g *Gateway) Close(ctx context.Context) error {
+	g.End()
 	select {
 	case <-g.idle:
 	case <-ctx.Done():

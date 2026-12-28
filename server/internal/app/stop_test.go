@@ -145,9 +145,18 @@ func TestClose_AMachineReportsAtTheLastMoment_IsNotConfirmed(t *testing.T) {
 	release := c.Lock(`LOCK TABLE record`)
 	m.report(session, message(t, 1, turn))
 	c.WaitForBlocked(1)
+	// The other way round, what the signal cuts off there would look like a fault of the
+	// database, whenever that is faster than the end of the connection.
+	app := c.running().app
+	signal := app.stop
+	app.stop = func() {
+		assert.Eventually(t, m.Closed, 20*time.Second, time.Millisecond, "the connection ends before the signal")
+		signal()
+	}
 
 	c.stop()
 	m.ExpectClosed()
+	assert.Empty(t, c.faults())
 	assert.Empty(t, m.Unexpected(), "confirmed without being stored")
 	testutil.RequireError(t, testutil.Receive(t, "the answer", waiting), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
 	release()
