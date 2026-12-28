@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 
@@ -463,6 +464,10 @@ func (r *round) checkDeleted() {
 // answers about a deleted session are gone with it. But a request that has come while the
 // session was being deleted is not remembered as one about it, as nothing can become of it.
 // If the server has stopped at that very moment, its answer stays: that nobody knows.
+//
+// A server that is without its database for long can give an answer, but not keep it. Then
+// nobody knows either. The request must not be carried out again, which the other checks
+// would find.
 func (r *round) askAgain() {
 	for _, o := range r.operations {
 		if o.key == "" || o.status == 0 {
@@ -474,10 +479,17 @@ func (r *round) askAgain() {
 			if res.Code != http.StatusNotFound && !stays {
 				r.t.Errorf("%s: the session is deleted, but the answer is now %d %s", o, res.Code, res.Body)
 			}
-		} else if res.Code != o.status || res.Body.String() != o.answer {
+		} else if (res.Code != o.status || res.Body.String() != o.answer) && !r.server.couldNotKeep(o, res) {
 			r.t.Errorf("%s: the answer was\n    %d %s\n  and is now\n    %d %s", o, o.status, o.answer, res.Code, res.Body)
 		}
 	}
+}
+
+// couldNotKeep reports whether the answer to o is not stored, as there was no database.
+func (s *restless) couldNotKeep(o *operation, res *httptest.ResponseRecorder) bool {
+	return codeOf(res) == protocol.ErrorCodeCommandResultUnknown &&
+		slices.ContainsFunc(s.all, (*life).wasWithoutDatabase) &&
+		s.has(`SELECT status IS NULL FROM idempotency_key WHERE key = $1`, o.key)
 }
 
 // living returns the sessions that are there.

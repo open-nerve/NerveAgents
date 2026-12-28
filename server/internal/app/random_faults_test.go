@@ -49,6 +49,7 @@ const (
 	databaseAnswer    = "the server lost its connection to the database while it stored the answer to a request"
 	databaseCommit    = "the server lost its connection to the database during the commit of a prompt, which was carried out"
 	databaseOption    = "the server lost its connection to the database when an option was changed, but before it had answered"
+	databaseGone      = "the server lost its database during a commit, and had to say that nobody knows what has become of it"
 	databaseBroken    = "the server lost a connection to the database"
 	requestUnknown    = "the answer to a request was that nobody knows"
 	refusedFaster     = "an operation was refused, as another was faster"
@@ -61,7 +62,7 @@ var mustHappen = []string{
 	edgeLostRecords, edgeLostResult, edgeLostCommand, edgeLostApproval, killedRecords, killedCommand, killedTurn, killedApproval,
 	halfToEdge, halfFromEdge, commandSlow, commandTwice, commandLate, commandUnknown,
 	crashed, crashedInTx, crashedNotSent, crashedNoResult, crashedApproval, stopped, stoppedWaiting,
-	databaseRecords, databaseResult, databaseCommand, databaseAnswer, databaseCommit, databaseOption, databaseBroken,
+	databaseRecords, databaseResult, databaseCommand, databaseAnswer, databaseCommit, databaseOption, databaseGone, databaseBroken,
 	pageLost, pageLostAnswer, pageHalf, requestNoAnswer, requestUnknown,
 	refusedFaster, refusedOffline, deletedDuringTurn, deletedWhileAway,
 }
@@ -206,6 +207,13 @@ func aims() []*aim {
 					r.edge.KillAfter(4 + int(prompts.Add(1)%5))
 				}
 				return testutil.Delivered
+			}
+		}},
+		{what: databaseGone, needs: doAsk, times: 2, set: func(r *round) {
+			// The answer can be stored after the shorter outage, but not after the longer one.
+			for i, outage := range []time.Duration{2, 4, 2} {
+				carriedOut := uint64(i) != r.seed%2 //nolint:gosec // it is small
+				r.server.set(&trap{breaks: true, prompt: true, answered: carriedOut, outage: outage * shortCommit})
 			}
 		}},
 	}
@@ -379,7 +387,7 @@ func (r *round) trapped(t trap, inTx bool) {
 
 // databaseBroke is told that a trap has broken a connection to the database.
 func (r *round) databaseBroke(t trap) {
-	if t.prompt {
+	if t.prompt && t.outage == 0 {
 		r.happened(databaseCommit)
 	}
 	switch t.named {
@@ -450,12 +458,20 @@ func (r *round) goAway(d, ahead time.Duration) {
 	})
 }
 
+// shortCommit is how long a server has for a commit, and for finding out what has become
+// of it, if its round aims at databaseGone.
+const shortCommit = 300 * time.Millisecond
+
+func aimOf(seed uint64) *aim {
+	all := aims()
+	return all[seed%uint64(len(all))]
+}
+
 // makePlan decides what happens in the round. In thirty rounds with seeds that follow each
 // other, each aim has its turn, and each fault about seven times.
 func (r *round) makePlan() {
 	rnd := r.chance(4)
-	all := aims()
-	r.aim = all[r.seed%uint64(len(all))]
+	r.aim = aimOf(r.seed)
 	r.faults, r.prepared = map[int]fault{}, r.operating
 	const each = 4
 	for i := range uint64(each) {

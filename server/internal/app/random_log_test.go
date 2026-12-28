@@ -23,8 +23,9 @@ import (
 // life.start. The function of a timer has none.
 type roundsLog struct {
 	mu      sync.Mutex
-	secrets map[string]bool // that must not be in it, besides the marks in all texts
-	lines   []logLine       // warnings and errors, and whatever contains a secret
+	secrets map[string]bool   // that must not be in it, besides the marks in all texts
+	lines   []logLine         // warnings and errors, and whatever contains a secret
+	anew    map[string]func() // see settled
 }
 
 type logLine struct {
@@ -40,7 +41,7 @@ type logLine struct {
 
 func captureRounds(t *testing.T) *roundsLog {
 	testutil.RestoreLog(t)
-	l := &roundsLog{secrets: map[string]bool{testutil.Password: true}}
+	l := &roundsLog{secrets: map[string]bool{testutil.Password: true}, anew: map[string]func(){}}
 	slog.SetDefault(slog.New(slog.NewJSONHandler(l, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	return l
 }
@@ -84,7 +85,23 @@ func (l *roundsLog) Write(line []byte) (int, error) {
 		found.life = string(label[1])
 	}
 	l.lines = append(l.lines, found)
+	if round, _, _ := strings.Cut(found.life, "."); found.text == settledAnew && l.anew[round] != nil {
+		l.anew[round]()
+	}
 	return len(line), nil
+}
+
+// settled has fn called each time that a server of the round says that it settles
+// everything anew. fn must not log anything.
+func (l *roundsLog) settled(t *testing.T, round string, fn func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.anew[round] = fn
+	t.Cleanup(func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		delete(l.anew, round)
+	})
 }
 
 // keepSecret has the log look for these texts too, until the round is over.
@@ -139,7 +156,10 @@ type written struct {
 	seq     int
 }
 
-const cutInTwo = "a message of a machine is ignored: invalid_json"
+const (
+	cutInTwo    = "a message of a machine is ignored: invalid_json"
+	settledAnew = "all connections are ended, as nobody knows what is stored"
+)
 
 // The machine has gone before it was accepted.
 var goneEarly = regexp.MustCompile(`^a machine cannot connect: .*(EOF|closed by the machine with status -?\d+|connection reset by peer|broken pipe)$`)
@@ -148,7 +168,7 @@ var goneEarly = regexp.MustCompile(`^a machine cannot connect: .*(EOF|closed by 
 var brokenConnection = regexp.MustCompile(`: (use of closed network connection|conn closed)$`)
 
 // explains reports whether a warning or an error is nothing but a consequence of what the
-// test does to the server and to the machine. There are six reasons, and there must not
+// test does to the server and to the machine. There are seven reasons, and there must not
 // be more:
 func (l *life) explains(line logLine, skipped map[written]bool) bool {
 	ending := l.over != nil && !line.time.Before(l.overSince)
@@ -162,6 +182,9 @@ func (l *life) explains(line logLine, skipped map[written]bool) bool {
 		return true
 	case brokenConnection.MatchString(line.text) && slices.ContainsFunc(l.broken, line.time.After):
 		// A connection to the database has broken.
+		return true
+	case line.text == settledAnew && l.wasWithoutDatabase():
+		// It was without its database for too long.
 		return true
 	case line.text == cutInTwo && l.server.round.wire.Split() > 0:
 		// The connection was cut in the middle of a message, just between two reads of the

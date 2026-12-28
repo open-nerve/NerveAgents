@@ -188,6 +188,7 @@ func newRound(t *testing.T, seed uint64, log *roundsLog, tally *tally) *round {
 				"What has happened, with the time in milliseconds:\n%s", seed, r.protocol())
 		}
 	})
+	log.settled(t, fmt.Sprint(seed), func() { r.happened(databaseGone) })
 	r.server = newRestless(r)
 	return r
 }

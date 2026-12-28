@@ -51,13 +51,15 @@ type life struct {
 	process
 	server *restless
 	number int
-	plug   *plug
+	plug   *plug // of all connections but those to the database
+	db     *plug
 
 	mu        sync.Mutex
 	over      *ending // once it is ending
 	overSince time.Time
 	gone      time.Time          // when nothing of it was left
 	broken    []time.Time        // when a connection to the database has broken
+	back      time.Time          // until when there is no database, or was none
 	prompted  map[*pgx.Conn]bool // the connections whose transaction has stored a prompt for the machine
 }
 
@@ -80,12 +82,13 @@ func (e ending) String() string {
 // a statement, or at the commit of a transaction that has stored a prompt for the machine.
 type trap struct {
 	ending
-	breaks     bool   // instead of the ending, the connection to the database breaks
-	prompt     bool   // at that commit
-	named      string // at a statement of this name; otherwise at any
-	alone      bool   // only if that is not in a transaction
-	statements int    // of these that are let through before
-	answered   bool   // when the database has carried out the statement, and not before that
+	breaks     bool          // instead of the ending, the connection to the database breaks
+	outage     time.Duration // with it all the others do, and for so long there are no new ones
+	prompt     bool          // at that commit
+	named      string        // at a statement of this name; otherwise at any
+	alone      bool          // only if that is not in a transaction
+	statements int           // of these that are let through before
+	answered   bool          // when the database has carried out the statement, and not before that
 }
 
 // isAt reports whether this is a statement that the trap is for.
@@ -106,6 +109,9 @@ func newRestless(r *round) *restless {
 	testutil.NewAccount(t, s.pool)
 	s.limits.sweeps = 200 * time.Millisecond
 	s.limits.pages.KeepaliveInterval = 20 * time.Millisecond // so that there is always something to be cut
+	if aimOf(r.seed).what == databaseGone {
+		s.limits.commit = shortCommit
+	}
 	if !s.start() {
 		t.FailNow()
 	}
@@ -144,7 +150,8 @@ func (s *restless) endLife(e ending) (begun bool) {
 	}
 	l.over, l.overSince = &e, time.Now()
 	if e.crash {
-		l.plug.pull()
+		l.plug.pull(nil)
+		l.db.pull(nil)
 	}
 	s.round.note("server %d: %s", l.number, e)
 	s.endings <- e // there is room, as each has one end
@@ -183,7 +190,7 @@ func (s *restless) close(e ending) {
 }
 
 // failing reports whether a server has been stopping at any moment since then, or has lost
-// a connection to the database.
+// a connection to the database, or was without it.
 func (s *restless) failing(since time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -191,7 +198,7 @@ func (s *restless) failing(since time.Time) bool {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		stopping := l.over != nil && !l.over.crash && (l.gone.IsZero() || l.gone.After(since))
-		return stopping || slices.ContainsFunc(l.broken, since.Before)
+		return stopping || l.back.After(since) || slices.ContainsFunc(l.broken, since.Before)
 	})
 }
 
@@ -250,7 +257,7 @@ func (l *life) close(t *testing.T) {
 // start returns false if the server does not start for a reason that the test does not know.
 func (s *restless) start() bool {
 	for {
-		l := &life{server: s, plug: &plug{conns: map[net.Conn]struct{}{}}, prompted: map[*pgx.Conn]bool{}}
+		l := &life{server: s, plug: newPlug(), db: newPlug(), prompted: map[*pgx.Conn]bool{}}
 		s.mu.Lock()
 		s.all = append(s.all, l)
 		l.number = len(s.all)
@@ -279,7 +286,7 @@ func (l *life) start(ctx context.Context) error {
 	c := l.server.pool.Config()
 	dial := c.ConnConfig.DialFunc
 	c.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return l.plug.in(dial(ctx, network, addr))
+		return l.db.in(dial(ctx, network, addr))
 	}
 	c.ConnConfig.RuntimeParams["application_name"] = l.name()
 	c.ConnConfig.Tracer = l
@@ -361,10 +368,14 @@ func (l *life) statement(conn *pgx.Conn, sql string, answered bool) {
 		l.broken = append(l.broken, time.Now())
 		l.mu.Unlock()
 		s.round.note("server %d: a connection to the database breaks at: %s, carried out: %v, in a transaction: %v", l.number, firstLine(sql), hit.answered, inTx)
+		line := conn.PgConn().Conn().(*plugged)
 		if hit.answered {
-			conn.PgConn().Conn().(*plugged).deaf.Store(true)
+			line.deaf.Store(true)
 		} else {
-			_ = conn.PgConn().Conn().Close()
+			_ = line.Close()
+		}
+		if hit.outage > 0 {
+			l.loseDatabase(hit.outage, line)
 		}
 		s.round.databaseBroke(*hit)
 		return
@@ -375,6 +386,32 @@ func (l *life) statement(conn *pgx.Conn, sql string, answered bool) {
 		s.round.note("  at: %s, answered: %v, in a transaction: %v", firstLine(sql), answered, inTx)
 		s.round.trapped(*hit, inTx)
 	}
+}
+
+// loseDatabase ends all connections to the database but one, on which something may still be
+// on its way, and lets no new ones through for so long.
+func (l *life) loseDatabase(outage time.Duration, spared *plugged) {
+	l.server.round.note("server %d: there is no database for %v", l.number, outage)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.back = time.Now().Add(time.Hour)
+	l.db.pull(spared.Conn)
+	time.AfterFunc(outage, func() {
+		l.pool.Reset() // or it would only find out one after the other which connections are dead
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.back = time.Now()
+		if l.over == nil || !l.over.crash {
+			l.db.mend()
+		}
+	})
+}
+
+// wasWithoutDatabase reports whether loseDatabase has ever been called.
+func (l *life) wasWithoutDatabase() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return !l.back.IsZero()
 }
 
 func firstLine(sql string) string {
@@ -391,13 +428,26 @@ type plug struct {
 	conns  map[net.Conn]struct{}
 }
 
-func (p *plug) pull() {
+func newPlug() *plug { return &plug{conns: map[net.Conn]struct{}{}} }
+
+// pull spares one connection, or none if that is nil.
+func (p *plug) pull(spared net.Conn) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.pulled = true
 	for conn := range p.conns {
-		_ = conn.Close()
+		if conn != spared {
+			_ = conn.Close()
+			delete(p.conns, conn)
+		}
 	}
+}
+
+// mend lets new connections through again.
+func (p *plug) mend() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pulled = false
 }
 
 func (p *plug) in(conn net.Conn, err error) (net.Conn, error) {
@@ -432,8 +482,8 @@ func (c *plugged) Read(b []byte) (int, error) {
 func (c *plugged) Close() error {
 	c.plug.mu.Lock()
 	defer c.plug.mu.Unlock()
-	if c.plug.pulled {
-		return nil // it is closed
+	if _, open := c.plug.conns[c.Conn]; !open {
+		return nil
 	}
 	delete(c.plug.conns, c.Conn)
 	return c.Conn.Close()
