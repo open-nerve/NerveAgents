@@ -1,7 +1,7 @@
 import { readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { openRunningTurns, type TurnMark } from '../../src/store/running-turns.js'
+import { hashPrompt, openRunningTurns, type TurnMark } from '../../src/store/running-turns.js'
 import { breakDir, cleanup, expectSyncOrder, modes, tempDir } from './helpers.js'
 
 afterEach(cleanup)
@@ -13,8 +13,22 @@ const turn = {
   nativeSessionId: 'n1',
   options: { model: 'large' },
   lastSeq: 4,
+  promptHash: hashPrompt('go'),
 }
 const marked = { sessionId: 's1', ...turn, nativeIds: [], pendingApprovals: [] }
+
+describe('the hash of a message', () => {
+  it('is the SHA-256 of its text, exactly as it is', () => {
+    // printf 'abc' | sha256sum，printf ' 你好 🙂\r\n' | sha256sum
+    expect(hashPrompt('abc')).toBe(
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    )
+    expect(hashPrompt(' 你好 🙂\r\n')).toBe(
+      'fb863f2c28050b7d469c4622f9ac857d40579b70fe50be256d4ee51d8b4e7244',
+    )
+    expect(hashPrompt('abc ')).not.toBe(hashPrompt('abc'))
+  })
+})
 
 describe('running turns', () => {
   it('survive a restart with their native ids and pending approvals', async () => {
@@ -84,6 +98,8 @@ describe('running turns', () => {
     ['an option that is not a string', { options: { model: 1 } }],
     ['a negative lastSeq', { lastSeq: -1 }],
     ['a fractional lastSeq', { lastSeq: 1.5 }],
+    ['no hash of the message', { promptHash: undefined }],
+    ['a hash that is something else', { promptHash: 'go' }],
   ])('refuse %s, on reading and on writing', async (_, fields) => {
     const dir = await tempDir()
     const first = await openRunningTurns(dir)

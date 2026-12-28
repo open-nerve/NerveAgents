@@ -4,6 +4,7 @@ import type { DriverEvent } from '../types.js'
 import { isRecord } from './translate.js'
 
 type Activity = Extract<DriverEvent, { type: 'activity' }>
+type TurnStarted = Extract<DriverEvent, { type: 'turn_started' }>
 
 /**
  * 重放期间的事件先攒着，应答到了一起交出去。调用方要到打开完成才拿得到会话，
@@ -12,10 +13,13 @@ type Activity = Extract<DriverEvent, { type: 'activity' }>
 export class Replay {
   private readonly events: DriverEvent[] = []
   private readonly activities = new Map<string, Activity>()
+  /** 最近一条用户消息，agent 还没有接话。它的下一段可能还没来 */
+  private user: { messageId: unknown; started: TurnStarted } | undefined
 
   add(event: DriverEvent): void {
     switch (event.type) {
       case 'activity': {
+        this.user = undefined
         const earlier = this.activities.get(event.toolCallId)
         if (earlier) {
           Object.assign(earlier, event)
@@ -28,6 +32,7 @@ export class Replay {
       }
       case 'message_delta':
       case 'message_done':
+        this.user = undefined
         this.events.push({ ...event, replayed: true })
         return
       default:
@@ -35,9 +40,19 @@ export class Replay {
     }
   }
 
-  /** 一个回合到头了，之后同一个编号的工具调用是另一条 */
-  boundary(): void {
+  /** 用户消息的一段。一条消息可能分几段来，不是文字的（图片、链接）只算有这条消息 */
+  userChunk({ messageId, content }: Record<string, unknown>): void {
+    const isText = isRecord(content) && content.type === 'text' && typeof content.text === 'string'
+    const text = isText ? (content.text as string) : ''
+    if (this.user && this.user.messageId === messageId) {
+      this.user.started.text += text
+      return
+    }
+    // 上一个回合到头了，之后同一个编号的工具调用是另一条
     this.activities.clear()
+    const started: TurnStarted = { type: 'turn_started', replayed: true, text }
+    this.user = { messageId, started }
+    this.events.push(started)
   }
 
   finish(): DriverEvent[] {

@@ -214,6 +214,8 @@ export interface Chat {
   readonly options: SessionOptions | undefined
   readonly nativeSessionId: string
   readonly live: readonly { turnId: string; event: LiveEvent }[]
+  /** 交给 agent 的每条消息，和写进回合标记的哈希 */
+  readonly sent: readonly { text: string; promptHash: string }[]
   /** 写下回合结尾的那一刻还在的进程，按回合编号 */
   readonly leftAtEnd: ReadonlyMap<string, Process[]>
   /** 发一条消息，交给 agent 之后返回回合编号 */
@@ -255,6 +257,8 @@ async function startChat(
   const spool = await openSpool(join(stateDir, 'spool'))
   const marks = await openRunningTurns(join(stateDir, 'running'))
   const live: { turnId: string; event: LiveEvent }[] = []
+  const sent: { text: string; promptHash: string }[] = []
+  let marked = ''
   const leftAtEnd = new Map<string, Process[]>()
   /** 交给检查或者拒绝过的审批 */
   const seen = new Set<string>()
@@ -281,7 +285,13 @@ async function startChat(
         return spool.append(sessionId, record, lastSeq)
       },
     },
-    runningTurns: marks,
+    runningTurns: {
+      ...marks,
+      mark(sessionId, turn) {
+        marked = turn.promptHash
+        return marks.mark(sessionId, turn)
+      },
+    },
     live: {
       emit(sessionId, turnId, event) {
         check({ type: 'live', sessionId, turnId, event })
@@ -386,6 +396,7 @@ async function startChat(
   const chat: Chat = {
     chosen: {},
     live,
+    sent,
     leftAtEnd,
     records,
     get options() {
@@ -401,6 +412,7 @@ async function startChat(
       const options = chat.chosen
       const p = { ...params(), turnId, text, nativeSessionId, options, lastSeq: 0 }
       nativeSessionId = (await manager.prompt(p)).nativeSessionId
+      sent.push({ text, promptHash: marked })
       return turnId
     },
     async cancel(turnId) {

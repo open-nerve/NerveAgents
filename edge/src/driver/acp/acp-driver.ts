@@ -246,10 +246,11 @@ class AcpSession implements DriverSession {
       this.emit([{ type: 'options_changed', options: this.options }])
       return
     }
-    // 重放里的用户消息不要，但它说明上一个回合到头了
-    if (this.replay && kind === 'user_message_chunk') {
+    // 重放里的用户消息：上一个回合到头了，新的开始
+    if (this.replay && isRecord(update) && kind === 'user_message_chunk') {
       this.emit(this.translator.boundary())
-      this.replay.boundary()
+      this.replay.userChunk(update)
+      return
     }
     if (!this.turn && !this.replay && TURN_ONLY.has(kind)) return
     this.emit(this.translator.update(update))

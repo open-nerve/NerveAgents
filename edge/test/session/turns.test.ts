@@ -4,6 +4,8 @@ import type { DurableRecord } from '@nerveagents/protocol'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { RecordSink } from '../../src/session/session-manager.js'
 import { EdgeError } from '../../src/errors.js'
+import type { DriverEvent } from '../../src/driver/types.js'
+import { hashPrompt } from '../../src/store/running-turns.js'
 import { methodsSeen } from '../driver/helpers.js'
 import { gate } from '../store/helpers.js'
 import type { Step } from '../fake-agent/scenario.js'
@@ -13,6 +15,7 @@ afterEach(cleanup)
 
 const say = (id: string, ...parts: string[]): Step => ({ do: 'message', id, parts })
 const ls: Step = { do: 'tool', id: 'c1', kind: 'execute', titles: ['ls'], status: 'completed' }
+const wait: Step = { do: 'wait' }
 const waitGo: Step = { do: 'gate', file: 'go' }
 const go = (s: Started) => writeFile(join(s.f.dir, 'go'), '')
 const at = '2026-12-28T00:00:00.000Z'
@@ -128,6 +131,46 @@ describe('a turn', { timeout: 30_000 }, () => {
       ...['agent_message', 'add m1', 'agent_message', 'add m2'],
       ...['turn_end', 'clear'],
     ])
+  })
+
+  it('can be found in the replay by its mark, also when the session went on elsewhere', async () => {
+    const texts = ['go', ' go on\r\n🙂 ', 'later']
+    const s = await start({
+      turns: [[say('m1', 'one')], [say('m2', 'two'), ls, wait], [say('m3', 'three')]],
+    })
+    await s.prompt({ text: texts[0]! })
+    await s.ended()
+    await vi.waitFor(() => expect(s.marks.all()).toEqual([]), slow)
+    await s.prompt({ text: texts[1]! })
+    await s.recorded('agent_message')
+    const [mark] = s.marks.all()
+    await s.manager.stop()
+    const input = { cwd: s.f.dir, nativeSessionId: s.known.native! }
+
+    /** 关掉之后，攒下的事件照样读得到 */
+    const eventsOf = async (replayHistory: boolean, text?: string) => {
+      const session = await s.driver.open({ ...input, replayHistory })
+      const events: DriverEvent[] = []
+      if (text !== undefined) {
+        session.prompt(text)
+        for await (const event of session.events) {
+          if (event.type === 'turn_end') break
+        }
+      }
+      await session.close()
+      if (text === undefined) for await (const event of session.events) events.push(event)
+      return events
+    }
+    // 用户在终端里接着聊
+    await eventsOf(false, texts[2])
+
+    const events = await eventsOf(true)
+    const starts = events.flatMap((e, at) => (e.type === 'turn_started' ? [{ at, ...e }] : []))
+    expect(starts.map((e) => e.text)).toEqual(texts)
+    const found = starts.findLastIndex((e) => hashPrompt(e.text) === mark!.promptHash)
+    expect(found).toBe(1)
+    const mine = events.slice(starts[found]!.at, starts[found + 1]!.at)
+    expect(mine.flatMap((e) => (e.type === 'message_done' ? [e.messageId] : []))).toEqual(['m2'])
   })
 
   it('refuses another message until it has ended', async () => {

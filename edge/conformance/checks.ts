@@ -7,6 +7,7 @@ import process from 'node:process'
 import type { AgentKind, ChosenOptions, FileDiff, OptionChoice } from '@nerveagents/protocol'
 import type { AgentDriver, DriverEvent } from '../src/driver/types.js'
 import { EdgeError } from '../src/errors.js'
+import { hashPrompt } from '../src/store/running-turns.js'
 import {
   expect,
   ModeNotFound,
@@ -20,6 +21,8 @@ import {
 
 const SHORT_MS = 10_000
 const LONG_COMMAND = 'sleep 120'
+/** 空白、换行、不是 ASCII 的字符，重放时一个都不能变：恢复靠用户那句话的哈希找回合 */
+const EXACT_TEXT = '\n  Answer with the single word: ok\r\n\t（好的 🙂）  \n\n'
 /** 每次改动都要问的那一档，各家的编号不同 */
 const READ_ONLY: Record<AgentKind, string> = { codex: 'read-only' }
 /** 会显示账号或者改登录状态的命令 */
@@ -125,23 +128,34 @@ async function answered<T>({ driver, processes, note }: Bench, ask: () => Promis
 
 const noProcess = (processes: Process[]) => (processes.length === 0 ? true : undefined)
 
-/** 用全新的进程重放，返回每条消息的编号和文字、每个工具调用的编号和状态 */
+/** 用全新的进程重放，返回用户说的话、每条消息的编号和文字、每个工具调用的编号和状态 */
 async function replay({ driver, dir }: Bench, nativeSessionId: string) {
   const session = await driver.open({ cwd: dir, nativeSessionId, replayHistory: true })
   // 重放在打开之前就收齐了，关掉以后照样读得到
   await session.close()
   const events: DriverEvent[] = []
   for await (const event of session.events) events.push(event)
+  const prompts: string[] = []
   const messages = new Map<string, string>()
   const tools = new Map<string, string>()
   for (const event of events) {
+    if (event.type === 'turn_started') prompts.push(event.text)
     if (event.type === 'message_delta') {
       expect(event.replayed, 'the history is marked as replayed')
       messages.set(event.messageId, (messages.get(event.messageId) ?? '') + event.text)
     }
     if (event.type === 'activity') tools.set(event.toolCallId, event.status)
   }
-  return { messages: [...messages], tools }
+  return { prompts, messages: [...messages], tools }
+}
+
+/** 第一处不一样的地方，一样就返回 undefined。只说位置和字符的编号，不给内容 */
+function difference(sent: string, replayed: string): string | undefined {
+  if (sent === replayed) return undefined
+  let at = 0
+  while (sent[at] === replayed[at]) at++
+  const unit = (text: string) => text.charCodeAt(at).toString(16)
+  return `${sent.length} and ${replayed.length} long, at ${at}: ${unit(sent)} and ${unit(replayed)}`
 }
 
 // ---- 检查 ----
@@ -325,6 +339,7 @@ async function changeOptions(bench: Bench): Promise<void> {
 
 async function replayedHistory(bench: Bench): Promise<void> {
   const chat = await carefulChat(bench)
+  await complete(chat, EXACT_TEXT)
   const texts = [
     'First write one short sentence saying what you are going to do. Then run the shell command ' +
       '"ls" once. Then write one short sentence about the result.',
@@ -341,7 +356,17 @@ async function replayedHistory(bench: Bench): Promise<void> {
   await chat.stop()
   expect(noProcess(bench.processes()), 'no process is left after stopping')
 
-  const { messages, tools } = await replay(bench, chat.nativeSessionId)
+  const { prompts, messages, tools } = await replay(bench, chat.nativeSessionId)
+  const { sent } = chat
+  expect(
+    prompts.length === sent.length,
+    `every message that was sent starts a turn of the replay (${sent.length}, not ${prompts.length})`,
+  )
+  for (const [i, { text, promptHash }] of sent.entries()) {
+    const changed = difference(text, prompts[i]!)
+    expect(!changed, `message ${i + 1} is replayed exactly as it was sent (${changed})`)
+    expect(hashPrompt(prompts[i]!) === promptHash, 'its hash is the one in the mark of its turn')
+  }
   const recorded = chat.records(turnId, 'agent_message').map((r) => [r.nativeId, r.body.text])
   expect(
     JSON.stringify(messages.slice(-recorded.length)) === JSON.stringify(recorded),

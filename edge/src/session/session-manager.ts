@@ -18,7 +18,7 @@ import type { Clock } from '../clock.js'
 import type { AgentDriver, DriverEvent, DriverSession } from '../driver/types.js'
 import { codeOf, EdgeError } from '../errors.js'
 import type { Logger } from '../log.js'
-import type { RunningTurns } from '../store/running-turns.js'
+import { hashPrompt, type RunningTurns } from '../store/running-turns.js'
 import { clean, limitText } from './limits.js'
 import { isCount, RETRY_MS, Turn, type RecordSink } from './turn.js'
 
@@ -377,9 +377,9 @@ export class Session {
 
     const { nativeSessionId } = driver
     const { turnId, agent, cwd, options, lastSeq } = p
-    const { runningTurns } = this.deps
+    const mark = { turnId, agent, cwd, nativeSessionId, options, lastSeq }
     try {
-      await runningTurns.mark(this.id, { turnId, agent, cwd, nativeSessionId, options, lastSeq })
+      await this.deps.runningTurns.mark(this.id, { ...mark, promptHash: hashPrompt(p.text) })
       signal.throwIfAborted()
       const turn = this.newTurn(driver, p)
       driver.prompt(p.text)

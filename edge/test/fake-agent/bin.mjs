@@ -8,6 +8,8 @@
 // - session/load 和 session/resume 不看 cwd
 // - 两个进程同时用一个会话，会互相覆盖会话文件；真实的不让第二个打开，报 -32600
 // - 发过消息的会话就存盘；真实的只算交给了模型的，只发过 /status 这类命令的，进程一关就找不到
+// - 用户消息原样重放；真实的有几种会变样：适配器自己执行的命令（/compact、/review 这些）没有，或者是别的话，
+//   照 Codex 桌面版附件格式写的（# Files mentioned by the user:）拆成链接和文字
 // - 输入一关就退出，除非剧本写了 linger；真实的总要再过 2 秒，它起的 CLI 早就没了
 // - 真实的还会推送命令列表、额度、只有 _meta 的会话信息，这里不推
 import { spawn } from 'node:child_process'

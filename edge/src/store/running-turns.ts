@@ -1,4 +1,5 @@
 // 进行中回合的标记，一个会话一个文件。程序中途退出后，恢复步骤靠它知道哪些回合没有结尾
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import type { AgentKind, ChosenOptions } from '@nerveagents/protocol'
 import {
@@ -22,6 +23,8 @@ export interface TurnMark {
   nativeSessionId: string
   options: ChosenOptions
   lastSeq: number
+  /** 这个回合的消息。恢复时用它在重放里找到这个回合，消息本身不存 */
+  promptHash: string
 }
 
 export type RunningTurn = TurnMark & {
@@ -41,6 +44,10 @@ export interface RunningTurns {
   readonly damaged: string[]
 }
 
+/** 消息文字的 SHA-256，十六进制。写标记和恢复时在重放里找，都用它 */
+export const hashPrompt = (text: string) => createHash('sha256').update(text).digest('hex')
+
+const HASH = /^[0-9a-f]{64}$/
 const OPTION_KEYS = ['model', 'effort', 'mode']
 const isString = (value: unknown) => typeof value === 'string'
 const isOptions = (value: unknown) =>
@@ -52,7 +59,7 @@ const isStrings = (value: unknown) => Array.isArray(value) && value.every(isStri
 
 function parseTurn(sessionId: string, value: unknown): RunningTurn | undefined {
   const file = (value ?? {}) as Record<string, unknown>
-  const { version, turnId, agent, cwd, nativeSessionId, options, lastSeq } = file
+  const { version, turnId, agent, cwd, nativeSessionId, options, lastSeq, promptHash } = file
   const { nativeIds, pendingApprovals } = file
   const valid =
     version === FORMAT_VERSION &&
@@ -61,10 +68,12 @@ function parseTurn(sessionId: string, value: unknown): RunningTurn | undefined {
     isOptions(options) &&
     Number.isSafeInteger(lastSeq) &&
     (lastSeq as number) >= 0 &&
+    typeof promptHash === 'string' &&
+    HASH.test(promptHash) &&
     isStrings(nativeIds) &&
     isStrings(pendingApprovals)
   if (!valid) return undefined
-  const turn = { turnId, agent, cwd, nativeSessionId, options, lastSeq }
+  const turn = { turnId, agent, cwd, nativeSessionId, options, lastSeq, promptHash }
   return { sessionId, ...turn, nativeIds, pendingApprovals } as RunningTurn
 }
 

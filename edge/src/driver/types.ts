@@ -49,6 +49,11 @@ export interface DriverSession {
 }
 
 export type DriverEvent =
+  /**
+   * 只在重放里有：用户的一条消息，之后到下一条为止都是它的回合。`text` 是里面的文字，一字不差，
+   * 用 `hashPrompt` 算出来，和进行中回合的标记对得上。适配器自己执行的命令（比如 /compact）没有，或者是别的话
+   */
+  | { type: 'turn_started'; replayed: true; text: string }
   | { type: 'message_delta'; messageId: string; text: string; replayed?: true }
   | { type: 'message_done'; messageId: string; replayed?: true }
   | {

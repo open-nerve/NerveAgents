@@ -57,6 +57,9 @@ async function replayed(f: Fake, nativeSessionId: string): Promise<DriverEvent[]
   return events.slice(0, firstLive)
 }
 
+const started = (text: string) => ({ type: 'turn_started', replayed: true, text })
+const turnsOf = (events: DriverEvent[]) => events.filter((e) => e.type === 'turn_started')
+
 /** 每条消息的编号和整段文字 */
 function messages(events: DriverEvent[]) {
   const found = new Map<string, string>()
@@ -84,18 +87,21 @@ describe('reopening with the history', { timeout: 30_000 }, () => {
     session.prompt('next')
     const events = await until('turn_end')
     const mark = { replayed: true }
-    expect(events.slice(0, 6)).toEqual([
+    expect(events.slice(0, 7)).toEqual([
       { type: 'title_changed', title: 'A title' },
+      started('go'),
       { type: 'message_delta', messageId: 'm1', text: 'I will look.', ...mark },
       { type: 'message_done', messageId: 'm1', ...mark },
       { ...activity, title: 'ls', status: 'completed', ...mark },
       { type: 'message_delta', messageId: 'm2', text: 'Done.', ...mark },
       { type: 'message_done', messageId: 'm2', ...mark },
     ])
-    expect(messages(events.slice(0, 6))).toEqual(messages(live))
+    expect(messages(events.slice(0, 7))).toEqual(messages(live))
     // 重放之后来的用量是实时的，之后对话照常
-    const rest = events.slice(6)
+    const rest = events.slice(7)
     expect(rest.filter((e) => 'replayed' in e)).toEqual([])
+    // 实时的回合没有这个事件：是谁开始的，发消息的人自己知道
+    expect(turnsOf([...live, ...rest])).toEqual([])
     expect(rest).toContainEqual({ type: 'usage', used: 10, size: 100 })
     expect(messages(rest)).toEqual([['fake-reply-2', 'Done.']])
     expect(rest.at(-1)).toMatchObject({ type: 'turn_end', reason: 'completed' })
@@ -113,6 +119,7 @@ describe('reopening with the history', { timeout: 30_000 }, () => {
     await until('message_delta')
     await session.close()
     expect(await replayed(f, session.nativeSessionId)).toEqual([
+      started('go'),
       expect.objectContaining({ messageId: 'm1' }),
       expect.objectContaining({ type: 'message_done', messageId: 'm1' }),
       { ...activity, title: 'ls', status: 'failed', replayed: true },
@@ -163,24 +170,103 @@ describe('reopening with the history', { timeout: 30_000 }, () => {
     // 到第二条消息说完为止，都是重放
     const events = [...(await until('message_done')), ...(await until('message_done'))]
     expect(events.map((e) => e.type)).toEqual([
+      'turn_started',
       'message_delta',
       'title_changed',
       'message_done',
       'message_delta',
       'message_done',
     ])
-    expect(events[1]).toEqual({ type: 'title_changed', title: 'Midway' })
+    expect(events[2]).toEqual({ type: 'title_changed', title: 'Midway' })
   })
 
-  it('keeps tool calls of different turns apart, also with the same id', async () => {
-    const { f, session, until } = await open({ turns: [[toolStep], [toolStep]] })
+  /** 两个回合，用户说的是 one 和 two */
+  async function twice(turn: Step[]) {
+    const { f, session, until } = await open({ turns: [turn, turn] })
     for (const text of ['one', 'two']) {
       session.prompt(text)
       await until('turn_end')
     }
     await session.close()
-    const events = await replayed(f, session.nativeSessionId)
-    expect(events.filter((e) => e.type === 'activity')).toHaveLength(2)
+    return { f, nativeSessionId: session.nativeSessionId }
+  }
+
+  it('keeps tool calls of different turns apart, also with the same id', async () => {
+    const { f, nativeSessionId } = await twice([toolStep])
+    const events = await replayed(f, nativeSessionId)
+    const done = { ...activity, title: 'ls', status: 'completed', replayed: true }
+    expect(events).toEqual([started('one'), done, started('two'), done])
+  })
+
+  const userChunk = (text: string, messageId?: string): Update => ({
+    sessionUpdate: 'user_message_chunk',
+    ...(messageId !== undefined && { messageId }),
+    content: { type: 'text', text },
+  })
+  const isUser = (update: Update) => update.sessionUpdate === 'user_message_chunk'
+
+  it.each<[string, string[], Step]>([
+    ['with ids', ['u1', 'u2'], chunkOf('m1', 'x')],
+    ['without ids, a message in between', [], chunkOf('m1', 'x')],
+    ['without ids, a tool call in between', [], toolStep],
+  ])('starts one turn for a user message in several chunks: %s', async (_, ids, step) => {
+    const { f, nativeSessionId } = await twice([step])
+    const named = { sessionUpdate: 'session_info_update', title: 'Midway' }
+    const image = { type: 'image', data: '', mimeType: 'image/png' }
+    const first = [
+      userChunk('\n on', ids[0]),
+      named,
+      { ...userChunk('', ids[0]), content: image },
+      userChunk('e ', ids[0]),
+    ]
+    const second = [userChunk('tw', ids[1]), userChunk('o', ids[1])]
+    await rewrite(f, nativeSessionId, (history) => {
+      const [one, two] = history.filter((update) => !isUser(update))
+      return [...first, one!, ...second, two!]
+    })
+    // 标题不带 replayed，所以不能用上面的办法分开；关掉以后，重放的事件照样读得到
+    const session = await openOn(f, { nativeSessionId, replayHistory: true })
+    await session.close()
+    const events: DriverEvent[] = []
+    for await (const event of session.events) events.push(event)
+    expect(turnsOf(events)).toEqual([started('\n one '), started('two')])
+    // agent 做的事排在它们自己的那一回合里
+    const reply = step.do === 'tool' ? ['activity'] : ['message_delta', 'message_done']
+    expect(events.map((e) => e.type)).toEqual([
+      ...['turn_started', 'title_changed', ...reply],
+      ...['turn_started', ...reply],
+    ])
+  })
+
+  it('starts a turn for each user message, also when the agent said nothing to the first', async () => {
+    const { f, nativeSessionId } = await twice([])
+    expect(await replayed(f, nativeSessionId)).toEqual([started('one'), started('two')])
+  })
+
+  it('starts a turn for a user message without any text', async () => {
+    const { f, nativeSessionId } = await twice([chunkOf('m1', 'x')])
+    await rewrite(f, nativeSessionId, (history) =>
+      history.map((update, i) =>
+        i === 0
+          ? { ...update, content: { type: 'resource_link', name: 'a', uri: 'file:///a' } }
+          : update,
+      ),
+    )
+    expect(turnsOf(await replayed(f, nativeSessionId))).toEqual([started(''), started('two')])
+  })
+
+  it('starts no turn for what comes before the first user message', async () => {
+    const { f, nativeSessionId } = await twice([chunkOf('m1', 'x')])
+    await rewrite(f, nativeSessionId, (history) => (isUser(history[0]!) ? history.slice(1) : []))
+    const events = await replayed(f, nativeSessionId)
+    expect(events.map((e) => e.type)).toEqual([
+      'message_delta',
+      'message_done',
+      'turn_started',
+      'message_delta',
+      'message_done',
+    ])
+    expect(turnsOf(events)).toEqual([started('two')])
   })
 
   it('does not time out while messages keep coming', async () => {
