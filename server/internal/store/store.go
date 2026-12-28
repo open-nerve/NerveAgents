@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
+	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/push"
 	"github.com/open-nerve/nerveagents/server/internal/stopping"
 )
@@ -123,10 +125,43 @@ func (s *Store) commit(ctx context.Context, fn func(*Tx) error) (*Tx, error) {
 	if err := fn(tx); err != nil {
 		return nil, err
 	}
+	var id string // to ask for it later
+	err = end(func(ctx context.Context) (err error) { id, err = tx.GetTransactionID(ctx); return err })
+	if err != nil {
+		return nil, fmt.Errorf("get the id of the transaction: %w", err)
+	}
 	if err := end(conn.Commit); err != nil {
-		return nil, fmt.Errorf("commit: %w", err)
+		if id == "" || !s.isCommitted(ctx, id) {
+			return nil, fmt.Errorf("commit: %w", err)
+		}
+		slog.Warn("a commit was carried out, but its answer was lost", "error", logsafe.Error(err))
 	}
 	return tx, nil
+}
+
+// isCommitted asks for a transaction whose commit had no answer. The database may still be
+// busy with it, or start again. When the server stops, it is asked only once.
+//
+// Without this, a request that has been carried out would be answered with an error, and
+// carried out a second time when the client repeats it. What it has changed would not be
+// published, and its command not be sent.
+func (s *Store) isCommitted(ctx context.Context, id string) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.endTimeout)
+	defer cancel()
+	for {
+		status, err := s.Read().GetTransactionStatus(ctx, id)
+		if err == nil && status != "in progress" {
+			return status == "committed"
+		}
+		if stopping.Now(ctx) {
+			return false
+		}
+		select {
+		case <-time.After(20 * time.Millisecond):
+		case <-ctx.Done():
+			return false
+		}
+	}
 }
 
 // InSession runs fn as Tx does, while nobody else writes to the session, and
