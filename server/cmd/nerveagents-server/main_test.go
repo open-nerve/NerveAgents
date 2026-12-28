@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/open-nerve/nerveagents/server/internal/httpx"
+	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
 
@@ -324,17 +325,19 @@ func timed(t *testing.T, limit time.Duration, handler http.Handler) (address str
 
 // The client sends a byte now and then, so that it is never quiet for long.
 func TestServer_BodyThatTrickles_IsCutOff(t *testing.T) {
-	for name, handler := range map[string]http.HandlerFunc{
-		"while it is read": func(w http.ResponseWriter, r *http.Request) {
+	for name, tc := range map[string]struct {
+		handler http.HandlerFunc
+		status  int
+	}{
+		"while it is read": {func(w http.ResponseWriter, r *http.Request) {
 			_, err := httpx.ReadBytes(w, r)
-			assert.Error(t, err)
 			httpx.WriteError(w, r, err)
-		},
-		"although nobody reads":  func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) },
-		"although it is ignored": func(http.ResponseWriter, *http.Request) {},
+		}, http.StatusBadRequest},
+		"although nobody reads":  {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }, http.StatusNoContent},
+		"although it is ignored": {func(http.ResponseWriter, *http.Request) {}, http.StatusOK},
 	} {
 		t.Run(name, func(t *testing.T) {
-			conn, err := net.Dial("tcp", timed(t, 100*time.Millisecond, handler))
+			conn, err := net.Dial("tcp", timed(t, 100*time.Millisecond, tc.handler))
 			require.NoError(t, err)
 			defer func() { _ = conn.Close() }()
 			_, err = io.WriteString(conn, "POST / HTTP/1.1\r\nHost: na.example\r\nContent-Length: 100000\r\n\r\n")
@@ -349,14 +352,24 @@ func TestServer_BodyThatTrickles_IsCutOff(t *testing.T) {
 			}()
 
 			require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
-			_, err = io.Copy(io.Discard, conn) // until the server closes the connection
+			in := bufio.NewReader(conn)
+			res, err := http.ReadResponse(in, nil)
+			require.NoError(t, err)
+			body, err := io.ReadAll(res.Body)
+			require.NoError(t, err)
+			require.NoError(t, res.Body.Close())
+			assert.Equal(t, tc.status, res.StatusCode)
+			if tc.status == http.StatusBadRequest {
+				answer, err := protocol.Decode[protocol.ErrorBody]("ErrorBody", body)
+				require.NoError(t, err, "%s", body)
+				assert.Equal(t, protocol.ErrorCodeInvalidRequest, answer.Error.Code)
+			}
+			_, err = io.Copy(io.Discard, in) // until the server closes the connection
 			assert.NotErrorIs(t, err, os.ErrDeadlineExceeded, "the connection is still open")
 		})
 	}
 }
 
-// The limit is for the client. That the deadline goes away at the end of the body is
-// not in the documentation of net/http.
 func TestServer_HandlerThatWorksLonger_IsNotDisturbed(t *testing.T) {
 	const limit = 50 * time.Millisecond
 	for name, tc := range map[string]struct{ method, body string }{
