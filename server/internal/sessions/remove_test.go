@@ -11,18 +11,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/open-nerve/nerveagents/server/internal/commands"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/sessions"
+	"github.com/open-nerve/nerveagents/server/internal/store"
 	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
 
-func (s *site) remove(options ...option) *httptest.ResponseRecorder {
+func (s *site) remove(options ...testutil.RequestOption) *httptest.ResponseRecorder {
 	s.t.Helper()
-	return s.send("DELETE", s.path(""), "", options...)
+	return s.Send("DELETE", s.path(""), "", options...)
 }
 
 // work gives the session a history that is full of secrets, with a turn in progress.
@@ -32,6 +34,10 @@ func (s *site) work() (first protocol.PromptResponse) {
 	s.done(first.CommandID, `{"nativeSessionId":"native"}`)
 	s.report(message(1, first.TurnID, "n1"), requested(2, first.TurnID, "a1"), requested(3, first.TurnID, "a2"))
 	require.Equal(s.t, http.StatusAccepted, s.reply("a1", "yes").Code)
+	require.Equal(s.t, http.StatusOK, s.Send("PATCH", s.path(""), `{"title":"a secret title"}`).Code)
+	id, answered := s.choosing("b")
+	s.done(id, encoded(protocol.SetOptionResult{Options: options("b", "", "")}))
+	require.Contains(s.t, testutil.Receive(s.t, "the changed session", answered).Body.String(), "a secret title")
 	return first
 }
 
@@ -39,21 +45,29 @@ func (s *site) work() (first protocol.PromptResponse) {
 // in the database. The path of the project belongs to the project.
 func (s *site) assertNothingLeft() {
 	s.t.Helper()
-	assert.Zero(s.t, s.number(`SELECT count(*) FROM session`))
-	rows, err := s.pool.Query(context.Background(), `SELECT table_name::text FROM information_schema.tables WHERE table_schema = 'public' AND table_name <> 'project'`)
+	assert.Zero(s.t, s.Number(`SELECT count(*) FROM session`))
+	for _, table := range s.tablesWithSecrets() {
+		assert.Equal(s.t, "project", table)
+	}
+}
+
+// tablesWithSecrets returns the names of the tables in which something of what the
+// tests report, or of what the user has written, can be found.
+func (s *site) tablesWithSecrets() (found []string) {
+	s.t.Helper()
+	// As a text, a bytea would be in hexadecimal digits.
+	rows, err := s.pool.Query(context.Background(), `SELECT table_name::text, string_agg(CASE data_type
+		WHEN 'bytea' THEN format('encode(%I, ''escape'')', column_name) ELSE format('%I::text', column_name) END, ', ')
+		FROM information_schema.columns WHERE table_schema = 'public' GROUP BY table_name ORDER BY table_name`)
 	require.NoError(s.t, err)
-	defer rows.Close()
-	tables := []string{}
-	for rows.Next() {
-		var table string
-		require.NoError(s.t, rows.Scan(&table))
-		tables = append(tables, table)
+	columns, err := pgx.CollectRows(rows, pgx.RowToStructByPos[struct{ Table, List string }])
+	require.NoError(s.t, err)
+	for _, c := range columns {
+		if s.Number(fmt.Sprintf(`SELECT count(*) FROM %q WHERE concat_ws(' ', %s) LIKE '%%secret%%'`, c.Table, c.List)) > 0 {
+			found = append(found, c.Table)
+		}
 	}
-	require.NoError(s.t, rows.Err())
-	assert.Contains(s.t, tables, "record")
-	for _, table := range tables {
-		assert.Zero(s.t, s.number(fmt.Sprintf(`SELECT count(*) FROM %q x WHERE x::text LIKE '%%secret%%'`, table)), table)
-	}
+	return found
 }
 
 // closed checks that the machine has been told once to close the session, and
@@ -71,7 +85,7 @@ func (s *site) closed() (commandID string) {
 func TestRemove_MachineOnline_IsToldToCloseIt_AndNothingIsLeft(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	s.work()
-	assert.Equal(t, 2, s.number(`SELECT count(*) FROM record WHERE body::text LIKE '%secret%' AND kind = 'approval_requested'`))
+	assert.Equal(t, []string{"command", "idempotency_key", "project", "record", "session"}, s.tablesWithSecrets())
 	assert.Equal(t, []string{"session removed"}, s.pushes(func() { assert.Equal(t, http.StatusNoContent, s.remove().Code) }))
 	s.assertNothingLeft()
 	assert.Empty(t, s.machine.commands(protocol.CommandKindCancel), "closing it is enough")
@@ -122,28 +136,81 @@ func TestRemove_WithoutTurns_IsNothingToTheMachine(t *testing.T) {
 		assert.Equal(t, http.StatusNoContent, s.remove().Code)
 		s.assertNothingLeft()
 		assert.Zero(t, s.tombstones())
-		assert.Zero(t, s.number(`SELECT count(*) FROM command`))
+		assert.Zero(t, s.Number(`SELECT count(*) FROM command`))
 	}
 }
 
-func TestRemove_MachineIsBeingRemoved_DoesNotWait(t *testing.T) {
+// The answers that are kept for repeated requests have the title of the session.
+func TestRemove_KeptAnswersGoWithTheSession(t *testing.T) {
+	for name, remove := range map[string]func(s *site){
+		"by itself":        func(s *site) { assert.Equal(t, http.StatusNoContent, s.remove().Code) },
+		"with its project": func(s *site) { s.Execute(`DELETE FROM project`) },
+		"with its machine": func(s *site) { s.Execute(`DELETE FROM machine`) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSite(t, sessions.Options{})
+			s.work()
+			remove(s)
+			s.assertNothingLeft()
+			assert.Zero(t, s.Number(`SELECT count(*) FROM idempotency_key`), "none of them has any use")
+		})
+	}
+}
+
+func TestRemove_RepeatedRequest_LearnsThatTheSessionIsGone(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	s.work()
-	s.execute(`UPDATE machine SET credential_hash = ''`)
-	release := s.lock(`SELECT FROM machine FOR UPDATE`)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	assert.Equal(t, http.StatusNoContent, s.remove(until(ctx)).Code)
-	assert.NoError(t, ctx.Err())
-	assert.Zero(t, s.tombstones())
+	for _, value := range []string{"v1", "v2"} {
+		id, answered := s.choosing(value, testutil.WithKey("key-of-"+value))
+		s.done(id, encoded(protocol.SetOptionResult{Options: options(value, "", "")}))
+		require.Equal(t, http.StatusOK, testutil.Receive(t, "the answer", answered).Code)
+	}
+	repeat := func(value string) {
+		body := encoded(protocol.SetOptionRequest{Option: "model", Value: value})
+		testutil.RequireError(t, s.Send("POST", s.path("/options"), body, testutil.WithKey("key-of-"+value)), 404, protocol.ErrorCodeSessionNotFound)
+	}
+	release := s.holdData()
+	removed := s.Sending("DELETE", s.path(""), "")
+	s.WaitForBlocked(1)
+	repeat("v1") // while its data is being deleted
 	release()
+	require.Equal(t, http.StatusNoContent, testutil.Receive(t, "the removal", removed).Code)
+	repeat("v2")
+}
+
+// Storing the key of a request refers to the session, which takes no time. That is no
+// reason to leave the data where it is, as for somebody who is deleting it already.
+func TestRemove_AKeyIsBeingStoredJustThen_TheDataIsDeletedAllTheSame(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.work()
+	release := s.Lock(`SELECT FROM session FOR KEY SHARE`)
+	removed := s.Sending("DELETE", s.path(""), "")
+	s.WaitForBlocked(1)
+	release()
+	assert.Equal(t, http.StatusNoContent, testutil.Receive(t, "the removal", removed).Code)
+	s.assertNothingLeft()
+}
+
+// Writing to a session is not deleting it: a request that comes meanwhile is still
+// one of the session.
+func TestRemove_KeyOfARequestThatWaitsForAnotherWriter_GoesToo(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	var answered <-chan *httptest.ResponseRecorder
+	s.inSession(func(context.Context, *store.Tx) error {
+		answered = s.Sending("POST", s.path("/cancel"), "")
+		s.WaitFor(`SELECT count(*) = 1 FROM idempotency_key WHERE session_id = $1`, s.session)
+		return nil
+	})
+	testutil.RequireError(t, testutil.Receive(t, "the answer", answered), 409, protocol.ErrorCodeNoTurnInProgress)
+	assert.Equal(t, http.StatusNoContent, s.remove().Code)
+	assert.Zero(t, s.Number(`SELECT count(*) FROM idempotency_key`))
 }
 
 // holdData keeps the data of the session from being deleted until release. Whatever
 // else happens to the session is not held.
 func (s *site) holdData() (release func()) {
 	s.t.Helper()
-	return s.lock(`SELECT FROM record WHERE session_id = $1 FOR UPDATE`, s.session)
+	return s.Lock(`SELECT FROM record WHERE session_id = $1 FOR UPDATE`, s.session)
 }
 
 // answeredAtOnce checks what the machine gets to hear about a session that is
@@ -175,8 +242,8 @@ func TestRemove_WhileTheDataIsDeleted_TheSessionIsGoneForEverybody_AndNobodyWait
 	turn := s.work().TurnID
 	open := s.machine.commands(protocol.CommandKindAnswerApproval)[0].CommandID
 	release := s.holdData()
-	done := s.sending("DELETE", s.path(""), "")
-	s.waitFor(blocked)
+	done := s.Sending("DELETE", s.path(""), "")
+	s.WaitForBlocked(1)
 
 	s.closed()
 	s.requireNoSession(s.session) // with a second DELETE
@@ -195,21 +262,23 @@ func TestRemove_WhileTheDataIsDeleted_TheSessionIsGoneForEverybody_AndNobodyWait
 }
 
 func TestRemove_DataCannotBeDeleted_IsNoErrorAndTheNextSweepDoesIt(t *testing.T) {
-	s := newSite(t, sessions.Options{DeleteTimeout: 100 * time.Millisecond})
+	s := newSite(t, sessions.Options{})
 	turn := s.work().TurnID
 	open := s.machine.commands(protocol.CommandKindAnswerApproval)[0].CommandID
 	release := s.holdData()
+	s.sessions.SetDeleteTimeout(100 * time.Millisecond)
 	assert.Equal(t, []string{"session removed"}, s.pushes(func() { assert.Equal(t, http.StatusNoContent, s.remove().Code) }))
 	assert.Contains(t, s.log.String(), "the data of a removed session is still there")
-	assert.Equal(t, 1, s.number(`SELECT count(*) FROM session`))
+	assert.Equal(t, 1, s.Number(`SELECT count(*) FROM session`))
 
 	s.requireNoSession(s.session)
 	assert.Empty(t, s.list())
 	s.answeredAtOnce(turn, open)
 	s.sweptAtOnce() // fails too
-	assert.Equal(t, 1, s.number(`SELECT count(*) FROM session`))
+	assert.Equal(t, 1, s.Number(`SELECT count(*) FROM session`))
 
 	release()
+	s.sessions.SetDeleteTimeout(timeout)
 	assert.Empty(t, s.pushes(func() { s.sessions.Sweep(t.Context()) }))
 	s.assertNothingLeft()
 }
@@ -217,20 +286,20 @@ func TestRemove_DataCannotBeDeleted_IsNoErrorAndTheNextSweepDoesIt(t *testing.T)
 func TestSweep_OldestFirst_OneThatFailsDoesNotStopTheOthers(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	kept := s.session
-	s.execute(`CREATE TABLE deleted (n bigint GENERATED ALWAYS AS IDENTITY, id text)`)
-	s.execute(`CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+	s.Execute(`CREATE TABLE deleted (n bigint GENERATED ALWAYS AS IDENTITY, id text)`)
+	s.Execute(`CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
 		IF OLD.title = 'broken' THEN RAISE EXCEPTION 'a secret reason'; END IF;
 		INSERT INTO deleted (id) VALUES (OLD.id); RETURN OLD; END $$`)
-	s.execute(`CREATE TRIGGER note BEFORE DELETE ON session FOR EACH ROW EXECUTE FUNCTION note()`)
+	s.Execute(`CREATE TRIGGER note BEFORE DELETE ON session FOR EACH ROW EXECUTE FUNCTION note()`)
 	removed := []string{}
 	for i := range 4 {
 		id := s.addSession(s.machine.id)
-		s.execute(`UPDATE session SET removed_at = $2::timestamptz - make_interval(mins => $3), title = CASE WHEN $3 = 2 THEN 'broken' END WHERE id = $1`, id, s.clock(), i)
+		s.Execute(`UPDATE session SET removed_at = $2::timestamptz - make_interval(mins => $3), title = CASE WHEN $3 = 2 THEN 'broken' END WHERE id = $1`, id, s.clock(), i)
 		removed = append(removed, id)
 	}
 	s.sessions.Sweep(t.Context())
-	assert.Equal(t, fmt.Sprintf(`{%s,%s,%s}`, removed[3], removed[1], removed[0]), s.text(`SELECT array_agg(id ORDER BY n)::text FROM deleted`))
-	assert.Equal(t, 2, s.number(`SELECT count(*) FROM session WHERE id IN ($1, $2)`, kept, removed[2]))
+	assert.Equal(t, fmt.Sprintf(`{%s,%s,%s}`, removed[3], removed[1], removed[0]), s.Text(`SELECT array_agg(id ORDER BY n)::text FROM deleted`))
+	assert.Equal(t, 2, s.Number(`SELECT count(*) FROM session WHERE id IN ($1, $2)`, kept, removed[2]))
 	assert.Contains(t, s.log.String(), removed[2])
 	s.requireNoSession(removed[2])
 }
@@ -238,9 +307,9 @@ func TestSweep_OldestFirst_OneThatFailsDoesNotStopTheOthers(t *testing.T) {
 func TestSweep_EndsWithItsContext(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	s.work()
-	s.execute(`UPDATE session SET removed_at = now()`)
+	s.Execute(`UPDATE session SET removed_at = now()`)
 	other := s.addSession(s.machine.id)
-	s.execute(`UPDATE session SET removed_at = now() + interval '1 hour' WHERE id = $1`, other)
+	s.Execute(`UPDATE session SET removed_at = now() + interval '1 hour' WHERE id = $1`, other)
 	release := s.holdData()
 	ctx, stop := context.WithCancel(t.Context())
 	swept := make(chan struct{})
@@ -248,11 +317,11 @@ func TestSweep_EndsWithItsContext(t *testing.T) {
 		defer close(swept)
 		s.sessions.Sweep(ctx)
 	}()
-	s.waitFor(blocked)
+	s.WaitForBlocked(1)
 	stop()
 	testutil.Receive(t, "the end", swept)
 	release()
-	assert.Equal(t, 2, s.number(`SELECT count(*) FROM session`))
+	assert.Equal(t, 2, s.Number(`SELECT count(*) FROM session`))
 	assert.NotContains(t, s.log.String(), "ERROR", "stopping the server is no fault")
 }
 
@@ -281,8 +350,8 @@ func TestRemove_ClientGoesAwayWhileTheDataIsDeleted_IsFinished(t *testing.T) {
 	s.work()
 	release := s.holdData()
 	ctx, cancel := context.WithCancel(t.Context())
-	done := s.sending("DELETE", s.path(""), "", until(ctx))
-	s.waitFor(blocked)
+	done := s.Sending("DELETE", s.path(""), "", testutil.Until(ctx))
+	s.WaitForBlocked(1)
 	cancel()
 	testutil.MustWait(t, done)
 	release()
@@ -299,7 +368,7 @@ func TestRemove_ClientGoesAwayInTheFirstStep_IsFinished(t *testing.T) {
 		s.machine.mu.Lock()
 		s.machine.onOnline = cancel
 		s.machine.mu.Unlock()
-		assert.Equal(t, http.StatusNoContent, s.remove(until(ctx)).Code)
+		assert.Equal(t, http.StatusNoContent, s.remove(testutil.Until(ctx)).Code)
 		assert.Error(t, ctx.Err())
 		s.assertNothingLeft()
 		assert.NotContains(t, s.log.String(), "ERROR")
@@ -310,7 +379,7 @@ func TestRemove_ClientGoesAwayInTheFirstStep_IsFinished(t *testing.T) {
 // session if it has got the prompt.
 func TestRemove_WithAPromptAtOnce(t *testing.T) {
 	s := newSite(t, sessions.Options{})
-	s.execute(`DELETE FROM session`)
+	s.Execute(`DELETE FROM session`)
 	for range 20 {
 		s.session = s.addSession(s.machine.id)
 		var prompted, removed *httptest.ResponseRecorder
@@ -327,7 +396,7 @@ func TestRemove_WithAPromptAtOnce(t *testing.T) {
 		if prompted.Code == http.StatusAccepted {
 			wanted = 1
 		} else {
-			requireError(t, prompted, 404, protocol.ErrorCodeSessionNotFound)
+			testutil.RequireError(t, prompted, 404, protocol.ErrorCodeSessionNotFound)
 		}
 		assert.Len(t, s.machine.commands(protocol.CommandKindPrompt), prompts+wanted)
 		assert.Len(t, s.machine.commands(protocol.CommandKindCloseSession), closes+wanted)
@@ -342,8 +411,8 @@ func TestRemove_WhileAnOptionIsChanged_ThatIsAnsweredAtOnce(t *testing.T) {
 	s.begun()
 	_, answered := s.choosing("b")
 	release := s.holdData()
-	done := s.sending("DELETE", s.path(""), "")
-	requireError(t, testutil.Receive(t, "the answer", answered), 404, protocol.ErrorCodeSessionNotFound)
+	done := s.Sending("DELETE", s.path(""), "")
+	testutil.RequireError(t, testutil.Receive(t, "the answer", answered), 404, protocol.ErrorCodeSessionNotFound)
 	testutil.MustWait(t, done)
 	release()
 	assert.Equal(t, http.StatusNoContent, testutil.Receive(t, "the answer", done).Code)
@@ -351,8 +420,8 @@ func TestRemove_WhileAnOptionIsChanged_ThatIsAnsweredAtOnce(t *testing.T) {
 
 func TestSweep_WhileTheMachineIsDeleted_DoesNotWait(t *testing.T) {
 	s := newSite(t, sessions.Options{})
-	s.execute(`UPDATE session SET removed_at = now()`)
-	release := s.lock(`DELETE FROM machine`)
+	s.Execute(`UPDATE session SET removed_at = now()`)
+	release := s.Lock(`DELETE FROM machine`)
 	s.sweptAtOnce()
 	release()
 	assert.NotContains(t, s.log.String(), "ERROR")
@@ -363,19 +432,19 @@ func TestSweep_WhileTheMachineIsDeleted_DoesNotWait(t *testing.T) {
 func TestSweep_MachineIsDeletedMeanwhile_BothEnd(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	s.work()
-	s.execute(`UPDATE session SET removed_at = now()`)
+	s.Execute(`UPDATE session SET removed_at = now()`)
 	release := s.holdData()
 	swept, deleted := make(chan struct{}), make(chan error, 1)
 	go func() {
 		defer close(swept)
 		s.sessions.Sweep(context.Background())
 	}()
-	s.waitFor(blocked)
+	s.WaitForBlocked(1)
 	go func() {
 		_, err := s.pool.Exec(context.Background(), `DELETE FROM machine`)
 		deleted <- err
 	}()
-	s.waitFor(`SELECT count(*) = 2 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`)
+	s.WaitForBlocked(2)
 	release()
 	testutil.Receive(t, "the sweep", swept)
 	assert.NoError(t, testutil.Receive(t, "the deletion", deleted))

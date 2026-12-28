@@ -127,7 +127,7 @@ func TestSchema_OneTurnEndPerTurn(t *testing.T) {
 
 func TestSchema_RemovingAMachine_RemovesAllThatBelongsToIt(t *testing.T) {
 	pool := testutil.NewDB(t)
-	tables := []string{"machine", "project", "session", "turn", "record", "approval", "command", "session_tombstone"}
+	tables := []string{"machine", "project", "session", "turn", "record", "approval", "command", "session_tombstone", "idempotency_key"}
 	insertMachine(t, pool, "m")
 	mustExec(t, pool, insertTurn, "t1", 1, nil)
 	mustExec(t, pool, insertRecord, "t1", 1, nil, "approval_requested")
@@ -136,6 +136,7 @@ func TestSchema_RemovingAMachine_RemovesAllThatBelongsToIt(t *testing.T) {
 		('c1', 'm', 'm-s', 'cancel', '{}', 'pending', now(), now()),
 		('c2', 'm', NULL, 'check_dir', '{}', 'pending', now(), now())`)
 	mustExec(t, pool, `INSERT INTO session_tombstone (session_id, machine_id, created_at) VALUES ('gone', 'm', now())`)
+	mustExec(t, pool, `INSERT INTO idempotency_key (key, request_hash, created_at, session_id) VALUES ('k', '', now(), 'm-s')`)
 	for _, table := range tables {
 		require.NotZero(t, count(t, pool, table), table)
 	}

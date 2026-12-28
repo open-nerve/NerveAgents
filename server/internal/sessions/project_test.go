@@ -24,14 +24,14 @@ import (
 )
 
 // create asks for a new session in the project of the machine, which has its id.
-func (s *site) createSession(body string, options ...option) *httptest.ResponseRecorder {
+func (s *site) createSession(body string, options ...testutil.RequestOption) *httptest.ResponseRecorder {
 	s.t.Helper()
-	return s.send("POST", "/projects/"+s.machine.id+"/sessions", body, options...)
+	return s.Send("POST", "/projects/"+s.machine.id+"/sessions", body, options...)
 }
 
 func (s *site) list() []protocol.Session {
 	s.t.Helper()
-	return decode[protocol.SessionList](s.t, s.send("GET", "/projects/"+s.machine.id+"/sessions", "")).Items
+	return testutil.Decode[protocol.SessionList](s.t, s.Send("GET", "/projects/"+s.machine.id+"/sessions", "")).Items
 }
 
 func TestCreate_TheMachineNeedsNotBeOnline(t *testing.T) {
@@ -39,14 +39,14 @@ func TestCreate_TheMachineNeedsNotBeOnline(t *testing.T) {
 	s.machine.setConnected(false)
 	s.pass(time.Second)
 	n := len(s.recorder.Events())
-	session := decode[protocol.Session](t, s.createSession(`{"agent":"codex","options":{"model":"m","mode":"any words"}}`))
+	session := testutil.Decode[protocol.Session](t, s.createSession(`{"agent":"codex","options":{"model":"m","mode":"any words"}}`))
 	assert.True(t, ids.Valid(session.ID))
 	assert.Equal(t, protocol.Session{
 		ID: session.ID, ProjectID: s.machine.id, Agent: "codex", ChosenOptions: protocol.ChosenOptions{Model: ptr("m"), Mode: ptr("any words")},
 		CreatedAt: "2026-01-02T03:04:06.000Z", UpdatedAt: "2026-01-02T03:04:06.000Z",
 	}, session)
 	assert.Equal(t, []push.Event{{Message: protocol.SessionPush{Type: "session", Session: session}}}, s.recorder.Events()[n:])
-	assert.Zero(t, s.number(`SELECT count(*) FROM command`))
+	assert.Zero(t, s.Number(`SELECT count(*) FROM command`))
 	s.session = session.ID
 	assert.Equal(t, session, s.get())
 }
@@ -66,12 +66,12 @@ func TestCreate_WhatTheMachineHasReportedAboutTheAgentDecides(t *testing.T) {
 		{`[{"kind":"another","installed":true},{"kind":"codex","installed":true,"version":"1.0.0","signedIn":false}]`, protocol.ErrorCodeAgentNotSignedIn},
 		{`[{"kind":"codex","installed":true,"version":"0.9.12","minVersion":"0.10.0","signedIn":true}]`, protocol.ErrorCodeAgentVersionTooOld},
 	} {
-		s.execute(`UPDATE machine SET agents = $1`, tt.agents)
+		s.Execute(`UPDATE machine SET agents = $1`, tt.agents)
 		if tt.code == "" {
 			assert.Equal(t, http.StatusCreated, s.createSession(`{"agent":"codex","options":{}}`).Code, tt.agents)
 			continue
 		}
-		s.changesNothing(func() { requireError(t, s.createSession(`{"agent":"codex","options":{}}`), 422, tt.code) })
+		s.changesNothing(func() { testutil.RequireError(t, s.createSession(`{"agent":"codex","options":{}}`), 422, tt.code) })
 	}
 }
 
@@ -87,11 +87,11 @@ func TestCreate_MachineOrProjectIsBeingDeleted_IsRefusedAtOnce(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newSite(t, sessions.Options{})
-			s.execute(tt.before)
-			release := s.lock(tt.deletion)
+			s.Execute(tt.before)
+			release := s.Lock(tt.deletion)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			requireError(t, s.createSession(`{"agent":"codex","options":{}}`, until(ctx)), 404, tt.code)
+			testutil.RequireError(t, s.createSession(`{"agent":"codex","options":{}}`, testutil.Until(ctx)), 404, tt.code)
 			assert.NoError(t, ctx.Err(), "it has waited")
 			release()
 		})
@@ -102,7 +102,7 @@ func TestCloseProject_KeepsNewSessionsOutUntilItIsOpenedAgain(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	reopen := s.sessions.CloseProject(s.machine.id)
 	s.changesNothing(func() {
-		requireError(t, s.createSession(`{"agent":"codex","options":{}}`), 404, protocol.ErrorCodeProjectNotFound)
+		testutil.RequireError(t, s.createSession(`{"agent":"codex","options":{}}`), 404, protocol.ErrorCodeProjectNotFound)
 	})
 	reopen()
 	assert.Equal(t, http.StatusCreated, s.createSession(`{"agent":"codex","options":{}}`).Code)
@@ -141,8 +141,8 @@ func TestList_TheOneUsedLastComesFirst_WithTheTurnInProgress(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, found)
 
-	s.execute(`DELETE FROM session`)
-	assert.JSONEq(t, `{"items":[]}`, s.send("GET", "/projects/"+s.machine.id+"/sessions", "").Body.String())
+	s.Execute(`DELETE FROM session`)
+	assert.JSONEq(t, `{"items":[]}`, s.Send("GET", "/projects/"+s.machine.id+"/sessions", "").Body.String())
 }
 
 // queries counts the queries to the database.
@@ -182,7 +182,7 @@ func TestList_ManySessions_NeedNoMoreQueriesThanOne(t *testing.T) {
 func TestRoutes_IDOfTheOtherKind_IsNotFound(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	s.requireNoSession(s.machine.id)
-	requireError(t, s.send("GET", "/projects/"+s.session+"/sessions", ""), 404, protocol.ErrorCodeProjectNotFound)
-	requireError(t, s.send("POST", "/projects/"+s.session+"/sessions", `{"agent":"codex","options":{}}`), 404, protocol.ErrorCodeProjectNotFound)
+	testutil.RequireError(t, s.Send("GET", "/projects/"+s.session+"/sessions", ""), 404, protocol.ErrorCodeProjectNotFound)
+	testutil.RequireError(t, s.Send("POST", "/projects/"+s.session+"/sessions", `{"agent":"codex","options":{}}`), 404, protocol.ErrorCodeProjectNotFound)
 	assert.False(t, strings.Contains(s.log.String(), "ERROR"), s.log)
 }

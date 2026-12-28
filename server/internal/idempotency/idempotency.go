@@ -15,11 +15,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/httpx"
+	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/store"
@@ -103,6 +105,20 @@ func (s *Service) Wrap(next http.Handler) http.Handler {
 		case <-r.Context().Done():
 			httpx.WriteError(w, r, r.Context().Err())
 		}
+	})
+}
+
+type sessionKey struct{} // of the context, for the id of the session
+
+// OfSession is for the routes /sessions/{id} and below, and has to come before Wrap:
+// the keys of their requests are deleted with the session, as its title can be in the
+// answers. A session that does not exist, or is being deleted, makes no difference.
+func OfSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id := chi.URLParam(r, "id"); ids.Valid(id) {
+			r = r.WithContext(context.WithValue(r.Context(), sessionKey{}, &id))
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -197,7 +213,10 @@ func (s *Service) begin(ctx context.Context, key string, request []byte) (*answe
 	if err := s.store.Read().DeleteOldIdempotencyKeys(ctx, forgotten); err != nil {
 		return nil, fmt.Errorf("delete the old keys of requests: %w", err)
 	}
-	err = s.store.Read().CreateIdempotencyKey(ctx, dbgen.CreateIdempotencyKeyParams{Key: key, RequestHash: request, CreatedAt: now})
+	session, _ := ctx.Value(sessionKey{}).(*string)
+	err = s.store.Read().CreateIdempotencyKey(ctx, dbgen.CreateIdempotencyKeyParams{
+		Key: key, RequestHash: request, CreatedAt: now, SessionID: session,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("store the key of a request: %w", err)
 	}
@@ -219,6 +238,17 @@ func (s *Service) end(ctx context.Context, key string, a answer) {
 	}
 	if err != nil {
 		slog.Error("cannot keep the answer to a request", "status", a.status, "error", logsafe.Error(err))
+	}
+}
+
+// Sweep deletes the keys that are older than a day, with their answers. New requests
+// do so too, but there may be none for long.
+func (s *Service) Sweep(ctx context.Context) {
+	limited, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	err := s.store.Read().DeleteOldIdempotencyKeys(limited, s.now().Add(-kept))
+	if err != nil && ctx.Err() == nil {
+		slog.Error("cannot delete the old keys of requests", "error", logsafe.Error(err))
 	}
 }
 

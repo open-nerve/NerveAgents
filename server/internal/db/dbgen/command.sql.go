@@ -135,6 +135,20 @@ func (q *Queries) GetOpenCommand(ctx context.Context, arg GetOpenCommandParams) 
 	return i, err
 }
 
+const hasOpenPrompt = `-- name: HasOpenPrompt :one
+SELECT EXISTS (
+    SELECT 1 FROM command WHERE session_id = $1::text AND kind = 'prompt' AND finished_at IS NULL
+)
+`
+
+// Whether it is still open what has become of a prompt of the session.
+func (q *Queries) HasOpenPrompt(ctx context.Context, sessionID string) (bool, error) {
+	row := q.db.QueryRow(ctx, hasOpenPrompt, sessionID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const isOptionChangedLater = `-- name: IsOptionChangedLater :one
 SELECT EXISTS (
     SELECT 1 FROM command WHERE session_id = $1::text AND kind = 'set_option' AND id > $2::text

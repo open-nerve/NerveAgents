@@ -9,13 +9,15 @@ import (
 
 	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/httpx"
+	"github.com/open-nerve/nerveagents/server/internal/idempotency"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
 
 type handler = func(w http.ResponseWriter, r *http.Request, id string) (any, error)
 
 // Routes adds the routes of the web page to r, which has to see to the login. once
-// is idempotency.Service.Wrap, for those that must not be carried out twice.
+// is idempotency.Service.Wrap, for those that must not be carried out twice; what it
+// keeps of the requests about a session goes with the session.
 func (s *Service) Routes(r chi.Router, once func(http.Handler) http.Handler) {
 	project := func(status int, fn handler) http.HandlerFunc {
 		return httpx.WithID(status, protocol.ErrorCodeProjectNotFound, fn)
@@ -29,10 +31,12 @@ func (s *Service) Routes(r chi.Router, once func(http.Handler) http.Handler) {
 	r.Patch("/sessions/{id}", session(http.StatusOK, s.handleRename))
 	r.Delete("/sessions/{id}", session(http.StatusNoContent, s.handleRemove))
 	r.Get("/sessions/{id}/records", session(http.StatusOK, s.handleRecords))
-	r.With(once).Post("/sessions/{id}/prompt", session(http.StatusAccepted, s.handlePrompt))
-	r.With(once).Post("/sessions/{id}/cancel", session(http.StatusAccepted, s.handleCancel))
-	r.With(once).Post("/sessions/{id}/approvals/{approvalId}/answer", session(http.StatusAccepted, s.handleAnswer))
-	r.With(once).Post("/sessions/{id}/options", session(http.StatusOK, s.handleOption))
+
+	r = r.With(idempotency.OfSession, once)
+	r.Post("/sessions/{id}/prompt", session(http.StatusAccepted, s.handlePrompt))
+	r.Post("/sessions/{id}/cancel", session(http.StatusAccepted, s.handleCancel))
+	r.Post("/sessions/{id}/approvals/{approvalId}/answer", session(http.StatusAccepted, s.handleAnswer))
+	r.Post("/sessions/{id}/options", session(http.StatusOK, s.handleOption))
 }
 
 func (s *Service) handleList(_ http.ResponseWriter, r *http.Request, projectID string) (any, error) {

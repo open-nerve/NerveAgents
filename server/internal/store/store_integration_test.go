@@ -58,7 +58,7 @@ func (m *messages) add(message any) {
 func newSessions(t *testing.T, pool *pgxpool.Pool, ids ...string) {
 	t.Helper()
 	_, err := pool.Exec(t.Context(), `
-		WITH m AS (INSERT INTO machine (id, name, credential_hash, created_at) VALUES ('m', 'm', '', now()) RETURNING id),
+		WITH m AS (INSERT INTO machine (id, name, credential_hash, created_at) VALUES ('m', 'm', 'hash', now()) RETURNING id),
 		     p AS (INSERT INTO project (id, machine_id, path, name, created_at) SELECT 'p', id, '/p', 'p', now() FROM m RETURNING id)
 		INSERT INTO session (id, project_id, agent, title, chosen_options, created_at, updated_at)
 		SELECT s, p.id, 'codex', '0', '{}', now(), now() FROM p, unnest($1::text[]) s`, ids)
@@ -385,6 +385,49 @@ func TestInSession_RemovedSession_IsNotThere_AndNobodyWaitsForItsDeletion(t *tes
 		}), store.ErrNotFound)
 		return err
 	}))
+}
+
+// Neither may a user wait for the deletion of a machine, which has the rows of its
+// sessions.
+func TestInSessionToEnd_MachineIsBeingRemoved_IsAnErrorAtOnce(t *testing.T) {
+	ctx, pool := testContext(t), testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	console := testutil.NewConsole(t, pool)
+	console.Execute(`UPDATE machine SET credential_hash = ''`)
+	st := store.New(pool, publisherFunc(ignore))
+	enter := func(id string) error {
+		return st.InSessionToEnd(ctx, 5*time.Second, id, func(context.Context, *store.Tx, dbgen.Session) error {
+			t.Error("called for a machine that is being removed")
+			return nil
+		})
+	}
+	assert.ErrorIs(t, enter("s"), store.ErrMachineRemoved, "its credential is revoked")
+	release := console.Lock(`DELETE FROM machine`)
+	assert.ErrorIs(t, enter("s"), store.ErrMachineRemoved)
+	release()
+	for _, id := range []string{"s", "other"} {
+		err := enter(id)
+		assert.ErrorIs(t, err, store.ErrNotFound)
+		assert.NotErrorIs(t, err, store.ErrMachineRemoved)
+	}
+}
+
+func TestInSessionToEnd_MachineCannotBeDeletedMeanwhile(t *testing.T) {
+	ctx, pool := testContext(t), testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	console := testutil.NewConsole(t, pool)
+	st := store.New(pool, publisherFunc(ignore))
+	deleted := make(chan error, 1)
+	require.NoError(t, st.InSessionToEnd(ctx, time.Minute, "s", func(ctx context.Context, tx *store.Tx, _ dbgen.Session) error {
+		go func() {
+			_, err := pool.Exec(t.Context(), `DELETE FROM machine`)
+			deleted <- err
+		}()
+		console.WaitForBlocked(1)
+		assert.Equal(t, 1, console.Number(`SELECT count(*) FROM (SELECT FROM machine FOR KEY SHARE SKIP LOCKED) m`), "it has the machine already")
+		return setTitle(ctx, tx, "s", "written")
+	}))
+	assert.NoError(t, testutil.Receive(t, "the deletion", deleted))
 }
 
 func TestNewSessionToEnd_OthersWaitUntilItIsAnnounced(t *testing.T) {

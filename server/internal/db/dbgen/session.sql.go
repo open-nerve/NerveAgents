@@ -54,7 +54,7 @@ func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) er
 const deleteSession = `-- name: DeleteSession :exec
 DELETE FROM session WHERE id IN (
     SELECT s.id FROM session s JOIN project p ON p.id = s.project_id JOIN machine m ON m.id = p.machine_id
-    WHERE s.id = $1 FOR UPDATE OF s SKIP LOCKED FOR KEY SHARE OF m SKIP LOCKED
+    WHERE s.id = $1 FOR NO KEY UPDATE OF s SKIP LOCKED FOR KEY SHARE OF m SKIP LOCKED
 )
 `
 
@@ -62,9 +62,29 @@ DELETE FROM session WHERE id IN (
 // deleting it already, or its machine, with which it goes too. The deletion of the
 // machine waits for this one: it deletes the commands first and then the sessions,
 // so that each could otherwise wait for what the other has.
+//
+// The lock is the weakest that no two can have, so that those who only refer to the
+// session, which takes no time, are waited for and do not count as deleting it.
 func (q *Queries) DeleteSession(ctx context.Context, id string) error {
 	_, err := q.db.Exec(ctx, deleteSession, id)
 	return err
+}
+
+const getOptionsForPrompt = `-- name: GetOptionsForPrompt :one
+SELECT (s.chosen_options || COALESCE((
+    SELECT jsonb_object_agg(c.params->>'option', c.params->>'value' ORDER BY c.id) FROM command c
+    WHERE c.session_id = s.id AND c.kind = 'set_option' AND c.finished_at IS NULL
+), '{}'))::jsonb AS options FROM session s WHERE s.id = $1
+`
+
+// The chosen options, with the new values of those that the machine is still
+// changing. Of two changes of the same option the later one counts, as in every jsonb
+// the last value of a key does.
+func (q *Queries) GetOptionsForPrompt(ctx context.Context, id string) (json.RawMessage, error) {
+	row := q.db.QueryRow(ctx, getOptionsForPrompt, id)
+	var options json.RawMessage
+	err := row.Scan(&options)
+	return options, err
 }
 
 const getSession = `-- name: GetSession :one
@@ -170,6 +190,23 @@ func (q *Queries) IsSessionOfMachine(ctx context.Context, arg IsSessionOfMachine
 	return exists, err
 }
 
+const keepMachineOfSession = `-- name: KeepMachineOfSession :execrows
+SELECT 1 FROM session s JOIN project p ON p.id = s.project_id JOIN machine m ON m.id = p.machine_id
+WHERE s.id = $1 AND s.removed_at IS NULL AND m.credential_hash <> ''::bytea FOR KEY SHARE OF m SKIP LOCKED
+`
+
+// Keeps the machine of the session from being deleted until the transaction has
+// ended. Returns 0 if it is being removed, and does not wait for that, or if there is
+// no such session. It has to come before LockSession, as the deletion takes the
+// machine first and its sessions later.
+func (q *Queries) KeepMachineOfSession(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, keepMachineOfSession, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const listRemovedSessions = `-- name: ListRemovedSessions :many
 SELECT id FROM session WHERE removed_at IS NOT NULL ORDER BY removed_at, id
 `
@@ -270,12 +307,13 @@ func (q *Queries) ListSessionsWithTurn(ctx context.Context, projectID string) ([
 }
 
 const lockSession = `-- name: LockSession :one
-SELECT id, project_id, agent, title, title_by_user, chosen_options, options, native_session_id, last_seq, created_at, updated_at, removed_at FROM session WHERE id = $1 AND removed_at IS NULL FOR UPDATE
+SELECT id, project_id, agent, title, title_by_user, chosen_options, options, native_session_id, last_seq, created_at, updated_at, removed_at FROM session WHERE id = $1 AND removed_at IS NULL FOR NO KEY UPDATE
 `
 
 // Later changes to the session wait until the transaction has ended. The deletion
 // of a removed session holds its row too, which can take minutes; the condition
-// keeps everybody from waiting for that.
+// keeps everybody from waiting for that. Unlike the deletion, this lock leaves the
+// session to those who only want to refer to it.
 func (q *Queries) LockSession(ctx context.Context, id string) (Session, error) {
 	row := q.db.QueryRow(ctx, lockSession, id)
 	var i Session

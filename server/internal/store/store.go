@@ -20,6 +20,10 @@ import (
 // ErrNotFound means that there is no such row.
 var ErrNotFound = errors.New("not found")
 
+// ErrMachineRemoved is the ErrNotFound for a session that goes with its machine, which
+// is being removed.
+var ErrMachineRemoved = fmt.Errorf("the machine is being removed: %w", ErrNotFound)
+
 // Store gives access to the database and passes events on once they are true.
 type Store struct {
 	pool      *pgxpool.Pool
@@ -133,6 +137,12 @@ func (s *Store) commit(ctx context.Context, fn func(*Tx) error) (*Tx, error) {
 // wait for a session while holding a connection. For AfterCommit functions see
 // there.
 func (s *Store) InSession(ctx context.Context, sessionID string, fn func(*Tx, dbgen.Session) error) error {
+	return s.inSession(ctx, sessionID, func(context.Context, *Tx, string) error { return nil }, fn)
+}
+
+// inSession is InSession with something to do before the row of the session is
+// locked.
+func (s *Store) inSession(ctx context.Context, sessionID string, first func(context.Context, *Tx, string) error, fn func(*Tx, dbgen.Session) error) error {
 	// The lock in memory comes first, so that those who wait have no connection,
 	// and lasts longer than the lock on the row, which ends with the commit.
 	unlock, err := s.sessions.lock(ctx, sessionID)
@@ -142,6 +152,9 @@ func (s *Store) InSession(ctx context.Context, sessionID string, fn func(*Tx, db
 	defer unlock()
 
 	return s.Tx(ctx, func(tx *Tx) error {
+		if err := first(ctx, tx, sessionID); err != nil {
+			return err
+		}
 		session, err := tx.LockSession(ctx, sessionID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -156,14 +169,34 @@ func (s *Store) InSession(ctx context.Context, sessionID string, fn func(*Tx, db
 // InSessionToEnd is InSession for changes that have to be followed up, as TxToEnd is
 // Tx. Waiting for the session ends with ctx, or after limit. Once fn has begun, it
 // has limit again, and has to use the context that it is given.
+//
+// It also keeps the machine of the session from being deleted meanwhile. If that has
+// begun already, it returns ErrMachineRemoved at once: the deletion has the rows of
+// the sessions, and can take minutes.
 func (s *Store) InSessionToEnd(ctx context.Context, limit time.Duration, sessionID string, fn func(context.Context, *Tx, dbgen.Session) error) error {
 	waiting, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	return s.InSession(waiting, sessionID, func(tx *Tx, session dbgen.Session) error {
+	return s.inSession(waiting, sessionID, keepMachine, func(tx *Tx, session dbgen.Session) error {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
 		defer cancel()
 		return fn(ctx, tx, session)
 	})
+}
+
+func keepMachine(ctx context.Context, tx *Tx, sessionID string) error {
+	kept, err := tx.KeepMachineOfSession(ctx, sessionID)
+	if err != nil {
+		return fmt.Errorf("keep the machine of the session: %w", err)
+	}
+	if kept > 0 {
+		return nil
+	}
+	if _, err := tx.GetSession(ctx, sessionID); errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return fmt.Errorf("read the session: %w", err)
+	}
+	return ErrMachineRemoved
 }
 
 // NewSessionToEnd runs fn, which stores a new session with this id, as TxToEnd does.

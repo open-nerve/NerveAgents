@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -45,11 +44,15 @@ type machine struct {
 	connected bool
 	sent      []*protocol.Command
 	onOnline  func() // called once, after the next question whether the machine is online has been answered
+	onAck     func() // called when a result is stored, before whoever waits for it learns of it
 }
 
 func (m *machine) Send(machineID string, message protocol.CenterToEdge) error {
 	if _, err := protocol.EncodeCenterToEdge(message); err != nil {
 		return err
+	}
+	if _, ok := message.(*protocol.CommandResultAck); ok && m.onAck != nil {
+		m.onAck()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -170,6 +173,9 @@ func (p *pages) Publish(events ...push.Event) {
 }
 
 type site struct {
+	*testutil.Page    // of the routes of this package
+	*testutil.Console // of the database
+
 	t        *testing.T
 	pool     *pgxpool.Pool
 	store    *store.Store
@@ -178,7 +184,6 @@ type site struct {
 	machine  *machine
 	commands *commands.Service
 	sessions *sessions.Service
-	handler  http.Handler // the routes for the page
 	session  string
 
 	mu  sync.Mutex
@@ -197,7 +202,7 @@ func newSite(t *testing.T, o sessions.Options) *site {
 func newSiteOn(t *testing.T, pool, server *pgxpool.Pool, o sessions.Options, limits ...commands.Options) *site {
 	t.Helper()
 	s := &site{
-		t: t, pool: pool, log: testutil.CaptureLog(t), machine: &machine{id: ids.New(), connected: true},
+		Console: testutil.NewConsole(t, pool), t: t, pool: pool, log: testutil.CaptureLog(t), machine: &machine{id: ids.New(), connected: true},
 		now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
 	}
 	s.recorder = &pages{Recorder: testutil.NewRecorder(t), s: s}
@@ -206,7 +211,7 @@ func newSiteOn(t *testing.T, pool, server *pgxpool.Pool, o sessions.Options, lim
 	s.sessions = sessions.New(s.store, s.commands, s.clock, o)
 	r := chi.NewRouter()
 	s.sessions.Routes(r, idempotency.New(s.store, s.clock).Wrap)
-	s.handler = r
+	s.Page = testutil.NewPage(t, r)
 	s.addMachine(s.machine.id)
 	s.session = s.addSession(s.machine.id)
 	t.Cleanup(s.check)
@@ -215,14 +220,14 @@ func newSiteOn(t *testing.T, pool, server *pgxpool.Pool, o sessions.Options, lim
 
 func (s *site) addMachine(id string) {
 	s.t.Helper()
-	s.execute(`INSERT INTO machine (id, name, credential_hash, created_at) VALUES ($1, 'm', 'hash', now())`, id)
-	s.execute(`INSERT INTO project (id, machine_id, path, name, created_at) VALUES ($1, $1, '/secret/place', 'p', now())`, id)
+	s.Execute(`INSERT INTO machine (id, name, credential_hash, created_at) VALUES ($1, 'm', 'hash', now())`, id)
+	s.Execute(`INSERT INTO project (id, machine_id, path, name, created_at) VALUES ($1, $1, '/secret/place', 'p', now())`, id)
 }
 
 func (s *site) addSession(machineID string) string {
 	s.t.Helper()
 	id := ids.New()
-	s.execute(`INSERT INTO session (id, project_id, agent, chosen_options, created_at, updated_at)
+	s.Execute(`INSERT INTO session (id, project_id, agent, chosen_options, created_at, updated_at)
 		VALUES ($1, $2, 'codex', '{}', $3, $3)`, id, machineID, s.clock())
 	return id
 }
@@ -240,27 +245,9 @@ func (s *site) check() {
 		"approvals whose state does not fit their times": `SELECT count(*) FROM approval
 			WHERE (status = 'pending') <> (resolved_at IS NULL) OR (status = 'answered') <> (option_id IS NOT NULL)`,
 	} {
-		assert.Zero(s.t, s.number(query), what)
+		assert.Zero(s.t, s.Number(query), what)
 	}
 	assert.NotContains(s.t, s.log.String(), secret)
-}
-
-func (s *site) execute(sql string, args ...any) {
-	s.t.Helper()
-	_, err := s.pool.Exec(context.Background(), sql, args...)
-	require.NoError(s.t, err)
-}
-
-func (s *site) number(query string, args ...any) (n int) {
-	s.t.Helper()
-	assert.NoError(s.t, s.pool.QueryRow(context.Background(), query, args...).Scan(&n))
-	return n
-}
-
-func (s *site) text(query string, args ...any) (text string) {
-	s.t.Helper()
-	assert.NoError(s.t, s.pool.QueryRow(context.Background(), query, args...).Scan(&text), query)
-	return text
 }
 
 func (s *site) assertStored(query string, args ...any) {
@@ -286,9 +273,9 @@ func (s *site) pass(d time.Duration) {
 // condition is true, until heal.
 func (s *site) fault(table, condition, action string) {
 	s.t.Helper()
-	s.execute(`CREATE OR REPLACE FUNCTION fault() RETURNS trigger LANGUAGE plpgsql AS $$
+	s.Execute(`CREATE OR REPLACE FUNCTION fault() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN IF ` + condition + ` THEN ` + action + `; END IF; RETURN NEW; END $$`)
-	s.execute(`CREATE TRIGGER fault BEFORE INSERT OR UPDATE ON ` + table + ` FOR EACH ROW EXECUTE FUNCTION fault()`)
+	s.Execute(`CREATE TRIGGER fault BEFORE INSERT OR UPDATE ON ` + table + ` FOR EACH ROW EXECUTE FUNCTION fault()`)
 }
 
 func (s *site) refuse(table, condition string) {
@@ -302,7 +289,7 @@ func (s *site) cut(table, condition string) {
 	s.fault(table, condition, `PERFORM pg_terminate_backend(pg_backend_pid())`)
 }
 
-func (s *site) heal(table string) { s.t.Helper(); s.execute(`DROP TRIGGER fault ON ` + table) }
+func (s *site) heal(table string) { s.t.Helper(); s.Execute(`DROP TRIGGER fault ON ` + table) }
 
 // The records of the machine. Their time is an hour behind the clock of the server.
 
@@ -502,7 +489,7 @@ func because(code protocol.ErrorCode) protocol.ErrorDetail {
 
 func (s *site) commandStatus(id string) string {
 	s.t.Helper()
-	return s.text(`SELECT status FROM command WHERE id = $1`, id)
+	return s.Text(`SELECT status FROM command WHERE id = $1`, id)
 }
 
 func (s *site) turn(id string) dbgen.Turn {
@@ -521,7 +508,7 @@ func (s *site) row() dbgen.Session {
 
 func (s *site) lastSeq() int {
 	s.t.Helper()
-	return s.number(`SELECT last_seq FROM session WHERE id = $1`, s.session)
+	return s.Number(`SELECT last_seq FROM session WHERE id = $1`, s.session)
 }
 
 func (s *site) approval(id string) dbgen.Approval {
@@ -569,7 +556,7 @@ func (s *site) pushes(fn func()) []string {
 			}
 			list = append(list, text)
 		case protocol.ApprovalPush:
-			text := "approval " + s.text(`SELECT approval_id FROM approval WHERE record_id = $1`, m.RecordID) + " " + string(m.State.Status)
+			text := "approval " + s.Text(`SELECT approval_id FROM approval WHERE record_id = $1`, m.RecordID) + " " + string(m.State.Status)
 			if m.State.OptionID != nil {
 				text += " " + *m.State.OptionID
 			}

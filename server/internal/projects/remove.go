@@ -15,13 +15,14 @@ import (
 // Remove deletes the project with its sessions, one after the other, each as if it
 // were removed by itself. Nothing in the directory is touched. Meanwhile the project
 // gets no new sessions. If it fails, the project stays, without the sessions that are
-// removed by then, and can be removed again.
+// removed by then, and can be removed again. If its machine is being removed, the error
+// is machine_not_found.
 //
 // Once it has begun, it does not stop when the client goes away. While a project is
 // being removed, further calls for it wait for that run and return its result.
 func (s *Service) Remove(ctx context.Context, id string) error {
 	if !ids.Valid(id) {
-		return notFound()
+		return apierr.ProjectNotFound()
 	}
 	return s.removals.Do(ctx, id, func(ctx context.Context) error { return s.remove(ctx, id) })
 }
@@ -57,13 +58,16 @@ func (s *Service) remove(ctx context.Context, id string) error {
 // not count: what is still there of their data goes with the project.
 func (s *Service) deleteEmpty(ctx context.Context, id string) (deleted bool, err error) {
 	err = s.store.TxToEnd(ctx, s.deleteTimeout, func(ctx context.Context, tx *store.Tx) error {
+		if err := keepMachineOf(ctx, tx, id); err != nil {
+			return err
+		}
 		// Whoever creates a session keeps the project, so this waits for them.
 		found, err := tx.LockProject(ctx, id)
 		if err != nil {
 			return fmt.Errorf("lock the project: %w", err)
 		}
 		if found == 0 {
-			return notFound()
+			return apierr.ProjectNotFound()
 		}
 		used, err := tx.HasSessions(ctx, id)
 		if err != nil {

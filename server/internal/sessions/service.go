@@ -58,11 +58,11 @@ func New(st *store.Store, cmds *commands.Service, now func() time.Time, o Option
 // session_not_found.
 func (s *Service) Get(ctx context.Context, id string) (protocol.Session, error) {
 	if !ids.Valid(id) {
-		return protocol.Session{}, sessionNotFound()
+		return protocol.Session{}, apierr.SessionNotFound()
 	}
 	row, err := s.store.Read().GetSessionWithTurn(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return protocol.Session{}, sessionNotFound()
+		return protocol.Session{}, apierr.SessionNotFound()
 	}
 	if err != nil {
 		return protocol.Session{}, fmt.Errorf("read the session: %w", err)
@@ -121,22 +121,34 @@ func (s *Service) write(ctx context.Context, machineID, sessionID string, fn wri
 
 // writeForUser is write for a request of the user, for whom it does not matter
 // which machine has the session. Once fn has begun, it goes on to the end, even if
-// the browser is gone. If there is no such session, the error is session_not_found.
+// the browser is gone. The errors for the user, besides those of fn, are
+// session_not_found, and machine_not_found and project_not_found if that is being
+// removed, for which it does not wait.
 func (s *Service) writeForUser(ctx context.Context, sessionID string, fn writeFunc) error {
+	return s.writeUnlessGone(ctx, sessionID, func(ctx context.Context, c *change, before dbgen.Session) error {
+		if s.isClosed(before.ProjectID) {
+			return apierr.ProjectNotFound()
+		}
+		return fn(ctx, c, before)
+	})
+}
+
+// writeUnlessGone is writeForUser without regard to the project. Removing the project
+// removes its sessions.
+func (s *Service) writeUnlessGone(ctx context.Context, sessionID string, fn writeFunc) error {
 	err := store.ErrNotFound
 	if ids.Valid(sessionID) {
 		err = s.store.InSessionToEnd(ctx, s.options.Timeout, sessionID, func(ctx context.Context, tx *store.Tx, before dbgen.Session) error {
 			return s.run(ctx, tx, before, fn)
 		})
 	}
-	if errors.Is(err, store.ErrNotFound) {
-		return sessionNotFound()
+	switch {
+	case errors.Is(err, store.ErrMachineRemoved):
+		return apierr.MachineNotFound()
+	case errors.Is(err, store.ErrNotFound):
+		return apierr.SessionNotFound()
 	}
 	return err
-}
-
-func sessionNotFound() error {
-	return apierr.New(protocol.ErrorCodeSessionNotFound, "session not found")
 }
 
 // run is what write and writeForUser have in common.

@@ -50,12 +50,6 @@ func New(st *store.Store, cmds *commands.Service, sessions *sessions.Service, no
 	}
 }
 
-func machineNotFound() error {
-	return apierr.New(protocol.ErrorCodeMachineNotFound, "machine not found")
-}
-
-func notFound() error { return apierr.New(protocol.ErrorCodeProjectNotFound, "project not found") }
-
 func view(row dbgen.Project) protocol.Project {
 	return protocol.Project{ID: row.ID, MachineID: row.MachineID, Path: row.Path, Name: row.Name}
 }
@@ -64,7 +58,7 @@ func view(row dbgen.Project) protocol.Project {
 // machine, the error is machine_not_found.
 func (s *Service) List(ctx context.Context, machineID string) (protocol.ProjectList, error) {
 	if !ids.Valid(machineID) {
-		return protocol.ProjectList{}, machineNotFound()
+		return protocol.ProjectList{}, apierr.MachineNotFound()
 	}
 	rows, err := s.store.Read().ListProjects(ctx, machineID)
 	if err != nil {
@@ -73,7 +67,7 @@ func (s *Service) List(ctx context.Context, machineID string) (protocol.ProjectL
 	// The machine last: if it is there now, its projects were there before.
 	_, err = s.store.Read().GetMachine(ctx, machineID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return protocol.ProjectList{}, machineNotFound()
+		return protocol.ProjectList{}, apierr.MachineNotFound()
 	}
 	if err != nil {
 		return protocol.ProjectList{}, fmt.Errorf("read the machine: %w", err)
@@ -89,11 +83,11 @@ func (s *Service) List(ctx context.Context, machineID string) (protocol.ProjectL
 // project_not_found.
 func (s *Service) Get(ctx context.Context, id string) (protocol.Project, error) {
 	if !ids.Valid(id) {
-		return protocol.Project{}, notFound()
+		return protocol.Project{}, apierr.ProjectNotFound()
 	}
 	row, err := s.store.Read().GetProject(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return protocol.Project{}, notFound()
+		return protocol.Project{}, apierr.ProjectNotFound()
 	}
 	if err != nil {
 		return protocol.Project{}, fmt.Errorf("read the project: %w", err)
@@ -140,12 +134,8 @@ func (s *Service) Add(ctx context.Context, machineID, dir string, name *string) 
 // create stores a project, and waits neither for a machine nor for a project that is
 // being deleted, which can take minutes.
 func create(ctx context.Context, tx *store.Tx, row dbgen.Project) error {
-	_, err := tx.KeepMachine(ctx, row.MachineID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return machineNotFound()
-	}
-	if err != nil {
-		return fmt.Errorf("keep the machine: %w", err)
+	if err := keepMachine(ctx, tx, row.MachineID); err != nil {
+		return err
 	}
 	duplicate := apierr.New(protocol.ErrorCodeDirDuplicate, "the machine has a project in this directory already")
 	// Looked up first, as inserting would wait if that project is being deleted.
@@ -167,21 +157,56 @@ func create(ctx context.Context, tx *store.Tx, row dbgen.Project) error {
 	return nil
 }
 
-// Rename gives the project another name, by the rule of names.Check.
+func keepMachine(ctx context.Context, tx *store.Tx, id string) error {
+	_, err := tx.KeepMachine(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return apierr.MachineNotFound()
+	}
+	if err != nil {
+		return fmt.Errorf("keep the machine: %w", err)
+	}
+	return nil
+}
+
+// keepMachineOf keeps the machine of the project from being deleted until the
+// transaction has ended. That has to come before anything that locks the project: the
+// deletion takes the machine first, and its projects later. If it has begun already,
+// the error is machine_not_found.
+func keepMachineOf(ctx context.Context, tx *store.Tx, projectID string) error {
+	project, err := tx.GetProject(ctx, projectID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return apierr.ProjectNotFound()
+	}
+	if err != nil {
+		return fmt.Errorf("read the project: %w", err)
+	}
+	return keepMachine(ctx, tx, project.MachineID)
+}
+
+// Rename gives the project another name, by the rule of names.Check. If the project
+// is being removed, the error is project_not_found, and machine_not_found if its
+// machine is; it does not wait for either.
 func (s *Service) Rename(ctx context.Context, id, name string) (protocol.Project, error) {
 	name, err := names.Check(name)
 	if err != nil {
 		return protocol.Project{}, err
 	}
-	if !ids.Valid(id) {
-		return protocol.Project{}, notFound()
+	if !ids.Valid(id) || s.removals.Running(id) {
+		return protocol.Project{}, apierr.ProjectNotFound()
 	}
 	var row dbgen.Project
-	err = s.store.TxToEnd(ctx, s.timeout, func(ctx context.Context, tx *store.Tx) (err error) {
-		row, err = tx.RenameProject(ctx, dbgen.RenameProjectParams{ID: id, Name: name})
-		if errors.Is(err, pgx.ErrNoRows) {
-			return notFound()
+	err = s.store.TxToEnd(ctx, s.timeout, func(ctx context.Context, tx *store.Tx) error {
+		if err := keepMachineOf(ctx, tx, id); err != nil {
+			return err
 		}
+		kept, err := tx.KeepProject(ctx, id)
+		if err != nil {
+			return fmt.Errorf("keep the project: %w", err)
+		}
+		if kept == 0 {
+			return apierr.ProjectNotFound()
+		}
+		row, err = tx.RenameProject(ctx, dbgen.RenameProjectParams{ID: id, Name: name})
 		if err != nil {
 			return fmt.Errorf("rename the project: %w", err)
 		}

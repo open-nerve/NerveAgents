@@ -13,13 +13,14 @@ import (
 
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/sessions"
+	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
 
 const mib = 1 << 20
 
 func (s *site) page(query string) protocol.RecordPage {
 	s.t.Helper()
-	page := decode[protocol.RecordPage](s.t, s.send("GET", s.path("/records"+query), ""))
+	page := testutil.Decode[protocol.RecordPage](s.t, s.Send("GET", s.path("/records"+query), ""))
 	assert.True(s.t, slices.IsSortedFunc(page.Records, func(a, b protocol.TimelineRecord) int { return int(a.ID - b.ID) }), query)
 	return page
 }
@@ -37,7 +38,7 @@ func idsOf(page protocol.RecordPage) []int64 {
 func (s *site) fill(n, size int) []int64 {
 	s.t.Helper()
 	turn := s.startTurn()
-	s.execute(`INSERT INTO record (session_id, turn_id, seq, native_id, kind, body, body_size, at)
+	s.Execute(`INSERT INTO record (session_id, turn_id, seq, native_id, kind, body, body_size, at)
 		SELECT $1, $2, i, CASE WHEN i % 10 <> 0 THEN 'n' || i END, CASE WHEN i % 10 = 0 THEN 'approval_resolved' ELSE 'agent_message' END,
 			CASE WHEN i % 10 = 0 THEN '{"approvalId":"a","outcome":"expired"}'::jsonb ELSE '{"text":"a secret"}'::jsonb END, $4, now()
 		FROM generate_series(1, $3::int) i`, s.session, turn, n, size)
@@ -126,14 +127,14 @@ func TestRecords_PagesTogetherHaveEveryRecordOnce(t *testing.T) {
 // the limit allows, apart from what each record has besides its body.
 func TestRecords_FortyOfOneMiB_ComeInSeveralPages(t *testing.T) {
 	s := newSite(t, sessions.Options{})
-	s.execute(`INSERT INTO record (session_id, turn_id, seq, native_id, kind, body, body_size, at)
+	s.Execute(`INSERT INTO record (session_id, turn_id, seq, native_id, kind, body, body_size, at)
 		SELECT $1, $2, i, 'n' || i, 'agent_message', jsonb_build_object('text', repeat('x', $3)), $3 + 11, now()
 		FROM generate_series(1, 40) i`, s.session, s.startTurn(), mib-11)
 	list, before := []int64{}, ""
 	for range 5 {
-		res := s.send("GET", s.path("/records"+before), "")
+		res := s.Send("GET", s.path("/records"+before), "")
 		assert.Less(t, res.Body.Len(), 8*mib+8*1000)
-		page := decode[protocol.RecordPage](t, res)
+		page := testutil.Decode[protocol.RecordPage](t, res)
 		require.Len(t, page.Records, 8)
 		list = append(idsOf(page), list...)
 		before = fmt.Sprint("?before=", list[0])
@@ -169,7 +170,7 @@ func TestRecords_OfAllKinds(t *testing.T) {
 	}
 	assert.Equal(t, []string{"user_message", "agent_message", "approval", "approval", "approval", "notice"}, kinds)
 	assert.Equal(t, []string{"answered", "expired", "pending"}, states)
-	assert.Equal(t, 1, s.number(`SELECT count(*) FROM record WHERE kind = 'approval_resolved' AND body->>'approvalId' = 'a1'`))
+	assert.Equal(t, 1, s.Number(`SELECT count(*) FROM record WHERE kind = 'approval_resolved' AND body->>'approvalId' = 'a1'`))
 
 	// What is pushed is what is fetched.
 	for i, record := range page.Records[:2] {
@@ -190,7 +191,7 @@ func TestRecords_InvalidPosition(t *testing.T) {
 		"before=1&after=1", "before=&after=1", "before=0", "after=0", "before=-1", "after=", "before", "after=x", "after=1.0", "before=0x1",
 		"after=9223372036854775808", "after=1&after=2", "before=%zz", "after=1;before=2",
 	} {
-		requireError(t, s.send("GET", s.path("/records?"+query), ""), 400, protocol.ErrorCodeInvalidRequest)
+		testutil.RequireError(t, s.Send("GET", s.path("/records?"+query), ""), 400, protocol.ErrorCodeInvalidRequest)
 	}
 	assert.Empty(t, s.page("?after=9223372036854775807&other=1").Records)
 }

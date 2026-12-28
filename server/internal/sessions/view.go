@@ -24,13 +24,14 @@ const (
 // sessionView is a session with the turn that is in progress, which is nil if
 // there is none.
 func sessionView(row dbgen.Session, active *dbgen.Turn) (protocol.Session, error) {
+	chosen, err := chosenOptions(row.ChosenOptions)
+	if err != nil {
+		return protocol.Session{}, err
+	}
 	view := protocol.Session{
-		ID: row.ID, ProjectID: row.ProjectID, Agent: protocol.AgentKind(row.Agent), Title: row.Title,
+		ID: row.ID, ProjectID: row.ProjectID, Agent: protocol.AgentKind(row.Agent), Title: row.Title, ChosenOptions: chosen,
 		CreatedAt: protocol.Timestamp(protocol.FormatTime(row.CreatedAt)),
 		UpdatedAt: protocol.Timestamp(protocol.FormatTime(row.UpdatedAt)),
-	}
-	if err := json.Unmarshal(row.ChosenOptions, &view.ChosenOptions); err != nil {
-		return protocol.Session{}, fmt.Errorf("decode the chosen options of a session: %T", err)
 	}
 	if row.Options != nil {
 		if err := json.Unmarshal(*row.Options, &view.Options); err != nil {
@@ -45,6 +46,14 @@ func sessionView(row dbgen.Session, active *dbgen.Turn) (protocol.Session, error
 		view.CurrentTurn = &current
 	}
 	return view, nil
+}
+
+func chosenOptions(stored json.RawMessage) (protocol.ChosenOptions, error) {
+	var chosen protocol.ChosenOptions
+	if err := json.Unmarshal(stored, &chosen); err != nil {
+		return chosen, fmt.Errorf("decode the chosen options of a session: %T", err)
+	}
+	return chosen, nil
 }
 
 // sessionWithTurnView is sessionView for a row that has both.

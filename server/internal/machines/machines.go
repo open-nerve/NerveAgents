@@ -93,11 +93,11 @@ func (s *Service) List(ctx context.Context) (protocol.MachineList, error) {
 // code machine_not_found.
 func (s *Service) Get(ctx context.Context, id string) (protocol.Machine, error) {
 	if !ids.Valid(id) {
-		return protocol.Machine{}, notFound()
+		return protocol.Machine{}, apierr.MachineNotFound()
 	}
 	row, err := s.store.Read().GetMachine(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return protocol.Machine{}, notFound()
+		return protocol.Machine{}, apierr.MachineNotFound()
 	}
 	if err != nil {
 		return protocol.Machine{}, fmt.Errorf("read the machine: %w", err)
@@ -114,13 +114,13 @@ func (s *Service) Rename(ctx context.Context, id, name string) (protocol.Machine
 		return protocol.Machine{}, err
 	}
 	if !ids.Valid(id) {
-		return protocol.Machine{}, notFound()
+		return protocol.Machine{}, apierr.MachineNotFound()
 	}
 	var row dbgen.Machine
 	err = s.store.TxToEnd(ctx, s.timeout, func(ctx context.Context, tx *store.Tx) error {
 		row, err = tx.RenameMachine(ctx, dbgen.RenameMachineParams{ID: id, Name: name})
 		if errors.Is(err, pgx.ErrNoRows) {
-			return notFound()
+			return apierr.MachineNotFound()
 		}
 		if err != nil {
 			return fmt.Errorf("rename the machine: %w", err)
@@ -137,7 +137,7 @@ func (s *Service) Rename(ctx context.Context, id, name string) (protocol.Machine
 		logNotAnnounced(id, err)
 		return s.view(row) // renamed all the same
 	case current == nil:
-		return protocol.Machine{}, notFound() // removed in the meantime
+		return protocol.Machine{}, apierr.MachineNotFound() // removed in the meantime
 	}
 	return *current, nil
 }
@@ -192,10 +192,6 @@ func (s *Service) announce(ctx context.Context, machineID string) {
 
 func logNotAnnounced(machineID string, err error) {
 	slog.Error("cannot tell the pages about a machine", "machine", machineID, "error", logsafe.Error(err))
-}
-
-func notFound() error {
-	return apierr.New(protocol.ErrorCodeMachineNotFound, "machine not found")
 }
 
 // view is the machine as the pages see it.

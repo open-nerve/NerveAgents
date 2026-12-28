@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"time"
 
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
@@ -44,6 +45,12 @@ func (c *Change) SetTitle(ctx context.Context, title string) error {
 func (c *Change) ChooseOption(ctx context.Context, option protocol.OptionID, value string) error {
 	return (*change)(c).chooseOption(ctx, option, value)
 }
+
+// SetTimeout changes how long each access to the database may take.
+func (s *Service) SetTimeout(limit time.Duration) { s.options.Timeout = limit }
+
+// SetDeleteTimeout changes how long deleting the data of a session may take.
+func (s *Service) SetDeleteTimeout(limit time.Duration) { s.options.DeleteTimeout = limit }
 
 // IsOlder is isOlder.
 func IsOlder(version, minimum string) bool { return isOlder(version, minimum) }

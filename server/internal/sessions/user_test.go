@@ -53,7 +53,7 @@ func TestStartTurn_IsShownWithItsMessage_AndOnlyOneIsInProgress(t *testing.T) {
 
 	first := turn
 	assert.Empty(t, s.pushes(func() { requireCode(t, protocol.ErrorCodeTurnInProgress, s.byUser(start)) }))
-	assert.Equal(t, 1, s.number(`SELECT count(*) FROM turn`))
+	assert.Equal(t, 1, s.Number(`SELECT count(*) FROM turn`))
 	s.report(ended(1, first, "completed"))
 	require.NoError(t, s.byUser(start))
 	assert.Equal(t, 2, last[protocol.TurnPush](s).Turn.Index)

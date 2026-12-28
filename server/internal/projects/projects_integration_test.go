@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -131,6 +130,9 @@ func encoded(v any) string {
 }
 
 type site struct {
+	*testutil.Page    // of the routes of this package, and of the sessions
+	*testutil.Console // of the database
+
 	t        *testing.T
 	pool     *pgxpool.Pool
 	recorder *testutil.Recorder
@@ -139,7 +141,6 @@ type site struct {
 	commands *commands.Service
 	sessions *sessions.Service
 	projects *projects.Service
-	handler  http.Handler
 
 	mu  sync.Mutex
 	now time.Time
@@ -154,7 +155,10 @@ func newSite(t *testing.T) *site {
 // newSiteOn gives the server a pool of its own.
 func newSiteOn(t *testing.T, pool, server *pgxpool.Pool, c commands.Options, o sessions.Options) *site {
 	t.Helper()
-	s := &site{t: t, pool: pool, log: testutil.CaptureLog(t), recorder: testutil.NewRecorder(t), now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
+	s := &site{
+		Console: testutil.NewConsole(t, pool), t: t, pool: pool, log: testutil.CaptureLog(t), recorder: testutil.NewRecorder(t),
+		now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+	}
 	s.machine = &machine{s: s, id: ids.New(), connected: true, answer: resolve}
 	st := store.New(server, s.recorder)
 	s.commands = commands.New(st, s.machine, s.clock, c)
@@ -164,7 +168,7 @@ func newSiteOn(t *testing.T, pool, server *pgxpool.Pool, c commands.Options, o s
 	once := idempotency.New(st, s.clock).Wrap
 	s.projects.Routes(r, once)
 	s.sessions.Routes(r, once)
-	s.handler = r
+	s.Page = testutil.NewPage(t, r)
 	s.addMachine(s.machine.id)
 	t.Cleanup(func() {
 		s.machine.working.Wait()
@@ -182,141 +186,28 @@ func (s *site) clock() time.Time {
 
 func (s *site) addMachine(id string) {
 	s.t.Helper()
-	s.execute(`INSERT INTO machine (id, name, credential_hash, created_at) VALUES ($1, 'm', 'hash', now())`, id)
+	s.Execute(`INSERT INTO machine (id, name, credential_hash, created_at) VALUES ($1, 'm', 'hash', now())`, id)
 }
 
-func (s *site) execute(sql string, args ...any) {
+func (s *site) add(path string, options ...testutil.RequestOption) *httptest.ResponseRecorder {
 	s.t.Helper()
-	_, err := s.pool.Exec(context.Background(), sql, args...)
-	require.NoError(s.t, err)
-}
-
-func (s *site) number(query string, args ...any) (n int) {
-	s.t.Helper()
-	assert.NoError(s.t, s.pool.QueryRow(context.Background(), query, args...).Scan(&n))
-	return n
-}
-
-func (s *site) waitFor(query string, args ...any) {
-	s.t.Helper()
-	assert.Eventually(s.t, func() (yes bool) {
-		return s.pool.QueryRow(context.Background(), query, args...).Scan(&yes) == nil && yes
-	}, timeout, time.Millisecond, query)
-}
-
-// blocked tells whether so many wait for a lock of the database.
-const blocked = `SELECT count(*) = $1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`
-
-// lock keeps whoever wants the rows that the query locks waiting until release.
-func (s *site) lock(query string, args ...any) (release func()) {
-	s.t.Helper()
-	tx, err := s.pool.Begin(s.t.Context())
-	require.NoError(s.t, err)
-	s.t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
-	_, err = tx.Exec(s.t.Context(), query, args...)
-	require.NoError(s.t, err)
-	return func() {
-		s.t.Helper()
-		require.NoError(s.t, tx.Commit(s.t.Context()))
-	}
-}
-
-// answers is what each route says when it succeeds.
-var answers = []struct {
-	route      string // as a regular expression
-	status     int
-	definition string
-}{
-	{`GET /machines/[^/]+/projects`, http.StatusOK, "ProjectList"},
-	{`POST /machines/[^/]+/projects`, http.StatusCreated, "Project"},
-	{`GET /projects/[^/]+`, http.StatusOK, "Project"},
-	{`PATCH /projects/[^/]+`, http.StatusOK, "Project"},
-	{`DELETE /projects/[^/]+`, http.StatusNoContent, ""},
-	{`GET /projects/[^/]+/options\?.*`, http.StatusOK, "SessionOptions"},
-	{`POST /projects/[^/]+/sessions`, http.StatusCreated, "Session"},
-	{`POST /sessions/[^/]+/prompt`, http.StatusAccepted, "PromptResponse"},
-}
-
-type option func(*http.Request)
-
-func until(ctx context.Context) option { return func(r *http.Request) { *r = *r.WithContext(ctx) } }
-
-func withKey(key string) option {
-	return func(r *http.Request) { r.Header.Set("Idempotency-Key", key) }
-}
-
-// send makes a request as the page does, a POST with a new key, and checks that the
-// answer has the format of the protocol.
-func (s *site) send(method, path, body string, options ...option) *httptest.ResponseRecorder {
-	s.t.Helper()
-	r := httptest.NewRequest(method, path, strings.NewReader(body))
-	if method == "POST" {
-		withKey(ids.New())(r)
-	}
-	for _, o := range options {
-		o(r)
-	}
-	res := httptest.NewRecorder()
-	s.handler.ServeHTTP(res, r)
-
-	definition := "ErrorBody"
-	if res.Code < 400 {
-		for _, a := range answers {
-			if regexp.MustCompile("^" + a.route + "$").MatchString(method + " " + path) {
-				assert.Equal(s.t, a.status, res.Code, "%s %s", method, path)
-				definition = a.definition
-			}
-		}
-	}
-	if definition == "" {
-		assert.Empty(s.t, res.Body.String())
-	} else {
-		assert.NoError(s.t, protocol.Validate(definition, res.Body.Bytes()), "%s %s: %s", method, path, res.Body)
-	}
-	return res
-}
-
-func (s *site) sending(method, path, body string, options ...option) <-chan *httptest.ResponseRecorder {
-	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() { done <- s.send(method, path, body, options...) }()
-	return done
-}
-
-func decode[T any](t *testing.T, res *httptest.ResponseRecorder) T {
-	t.Helper()
-	require.Less(t, res.Code, 400, res.Body.String())
-	var body T
-	require.NoError(t, json.Unmarshal(res.Body.Bytes(), &body))
-	return body
-}
-
-func requireError(t *testing.T, res *httptest.ResponseRecorder, status int, code protocol.ErrorCode) {
-	t.Helper()
-	require.Equal(t, status, res.Code, res.Body.String())
-	var body protocol.ErrorBody
-	require.NoError(t, json.Unmarshal(res.Body.Bytes(), &body))
-	require.Equal(t, code, body.Error.Code)
-}
-
-func (s *site) add(path string, options ...option) *httptest.ResponseRecorder {
-	s.t.Helper()
-	return s.send("POST", "/machines/"+s.machine.id+"/projects", encoded(map[string]string{"path": path}), options...)
+	return s.Send("POST", "/machines/"+s.machine.id+"/projects", encoded(map[string]string{"path": path}), options...)
 }
 
 // project adds one that has to succeed.
 func (s *site) project(path string) protocol.Project {
 	s.t.Helper()
-	return decode[protocol.Project](s.t, s.add(path))
+	return testutil.Decode[protocol.Project](s.t, s.add(path))
 }
 
 func (s *site) list() []protocol.Project {
 	s.t.Helper()
-	return decode[protocol.ProjectList](s.t, s.send("GET", "/machines/"+s.machine.id+"/projects", "")).Items
+	return testutil.Decode[protocol.ProjectList](s.t, s.Send("GET", "/machines/"+s.machine.id+"/projects", "")).Items
 }
 
 func TestAdd_TheMachineChecksTheDirectory(t *testing.T) {
 	s := newSite(t)
-	assert.JSONEq(t, `{"items":[]}`, s.send("GET", "/machines/"+s.machine.id+"/projects", "").Body.String())
+	assert.JSONEq(t, `{"items":[]}`, s.Send("GET", "/machines/"+s.machine.id+"/projects", "").Body.String())
 
 	const typed = "/link/../a secret/ \U0001F642//"
 	first := s.project(typed)
@@ -326,10 +217,10 @@ func TestAdd_TheMachineChecksTheDirectory(t *testing.T) {
 	require.Len(t, params, 1)
 	assert.JSONEq(t, encoded(protocol.CheckDirParams{Path: typed}), params[0], "exactly as it was typed")
 
-	second := decode[protocol.Project](t, s.send("POST", "/machines/"+s.machine.id+"/projects", `{"path":"/secret/a","name":"  my secret "}`))
+	second := testutil.Decode[protocol.Project](t, s.Send("POST", "/machines/"+s.machine.id+"/projects", `{"path":"/secret/a","name":"  my secret "}`))
 	assert.Equal(t, "my secret", second.Name)
 	assert.Equal(t, []protocol.Project{first, second}, s.list(), "the oldest first")
-	assert.Equal(t, second, decode[protocol.Project](t, s.send("GET", "/projects/"+second.ID, "")))
+	assert.Equal(t, second, testutil.Decode[protocol.Project](t, s.Send("GET", "/projects/"+second.ID, "")))
 }
 
 func TestAdd_DefaultName(t *testing.T) {
@@ -360,9 +251,9 @@ func TestAdd_InvalidRequest_IsNotForTheMachine(t *testing.T) {
 		`{"path":"/a","name":""}`, `{"path":"/a","name":"  "}`, `{"path":"/a","name":"a\nb"}`,
 		encoded(map[string]string{"path": "/a", "name": strings.Repeat("x", 201)}),
 	} {
-		requireError(t, s.send("POST", "/machines/"+s.machine.id+"/projects", body), 400, protocol.ErrorCodeInvalidRequest)
+		testutil.RequireError(t, s.Send("POST", "/machines/"+s.machine.id+"/projects", body), 400, protocol.ErrorCodeInvalidRequest)
 	}
-	requireError(t, s.add("/a", func(r *http.Request) { r.Header.Del("Idempotency-Key") }), 400, protocol.ErrorCodeInvalidRequest)
+	testutil.RequireError(t, s.add("/a", func(r *http.Request) { r.Header.Del("Idempotency-Key") }), 400, protocol.ErrorCodeInvalidRequest)
 	assert.Len(t, s.machine.params(protocol.CommandKindCheckDir), 1)
 	assert.Len(t, s.list(), 1)
 }
@@ -378,18 +269,18 @@ func TestAdd_WhatTheMachineHasAgainstTheDirectory_IsPassedOn(t *testing.T) {
 			}
 		})
 		res := s.add("/secret/a")
-		requireError(t, res, 422, code)
+		testutil.RequireError(t, res, 422, code)
 		assert.Contains(t, res.Body.String(), "a secret reason")
 	}
 	assert.Empty(t, s.list())
 	s.machine.set(func() { s.machine.connected = false })
-	requireError(t, s.add("/secret/a"), 409, protocol.ErrorCodeMachineOffline)
+	testutil.RequireError(t, s.add("/secret/a"), 409, protocol.ErrorCodeMachineOffline)
 }
 
 func TestAdd_SameDirectoryAgain_IsADuplicate(t *testing.T) {
 	s := newSite(t)
 	first := s.project("/link/1")
-	requireError(t, s.add("/link/2"), 409, protocol.ErrorCodeDirDuplicate)
+	testutil.RequireError(t, s.add("/link/2"), 409, protocol.ErrorCodeDirDuplicate)
 	assert.Equal(t, []protocol.Project{first}, s.list())
 
 	// Another machine can have a directory with the same path.
@@ -399,10 +290,10 @@ func TestAdd_SameDirectoryAgain_IsADuplicate(t *testing.T) {
 	assert.Equal(t, first.Path, s.project("/link/2").Path)
 
 	// The page repeats a request of which it has not got the answer.
-	created := s.add("/a", withKey("k"))
+	created := s.add("/a", testutil.WithKey("k"))
 	require.Equal(t, http.StatusCreated, created.Code)
-	assert.Equal(t, created.Body.String(), s.add("/a", withKey("k")).Body.String())
-	assert.Equal(t, 1, s.number(`SELECT count(*) FROM project WHERE machine_id = $1`, other))
+	assert.Equal(t, created.Body.String(), s.add("/a", testutil.WithKey("k")).Body.String())
+	assert.Equal(t, 1, s.Number(`SELECT count(*) FROM project WHERE machine_id = $1`, other))
 	assert.Len(t, s.list(), 2)
 }
 
@@ -420,7 +311,7 @@ func TestAdd_SameDirectoryManyTimesAtOnce_OneIsAdded(t *testing.T) {
 			added++
 			continue
 		}
-		requireError(t, res, 409, protocol.ErrorCodeDirDuplicate)
+		testutil.RequireError(t, res, 409, protocol.ErrorCodeDirDuplicate)
 	}
 	assert.Equal(t, 1, added)
 	assert.Len(t, s.list(), 1)
@@ -429,8 +320,8 @@ func TestAdd_SameDirectoryManyTimesAtOnce_OneIsAdded(t *testing.T) {
 func TestAdd_NoSuchMachine(t *testing.T) {
 	s := newSite(t)
 	for _, id := range []string{ids.New(), "x", "%00"} {
-		requireError(t, s.send("GET", "/machines/"+id+"/projects", ""), 404, protocol.ErrorCodeMachineNotFound)
-		requireError(t, s.send("POST", "/machines/"+id+"/projects", `{"path":"/a"}`), 404, protocol.ErrorCodeMachineNotFound)
+		testutil.RequireError(t, s.Send("GET", "/machines/"+id+"/projects", ""), 404, protocol.ErrorCodeMachineNotFound)
+		testutil.RequireError(t, s.Send("POST", "/machines/"+id+"/projects", `{"path":"/a"}`), 404, protocol.ErrorCodeMachineNotFound)
 	}
 }
 
@@ -449,19 +340,19 @@ func TestAdd_MachineOrProjectIsBeingDeleted_IsAnsweredAtOnce(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := newSite(t)
 			s.project("/link")
-			s.execute(tt.before)
+			s.Execute(tt.before)
 			var release func()
 			if tt.during == "" {
-				release = s.lock(tt.deletion)
+				release = s.Lock(tt.deletion)
 			} else {
 				s.machine.onAck = func() {
-					s.execute(tt.during)
-					release = s.lock(tt.deletion)
+					s.Execute(tt.during)
+					release = s.Lock(tt.deletion)
 				}
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			requireError(t, s.add("/link", until(ctx)), tt.status, tt.code)
+			testutil.RequireError(t, s.add("/link", testutil.Until(ctx)), tt.status, tt.code)
 			assert.NoError(t, ctx.Err(), "it has waited")
 			release()
 		})
@@ -472,12 +363,12 @@ func TestRename(t *testing.T) {
 	s := newSite(t)
 	project := s.project("/a")
 	rename := func(id, name string) *httptest.ResponseRecorder {
-		return s.send("PATCH", "/projects/"+id, encoded(protocol.RenameRequest{Name: name}))
+		return s.Send("PATCH", "/projects/"+id, encoded(protocol.RenameRequest{Name: name}))
 	}
 	project.Name = "a secret 名字"
-	assert.Equal(t, project, decode[protocol.Project](t, rename(project.ID, "  a secret 名字 ")))
+	assert.Equal(t, project, testutil.Decode[protocol.Project](t, rename(project.ID, "  a secret 名字 ")))
 	for _, name := range []string{"", " ", "a\nb", strings.Repeat("x", 201)} {
-		requireError(t, rename(project.ID, name), 400, protocol.ErrorCodeInvalidRequest)
+		testutil.RequireError(t, rename(project.ID, name), 400, protocol.ErrorCodeInvalidRequest)
 	}
 	assert.Equal(t, []protocol.Project{project}, s.list())
 }
@@ -485,10 +376,10 @@ func TestRename(t *testing.T) {
 func TestRoutes_NoSuchProject(t *testing.T) {
 	s := newSite(t)
 	for _, id := range []string{ids.New(), s.machine.id, "x", "%00"} {
-		requireError(t, s.send("GET", "/projects/"+id, ""), 404, protocol.ErrorCodeProjectNotFound)
-		requireError(t, s.send("PATCH", "/projects/"+id, `{"name":"n"}`), 404, protocol.ErrorCodeProjectNotFound)
-		requireError(t, s.send("DELETE", "/projects/"+id, ""), 404, protocol.ErrorCodeProjectNotFound)
-		requireError(t, s.send("GET", "/projects/"+id+"/options?agent=codex", ""), 404, protocol.ErrorCodeProjectNotFound)
+		testutil.RequireError(t, s.Send("GET", "/projects/"+id, ""), 404, protocol.ErrorCodeProjectNotFound)
+		testutil.RequireError(t, s.Send("PATCH", "/projects/"+id, `{"name":"n"}`), 404, protocol.ErrorCodeProjectNotFound)
+		testutil.RequireError(t, s.Send("DELETE", "/projects/"+id, ""), 404, protocol.ErrorCodeProjectNotFound)
+		testutil.RequireError(t, s.Send("GET", "/projects/"+id+"/options?agent=codex", ""), 404, protocol.ErrorCodeProjectNotFound)
 	}
 	assert.Empty(t, s.machine.params(protocol.CommandKindListOptions))
 }
@@ -496,13 +387,13 @@ func TestRoutes_NoSuchProject(t *testing.T) {
 func TestRoutes_DatabaseFails_IsNotNotFound(t *testing.T) {
 	s := newSite(t)
 	project := s.project("/a")
-	s.execute(`ALTER TABLE project RENAME TO gone`)
-	requireError(t, s.send("GET", "/machines/"+s.machine.id+"/projects", ""), 500, protocol.ErrorCodeInternal)
-	requireError(t, s.add("/b"), 500, protocol.ErrorCodeInternal)
-	requireError(t, s.send("GET", "/projects/"+project.ID, ""), 500, protocol.ErrorCodeInternal)
-	requireError(t, s.send("PATCH", "/projects/"+project.ID, `{"name":"n"}`), 500, protocol.ErrorCodeInternal)
-	requireError(t, s.send("DELETE", "/projects/"+project.ID, ""), 500, protocol.ErrorCodeInternal)
-	requireError(t, s.send("GET", "/projects/"+project.ID+"/options?agent=codex", ""), 500, protocol.ErrorCodeInternal)
+	s.Execute(`ALTER TABLE project RENAME TO gone`)
+	testutil.RequireError(t, s.Send("GET", "/machines/"+s.machine.id+"/projects", ""), 500, protocol.ErrorCodeInternal)
+	testutil.RequireError(t, s.add("/b"), 500, protocol.ErrorCodeInternal)
+	testutil.RequireError(t, s.Send("GET", "/projects/"+project.ID, ""), 500, protocol.ErrorCodeInternal)
+	testutil.RequireError(t, s.Send("PATCH", "/projects/"+project.ID, `{"name":"n"}`), 500, protocol.ErrorCodeInternal)
+	testutil.RequireError(t, s.Send("DELETE", "/projects/"+project.ID, ""), 500, protocol.ErrorCodeInternal)
+	testutil.RequireError(t, s.Send("GET", "/projects/"+project.ID+"/options?agent=codex", ""), 500, protocol.ErrorCodeInternal)
 }
 
 func TestOptions_AreWhatTheAgentSaysNow(t *testing.T) {
@@ -513,14 +404,14 @@ func TestOptions_AreWhatTheAgentSaysNow(t *testing.T) {
 		s.machine.answer = func(*protocol.Command) (string, *protocol.ErrorDetail) { return `{"options":` + offered + `}`, nil }
 	})
 	for range 2 {
-		assert.JSONEq(t, offered, s.send("GET", "/projects/"+project.ID+"/options?agent=codex", "").Body.String())
+		assert.JSONEq(t, offered, s.Send("GET", "/projects/"+project.ID+"/options?agent=codex", "").Body.String())
 	}
 	params := s.machine.params(protocol.CommandKindListOptions)
 	require.Len(t, params, 2, "nothing is kept")
 	assert.JSONEq(t, `{"agent":"codex","cwd":"/secret/a"}`, params[0])
 
 	for _, query := range []string{"?agent=other", "?agent=", "?", "?agent=%00"} {
-		requireError(t, s.send("GET", "/projects/"+project.ID+"/options"+query, ""), 400, protocol.ErrorCodeInvalidRequest)
+		testutil.RequireError(t, s.Send("GET", "/projects/"+project.ID+"/options"+query, ""), 400, protocol.ErrorCodeInvalidRequest)
 	}
 	assert.Len(t, s.machine.params(protocol.CommandKindListOptions), 2)
 
@@ -529,7 +420,7 @@ func TestOptions_AreWhatTheAgentSaysNow(t *testing.T) {
 			return "", &protocol.ErrorDetail{Code: protocol.ErrorCodeAgentNotSignedIn, Message: "a secret reason"}
 		}
 	})
-	requireError(t, s.send("GET", "/projects/"+project.ID+"/options?agent=codex", ""), 422, protocol.ErrorCodeAgentNotSignedIn)
+	testutil.RequireError(t, s.Send("GET", "/projects/"+project.ID+"/options?agent=codex", ""), 422, protocol.ErrorCodeAgentNotSignedIn)
 	s.machine.set(func() { s.machine.connected = false })
-	requireError(t, s.send("GET", "/projects/"+project.ID+"/options?agent=codex", ""), 409, protocol.ErrorCodeMachineOffline)
+	testutil.RequireError(t, s.Send("GET", "/projects/"+project.ID+"/options?agent=codex", ""), 409, protocol.ErrorCodeMachineOffline)
 }

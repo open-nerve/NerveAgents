@@ -4,7 +4,6 @@ package idempotency_test
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,10 +30,15 @@ func TestMain(m *testing.M) { os.Exit(testutil.Main(m)) }
 
 const timeout = 20 * time.Second // ends a test that would otherwise hang
 
-// site is a server with one route behind Wrap, which does what the test says.
+// site is a server with every path behind Wrap, which does what the test says. Paths
+// like /sessions/{id} are about a session.
 type site struct {
+	*testutil.Console
+
 	t       *testing.T
 	pool    *pgxpool.Pool
+	log     *testutil.Log
+	service *idempotency.Service
 	handler http.Handler
 
 	mu    sync.Mutex
@@ -44,8 +49,11 @@ type site struct {
 
 func newSite(t *testing.T, serve http.HandlerFunc) *site {
 	t.Helper()
-	testutil.CaptureLog(t)
-	s := &site{t: t, pool: testutil.NewDB(t), now: time.Date(2026, 1, 2, 3, 4, 5, 6789, time.UTC), serve: serve}
+	pool := testutil.NewDB(t)
+	s := &site{
+		Console: testutil.NewConsole(t, pool), t: t, pool: pool, log: testutil.CaptureLog(t),
+		now: time.Date(2026, 1, 2, 3, 4, 5, 6789, time.UTC), serve: serve,
+	}
 	s.restart()
 	return s
 }
@@ -54,14 +62,18 @@ func newSite(t *testing.T, serve http.HandlerFunc) *site {
 // the old one is still working on go on there.
 func (s *site) restart() {
 	st := store.New(s.pool, testutil.NewRecorder(s.t))
-	wrapped := idempotency.New(st, s.clock).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.service = idempotency.New(st, s.clock)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.calls++
 		serve := s.serve
 		s.mu.Unlock()
 		serve(w, r)
-	}))
-	s.handler = httpx.Recover(wrapped)
+	})
+	r := chi.NewRouter()
+	r.With(idempotency.OfSession, s.service.Wrap).Handle("/sessions/{id}", handler)
+	r.With(s.service.Wrap).Handle("/*", handler)
+	s.handler = httpx.Recover(r)
 }
 
 func (s *site) clock() time.Time {
@@ -89,16 +101,9 @@ func (s *site) called() int {
 	return s.calls
 }
 
-func (s *site) stored() (n int) {
+func (s *site) stored() int {
 	s.t.Helper()
-	require.NoError(s.t, s.pool.QueryRow(context.Background(), `SELECT count(*) FROM idempotency_key`).Scan(&n))
-	return n
-}
-
-func (s *site) execute(sql string) {
-	s.t.Helper()
-	_, err := s.pool.Exec(context.Background(), sql)
-	require.NoError(s.t, err)
+	return s.Number(`SELECT count(*) FROM idempotency_key`)
 }
 
 func (s *site) send(ctx context.Context, key, method, path, body string) *httptest.ResponseRecorder {
@@ -118,15 +123,6 @@ func (s *site) begin(ctx context.Context, key, body string) <-chan *httptest.Res
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() { done <- s.send(ctx, key, "POST", "/things", body) }()
 	return done
-}
-
-func requireError(t *testing.T, res *httptest.ResponseRecorder, status int, code protocol.ErrorCode) {
-	t.Helper()
-	require.Equal(t, status, res.Code, res.Body.String())
-	assert.NoError(t, protocol.Validate("ErrorBody", res.Body.Bytes()))
-	var body protocol.ErrorBody
-	require.NoError(t, json.Unmarshal(res.Body.Bytes(), &body))
-	assert.Equal(t, code, body.Error.Code)
 }
 
 // echo answers with the number of the call and what it was sent.
@@ -180,7 +176,7 @@ func TestWrap_WithoutAUsableKey_IsRefused(t *testing.T) {
 		r.Header["Idempotency-Key"] = keys
 		res := httptest.NewRecorder()
 		s.handler.ServeHTTP(res, r)
-		requireError(t, res, http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
+		testutil.RequireError(t, res, http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
 		assert.Zero(t, s.called(), name)
 	}
 	assert.Zero(t, s.stored())
@@ -248,7 +244,7 @@ func TestWrap_OtherRequestWithTheSameKey_IsRefused(t *testing.T) {
 			s.post("k", "y"), s.send(ctx, "k", "PUT", "/things", "x"),
 			s.send(ctx, "k", "POST", "/other", "x"), s.send(ctx, "k", "POST", "/thing", "s\nx"),
 		} {
-			requireError(t, res, http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
+			testutil.RequireError(t, res, http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
 		}
 		assert.Equal(t, 1, s.called())
 	}
@@ -298,8 +294,8 @@ func TestWrap_After500_CanBeTriedAgain(t *testing.T) {
 		second := s.begin(t.Context(), name, "x")
 		testutil.MustWait(t, second)
 		close(g.open)
-		requireError(t, testutil.Receive(t, "the first answer", first), http.StatusInternalServerError, protocol.ErrorCodeInternal)
-		requireError(t, testutil.Receive(t, "the second answer", second), http.StatusInternalServerError, protocol.ErrorCodeInternal)
+		testutil.RequireError(t, testutil.Receive(t, "the first answer", first), http.StatusInternalServerError, protocol.ErrorCodeInternal)
+		testutil.RequireError(t, testutil.Receive(t, "the second answer", second), http.StatusInternalServerError, protocol.ErrorCodeInternal)
 		assert.Equal(t, calls+1, s.called(), "it was repeated before it had failed")
 
 		s.does(status(http.StatusOK, "good"))
@@ -357,9 +353,9 @@ func TestWrap_ServerStoppedBeforeItAnswered_IsUnknown(t *testing.T) {
 	s.restart()
 	s.does(status(http.StatusCreated, "made twice"))
 	for range 2 {
-		requireError(t, s.post("k", "x"), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
+		testutil.RequireError(t, s.post("k", "x"), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
 	}
-	requireError(t, s.post("k", "y"), http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
+	testutil.RequireError(t, s.post("k", "y"), http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
 	assert.Equal(t, 1, s.called())
 	close(g.open)
 	testutil.Receive(t, "the first answer", first)
@@ -382,7 +378,7 @@ func TestWrap_KeysAreForgottenAfterADay(t *testing.T) {
 
 func TestWrap_BodyTooLarge_IsRefused(t *testing.T) {
 	s := newEcho(t)
-	requireError(t, s.post("k", strings.Repeat("x", 1<<20+1)), http.StatusRequestEntityTooLarge, protocol.ErrorCodeInvalidRequest)
+	testutil.RequireError(t, s.post("k", strings.Repeat("x", 1<<20+1)), http.StatusRequestEntityTooLarge, protocol.ErrorCodeInvalidRequest)
 	assert.Zero(t, s.called())
 	assert.Zero(t, s.stored())
 }
@@ -392,17 +388,17 @@ const fault = `CREATE FUNCTION broken() RETURNS trigger LANGUAGE plpgsql AS $$ B
 
 func TestWrap_KeyCannotBeStored_NothingIsCarriedOut(t *testing.T) {
 	s := newEcho(t)
-	s.execute(fault + `INSERT ON idempotency_key FOR EACH ROW EXECUTE FUNCTION broken()`)
-	requireError(t, s.post("k", "x"), http.StatusInternalServerError, protocol.ErrorCodeInternal)
+	s.Execute(fault + `INSERT ON idempotency_key FOR EACH ROW EXECUTE FUNCTION broken()`)
+	testutil.RequireError(t, s.post("k", "x"), http.StatusInternalServerError, protocol.ErrorCodeInternal)
 	assert.Zero(t, s.called())
-	s.execute(`DROP TRIGGER broken ON idempotency_key`)
+	s.Execute(`DROP TRIGGER broken ON idempotency_key`)
 	assert.Equal(t, http.StatusCreated, s.post("k", "x").Code)
 }
 
 func TestWrap_AnswerCannotBeStored_IsGivenButNotRepeated(t *testing.T) {
 	s := newEcho(t)
-	s.execute(fault + `UPDATE ON idempotency_key FOR EACH ROW EXECUTE FUNCTION broken()`)
+	s.Execute(fault + `UPDATE ON idempotency_key FOR EACH ROW EXECUTE FUNCTION broken()`)
 	assert.Equal(t, http.StatusCreated, s.post("k", "x").Code)
-	requireError(t, s.post("k", "x"), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
+	testutil.RequireError(t, s.post("k", "x"), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
 	assert.Equal(t, 1, s.called())
 }

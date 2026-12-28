@@ -127,10 +127,10 @@ func (s *Service) Create(ctx context.Context, tx *store.Tx, machineID string, se
 	// Before anything is inserted, which would wait for as long as a machine is being
 	// deleted, while the deletion waits for the session of the command.
 	if !ids.Valid(machineID) {
-		return "", machineNotFound()
+		return "", apierr.MachineNotFound()
 	}
 	if _, err := tx.KeepMachine(ctx, machineID); errors.Is(err, pgx.ErrNoRows) {
-		return "", machineNotFound()
+		return "", apierr.MachineNotFound()
 	} else if err != nil {
 		return "", fmt.Errorf("keep the machine: %w", err)
 	}
@@ -149,16 +149,12 @@ func (s *Service) Create(ctx context.Context, tx *store.Tx, machineID string, se
 	return c.ID, nil
 }
 
-func machineNotFound() error {
-	return apierr.New(protocol.ErrorCodeMachineNotFound, "machine not found")
-}
-
 // checkMachine returns machine_not_found for a machine that does not exist or is
 // being removed.
 func (s *Service) checkMachine(ctx context.Context, id string) error {
 	row, err := s.store.Read().GetMachine(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && len(row.CredentialHash) == 0 {
-		return machineNotFound()
+		return apierr.MachineNotFound()
 	}
 	if err != nil {
 		return fmt.Errorf("read the machine: %w", err)
@@ -215,7 +211,7 @@ func (s *Service) writeOpen(ctx context.Context, machineID, id string, fn func(c
 		return fn(ctx, tx, c)
 	})
 	if !begun && errors.Is(err, store.ErrNotFound) {
-		return nil // deleted together with its session
+		return nil // deleted together with its session, or about to be
 	}
 	return err
 }

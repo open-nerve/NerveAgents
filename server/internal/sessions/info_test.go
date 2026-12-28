@@ -59,7 +59,7 @@ func TestInfo_Title_IsStoredAsANameIs(t *testing.T) {
 
 func TestInfo_TitleOfTheUser_IsKept(t *testing.T) {
 	s := newSite(t, sessions.Options{})
-	s.execute(`UPDATE session SET title = 'mine', title_by_user = true`)
+	s.Execute(`UPDATE session SET title = 'mine', title_by_user = true`)
 	both := titled(s.session, "a secret title")
 	chosen := options("m1", "", "")
 	both.Options = &chosen
@@ -70,7 +70,7 @@ func TestInfo_TitleOfTheUser_IsKept(t *testing.T) {
 
 func TestInfo_Options_ReplaceWhatIsChosen(t *testing.T) {
 	s := newSite(t, sessions.Options{})
-	s.execute(`UPDATE session SET chosen_options = '{"model":"m0","effort":"high"}'`)
+	s.Execute(`UPDATE session SET chosen_options = '{"model":"m0","effort":"high"}'`)
 	report := func(o protocol.SessionOptions) []string {
 		return s.pushes(func() { require.NoError(t, s.info(protocol.SessionInfo{SessionID: s.session, Options: &o})) })
 	}
@@ -86,7 +86,7 @@ func TestInfo_Options_ReplaceWhatIsChosen(t *testing.T) {
 	assert.Nil(t, pushed.Title)
 
 	// The user has chosen something else since.
-	s.execute(`UPDATE session SET chosen_options = '{"model":"m3"}'`)
+	s.Execute(`UPDATE session SET chosen_options = '{"model":"m3"}'`)
 	assert.Equal(t, []string{"session idle"}, report(options("m2", "", "agent")))
 	assert.JSONEq(t, `{"model":"m2","mode":"agent"}`, string(s.row().ChosenOptions))
 
@@ -100,12 +100,12 @@ func TestInfo_NothingNew_ChangesAndPushesNothing(t *testing.T) {
 	o := options("m1", "low", "")
 	m.Options = &o
 	require.NoError(t, s.info(m))
-	version := s.text(`SELECT xmin::text FROM session`) // changes with every UPDATE
+	version := s.Text(`SELECT xmin::text FROM session`) // changes with every UPDATE
 	assert.Empty(t, s.pushes(func() {
 		require.NoError(t, s.info(m))
 		require.NoError(t, s.info(protocol.SessionInfo{SessionID: s.session}))
 	}))
-	assert.Equal(t, version, s.text(`SELECT xmin::text FROM session`))
+	assert.Equal(t, version, s.Text(`SELECT xmin::text FROM session`))
 }
 
 func TestInfo_OfASessionThatTheMachineDoesNotHave_IsIgnored(t *testing.T) {
@@ -115,7 +115,7 @@ func TestInfo_OfASessionThatTheMachineDoesNotHave_IsIgnored(t *testing.T) {
 	for _, id := range []string{s.addSession(other), ids.New(), "no secret id"} {
 		assert.NoError(t, s.info(titled(id, "a secret title")))
 	}
-	assert.Zero(t, s.number(`SELECT count(*) FROM session WHERE title IS NOT NULL`))
+	assert.Zero(t, s.Number(`SELECT count(*) FROM session WHERE title IS NOT NULL`))
 	assert.Empty(t, s.recorder.Events())
 	assert.Equal(t, 3, strings.Count(s.log.String(), "a machine reports something about a session"), s.log)
 }

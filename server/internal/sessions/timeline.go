@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
@@ -26,7 +27,7 @@ const (
 // direction.
 func (s *Service) page(ctx context.Context, sessionID string, before, after int64) (protocol.RecordPage, error) {
 	if !ids.Valid(sessionID) {
-		return protocol.RecordPage{}, sessionNotFound()
+		return protocol.RecordPage{}, apierr.SessionNotFound()
 	}
 	// The sizes first, as the bodies of 200 records can be 200 MiB.
 	near, err := s.recordsNear(ctx, sessionID, before, after)
@@ -48,7 +49,7 @@ func (s *Service) page(ctx context.Context, sessionID string, before, after int6
 	// The session last: if it is there now, nothing of it was missing before.
 	_, err = s.store.Read().GetSession(ctx, sessionID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return protocol.RecordPage{}, sessionNotFound()
+		return protocol.RecordPage{}, apierr.SessionNotFound()
 	}
 	if err != nil {
 		return protocol.RecordPage{}, fmt.Errorf("read the session: %w", err)

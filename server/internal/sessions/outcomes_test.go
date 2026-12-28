@@ -43,9 +43,9 @@ func TestPrompt_Failed_EndsTheTurnWithTheReason(t *testing.T) {
 	}))
 	assert.Equal(t, []string{"- notice option_invalid", "- turn_end failed"}, s.stored())
 	assert.JSONEq(t, `{"code":"option_invalid","message":"no secret model","option":"model"}`,
-		s.text(`SELECT body::text FROM record WHERE kind = 'notice'`))
+		s.Text(`SELECT body::text FROM record WHERE kind = 'notice'`))
 	assert.Equal(t, protocol.FormatTime(s.clock()), last[protocol.RecordPush](s).Record.At)
-	assert.Positive(t, s.number(`SELECT min(body_size) FROM record`))
+	assert.Positive(t, s.Number(`SELECT min(body_size) FROM record`))
 	assert.True(t, s.clock().Equal(*s.turn(turn).EndedAt))
 	assert.True(t, s.clock().Equal(s.row().UpdatedAt))
 	assert.Nil(t, s.turn(turn).Usage)
@@ -293,7 +293,7 @@ func TestAnswer_HasNotArrived_IsSentAgainWhileTheApprovalIsPending(t *testing.T)
 
 func TestSetOption_Done_StoresAllOptions(t *testing.T) {
 	s := newSite(t, sessions.Options{})
-	s.execute(`UPDATE session SET chosen_options = '{"model":"m1","effort":"high"}'`)
+	s.Execute(`UPDATE session SET chosen_options = '{"model":"m1","effort":"high"}'`)
 	result := `{"options":` + encoded(options("m2", "", "agent")) + `}`
 	assert.Equal(t, []string{"session idle"}, s.pushes(func() { s.done(s.setOption("model", "m2"), result) }))
 	assert.JSONEq(t, `{"model":"m2","mode":"agent"}`, string(s.row().ChosenOptions))
@@ -303,7 +303,7 @@ func TestSetOption_Done_StoresAllOptions(t *testing.T) {
 
 func TestSetOption_Failed_ChangesNothing(t *testing.T) {
 	s := newSite(t, sessions.Options{})
-	s.execute(`UPDATE session SET chosen_options = '{"model":"m1"}'`)
+	s.Execute(`UPDATE session SET chosen_options = '{"model":"m1"}'`)
 	before := s.row()
 	assert.Empty(t, s.pushes(func() { s.fail(s.setOption("model", "m2"), because(protocol.ErrorCodeOptionInvalid)) }))
 	assert.Equal(t, before, s.row())
@@ -358,14 +358,14 @@ func TestSetOption_HasNotArrived(t *testing.T) {
 func (s *site) tombstone(machineID string) (sessionID string) {
 	s.t.Helper()
 	sessionID = ids.New()
-	s.execute(`INSERT INTO session_tombstone (session_id, machine_id, created_at) VALUES ($1, $2, now())`, sessionID, machineID)
+	s.Execute(`INSERT INTO session_tombstone (session_id, machine_id, created_at) VALUES ($1, $2, now())`, sessionID, machineID)
 	return sessionID
 }
 
 // closings returns the open command that closes the session, or "".
 func (s *site) closing(sessionID string) string {
 	s.t.Helper()
-	return s.text(`SELECT COALESCE(min(id), '') FROM command WHERE kind = 'close_session' AND finished_at IS NULL
+	return s.Text(`SELECT COALESCE(min(id), '') FROM command WHERE kind = 'close_session' AND finished_at IS NULL
 		AND session_id IS NULL AND machine_id = $1 AND params->>'sessionId' = $2 HAVING count(*) < 2`, s.machine.id, sessionID)
 }
 
@@ -376,7 +376,7 @@ func (s *site) clear() {
 
 func (s *site) tombstones() int {
 	s.t.Helper()
-	return s.number(`SELECT count(*) FROM session_tombstone`)
+	return s.Number(`SELECT count(*) FROM session_tombstone`)
 }
 
 func TestClearTombstones_ClosesEachSessionUntilItIsDone(t *testing.T) {
@@ -389,15 +389,15 @@ func TestClearTombstones_ClosesEachSessionUntilItIsDone(t *testing.T) {
 	closeFirst, closeSecond := s.closing(first), s.closing(second)
 	assert.Equal(t, 1, s.machine.times(closeFirst))
 	assert.Equal(t, 1, s.machine.times(closeSecond))
-	assert.Equal(t, 2, s.number(`SELECT count(*) FROM command`))
+	assert.Equal(t, 2, s.Number(`SELECT count(*) FROM command`))
 
 	s.clear()
-	assert.Equal(t, 2, s.number(`SELECT count(*) FROM command`), "both are still being closed")
+	assert.Equal(t, 2, s.Number(`SELECT count(*) FROM command`), "both are still being closed")
 
 	s.done(closeFirst, `{}`)
 	s.fail(closeSecond, because(protocol.ErrorCodeInternal))
 	assert.Equal(t, 2, s.tombstones(), "of the second one, and of the other machine")
-	assert.Equal(t, second, s.text(`SELECT session_id FROM session_tombstone WHERE machine_id = $1`, s.machine.id))
+	assert.Equal(t, second, s.Text(`SELECT session_id FROM session_tombstone WHERE machine_id = $1`, s.machine.id))
 
 	s.reconnect()
 	s.clear()
@@ -412,7 +412,7 @@ func TestClearTombstones_ClosesEachSessionUntilItIsDone(t *testing.T) {
 	s.done(s.closing(second), `{}`)
 	assert.Equal(t, 1, s.tombstones())
 	s.clear()
-	assert.Equal(t, 4, s.number(`SELECT count(*) FROM command`))
+	assert.Equal(t, 4, s.Number(`SELECT count(*) FROM command`))
 }
 
 func TestClearTombstones_MachineIsOffline_IsLeftForTheNextConnection(t *testing.T) {
@@ -420,7 +420,7 @@ func TestClearTombstones_MachineIsOffline_IsLeftForTheNextConnection(t *testing.
 	s.tombstone(s.machine.id)
 	s.machine.setConnected(false)
 	s.clear()
-	assert.Zero(t, s.number(`SELECT count(*) FROM command`))
+	assert.Zero(t, s.Number(`SELECT count(*) FROM command`))
 	assert.Equal(t, 1, s.tombstones())
 	assert.Empty(t, s.log.String())
 }

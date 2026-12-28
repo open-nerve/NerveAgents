@@ -62,6 +62,13 @@ func (g *Group) Do(ctx context.Context, key string, fn func(context.Context) err
 	return err
 }
 
+// Running tells whether a run with this key is going on.
+func (g *Group) Running(key string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.current[key] != nil
+}
+
 // Followers is the number of calls of Do that wait for the run of another.
 func (g *Group) Followers(key string) int {
 	g.mu.Lock()

@@ -27,19 +27,20 @@ type Running struct {
 //
 // It must not be called in a transaction, nor in an AfterCommit function.
 func (s *Service) Run(ctx context.Context, machineID string, sessionID *string, kind protocol.CommandKind, params any) (json.RawMessage, error) {
-	sessionNotFound := apierr.New(protocol.ErrorCodeSessionNotFound, "session not found")
 	if sessionID != nil && !ids.Valid(*sessionID) {
-		return nil, sessionNotFound
+		return nil, apierr.SessionNotFound()
 	}
 	var running *Running
 	err := s.write(ctx, sessionID, func(ctx context.Context, tx *store.Tx) (err error) {
 		running, err = s.Start(ctx, tx, machineID, sessionID, kind, params)
 		return err
 	})
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, sessionNotFound
-	}
-	if err != nil {
+	switch {
+	case errors.Is(err, store.ErrMachineRemoved):
+		return nil, apierr.MachineNotFound()
+	case errors.Is(err, store.ErrNotFound):
+		return nil, apierr.SessionNotFound()
+	case err != nil:
 		return nil, err
 	}
 	return running.Wait(ctx)
@@ -83,7 +84,11 @@ func (s *Service) forget(r *Running) {
 
 // wake makes the Wait of the command, if there is one, look at it again.
 func (s *Service) wake(commandID string) {
-	s.wakeAll(func(r *Running) bool { return r.id == commandID })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r := s.running[commandID]; r != nil {
+		r.wake()
+	}
 }
 
 // MachineRemoved ends the calls of Wait and Run that wait for this machine, unless
@@ -101,13 +106,16 @@ func (s *Service) wakeAll(concerned func(*Running) bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, r := range s.running {
-		if !concerned(r) {
-			continue
+		if concerned(r) {
+			r.wake()
 		}
-		select {
-		case r.woken <- struct{}{}:
-		default: // it is going to look anyway
-		}
+	}
+}
+
+func (r *Running) wake() {
+	select {
+	case r.woken <- struct{}{}:
+	default: // it is going to look anyway
 	}
 }
 
@@ -162,7 +170,7 @@ func (s *Service) outcome(ctx context.Context, r *Running) (protocol.CommandStat
 		return "", nil, err
 	}
 	if gone {
-		return "", nil, apierr.New(protocol.ErrorCodeSessionNotFound, "session not found")
+		return "", nil, apierr.SessionNotFound()
 	}
 	return protocol.CommandStatus(c.Status), nil, nil
 }

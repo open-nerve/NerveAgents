@@ -16,6 +16,17 @@ func New(code protocol.ErrorCode, message string) *Error {
 	return &Error{Code: code, Message: message}
 }
 
+// MachineNotFound is the error for a machine that does not exist, or is being
+// removed.
+func MachineNotFound() *Error { return New(protocol.ErrorCodeMachineNotFound, "machine not found") }
+
+// ProjectNotFound is the error for a project that does not exist, or is being
+// removed.
+func ProjectNotFound() *Error { return New(protocol.ErrorCodeProjectNotFound, "project not found") }
+
+// SessionNotFound is the error for a session that does not exist, or is removed.
+func SessionNotFound() *Error { return New(protocol.ErrorCodeSessionNotFound, "session not found") }
+
 // FromDetail returns the Error for what a machine reported.
 func FromDetail(d protocol.ErrorDetail) *Error {
 	return &Error{Code: d.Code, Message: d.Message, Option: d.Option}

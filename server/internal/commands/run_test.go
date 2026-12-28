@@ -234,6 +234,13 @@ func TestRun_MachineIsRemoved_ReturnsAtOnce(t *testing.T) {
 	}
 }
 
+func TestRun_ForASessionOfAMachineThatIsBeingRemoved(t *testing.T) {
+	s := newSite(t, patient)
+	s.execute(`UPDATE machine SET credential_hash = ''`)
+	_, err := s.commands.Run(t.Context(), s.machine.id, &s.session, protocol.CommandKindCancel, protocol.CancelParams{SessionID: s.session, TurnID: "t"})
+	requireCode(t, err, protocol.ErrorCodeMachineNotFound)
+}
+
 func TestRun_SessionIsDeleted_ReturnsThat(t *testing.T) {
 	cancel := func(s *site) (id string, answered <-chan answer) {
 		return s.run(s.t.Context(), &s.session, protocol.CommandKindCancel, protocol.CancelParams{SessionID: s.session, TurnID: "t"})

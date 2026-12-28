@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/push"
@@ -23,7 +24,7 @@ import (
 // it.
 func (s *Service) Remove(ctx context.Context, id string) error {
 	if !ids.Valid(id) {
-		return notFound()
+		return apierr.MachineNotFound()
 	}
 	return s.removals.Do(ctx, id, func(ctx context.Context) error {
 		if err := s.revoke(ctx, id); err != nil {
@@ -43,7 +44,7 @@ func (s *Service) revoke(ctx context.Context, id string) error {
 			return fmt.Errorf("revoke the credential of the machine: %w", err)
 		}
 		if n == 0 {
-			return notFound()
+			return apierr.MachineNotFound()
 		}
 		found = true
 		return nil

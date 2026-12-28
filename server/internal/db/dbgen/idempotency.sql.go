@@ -11,22 +11,32 @@ import (
 )
 
 const createIdempotencyKey = `-- name: CreateIdempotencyKey :exec
-INSERT INTO idempotency_key (key, request_hash, created_at) VALUES ($1, $2, $3)
+INSERT INTO idempotency_key (key, request_hash, created_at, session_id) VALUES ($1, $2, $3, (
+    SELECT id FROM session WHERE id = $4::text FOR KEY SHARE SKIP LOCKED
+))
 `
 
 type CreateIdempotencyKeyParams struct {
 	Key         string
 	RequestHash []byte
 	CreatedAt   time.Time
+	SessionID   *string
 }
 
+// The session of a request can be unknown, or be going at this moment. Then the key
+// stays without one: the answer can only be that there is no such session.
 func (q *Queries) CreateIdempotencyKey(ctx context.Context, arg CreateIdempotencyKeyParams) error {
-	_, err := q.db.Exec(ctx, createIdempotencyKey, arg.Key, arg.RequestHash, arg.CreatedAt)
+	_, err := q.db.Exec(ctx, createIdempotencyKey,
+		arg.Key,
+		arg.RequestHash,
+		arg.CreatedAt,
+		arg.SessionID,
+	)
 	return err
 }
 
 const deleteIdempotencyKey = `-- name: DeleteIdempotencyKey :exec
-DELETE FROM idempotency_key WHERE key = $1
+DELETE FROM idempotency_key WHERE key = (SELECT k.key FROM idempotency_key k WHERE k.key = $1 FOR UPDATE SKIP LOCKED)
 `
 
 func (q *Queries) DeleteIdempotencyKey(ctx context.Context, key string) error {
@@ -34,8 +44,21 @@ func (q *Queries) DeleteIdempotencyKey(ctx context.Context, key string) error {
 	return err
 }
 
+const deleteIdempotencyKeysOfSession = `-- name: DeleteIdempotencyKeysOfSession :exec
+DELETE FROM idempotency_key WHERE session_id = $1::text
+`
+
+// For a session that is removed, whose data is deleted later. The caller has the
+// session, so nobody else is deleting them.
+func (q *Queries) DeleteIdempotencyKeysOfSession(ctx context.Context, sessionID string) error {
+	_, err := q.db.Exec(ctx, deleteIdempotencyKeysOfSession, sessionID)
+	return err
+}
+
 const deleteOldIdempotencyKeys = `-- name: DeleteOldIdempotencyKeys :exec
-DELETE FROM idempotency_key WHERE created_at <= $1
+DELETE FROM idempotency_key WHERE key IN (
+    SELECT k.key FROM idempotency_key k WHERE k.created_at <= $1 FOR UPDATE SKIP LOCKED
+)
 `
 
 func (q *Queries) DeleteOldIdempotencyKeys(ctx context.Context, until time.Time) error {
@@ -44,7 +67,8 @@ func (q *Queries) DeleteOldIdempotencyKeys(ctx context.Context, until time.Time)
 }
 
 const findIdempotencyKey = `-- name: FindIdempotencyKey :one
-SELECT key, request_hash, created_at, status, body FROM idempotency_key WHERE key = $1 AND created_at > $2
+
+SELECT key, request_hash, created_at, status, body, session_id FROM idempotency_key WHERE key = $1 AND created_at > $2
 `
 
 type FindIdempotencyKeyParams struct {
@@ -52,6 +76,9 @@ type FindIdempotencyKeyParams struct {
 	After time.Time
 }
 
+// The key of a request about a session is deleted with it, by the reference. That can
+// take minutes, for which nobody may wait: the statements below leave out what
+// somebody else has locked.
 func (q *Queries) FindIdempotencyKey(ctx context.Context, arg FindIdempotencyKeyParams) (IdempotencyKey, error) {
 	row := q.db.QueryRow(ctx, findIdempotencyKey, arg.Key, arg.After)
 	var i IdempotencyKey
@@ -61,12 +88,14 @@ func (q *Queries) FindIdempotencyKey(ctx context.Context, arg FindIdempotencyKey
 		&i.CreatedAt,
 		&i.Status,
 		&i.Body,
+		&i.SessionID,
 	)
 	return i, err
 }
 
 const storeIdempotentAnswer = `-- name: StoreIdempotentAnswer :exec
-UPDATE idempotency_key SET status = $1::integer, body = $2::bytea WHERE key = $3
+UPDATE idempotency_key SET status = $1::integer, body = $2::bytea
+WHERE key = (SELECT k.key FROM idempotency_key k WHERE k.key = $3 FOR UPDATE SKIP LOCKED)
 `
 
 type StoreIdempotentAnswerParams struct {

@@ -44,6 +44,12 @@ UPDATE command SET status = 'unknown' WHERE finished_at IS NULL AND status IN ('
 UPDATE command SET status = @status, result = @result, error = @error, finished_at = @now::timestamptz, params = params - 'text'
 WHERE id = @id AND finished_at IS NULL RETURNING *;
 
+-- Whether it is still open what has become of a prompt of the session.
+-- name: HasOpenPrompt :one
+SELECT EXISTS (
+    SELECT 1 FROM command WHERE session_id = @session_id::text AND kind = 'prompt' AND finished_at IS NULL
+);
+
 -- name: IsTurnBeingCancelled :one
 SELECT EXISTS (
     SELECT 1 FROM command WHERE session_id = @session_id::text AND kind = 'cancel' AND finished_at IS NULL

@@ -21,56 +21,81 @@ import (
 // So of two at the same time only one succeeds, and if the command cannot be
 // created, as the machine is offline, nothing has happened.
 
-// target is where a command for a session goes, and what the machine has to be told
-// about the session with it.
-type target struct {
-	machineID string
-	cwd       string
-	chosen    protocol.ChosenOptions
+// place is where the session is worked on.
+func (c *change) place(ctx context.Context) (dbgen.GetSessionPlaceRow, error) {
+	place, err := c.tx.GetSessionPlace(ctx, c.sessionID)
+	if err != nil {
+		return place, fmt.Errorf("read the project of the session: %w", err)
+	}
+	return place, nil
 }
 
-func (c *change) target(ctx context.Context, session dbgen.Session) (target, error) {
-	place, err := c.tx.GetSessionPlace(ctx, session.ID)
+// optionsForPrompt returns the options that a prompt has to carry. The machine sets
+// all of them, after everything that it was told before. So where it is still
+// changing one, an old value would undo that.
+func (c *change) optionsForPrompt(ctx context.Context) (protocol.ChosenOptions, error) {
+	stored, err := c.tx.GetOptionsForPrompt(ctx, c.sessionID)
 	if err != nil {
-		return target{}, fmt.Errorf("read the project of the session: %w", err)
+		return protocol.ChosenOptions{}, fmt.Errorf("read the options for a prompt: %w", err)
 	}
-	t := target{machineID: place.MachineID, cwd: place.Path}
-	if err := json.Unmarshal(session.ChosenOptions, &t.chosen); err != nil {
-		return target{}, fmt.Errorf("decode the chosen options of a session: %T", err)
-	}
-	return t, nil
+	return chosenOptions(stored)
 }
 
 // prompt starts a turn with a message of the user. The errors for the user are
-// those of startTurn and of commands.Create.
+// those of checkNativeID, startTurn and commands.Create.
 func (s *Service) prompt(ctx context.Context, sessionID, text string) (protocol.PromptResponse, error) {
 	if strings.TrimSpace(text) == "" {
 		return protocol.PromptResponse{}, apierr.New(protocol.ErrorCodeInvalidRequest, "the message is empty")
 	}
 	var response protocol.PromptResponse
 	err := s.writeForUser(ctx, sessionID, func(ctx context.Context, c *change, before dbgen.Session) error {
+		if err := c.checkNativeID(ctx, before); err != nil {
+			return err
+		}
 		started, err := c.startTurn(ctx, text)
 		if err != nil {
 			return err
 		}
-		to, err := c.target(ctx, before)
+		place, err := c.place(ctx)
+		if err != nil {
+			return err
+		}
+		options, err := c.optionsForPrompt(ctx)
 		if err != nil {
 			return err
 		}
 		response.TurnID = started.ID
-		response.CommandID, err = s.commands.Create(ctx, c.tx, to.machineID, &sessionID, protocol.CommandKindPrompt, protocol.PromptParams{
-			SessionID: sessionID, TurnID: started.ID, Text: text, Agent: protocol.AgentKind(before.Agent), Cwd: to.cwd,
-			NativeSessionID: before.NativeSessionID, Options: to.chosen, LastSeq: int(before.LastSeq),
+		response.CommandID, err = s.commands.Create(ctx, c.tx, place.MachineID, &sessionID, protocol.CommandKindPrompt, protocol.PromptParams{
+			SessionID: sessionID, TurnID: started.ID, Text: text, Agent: protocol.AgentKind(before.Agent), Cwd: place.Path,
+			NativeSessionID: before.NativeSessionID, Options: options, LastSeq: int(before.LastSeq),
 		})
 		return err
 	})
 	return response, err
 }
 
+// checkNativeID returns turn_in_progress while the native id of the session is on its
+// way. It comes with the result of the first prompt, which can be later than the end
+// of the turn, as after a reconnect. Another prompt without it would begin a new
+// session of the agent, which knows nothing of the first turn.
+func (c *change) checkNativeID(ctx context.Context, session dbgen.Session) error {
+	if session.NativeSessionID != nil {
+		return nil
+	}
+	open, err := c.tx.HasOpenPrompt(ctx, c.sessionID)
+	if err != nil {
+		return fmt.Errorf("look for the first prompt of the session: %w", err)
+	}
+	if open {
+		return apierr.New(protocol.ErrorCodeTurnInProgress, "the first turn is not settled yet")
+	}
+	return nil
+}
+
 // cancel asks the machine to end the turn in progress. If there is none, the error
 // is no_turn_in_progress. Doing it again before the turn has ended is no error.
 func (s *Service) cancel(ctx context.Context, sessionID string) (accepted protocol.CommandAccepted, err error) {
-	err = s.writeForUser(ctx, sessionID, func(ctx context.Context, c *change, before dbgen.Session) error {
+	err = s.writeForUser(ctx, sessionID, func(ctx context.Context, c *change, _ dbgen.Session) error {
 		active, err := c.activeTurn(ctx)
 		if err != nil {
 			return err
@@ -78,11 +103,11 @@ func (s *Service) cancel(ctx context.Context, sessionID string) (accepted protoc
 		if active == nil {
 			return apierr.New(protocol.ErrorCodeNoTurnInProgress, "no turn is in progress")
 		}
-		to, err := c.target(ctx, before)
+		place, err := c.place(ctx)
 		if err != nil {
 			return err
 		}
-		accepted.CommandID, err = s.commands.Create(ctx, c.tx, to.machineID, &sessionID, protocol.CommandKindCancel,
+		accepted.CommandID, err = s.commands.Create(ctx, c.tx, place.MachineID, &sessionID, protocol.CommandKindCancel,
 			protocol.CancelParams{SessionID: sessionID, TurnID: active.ID})
 		return err
 	})
@@ -92,15 +117,15 @@ func (s *Service) cancel(ctx context.Context, sessionID string) (accepted protoc
 // answer gives the machine the answer to an approval. It stays pending until the
 // machine says that the agent has got it.
 func (s *Service) answer(ctx context.Context, sessionID, approvalID, optionID string) (accepted protocol.CommandAccepted, err error) {
-	err = s.writeForUser(ctx, sessionID, func(ctx context.Context, c *change, before dbgen.Session) error {
+	err = s.writeForUser(ctx, sessionID, func(ctx context.Context, c *change, _ dbgen.Session) error {
 		if err := c.checkAnswer(ctx, approvalID, optionID); err != nil {
 			return err
 		}
-		to, err := c.target(ctx, before)
+		place, err := c.place(ctx)
 		if err != nil {
 			return err
 		}
-		accepted.CommandID, err = s.commands.Create(ctx, c.tx, to.machineID, &sessionID, protocol.CommandKindAnswerApproval,
+		accepted.CommandID, err = s.commands.Create(ctx, c.tx, place.MachineID, &sessionID, protocol.CommandKindAnswerApproval,
 			protocol.AnswerApprovalParams{SessionID: sessionID, ApprovalID: approvalID, OptionID: optionID})
 		if err != nil {
 			return err

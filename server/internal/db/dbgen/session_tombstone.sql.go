@@ -10,26 +10,20 @@ import (
 	"time"
 )
 
-const createTombstone = `-- name: CreateTombstone :execrows
-INSERT INTO session_tombstone (session_id, machine_id, created_at)
-SELECT $1, m.id, $2::timestamptz FROM machine m
-WHERE m.id = $3 AND m.credential_hash <> ''::bytea FOR KEY SHARE SKIP LOCKED
+const createTombstone = `-- name: CreateTombstone :exec
+INSERT INTO session_tombstone (session_id, machine_id, created_at) VALUES ($1, $2, $3)
 `
 
 type CreateTombstoneParams struct {
 	SessionID string
-	Now       time.Time
 	MachineID string
+	Now       time.Time
 }
 
-// Returns 0 for a machine that is being removed, whose tombstones go with it. Then
-// it does not wait for the row of the machine either, which the deletion holds.
-func (q *Queries) CreateTombstone(ctx context.Context, arg CreateTombstoneParams) (int64, error) {
-	result, err := q.db.Exec(ctx, createTombstone, arg.SessionID, arg.Now, arg.MachineID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+// The machine has to be kept.
+func (q *Queries) CreateTombstone(ctx context.Context, arg CreateTombstoneParams) error {
+	_, err := q.db.Exec(ctx, createTombstone, arg.SessionID, arg.MachineID, arg.Now)
+	return err
 }
 
 const deleteTombstone = `-- name: DeleteTombstone :exec

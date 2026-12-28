@@ -55,6 +55,7 @@ type IdempotencyKey struct {
 	CreatedAt   time.Time
 	Status      *int32
 	Body        []byte
+	SessionID   *string
 }
 
 type Machine struct {

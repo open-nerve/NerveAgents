@@ -21,15 +21,16 @@ import (
 // it. Then its data goes, without the session being locked.
 //
 // The error is about the first step only, for which the user waits as for any other
-// write; session_not_found also if the session is removed already. If the second
-// step fails, Sweep tries again. Both are carried out even if the client goes away.
+// write; session_not_found also if the session is removed already, machine_not_found
+// if its machine is being removed. If the second step fails, Sweep tries again. Both
+// are carried out even if the client goes away.
 func (s *Service) Remove(ctx context.Context, sessionID string) error {
 	var machineID string
 	told := false
-	err := s.writeForUser(ctx, sessionID, func(ctx context.Context, c *change, _ dbgen.Session) error {
-		place, err := c.tx.GetSessionPlace(ctx, sessionID)
+	err := s.writeUnlessGone(ctx, sessionID, func(ctx context.Context, c *change, _ dbgen.Session) error {
+		place, err := c.place(ctx)
 		if err != nil {
-			return fmt.Errorf("read the project of the session: %w", err)
+			return err
 		}
 		machineID = place.MachineID
 		told, err = s.markRemoved(ctx, c, machineID)
@@ -64,6 +65,11 @@ func (s *Service) markRemoved(ctx context.Context, c *change, machineID string) 
 	if err := c.tx.MarkSessionRemoved(ctx, dbgen.MarkSessionRemovedParams{ID: c.sessionID, Now: c.now}); err != nil {
 		return false, fmt.Errorf("mark the session as removed: %w", err)
 	}
+	// They contain its title. And whoever repeats a request has to learn that the
+	// session is gone, also while its data is still being deleted.
+	if err := c.tx.DeleteIdempotencyKeysOfSession(ctx, c.sessionID); err != nil {
+		return false, fmt.Errorf("forget the answers about the session: %w", err)
+	}
 	c.tx.Publish(push.Event{Message: protocol.SessionRemovedPush{
 		Type: protocol.SessionRemovedPushTypeSessionRemoved, SessionID: c.sessionID,
 	}})
@@ -76,12 +82,9 @@ func (s *Service) markRemoved(ctx context.Context, c *change, machineID string) 
 	if !known {
 		return true, nil // the machine has never heard of the session
 	}
-	stored, err := c.tx.CreateTombstone(ctx, dbgen.CreateTombstoneParams{SessionID: c.sessionID, MachineID: machineID, Now: c.now})
+	err = c.tx.CreateTombstone(ctx, dbgen.CreateTombstoneParams{SessionID: c.sessionID, MachineID: machineID, Now: c.now})
 	if err != nil {
 		return false, fmt.Errorf("remember to close the session: %w", err)
-	}
-	if stored == 0 {
-		return true, nil // the machine is being removed itself
 	}
 	// Without the session, with which the command would be deleted.
 	_, err = s.commands.Create(ctx, c.tx, machineID, nil, protocol.CommandKindCloseSession, protocol.CloseSessionParams{SessionID: c.sessionID})

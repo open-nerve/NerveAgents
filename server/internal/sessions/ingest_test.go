@@ -37,7 +37,7 @@ func TestRecords_AgentMessage_IsStoredAndShown(t *testing.T) {
 	assert.Equal(t, "n1", *shown.Record.MessageID)
 	assert.JSONEq(t, `{"text":"a secret <text>"}`, string(shown.Record.Body))
 	assert.Contains(t, string(shown.Record.Body), "<text>", "escaping would make long texts much longer")
-	assert.Positive(t, s.number(`SELECT body_size FROM record`))
+	assert.Positive(t, s.Number(`SELECT body_size FROM record`))
 	assert.Equal(t, "running", s.turn(turn).Status)
 	assert.True(t, before.Equal(s.row().UpdatedAt), "only a prompt and the end of a turn change it")
 }
@@ -145,7 +145,7 @@ func TestRecords_TurnEndWithNumbersThatDoNotFit_IsStoredWithoutThem(t *testing.T
 			s := newSite(t, sessions.Options{})
 			turn := s.startTurn()
 			s.report(protocol.DurableRecord{Seq: 1, TurnID: turn, At: reportedAt, Kind: "turn_end", Body: json.RawMessage(tt.body)})
-			assert.JSONEq(t, tt.want, s.text(`SELECT body::text FROM record`))
+			assert.JSONEq(t, tt.want, s.Text(`SELECT body::text FROM record`))
 			assert.JSONEq(t, tt.want, string(last[protocol.RecordPush](s).Record.Body))
 			assert.Equal(t, "completed", s.turn(turn).Status)
 			assert.Equal(t, tt.hasUsage, s.turn(turn).Usage != nil)
@@ -319,7 +319,7 @@ func TestRecords_ThatConflict_AreSkippedAndConfirmed(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	other := s.addSession(s.machine.id)
 	elsewhere := ids.New()
-	s.execute(`INSERT INTO turn (id, session_id, number, status, started_at) VALUES ($1, $2, 1, 'running', now())`, elsewhere, other)
+	s.Execute(`INSERT INTO turn (id, session_id, number, status, started_at) VALUES ($1, $2, 1, 'running', now())`, elsewhere, other)
 	turn := s.startTurn()
 	s.report(message(1, turn, "n1"), requested(2, turn, "a1"), answered(3, turn, "a1", "yes"), requested(4, turn, "a2"))
 
@@ -343,7 +343,7 @@ func TestRecords_ThatConflict_AreSkippedAndConfirmed(t *testing.T) {
 	}
 	assert.Equal(t, "answered", s.approval("a1").Status)
 	assert.Equal(t, "pending", s.approval("a2").Status)
-	assert.Equal(t, 2, s.number(`SELECT count(*) FROM turn`))
+	assert.Equal(t, 2, s.Number(`SELECT count(*) FROM turn`))
 
 	// They do not keep the others of the same message from being stored.
 	batch := []protocol.DurableRecord{message(6, turn, "n6")}
@@ -422,7 +422,7 @@ func TestRecords_TheDatabaseBreaksOff_IsNotConfirmedAndCanComeAgain(t *testing.T
 			s.report(batch...)
 			assert.Len(t, s.stored(), len(batch))
 			assert.Equal(t, "completed", s.turn(turn).Status)
-			assert.Equal(t, 2, s.number(`SELECT count(*) FROM approval`))
+			assert.Equal(t, 2, s.Number(`SELECT count(*) FROM approval`))
 		})
 	}
 }
@@ -504,7 +504,7 @@ func TestRecords_OfASessionThatTheMachineDoesNotHave_AreRefused(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, &protocol.SessionGone{Type: protocol.SessionGoneTypeSessionGone, SessionID: id}, answer)
 	}
-	assert.Zero(t, s.number(`SELECT (SELECT count(*) FROM record) + (SELECT count(*) FROM turn)`))
+	assert.Zero(t, s.Number(`SELECT (SELECT count(*) FROM record) + (SELECT count(*) FROM turn)`))
 	assert.Empty(t, s.recorder.Events())
 }
 
@@ -558,7 +558,7 @@ func TestRecords_IDsOfAnyLength_AreToldApart(t *testing.T) {
 	}
 	long = long[:5000]
 	s.report(message(1, turn, long), message(2, turn, long+"x"), message(3, turn, long))
-	assert.Equal(t, 2, s.number(`SELECT count(*) FROM record`))
+	assert.Equal(t, 2, s.Number(`SELECT count(*) FROM record`))
 	assert.Equal(t, long+"x", *last[protocol.RecordPush](s).Record.MessageID)
 	s.report(requested(4, turn, long), requested(5, turn, long+"x"), requested(6, turn, long), answered(7, turn, long+"x", "yes"))
 	assert.Equal(t, "pending", s.approval(long).Status)
@@ -647,7 +647,7 @@ func TestSessions_OneConnectionToTheDatabase_IsEnough(t *testing.T) {
 	s.fail(s.cancel(turn), because(protocol.ErrorCodeNoTurnInProgress))
 	title := "a secret title"
 	require.NoError(t, s.info(protocol.SessionInfo{SessionID: s.session, Title: &title}))
-	s.execute(`INSERT INTO session_tombstone (session_id, machine_id, created_at) VALUES ($1, $2, now())`, ids.New(), s.machine.id)
+	s.Execute(`INSERT INTO session_tombstone (session_id, machine_id, created_at) VALUES ($1, $2, now())`, ids.New(), s.machine.id)
 	require.NoError(t, s.sessions.ClearTombstones(t.Context(), s.machine.id))
 	assert.Equal(t, "interrupted", s.turn(turn).Status)
 }
@@ -681,7 +681,7 @@ func TestSessions_EverythingAtOnce_EndsEachTurnOnce(t *testing.T) {
 		for range all {
 			require.NoError(t, testutil.Receive(t, "a report", results))
 		}
-		assert.Equal(t, 1, s.number(`SELECT count(*) FROM record WHERE turn_id = $1 AND kind = 'turn_end'`, turn))
+		assert.Equal(t, 1, s.Number(`SELECT count(*) FROM record WHERE turn_id = $1 AND kind = 'turn_end'`, turn))
 	}
 	// The pages were told in the order of the ids.
 	previous := int64(0)
@@ -691,7 +691,7 @@ func TestSessions_EverythingAtOnce_EndsEachTurnOnce(t *testing.T) {
 			previous = m.Record.ID
 		}
 	}
-	assert.Equal(t, rounds, s.number(`SELECT count(*) FROM turn WHERE ended_at IS NOT NULL`))
+	assert.Equal(t, rounds, s.Number(`SELECT count(*) FROM turn WHERE ended_at IS NOT NULL`))
 }
 
 func (s *site) result(commandID string, detail protocol.ErrorDetail) error {

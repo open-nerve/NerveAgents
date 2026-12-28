@@ -50,13 +50,17 @@ func (s *Service) changeOption(ctx context.Context, sessionID string, option pro
 			}
 			return c.chooseOption(ctx, option, value)
 		}
-		to, err := c.target(ctx, before)
+		place, err := c.place(ctx)
 		if err != nil {
 			return err
 		}
-		running, err = s.commands.Start(ctx, c.tx, to.machineID, &sessionID, protocol.CommandKindSetOption, protocol.SetOptionParams{
-			SessionID: sessionID, Agent: protocol.AgentKind(before.Agent), Cwd: to.cwd, NativeSessionID: *before.NativeSessionID,
-			Options: to.chosen, Option: option, Value: value,
+		chosen, err := chosenOptions(before.ChosenOptions)
+		if err != nil {
+			return err
+		}
+		running, err = s.commands.Start(ctx, c.tx, place.MachineID, &sessionID, protocol.CommandKindSetOption, protocol.SetOptionParams{
+			SessionID: sessionID, Agent: protocol.AgentKind(before.Agent), Cwd: place.Path, NativeSessionID: *before.NativeSessionID,
+			Options: chosen, Option: option, Value: value,
 		})
 		return err
 	})
@@ -68,6 +72,8 @@ func (s *Service) changeOption(ctx context.Context, sessionID string, option pro
 			return protocol.Session{}, err
 		}
 	}
+	ctx, cancel := context.WithTimeout(ctx, s.options.Timeout) // it does not end by itself, see idempotency.Wrap
+	defer cancel()
 	return s.Get(ctx, sessionID)
 }
 

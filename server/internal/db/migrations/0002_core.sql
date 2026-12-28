@@ -113,8 +113,10 @@ CREATE TABLE idempotency_key (
     request_hash bytea NOT NULL,
     created_at   timestamptz NOT NULL,
     status       integer,       -- NULL until the first request has been answered
-    body         bytea
+    body         bytea,
+    session_id   text REFERENCES session ON DELETE CASCADE  -- the one that the request is about, whose title can be in the body
 );
+CREATE INDEX idempotency_key_by_session ON idempotency_key (session_id);
 CREATE TABLE session_tombstone (
     session_id text PRIMARY KEY,
     machine_id text NOT NULL REFERENCES machine ON DELETE CASCADE,

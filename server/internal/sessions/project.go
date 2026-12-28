@@ -21,15 +21,11 @@ import (
 
 // This file is about the sessions of a project: which there are, and new ones.
 
-func projectNotFound() error {
-	return apierr.New(protocol.ErrorCodeProjectNotFound, "project not found")
-}
-
 // List returns the sessions of the project, the one that was used last first. If
 // there is no such project, the error is project_not_found.
 func (s *Service) List(ctx context.Context, projectID string) (protocol.SessionList, error) {
 	if !ids.Valid(projectID) {
-		return protocol.SessionList{}, projectNotFound()
+		return protocol.SessionList{}, apierr.ProjectNotFound()
 	}
 	rows, err := s.store.Read().ListSessionsWithTurn(ctx, projectID)
 	if err != nil {
@@ -38,7 +34,7 @@ func (s *Service) List(ctx context.Context, projectID string) (protocol.SessionL
 	// The project last: if it is there now, its sessions were there before.
 	_, err = s.store.Read().GetProject(ctx, projectID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return protocol.SessionList{}, projectNotFound()
+		return protocol.SessionList{}, apierr.ProjectNotFound()
 	}
 	if err != nil {
 		return protocol.SessionList{}, fmt.Errorf("read the project: %w", err)
@@ -93,7 +89,7 @@ func (s *Service) isClosed(projectID string) bool {
 // project_not_found and machine_not_found, also for those that are being deleted.
 func (s *Service) Create(ctx context.Context, projectID string, agent protocol.AgentKind, chosen protocol.ChosenOptions) (protocol.Session, error) {
 	if !ids.Valid(projectID) || s.isClosed(projectID) {
-		return protocol.Session{}, projectNotFound()
+		return protocol.Session{}, apierr.ProjectNotFound()
 	}
 	options, err := protocol.Marshal(chosen)
 	if err != nil {
@@ -128,14 +124,14 @@ func (s *Service) Create(ctx context.Context, projectID string, agent protocol.A
 func keepProjectFor(ctx context.Context, tx *store.Tx, id string, agent protocol.AgentKind) error {
 	project, err := tx.GetProject(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return projectNotFound()
+		return apierr.ProjectNotFound()
 	}
 	if err != nil {
 		return fmt.Errorf("read the project: %w", err)
 	}
 	machine, err := tx.GetMachine(ctx, project.MachineID)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && len(machine.CredentialHash) == 0 {
-		return apierr.New(protocol.ErrorCodeMachineNotFound, "machine not found")
+		return apierr.MachineNotFound()
 	}
 	if err != nil {
 		return fmt.Errorf("read the machine: %w", err)
@@ -148,7 +144,7 @@ func keepProjectFor(ctx context.Context, tx *store.Tx, id string, agent protocol
 		return fmt.Errorf("keep the project: %w", err)
 	}
 	if kept == 0 {
-		return projectNotFound()
+		return apierr.ProjectNotFound()
 	}
 	return nil
 }

@@ -290,6 +290,20 @@ func TestResult_SessionIsDeleted_IsOnlyConfirmed(t *testing.T) {
 	assert.Zero(t, s.count("command"))
 }
 
+// Deleting a machine takes minutes, and has the rows of its sessions.
+func TestResult_MachineIsBeingRemoved_DoesNotWait(t *testing.T) {
+	s := newSite(t, commands.Options{})
+	calls := s.finishes(protocol.CommandKindPrompt)
+	id := s.createPrompt()
+	s.execute(`UPDATE machine SET credential_hash = ''`)
+	release := testutil.NewConsole(t, s.pool).Lock(`DELETE FROM machine`)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	assert.NoError(t, s.commands.HandleResult(ctx, s.machine.id, ok(id, `{"nativeSessionId":"n"}`)))
+	assert.Empty(t, calls.all())
+	release()
+}
+
 // What OnFinished writes to the session, and publishes, has its place among all
 // other writes to it.
 func TestResult_OfASession_WaitsForOtherWriters(t *testing.T) {
