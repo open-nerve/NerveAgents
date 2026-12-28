@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"log/slog"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -70,6 +73,77 @@ func TestOpenRedis_ClientLibraryMessagesGoToTheStructuredLog(t *testing.T) {
 
 	require.ErrorContains(t, err, "connection refused")
 	assert.Contains(t, logged.String(), `"msg":"redis client"`)
+}
+
+// redisThatStops is a Redis that sends a message in two parts, the second one once
+// proceed is closed, and then the message "whole". It returns its address.
+func redisThatStops(t *testing.T, first, second string, proceed <-chan struct{}) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	serve := func(conn net.Conn) {
+		defer func() { _ = conn.Close() }()
+		in := bufio.NewScanner(conn)
+		for in.Scan() { // the client writes each word of a command on a line of its own
+			answer := ""
+			switch strings.ToLower(in.Text()) {
+			case "hello":
+				answer = "%1\r\n+proto\r\n:3\r\n"
+			case "ping":
+				answer = "+PONG\r\n"
+			case "client":
+				answer = "+OK\r\n"
+			case "subscribe":
+				answer = ">3\r\n+subscribe\r\n+channel\r\n:1\r\n" +
+					fmt.Sprintf(">3\r\n+message\r\n+channel\r\n$%d\r\n%s", len(first+second), first)
+			}
+			if _, err := io.WriteString(conn, answer); err != nil {
+				return
+			}
+			if answer != "" && strings.ToLower(in.Text()) == "subscribe" {
+				select {
+				case <-proceed:
+				case <-t.Context().Done():
+					return
+				}
+				_, _ = io.WriteString(conn, second+"\r\n>3\r\n+message\r\n+channel\r\n+whole\r\n")
+			}
+		}
+	}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go serve(conn)
+		}
+	}()
+	return listener.Addr().String()
+}
+
+// After a break in the middle of a message, the client library takes the rest for
+// something else, and logs what it cannot understand by itself.
+func TestOpenRedis_AMessageIsCutInHalf_TheLibraryDoesNotLogIt(t *testing.T) {
+	logged := testutil.CaptureLog(t)
+	proceed := make(chan struct{})
+	client, err := openRedis(t.Context(), "redis://"+redisThatStops(t, "secret-1", ">secret-2", proceed))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, client.Close()) }()
+	channel := client.Subscribe(t.Context(), "channel")
+	defer func() { _ = channel.Close() }()
+	_, err = channel.ReceiveTimeout(t.Context(), 10*time.Second) // that it is subscribed
+	require.NoError(t, err)
+
+	_, err = channel.ReceiveTimeout(t.Context(), 10*time.Millisecond)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	close(proceed)
+	message, err := channel.ReceiveTimeout(t.Context(), 10*time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, "whole", message.(*redis.Message).Payload, "the library has only logged that something is wrong")
+	assert.Contains(t, logged.String(), "push: error reading push notification")
+	assert.NotContains(t, logged.String(), "secret")
 }
 
 func TestOpenRedis_InvalidURL_ErrorHidesPassword(t *testing.T) { // 重点检查 2

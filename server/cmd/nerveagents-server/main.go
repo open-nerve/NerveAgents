@@ -22,6 +22,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/app"
 	"github.com/open-nerve/nerveagents/server/internal/config"
 	"github.com/open-nerve/nerveagents/server/internal/db"
+	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
 
@@ -153,15 +154,7 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 	return errors.Join(err, application.Close(closeCtx))
 }
 
-// The redis client library prints its own messages as plain text unless it is
-// given a logger.
-func init() { redis.SetLogger(redisLogger{}) }
-
-type redisLogger struct{}
-
-func (redisLogger) Printf(ctx context.Context, format string, args ...any) {
-	slog.WarnContext(ctx, "redis client", "detail", fmt.Sprintf(format, args...))
-}
+func init() { redis.SetLogger(logsafe.RedisLogger{}) }
 
 // openRedis returns a client for the server at rawURL, after checking that it
 // answers.

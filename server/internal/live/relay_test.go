@@ -1,12 +1,11 @@
 package live
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"log/slog"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/open-nerve/nerveagents/server/internal/ids"
+	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
@@ -30,13 +30,7 @@ const (
 )
 
 // The messages of the library count too, as in the real server.
-func init() { redis.SetLogger(libraryLogger{}) }
-
-type libraryLogger struct{}
-
-func (libraryLogger) Printf(_ context.Context, format string, args ...any) {
-	slog.Warn("redis client", "detail", fmt.Sprintf(format, args...))
-}
+func init() { redis.SetLogger(logsafe.RedisLogger{}) }
 
 // eager tries again very soon.
 func eager() limits {
@@ -53,7 +47,8 @@ type line struct {
 	mu      sync.Mutex
 	options redis.Options // of where it leads now
 	conns   []net.Conn
-	held    bool // whatever is sent gets lost on the way, so that nothing is answered
+	held    bool   // whatever is sent gets lost on the way, so that nothing is answered
+	split   string // when this arrives, the line falls silent just before it for once
 	dials   int
 	writes  int
 }
@@ -92,6 +87,20 @@ func (l *line) cut() {
 	}
 }
 
+// splitBefore has the next message that contains text arrive in two parts, the second
+// one beginning with text, with a long silence in between.
+func (l *line) splitBefore(text string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.split = text
+}
+
+func (l *line) hasSplit() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.split == ""
+}
+
 func (l *line) written() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -116,15 +125,40 @@ func (l *line) dial(ctx context.Context, network, _ string) (net.Conn, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.conns = append(l.conns, conn)
-	return heldConn{conn, l}, nil
+	return &heldConn{Conn: conn, line: l}, nil
 }
 
 type heldConn struct {
 	net.Conn
-	line *line
+	line   *line
+	silent bool   // the next Read waits for longer than it may
+	rest   []byte // that comes after that
 }
 
-func (c heldConn) Write(p []byte) (int, error) {
+func (c *heldConn) Read(p []byte) (int, error) {
+	if c.silent {
+		c.silent = false
+		return 0, os.ErrDeadlineExceeded
+	}
+	if len(c.rest) > 0 {
+		n := copy(p, c.rest)
+		c.rest = c.rest[n:]
+		return n, nil
+	}
+	n, err := c.Conn.Read(p)
+	c.line.mu.Lock()
+	defer c.line.mu.Unlock()
+	if c.line.split != "" {
+		if first, _, found := bytes.Cut(p[:n], []byte(c.line.split)); found {
+			c.line.split, c.silent = "", true
+			c.rest = bytes.Clone(p[len(first):n])
+			return len(first), nil
+		}
+	}
+	return n, err
+}
+
+func (c *heldConn) Write(p []byte) (int, error) {
 	c.line.mu.Lock()
 	c.line.writes++
 	held := c.line.held
@@ -247,15 +281,3 @@ func TestRelay_RedisIsNotThere_WhatIsPublishedIsDropped(t *testing.T) {
 	assert.Empty(t, r.queue)
 	require.NoError(t, r.Close(), "for the second time")
 }
-
-// Redis can answer that it does not know a command, together with that command.
-func TestReason_DoesNotQuoteWhatRedisSays(t *testing.T) {
-	said := refusal("ERR unknown command 'publish', with args beginning with: 'a secret'")
-	assert.Equal(t, "refused by redis: ERR", reason(fmt.Errorf("publish: %w", said)))
-	assert.Equal(t, "no way", reason(errors.New("no way")))
-}
-
-type refusal string
-
-func (r refusal) Error() string { return string(r) }
-func (refusal) RedisError()     {}

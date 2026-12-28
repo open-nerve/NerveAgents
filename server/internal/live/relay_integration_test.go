@@ -145,6 +145,28 @@ func TestRelay_WhatIsNotLiveContent_IsNotDelivered(t *testing.T) {
 	assert.NotContains(t, log.String(), "secret")
 }
 
+// If the line falls silent for too long in the middle of a message, the library has
+// already taken the first part, and reads the second one as an answer of Redis. What
+// it makes of that depends on the first character, and nearly all of its errors quote
+// the text.
+func TestRelay_AMessageIsCutInHalf_NothingOfItIsLogged(t *testing.T) {
+	log := testutil.CaptureLog(t)
+	l := newLine(t, testutil.StartRedis(t))
+	r := l.relay(eager())
+	for _, first := range `x>-+:$*%~=#,(_!|` {
+		r.works()
+		second := string(first) + "secret-2 and more"
+		l.splitBefore(second)
+		r.Publish(delta("s1", "secret-1 "+second))
+		require.Eventually(t, l.hasSplit, timeout, time.Millisecond)
+	}
+	r.works()
+	assert.Contains(t, log.String(), stopped)
+	for line := range strings.Lines(log.String()) {
+		assert.NotContains(t, line, "secret")
+	}
+}
+
 func TestRelay_RedisRefusesToSend_IsLoggedOnce(t *testing.T) {
 	log := testutil.CaptureLog(t)
 	l := newLine(t, testutil.StartRedis(t))

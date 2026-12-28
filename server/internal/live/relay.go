@@ -7,16 +7,15 @@ package live
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
 
@@ -173,10 +172,10 @@ func (r *Relay) follow() (lasted time.Duration, err error) {
 	// The library does not look at the context while it waits for a message.
 	defer context.AfterFunc(r.ctx, func() { _ = subscription.Close() })()
 	if err := subscription.Subscribe(r.ctx, channel); err != nil {
-		return 0, fmt.Errorf("subscribe: %w", err)
+		return 0, err
 	}
 	if _, err := subscription.ReceiveTimeout(r.ctx, r.limits.quiet); err != nil { // that it is done
-		return 0, fmt.Errorf("subscribe: %w", err)
+		return 0, err
 	}
 
 	ctx, cancel := context.WithCancel(r.ctx)
@@ -196,10 +195,10 @@ func (r *Relay) follow() (lasted time.Duration, err error) {
 		case errors.As(err, &silence) && silence.Timeout() && !asked:
 			asked = true
 			if err := subscription.Ping(r.ctx); err != nil {
-				return time.Since(began), fmt.Errorf("ask for a sign of life: %w", err)
+				return time.Since(began), err
 			}
 		default:
-			return time.Since(began), fmt.Errorf("receive: %w", err)
+			return time.Since(began), err
 		}
 	}
 }
@@ -243,19 +242,8 @@ func (r *Relay) report(ctx context.Context, err error) {
 	}
 	r.failing = err != nil
 	if r.failing {
-		slog.Warn("redis does not answer", "consequence", "pages show text only once it is complete", "error", reason(err))
+		slog.Warn("redis does not answer", "consequence", "pages show text only once it is complete", "error", logsafe.Redis(err))
 	} else {
 		slog.Info("redis answers again")
 	}
-}
-
-// reason returns the text of err without what Redis says after the first word, the
-// kind of the error: Redis may quote the command.
-func reason(err error) string {
-	var refused redis.Error
-	if errors.As(err, &refused) {
-		kind, _, _ := strings.Cut(refused.Error(), " ")
-		return "refused by redis: " + kind
-	}
-	return err.Error()
 }
