@@ -4,6 +4,8 @@ package store_test
 
 import (
 	"context"
+	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,11 +28,17 @@ type unsure struct {
 	store     *store.Store
 	published messages
 	unknown   int // how often OnOutcomeUnknown was called
+	log       *testutil.Log
 }
 
 func newUnsure(t *testing.T) *unsure {
-	u := &unsure{t: t, pool: testutil.NewDB(t)}
-	newSessions(t, u.pool, "s")
+	pool := testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	return newUnsureOn(t, pool)
+}
+
+func newUnsureOn(t *testing.T, pool *pgxpool.Pool) *unsure {
+	u := &unsure{t: t, pool: pool, log: testutil.CaptureLog(t)}
 	u.store = store.New(u.line.Pool(t, u.pool, 2), publisherFunc(u.published.add))
 	u.store.OnOutcomeUnknown(func() { u.unknown++ })
 	t.Cleanup(func() { assert.Zero(t, u.unknown, "called for something that is known") })
@@ -147,10 +155,47 @@ func TestInSession_TheServerStops_TheDatabaseIsAskedOnce(t *testing.T) {
 	assert.Equal(t, "2", u.title())
 }
 
+// It does not refuse, it says nothing. A stop has 30 seconds for everything.
+func TestInSession_TheServerStopsWhileTheDatabaseIsSilent_DoesNotWaitLong(t *testing.T) {
+	pool := testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	cfg := pool.Config()
+	dial, silent, asked, over := cfg.ConnConfig.DialFunc, atomic.Bool{}, make(chan struct{}, 100), make(chan struct{})
+	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if silent.Load() {
+			asked <- struct{}{}
+			select {
+			case <-ctx.Done():
+			case <-over:
+			}
+			return nil, net.ErrClosed
+		}
+		return dial(ctx, network, addr)
+	}
+	hanging, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(hanging.Close)
+	defer close(over)
+	u := newUnsureOn(t, hanging)
+	u.store.SetEndTimeout(time.Minute)
+
+	ctx, stop := testutil.Stoppable(t)
+	u.line.AtCommit(func(c *testutil.LineConn) {
+		silent.Store(true)
+		_ = c.Close()
+	})
+	written := make(chan error, 1)
+	go func() { written <- u.write(ctx, "1") }()
+	testutil.Receive(t, "a question that has no answer", asked)
+	stop()
+	u.requireUnknown(testutil.Receive(t, "the end of the transaction", written)) // for which it waits no minute
+}
+
 // requireUnknown checks that nobody can take the error for anything else, that nothing was
 // published, and that this was said once.
 func (u *unsure) requireUnknown(err error) {
 	u.t.Helper()
+	assert.Contains(u.t, u.log.String(), "nobody knows whether a commit was carried out")
 	require.ErrorIs(u.t, err, store.ErrOutcomeUnknown)
 	assert.NotErrorIs(u.t, err, context.Canceled)
 	assert.NotErrorIs(u.t, err, context.DeadlineExceeded)

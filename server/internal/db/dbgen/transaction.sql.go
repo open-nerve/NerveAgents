@@ -9,27 +9,46 @@ import (
 	"context"
 )
 
-const getTransactionID = `-- name: GetTransactionID :one
+const getTransactionMark = `-- name: GetTransactionMark :one
 
-SELECT COALESCE(pg_current_xact_id_if_assigned()::text, '')::text AS id
+SELECT COALESCE(EXTRACT(epoch FROM pg_stat_get_bgwriter_stat_reset_time())::text, '')::text AS statistics_since,
+    COALESCE(pg_current_xact_id_if_assigned()::text, '')::text AS id
 `
 
+type GetTransactionMarkRow struct {
+	StatisticsSince string
+	ID              string
+}
+
 // What has become of a transaction whose connection broke during the commit.
-// The id of the transaction, or nothing if it has not changed anything yet.
-func (q *Queries) GetTransactionID(ctx context.Context) (string, error) {
-	row := q.db.QueryRow(ctx, getTransactionID)
-	var id string
-	err := row.Scan(&id)
-	return id, err
+//
+// An id alone does not tell that. If PostgreSQL crashes before the id is on the disk, it
+// gives the same id to another transaction afterwards. But a crash also resets all
+// statistics, which an orderly restart does not. So the time of the last reset shows
+// whether there was a crash in between. All of them have the same; sqlc knows this one.
+// The id of the transaction, or nothing if it has not changed anything yet, and that time.
+func (q *Queries) GetTransactionMark(ctx context.Context) (GetTransactionMarkRow, error) {
+	row := q.db.QueryRow(ctx, getTransactionMark)
+	var i GetTransactionMarkRow
+	err := row.Scan(&i.StatisticsSince, &i.ID)
+	return i, err
 }
 
 const getTransactionStatus = `-- name: GetTransactionStatus :one
-SELECT COALESCE(pg_xact_status($1::text::xid8), '')::text AS status
+SELECT (CASE WHEN EXTRACT(epoch FROM pg_stat_get_bgwriter_stat_reset_time())::text = $1::text
+    THEN COALESCE(pg_xact_status($2::text::xid8), '') ELSE 'forgotten' END)::text AS status
 `
 
-// 'committed', 'aborted' or 'in progress'. The database remembers it for long enough.
-func (q *Queries) GetTransactionStatus(ctx context.Context, id string) (string, error) {
-	row := q.db.QueryRow(ctx, getTransactionStatus, id)
+type GetTransactionStatusParams struct {
+	StatisticsSince string
+	ID              string
+}
+
+// 'committed', 'aborted' or 'in progress', which the database remembers for long enough, or
+// 'forgotten' if it has crashed since. It is one statement, so that no crash fits in
+// between. After a crash the id must not even be looked for: it can be in the future.
+func (q *Queries) GetTransactionStatus(ctx context.Context, arg GetTransactionStatusParams) (string, error) {
+	row := q.db.QueryRow(ctx, getTransactionStatus, arg.StatisticsSince, arg.ID)
 	var status string
 	err := row.Scan(&status)
 	return status, err

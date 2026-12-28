@@ -28,9 +28,9 @@ var ErrNotFound = errors.New("not found")
 var ErrMachineRemoved = fmt.Errorf("the machine is being removed: %w", ErrNotFound)
 
 // ErrOutcomeUnknown means that nobody knows whether a transaction was carried out: the
-// commit had no answer, and the database could not be asked for it either. So this is
-// neither a refusal nor a failure after which something can be tried again. After every
-// other error of a transaction, nothing has changed.
+// commit had no answer, and the database could not be asked for it either, or has crashed
+// and does not know. So this is neither a refusal nor a failure after which something can
+// be tried again. After every other error of a transaction, nothing has changed.
 var ErrOutcomeUnknown = errors.New("nobody knows whether this was carried out")
 
 // Store gives access to the database and passes events on once they are true.
@@ -146,21 +146,23 @@ func (s *Store) commit(ctx context.Context, fn func(*Tx) error) (*Tx, error) {
 	if err := fn(tx); err != nil {
 		return nil, err
 	}
-	var id string // to ask for it later
-	err = end(func(ctx context.Context) (err error) { id, err = tx.GetTransactionID(ctx); return err })
+	var ours dbgen.GetTransactionMarkRow // to ask for it later
+	err = end(func(ctx context.Context) (err error) { ours, err = tx.GetTransactionMark(ctx); return err })
 	if err != nil {
 		return nil, fmt.Errorf("get the id of the transaction: %w", err)
 	}
 	if err := end(conn.Commit); err != nil {
-		if id == "" { // it has not changed anything
+		if ours.ID == "" { // it has not changed anything
 			return nil, fmt.Errorf("commit: %w", err)
 		}
-		switch s.outcomeOf(ctx, id) {
+		switch outcome := s.outcomeOf(ctx, ours); outcome {
 		case committed:
 			slog.Warn("a commit was carried out, but its answer was lost", "error", logsafe.Error(err))
 		case aborted:
 			return nil, fmt.Errorf("commit: %w", err)
 		default:
+			// Here, as whoever gets the error may be cut off before it can say why.
+			slog.Error("nobody knows whether a commit was carried out", "error", logsafe.Error(err), "outcome", outcome)
 			s.onUnknown()
 			// Only the text of the cause. Callers look for refusals in an error, and for
 			// the end of a context, and must not find one here.
@@ -170,33 +172,53 @@ func (s *Store) commit(ctx context.Context, fn func(*Tx) error) (*Tx, error) {
 	return tx, nil
 }
 
-// What PostgreSQL says of a transaction that has ended.
+// What is known of a transaction whose commit had no answer.
 const (
 	committed = "committed"
 	aborted   = "aborted"
+	forgotten = "forgotten" // PostgreSQL has crashed since, see transaction.sql
+	notAsked  = "the database cannot be asked"
 )
 
-// outcomeOf asks for a transaction whose commit had no answer, and returns committed,
-// aborted, or anything else if that cannot be found out. The database may still be busy
-// with it, or start again. When the server stops, it is asked only once.
+// lastQuestion is how long asking for a transaction may take once the server stops. The
+// database answers at once, or it is not there.
+const lastQuestion = time.Second
+
+// outcomeOf asks for a transaction whose commit had no answer, and returns one of the above,
+// or what else PostgreSQL has said last. The database may still be busy with it, or start
+// again. When the server stops, it is asked only once more.
 //
 // Without this, a request that has been carried out would be answered with an error, and
 // carried out a second time when the client repeats it. What it has changed would not be
 // published, and its command not be sent.
-func (s *Store) outcomeOf(ctx context.Context, id string) string {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.endTimeout)
+func (s *Store) outcomeOf(ctx context.Context, ours dbgen.GetTransactionMarkRow) string {
+	ask := func(ctx context.Context) (status string, known bool) {
+		status, err := s.Read().GetTransactionStatus(ctx, dbgen.GetTransactionStatusParams(ours))
+		if err != nil {
+			return notAsked, false
+		}
+		return status, status == committed || status == aborted || status == forgotten
+	}
+	untilItStops, cancel := context.WithTimeout(stopping.Detach(ctx), s.endTimeout)
 	defer cancel()
-	for {
-		status, err := s.Read().GetTransactionStatus(ctx, id)
-		if err == nil && (status == committed || status == aborted) || stopping.Now(ctx) {
+	last := notAsked
+	for untilItStops.Err() == nil {
+		status, known := ask(untilItStops)
+		if known {
 			return status
 		}
+		last = status
 		select {
 		case <-time.After(20 * time.Millisecond):
-		case <-ctx.Done():
-			return ""
+		case <-untilItStops.Done():
 		}
 	}
+	if stopping.Now(ctx) {
+		once, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(lastQuestion, s.endTimeout))
+		defer cancel()
+		last, _ = ask(once)
+	}
+	return last
 }
 
 // InSession runs fn as Tx does, while nobody else writes to the session, and

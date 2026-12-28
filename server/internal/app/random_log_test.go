@@ -183,7 +183,8 @@ func (l *life) explains(line logLine, skipped map[written]bool) bool {
 	case brokenConnection.MatchString(line.text) && slices.ContainsFunc(l.broken, line.time.After):
 		// A connection to the database has broken.
 		return true
-	case line.text == settledAnew && (l.wasWithoutDatabase() || ending):
+	case (line.text == settledAnew || strings.HasPrefix(line.text, "nobody knows whether a commit was carried out: ")) &&
+		(l.wasWithoutDatabase() || ending):
 		// It was without its database for too long, or was stopping, when it asks only once.
 		return true
 	case line.text == cutInTwo && l.server.round.wire.Split() > 0:
