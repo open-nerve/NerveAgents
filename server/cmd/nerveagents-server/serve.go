@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -21,13 +20,14 @@ import (
 // Once closeApp has returned, a connection can only be open because its client does not
 // send the rest of a request or does not take the rest of an answer. Anybody can make such
 // connections. So after linger they are closed, and that is no failure.
-func serve(ctx, over context.Context, linger time.Duration, listener net.Listener, server *http.Server, closeApp func() error) error {
+//
+// failed is why the listener has failed, and left what closeApp has returned.
+func serve(ctx, over context.Context, linger time.Duration, listener net.Listener, server *http.Server, closeApp func() error) (failed, left error) {
 	unused := &unusedConns{open: map[net.Conn]struct{}{}}
 	server.ConnState = unused.note
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
 
-	var failed, notClosed error
 	select {
 	case err := <-served:
 		failed = fmt.Errorf("serve: %w", err)
@@ -40,7 +40,7 @@ func serve(ctx, over context.Context, linger time.Duration, listener net.Listene
 	defer giveUp()
 	var ending sync.WaitGroup
 	ending.Go(func() {
-		notClosed = closeApp()
+		left = closeApp()
 		time.AfterFunc(linger, giveUp)
 	})
 	ending.Go(func() {
@@ -51,7 +51,7 @@ func serve(ctx, over context.Context, linger time.Duration, listener net.Listene
 	})
 	unused.close()
 	ending.Wait()
-	return errors.Join(failed, notClosed)
+	return failed, left
 }
 
 // unusedConns are the connections on which no request has come yet. Browsers open some
@@ -85,14 +85,20 @@ func (u *unusedConns) close() {
 	}
 }
 
-// within waits until end has returned, but not longer than ctx.
-func within(ctx context.Context, what string, end func()) error {
+// within waits until end has returned, but not longer than ctx. If that has ended before,
+// something else has used up the time, so end still has a moment.
+func within(ctx context.Context, moment time.Duration, what string, end func()) error {
 	ended := make(chan struct{})
 	go func() { defer close(ended); end() }()
 	select {
 	case <-ended:
 		return nil
 	case <-ctx.Done():
+	}
+	select {
+	case <-ended:
+		return nil
+	case <-time.After(moment):
 		return fmt.Errorf("%s have not ended: %w", what, ctx.Err())
 	}
 }

@@ -7,14 +7,17 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -204,6 +207,103 @@ func TestRun_DatabaseNewerThanProgram_TellsToUpgrade(t *testing.T) {
 	assertStartupFailure(t, stderr.String(), "the database is newer than this program", "upgrade nerveagents-server")
 }
 
+// The errors of PostgreSQL quote what is in the database.
+func TestRun_StartFailsInTheDatabase_DoesNotQuoteIt(t *testing.T) {
+	const refuse = ` LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'my secret'; END $$`
+	for name, tc := range map[string]struct {
+		database func(t *testing.T) *pgxpool.Pool
+		refuse   []string
+		problem  string
+	}{
+		"while it is brought up to date": {
+			func(t *testing.T) *pgxpool.Pool {
+				pool, err := db.Open(t.Context(), testutil.EmptyDB(t))
+				require.NoError(t, err)
+				t.Cleanup(pool.Close)
+				return pool
+			},
+			[]string{
+				`CREATE FUNCTION refuse() RETURNS event_trigger` + refuse,
+				`CREATE EVENT TRIGGER refuse ON ddl_command_start EXECUTE FUNCTION refuse()`,
+			},
+			"cannot bring the database up to date",
+		},
+		"while the commands are recovered": {
+			testutil.NewDB,
+			[]string{
+				`CREATE FUNCTION refuse() RETURNS trigger` + refuse,
+				`CREATE TRIGGER refuse BEFORE UPDATE ON command EXECUTE FUNCTION refuse()`,
+			},
+			"cannot prepare the server",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := tc.database(t)
+			for _, statement := range tc.refuse {
+				testutil.NewConsole(t, pool).Execute(statement)
+			}
+			var stderr bytes.Buffer
+			assert.Equal(t, 1, runServer(t, serverEnv(pool.Config().ConnString(), testutil.StartRedis(t), "127.0.0.1:0"), &stderr))
+			assertStartupFailure(t, stderr.String(), tc.problem, "error")
+			assert.Contains(t, stderr.String(), "SQLSTATE P0001")
+			assert.NotContains(t, stderr.String(), "secret")
+		})
+	}
+}
+
+// through returns the URL of the same database behind the network. While that is held,
+// nothing comes back from the database, not even the end of a connection.
+func through(t *testing.T, network *testutil.HeldNetwork, databaseURL string) string {
+	t.Helper()
+	database, err := url.Parse(databaseURL)
+	require.NoError(t, err)
+	address, listener := database.Host, network.Listen(listen(t))
+	t.Cleanup(func() { _ = listener.Close() })
+	pass := func(conn net.Conn) {
+		if behind, err := net.Dial("tcp", address); assert.NoError(t, err) {
+			go func() { _, _ = io.Copy(behind, conn); _ = behind.Close() }()
+			_, _ = io.Copy(conn, behind)
+		}
+		network.RLock()
+		defer network.RUnlock()
+		_ = conn.Close()
+	}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go pass(conn)
+		}
+	}()
+	database.Host = listener.Addr().String()
+	return database.String()
+}
+
+func TestRun_ToldToStopWhileTheDatabaseHangsAtTheStart_SaysWhatHasNotEnded(t *testing.T) {
+	testutil.RestoreLog(t)
+	pool, network := testutil.NewDB(t), &testutil.HeldNetwork{}
+	console := testutil.NewConsole(t, pool)
+	console.Lock(`LOCK TABLE goose_db_version`)
+	env := serverEnv(through(t, network, pool.Config().ConnString()), "redis://127.0.0.1:1/0", "127.0.0.1:0")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var log testutil.Log
+	exited := make(chan int, 1)
+	go func() {
+		exited <- run(ctx, env, &log, limits{stop: 50 * time.Millisecond, last: 50 * time.Millisecond})
+	}()
+	console.WaitForBlocked(1)
+
+	network.Lock()
+	defer network.Unlock()
+	cancel()
+	assert.Equal(t, 1, testutil.Receive(t, "the end of the program", exited))
+	assert.Contains(t, log.String(), "the connections to the database have not ended")
+	assert.Contains(t, log.String(), "server stopped before it had started")
+}
+
 // busyServer is the whole program with a machine, a page, and a request that waits for the
 // machine.
 type busyServer struct {
@@ -285,10 +385,11 @@ func TestRun_AStrangerNeverEndsARequest_StopsAllTheSame(t *testing.T) {
 }
 
 func TestRun_DoesNotStopInTime_SaysWhyAndEndsAllTheSame(t *testing.T) {
-	s := newBusyServer(t, limits{stop: time.Second, linger: time.Second})
+	s := newBusyServer(t, limits{stop: time.Second, linger: time.Second, last: 20 * time.Second})
 	s.stop()
 	assert.Equal(t, 1, testutil.Receive(t, "the end of the program", s.exited))
 	assert.Contains(t, s.log.String(), "the requests have not ended")
+	assert.NotContains(t, s.log.String(), "the connections to the database", "which have ended in the moment that is left for them")
 	// It is cut off now. Whether the answer still gets out is a matter of luck.
 	assert.Contains(t, []int{http.StatusGatewayTimeout, testutil.NoAnswer}, testutil.Receive(t, "the answer", s.waiting).Code)
 	testutil.NothingRunning(t, "internal/commands.") // which only a test can wait for

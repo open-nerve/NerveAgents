@@ -44,11 +44,14 @@ const (
 type limits struct {
 	stop   time.Duration // from the signal, or from what else ends the server, until nothing is left
 	linger time.Duration // of that, for connections on which no request is being answered any more
+	last   time.Duration // after stop, for the connections to the database if the rest has used up all of it
 }
 
-// defaults keep what we promise, which is 30 seconds. One second is for the last words
-// and the end of the process.
-func defaults() limits { return limits{stop: 29 * time.Second, linger: 3 * time.Second} }
+// defaults keep what we promise, which is 30 seconds. What is left of them is for the last
+// words and the end of the process.
+func defaults() limits {
+	return limits{stop: 29 * time.Second, linger: 3 * time.Second, last: 500 * time.Millisecond}
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -64,48 +67,51 @@ func main() {
 type startupError struct {
 	problem string
 	remedy  string
-	err     error
+	cause   string // the error, as it may be logged
 }
 
-func (e *startupError) Error() string { return e.problem + ": " + e.err.Error() }
-
-func (e *startupError) Unwrap() error { return e.err }
+func (e *startupError) Error() string { return e.problem + ": " + e.cause }
 
 // run starts the server and blocks until ctx is cancelled, and then until everything
 // has ended, for which there is l.stop. It returns the exit code of the process; if
 // that is not 0, something may still be going on.
-func run(ctx context.Context, getenv func(string) string, stderr io.Writer, l limits) int {
+func run(ctx context.Context, getenv func(string) string, stderr io.Writer, l limits) (code int) {
 	level := new(slog.LevelVar)
 	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(logger)
 
-	err := start(ctx, getenv, level, l)
-	var failed *startupError
+	failed, left := start(ctx, getenv, level, l)
+	var notStarted *startupError
 	switch {
-	case errors.As(err, &failed) && ctx.Err() != nil:
-		logger.Info("server stopped before it had started", "error", failed)
-		return 0
-	case errors.As(err, &failed):
-		logger.Error(failed.problem, "impact", "the server did not start", "remedy", failed.remedy, "error", failed.err)
-		return 1
-	case err != nil:
-		logger.Error("server stopped with an error", "error", err)
-		return 1
+	case errors.As(failed, &notStarted) && ctx.Err() != nil:
+		logger.Info("server stopped before it had started", "error", notStarted)
+	case errors.As(failed, &notStarted):
+		logger.Error(notStarted.problem, "impact", "the server did not start", "remedy", notStarted.remedy, "error", notStarted.cause)
+		code = 1
+	case failed != nil:
+		logger.Error("server stopped with an error", "error", logsafe.Error(failed))
+		code = 1
+	case left == nil:
+		logger.Info("server stopped")
 	}
-	logger.Info("server stopped")
-	return 0
+	if left != nil {
+		logger.Error("server stopped before everything had ended", "error", logsafe.Error(left))
+		code = 1
+	}
+	return code
 }
 
 // start reads the settings, connects to the dependencies and serves until ctx
-// is cancelled. A failure before it serves is a *startupError.
-func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar, l limits) (err error) {
+// is cancelled. failed is why it did not start, a *startupError, or did not go on. left is
+// what has not ended in time, whatever the reason to stop.
+func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar, l limits) (failed, left error) {
 	const fixConfig = "correct the environment variables named in the error, then start the server again"
 	cfg, err := config.Load(getenv)
 	if err != nil {
-		return &startupError{"invalid configuration", fixConfig, err}
+		return &startupError{"invalid configuration", fixConfig, err.Error()}, nil
 	}
 	if err := level.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
-		return &startupError{"invalid configuration", fixConfig, err}
+		return &startupError{"invalid configuration", fixConfig, err.Error()}, nil
 	}
 
 	// There is one time for all that has to end, and it begins once.
@@ -120,11 +126,11 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 	const fixDatabase = "check that PostgreSQL is running and reachable and that NA_DATABASE_URL is correct"
 	pool, err := db.Open(connectCtx, cfg.DatabaseURL)
 	if err != nil {
-		return &startupError{"cannot connect to the database", fixDatabase, err}
+		return &startupError{"cannot connect to the database", fixDatabase, err.Error()}, nil
 	}
 	defer func() {
 		begin()
-		err = errors.Join(err, within(over, "the connections to the database", pool.Close))
+		left = errors.Join(left, within(over, l.last, "the connections to the database", pool.Close))
 	}()
 
 	if err := db.Migrate(ctx, pool); err != nil {
@@ -132,19 +138,19 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 			return &startupError{
 				"the database is newer than this program",
 				"upgrade nerveagents-server to the version that last used this database, or a later one",
-				err,
-			}
+				logsafe.Error(err),
+			}, nil
 		}
 		return &startupError{
 			"cannot bring the database up to date",
 			"fix the cause in the error, for example missing database permissions, then start the server again",
-			err,
-		}
+			logsafe.Error(err),
+		}, nil
 	}
 
 	redisClient, err := openRedis(ctx, cfg.RedisURL)
 	if err != nil {
-		return &startupError{"cannot connect to redis", "check that Redis is running and reachable and that NA_REDIS_URL is correct", err}
+		return &startupError{"cannot connect to redis", "check that Redis is running and reachable and that NA_REDIS_URL is correct", err.Error()}, nil
 	}
 	defer func() {
 		if err := redisClient.Close(); err != nil {
@@ -159,18 +165,17 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 			return &startupError{
 				"the initial password is too weak",
 				"set NA_INITIAL_PASSWORD to 12 characters or more, at most 1,024 bytes of UTF-8 and not one character repeated, then start the server again",
-				err,
-			}
+				logsafe.Error(err),
+			}, nil
 		}
-		return &startupError{"cannot prepare the server", "fix the cause in the error, then start the server again", err}
+		return &startupError{"cannot prepare the server", "fix the cause in the error, then start the server again", logsafe.Error(err)}, nil
 	}
 
 	listener, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		begin()
-		return errors.Join(
-			&startupError{"cannot listen for HTTP requests", "free the address, or set NA_LISTEN_ADDR to another one", err},
-			application.Close(over))
+		return &startupError{"cannot listen for HTTP requests", "free the address, or set NA_LISTEN_ADDR to another one", err.Error()},
+			application.Close(over)
 	}
 	slog.Info("server listening", "address", listener.Addr().String(), "version", version)
 
