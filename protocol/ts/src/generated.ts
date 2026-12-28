@@ -11,6 +11,7 @@ export const ERROR_CODES: readonly ErrorCode[] = [
   'agent_not_installed',
   'agent_not_signed_in',
   'agent_version_too_old',
+  'agent_command_not_allowed',
   'turn_in_progress',
   'no_turn_in_progress',
   'session_not_found',
@@ -281,6 +282,7 @@ export interface NoticeBody {
     | 'agent_not_installed'
     | 'agent_not_signed_in'
     | 'agent_version_too_old'
+    | 'agent_command_not_allowed'
     | 'turn_in_progress'
     | 'no_turn_in_progress'
     | 'session_not_found'
@@ -534,6 +536,7 @@ export interface ErrorDetail {
     | 'agent_not_installed'
     | 'agent_not_signed_in'
     | 'agent_version_too_old'
+    | 'agent_command_not_allowed'
     | 'turn_in_progress'
     | 'no_turn_in_progress'
     | 'session_not_found'
@@ -957,6 +960,7 @@ export type ErrorCode =
   | 'agent_not_installed'
   | 'agent_not_signed_in'
   | 'agent_version_too_old'
+  | 'agent_command_not_allowed'
   | 'turn_in_progress'
   | 'no_turn_in_progress'
   | 'session_not_found'

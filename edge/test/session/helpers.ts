@@ -268,6 +268,7 @@ type StubSession = DriverSession & { push(event: DriverEvent): void; end(): void
 export function stubDriver(turn: Turn): AgentDriver {
   const options: SessionOptions = { model: null, effort: null, mode: null }
   return {
+    blockedCommands: [],
     detect: () => Promise.reject(new Error('not used')),
     listOptions: () => Promise.resolve(options),
     open() {

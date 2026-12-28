@@ -62,7 +62,8 @@ export interface Bench {
   readonly driver: AgentDriver
   /** agent 干活的目录，一开始是空的 */
   readonly dir: string
-  chat(opts?: { idleMs?: number }): Promise<Chat>
+  /** `driver` 换掉这一个会话用的驱动 */
+  chat(opts?: { idleMs?: number; driver?: AgentDriver }): Promise<Chat>
   /** 这一刻被检查的程序起的、还活着的进程 */
   processes(): Process[]
   /** 等到 `read` 有结果 */
@@ -437,6 +438,7 @@ export async function createBench(input: {
   const sessions: DriverSession[] = []
   const either = (other?: AbortSignal) => (other ? AbortSignal.any([signal, other]) : signal)
   const driver: AgentDriver = {
+    blockedCommands: input.driver.blockedCommands,
     async detect() {
       signal.throwIfAborted()
       return input.driver.detect()
@@ -459,9 +461,9 @@ export async function createBench(input: {
   }
   return {
     ...bench,
-    async chat({ idleMs = 600_000 } = {}) {
+    async chat({ idleMs = 600_000, driver: other = driver } = {}) {
       const state = join(root, `state-${chats.length + 1}`)
-      const chat = await startChat(bench, signal, state, idleMs)
+      const chat = await startChat({ ...bench, driver: other }, signal, state, idleMs)
       chats.push(chat)
       return chat
     },

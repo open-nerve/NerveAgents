@@ -93,6 +93,17 @@ function driverFor(deps: SessionManagerDeps, agent: AgentKind): AgentDriver {
   return driver
 }
 
+/** 不准的命令。适配器认命令时不分大小写，斜杠前后的空白都不算 */
+function refuseBlocked(text: string, blocked: readonly string[]): void {
+  const name = /^\s*\/\s*(\S+)/.exec(text)?.[1]?.toLowerCase()
+  if (name === undefined || !blocked.includes(name)) return
+  // 只说是哪个命令，不带用户写的别的内容
+  throw new EdgeError(
+    'agent_command_not_allowed',
+    `/${name} is not passed on: it touches the account that the agent CLI is signed in with`,
+  )
+}
+
 /** 等 `work` 的结果，但 `signal` 一中止就抛出它的 `reason`，不再等 */
 async function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   let leave = () => {}
@@ -541,6 +552,7 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
   return {
     async prompt(p) {
       signal.throwIfAborted()
+      refuseBlocked(p.text, driverFor(deps, p.agent).blockedCommands)
       return sessionOf(p.sessionId).prompt(p)
     },
 

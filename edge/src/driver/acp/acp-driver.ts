@@ -325,6 +325,7 @@ export function createAcpDriver(
   const signInMs = opts.signInTimeoutMs ?? SIGN_IN_TIMEOUT_MS
   const responseMs = opts.responseTimeoutMs ?? RESPONSE_TIMEOUT_MS
   return {
+    blockedCommands: profile.blockedCommands,
     detect: () => detectAgent(profile, { versionMs, signInMs }),
     async listOptions(cwd, signal) {
       await checkCli(profile, versionMs)

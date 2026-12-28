@@ -46,5 +46,7 @@ export function codexProfile(cfg: { cliPath?: string; adapterCommand?: string[] 
     env: {},
     minCliVersion: minimumCliVersion(),
     verifiedCliVersion: VERIFIED_CLI_VERSION,
+    // /status 的回答里有账号邮箱；/logout 让整台机器的 CLI 退出登录
+    blockedCommands: ['status', 'logout'],
   }
 }

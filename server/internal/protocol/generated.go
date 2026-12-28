@@ -577,6 +577,7 @@ type ErrorBody struct {
 type ErrorCode string
 
 const ErrorCodeAdapterExited ErrorCode = "adapter_exited"
+const ErrorCodeAgentCommandNotAllowed ErrorCode = "agent_command_not_allowed"
 const ErrorCodeAgentNotInstalled ErrorCode = "agent_not_installed"
 const ErrorCodeAgentNotSignedIn ErrorCode = "agent_not_signed_in"
 const ErrorCodeAgentVersionTooOld ErrorCode = "agent_version_too_old"

@@ -14,6 +14,8 @@ import type {
 export type ActivityStatus = ActivityEvent['status']
 
 export interface AgentDriver {
+  /** 见 `AgentProfile` 里的同名字段 */
+  readonly blockedCommands: readonly string[]
   detect(): Promise<AgentStatus>
   listOptions(cwd: string, signal?: AbortSignal): Promise<SessionOptions>
   open(input: {
@@ -82,4 +84,6 @@ export type AgentProfile = {
   env: Record<string, string>
   minCliVersion: string
   verifiedCliVersion: string
+  /** 会显示账号或者改登录状态的 `/` 命令，不带斜杠，小写。以它们开头的消息不交给 agent */
+  blockedCommands: string[]
 }

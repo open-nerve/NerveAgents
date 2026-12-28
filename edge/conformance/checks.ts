@@ -5,7 +5,7 @@ import { readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import process from 'node:process'
 import type { AgentKind, ChosenOptions, FileDiff, OptionChoice } from '@nerveagents/protocol'
-import type { DriverEvent } from '../src/driver/types.js'
+import type { AgentDriver, DriverEvent } from '../src/driver/types.js'
 import { EdgeError } from '../src/errors.js'
 import {
   expect,
@@ -21,6 +21,8 @@ const SHORT_MS = 10_000
 const LONG_COMMAND = 'sleep 120'
 /** 每次改动都要问的那一档，各家的编号不同 */
 const READ_ONLY: Record<AgentKind, string> = { codex: 'read-only' }
+/** 会显示账号或者改登录状态的命令 */
+const ACCOUNT_COMMANDS: Record<AgentKind, string[]> = { codex: ['status', 'logout'] }
 
 export type Check = { name: string; run(bench: Bench): Promise<void> }
 
@@ -149,6 +151,30 @@ async function listOptions({ driver, dir, processes }: Bench): Promise<void> {
   }
   expect(noProcess(processes()), 'listing the options leaves no process behind')
   expect((await readdir(dir)).length === 0, 'listing the options leaves the directory empty')
+}
+
+async function blockedCommands(bench: Bench): Promise<void> {
+  // 用一个打不开会话的驱动：我们的程序就算没拦住，这些命令也到不了真的 agent
+  let opened = 0
+  const driver: AgentDriver = {
+    ...bench.driver,
+    open() {
+      opened++
+      return Promise.reject(new EdgeError('internal', 'this driver opens nothing'))
+    },
+  }
+  const chat = await bench.chat({ driver })
+  for (const name of ACCOUNT_COMMANDS[bench.agent]) {
+    for (const text of [`/${name}`, ` / ${name.toUpperCase()} now`]) {
+      const refused = await chat.send(text).catch((error: unknown) => error)
+      expect(
+        refused instanceof EdgeError && refused.code === 'agent_command_not_allowed',
+        `/${name} is refused as agent_command_not_allowed`,
+      )
+    }
+  }
+  expect(opened === 0, 'a blocked command does not open a session')
+  expect(noProcess(bench.processes()), 'a blocked command starts no process')
 }
 
 async function commandApproval(bench: Bench): Promise<void> {
@@ -366,6 +392,7 @@ async function killedAdapter(bench: Bench): Promise<void> {
 export const checks: Check[] = [
   { name: 'detect', run: detect },
   { name: 'list-options', run: listOptions },
+  { name: 'blocked-commands', run: blockedCommands },
   { name: 'command-approval', run: commandApproval },
   { name: 'file-approval', run: fileApproval },
   { name: 'reject', run: rejection },

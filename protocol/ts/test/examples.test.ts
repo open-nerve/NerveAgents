@@ -24,6 +24,7 @@ const ERROR_CODES_IN_PLAN = [
   'agent_not_installed',
   'agent_not_signed_in',
   'agent_version_too_old',
+  'agent_command_not_allowed',
   'turn_in_progress',
   'no_turn_in_progress',
   'session_not_found',
