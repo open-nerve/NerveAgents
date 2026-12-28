@@ -7,6 +7,7 @@ import type { LiveEvent } from '@nerveagents/protocol'
 import { codeOf } from '../../src/errors.js'
 import { Session } from '../../src/session/session-manager.js'
 import { Turn } from '../../src/session/turn.js'
+import { adaptersOf } from '../driver/helpers.js'
 import type { Step } from '../fake-agent/scenario.js'
 import {
   adapterPid,
@@ -339,6 +340,42 @@ describe('stopping', { timeout: 60_000 }, () => {
       { kind: 'agent_message', body: { text: 'x' } },
       { kind: 'turn_end', body: { reason: 'interrupted' } },
     ])
+  })
+
+  it('waits for the adapters that only answered a question', async () => {
+    const s = await start({ linger: 'never' })
+    await s.manager.listOptions({ agent: 'codex', cwd: s.f.dir })
+    await s.driver.detect()
+    expect(await adaptersOf(s.f)).toHaveLength(2)
+    await s.manager.stop()
+    await noAdapters(s.f)
+  })
+
+  it('closes the driver after the sessions, also after one that reports an error', async () => {
+    const left: number[][] = []
+    const s = await start(
+      {},
+      {
+        driver: (driver) => ({
+          ...driver,
+          async close() {
+            left.push(await adaptersOf(s.f))
+            await driver.close()
+          },
+        }),
+      },
+    )
+    await s.prompt()
+    await s.ended()
+    expect(await adaptersOf(s.f)).toHaveLength(1)
+    const [session] = s.opened
+    const close = session!.close.bind(session)
+    session!.close = async () => {
+      await close()
+      throw new Error('broken')
+    }
+    await s.manager.stop()
+    expect(left).toEqual([[]])
   })
 
   it('gives up what is still opening', async () => {

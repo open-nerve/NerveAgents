@@ -41,6 +41,8 @@ export type Scenario = {
   // 设成这个值的应答扣到下一条消息到来时才发：内容是收到请求那一刻的整套，也不推送
   holdSetOption?: string
   replayExitAfter?: number // 重放发出这么多条之后退出
+  // 输入关掉之后：不写就马上退出；数字是再过这么多毫秒，在 dir 里写下文件 saved 才退出；never 是一直不退
+  linger?: number | 'never'
 }
 
 // wire：照线路上的原样并进这一条的字段，盖住别的写法给出的同名字段。真实适配器各种审批的样子见 approvals.test.ts

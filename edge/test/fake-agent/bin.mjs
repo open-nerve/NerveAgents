@@ -8,7 +8,7 @@
 // - session/load 和 session/resume 不看 cwd
 // - 两个进程同时用一个会话，会互相覆盖会话文件；真实的不让第二个打开，报 -32600
 // - 发过消息的会话就存盘；真实的只算交给了模型的，只发过 /status 这类命令的，进程一关就找不到
-// - 输入一关就退出；真实的总要再过 2 秒，它起的 CLI 早就没了
+// - 输入一关就退出，除非剧本写了 linger；真实的总要再过 2 秒，它起的 CLI 早就没了
 // - 真实的还会推送命令列表、额度、只有 _meta 的会话信息，这里不推
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -26,7 +26,7 @@ import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { Readable } from 'node:stream'
 import { TransformStream, WritableStream } from 'node:stream/web'
-import { clearTimeout, setTimeout } from 'node:timers'
+import { clearTimeout, setInterval, setTimeout } from 'node:timers'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { agent, methods, ndJsonStream, RequestError } from '@agentclientprotocol/sdk'
 
@@ -146,6 +146,7 @@ const SCENARIO_FIELDS = {
   silentOn: optional((v) => v === 'setOption'),
   holdSetOption: optional(isString),
   replayExitAfter: optional(isInteger),
+  linger: optional((v) => isInteger(v) || v === 'never'),
 }
 
 function checkFields(value, fields, what) {
@@ -730,4 +731,16 @@ const connection = agent()
   .connect({ readable: incoming, writable: outgoing })
 
 // 和真实适配器一样，输入关掉就退出
-void connection.closed.then(() => process.exit(0))
+void connection.closed.then(async () => {
+  const { linger } = scenario
+  if (linger === 'never') {
+    // 驱动没有收掉它，测试也已经清理了：不能一直留在机器上
+    setInterval(() => existsSync(scenarioPath) || process.exit(0), 200)
+    return
+  }
+  if (linger !== undefined) {
+    await sleep(linger)
+    writeFileSync(join(baseDir, 'saved'), '')
+  }
+  process.exit(0)
+})

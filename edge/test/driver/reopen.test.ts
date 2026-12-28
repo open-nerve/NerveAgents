@@ -1,7 +1,6 @@
 import { readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createAcpDriver } from '../../src/driver/acp/acp-driver.js'
 import type { DriverEvent } from '../../src/driver/types.js'
 import type { Scenario, Step } from '../fake-agent/scenario.js'
 import {
@@ -11,7 +10,7 @@ import {
   methodsSeen,
   open,
   openOn,
-  profileOf,
+  driverOf,
   reader,
   slow,
   type Fake,
@@ -190,7 +189,7 @@ describe('reopening with the history', { timeout: 30_000 }, () => {
     // 同一个状态目录，换一份重放得慢的剧本
     const file = f.env.FAKE_AGENT_SCENARIO!
     await writeFile(file, JSON.stringify({ replayGapMs: 500 }))
-    const driver = createAcpDriver(profileOf(f), { responseTimeoutMs: 4000 })
+    const driver = driverOf(f, { responseTimeoutMs: 4000 })
     const started = Date.now()
     const session = await driver.open({ cwd: f.dir, nativeSessionId, replayHistory: true })
     try {

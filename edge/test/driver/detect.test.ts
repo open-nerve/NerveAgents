@@ -1,6 +1,5 @@
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { createAcpDriver } from '../../src/driver/acp/acp-driver.js'
 import type { Scenario } from '../fake-agent/scenario.js'
 import {
   cleanup,
@@ -8,8 +7,9 @@ import {
   fake,
   methodsSeen,
   openOn,
-  profileOf,
-  type Fake,
+  driverOf,
+  adaptersOf,
+  type DriverOptions,
 } from './helpers.js'
 
 afterEach(cleanup)
@@ -17,13 +17,12 @@ afterEach(cleanup)
 const known = { kind: 'codex', minVersion: '0.166.0', verifiedVersion: '0.179.0' }
 const installed = { ...known, installed: true, version: '0.200.0' }
 
-const detect = (f: Fake, opts?: Parameters<typeof createAcpDriver>[1]) =>
-  createAcpDriver(profileOf(f), opts).detect()
-
-async function detected(scenario: Scenario, opts?: Parameters<typeof createAcpDriver>[1]) {
+async function detected(scenario: Scenario, opts?: DriverOptions) {
   const f = await fake(scenario)
-  const status = await detect(f, opts)
-  await expectNoAdapters(f)
+  const driver = driverOf(f, opts)
+  const status = await driver.detect()
+  await driver.close()
+  expect(await adaptersOf(f)).toEqual([])
   return { f, status }
 }
 
@@ -84,8 +83,8 @@ describe('detect', { timeout: 30_000 }, () => {
 
   it('leaves signedIn out when the adapter cannot be started', async () => {
     const f = await fake()
-    const profile = { ...profileOf(f), adapterCommand: [join(f.dir, 'missing')] }
-    expect(await createAcpDriver(profile).detect()).toEqual(installed)
+    const driver = driverOf(f, {}, { adapterCommand: [join(f.dir, 'missing')] })
+    expect(await driver.detect()).toEqual(installed)
   })
 
   it('works with a newer version than verified', async () => {
@@ -102,8 +101,7 @@ describe('detect', { timeout: 30_000 }, () => {
 
   it('reports a missing CLI, and nothing starts the adapter', async () => {
     const f = await fake()
-    const profile = { ...profileOf(f), cliPath: join(f.dir, 'missing') }
-    const driver = createAcpDriver(profile)
+    const driver = driverOf(f, {}, { cliPath: join(f.dir, 'missing') })
     expect(await driver.detect()).toEqual({ ...known, installed: false })
     for (const call of [() => driver.open({ cwd: f.dir }), () => driver.listOptions(f.dir)]) {
       await expect(call()).rejects.toMatchObject({ code: 'agent_not_installed' })
@@ -113,7 +111,7 @@ describe('detect', { timeout: 30_000 }, () => {
 
   it('reports a version that is too old, and nothing starts the adapter', async () => {
     const f = await fake({ cliVersion: '0.165.9' })
-    const driver = createAcpDriver(profileOf(f))
+    const driver = driverOf(f)
     expect(await driver.detect()).toEqual({ ...known, installed: true, version: '0.165.9' })
     for (const call of [() => driver.open({ cwd: f.dir }), () => driver.listOptions(f.dir)]) {
       await expect(call()).rejects.toMatchObject({

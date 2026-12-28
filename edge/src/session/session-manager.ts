@@ -605,6 +605,8 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
           ...[...sessions.values()].map((session) => session.stop(signal.reason)),
           Promise.allSettled(listing),
         ])
+        // 问过登录状态和选项的适配器还在后台收拾
+        await Promise.all(Object.values(deps.drivers).map((driver) => driver.close()))
       })()
       return stopped
     },

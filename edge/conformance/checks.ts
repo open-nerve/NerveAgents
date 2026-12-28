@@ -11,6 +11,7 @@ import {
   expect,
   ModeNotFound,
   NotDone,
+  stillRunning,
   within,
   type Bench,
   type Chat,
@@ -98,6 +99,8 @@ async function startLongCommand(bench: Bench, chat: Chat): Promise<string> {
     if (running()) {
       // 说它要运行的那一条可能还没到
       const said = () => chat.records(turnId, 'agent_message')[0]
+      // 取选项的那个适配器也收拾完，之后按进程找到的才是这个会话的
+      await bench.driver.close()
       if (await bench.until('it is recorded', 5000, said).catch(() => undefined)) return turnId
       await chat.cancel(turnId)
       await chat.end(turnId, 'cancelled')
@@ -106,6 +109,18 @@ async function startLongCommand(bench: Bench, chat: Chat): Promise<string> {
     }
     throw new NotDone('the agent did not write a sentence and then run the command')
   })
+}
+
+/** 问驱动一件事，记下多久有答案。适配器这时还在后台收拾，收拾完什么都不能留下 */
+async function answered<T>({ driver, processes, note }: Bench, ask: () => Promise<T>): Promise<T> {
+  const startedAt = performance.now()
+  const answer = await ask()
+  note(`answered in ${((performance.now() - startedAt) / 1000).toFixed(1)} s`)
+  const started = processes()
+  await driver.close()
+  const left = [...stillRunning(started), ...processes()]
+  expect(noProcess(left), 'no process is left once the driver is closed')
+  return answer
 }
 
 const noProcess = (processes: Process[]) => (processes.length === 0 ? true : undefined)
@@ -131,16 +146,17 @@ async function replay({ driver, dir }: Bench, nativeSessionId: string) {
 
 // ---- 检查 ----
 
-async function detect({ driver }: Bench): Promise<void> {
-  const status = await driver.detect()
+async function detect(bench: Bench): Promise<void> {
+  const status = await answered(bench, () => bench.driver.detect())
   expect(status.installed, 'the CLI is found')
   expect(/^\d+\.\d+\.\d+/.test(status.version ?? ''), 'the version of the CLI is known')
   expect(status.signedIn === true, 'the CLI is signed in')
   expect(!JSON.stringify(status).includes('@'), 'the status has no email address')
 }
 
-async function listOptions({ driver, dir, processes }: Bench): Promise<void> {
-  const options = await driver.listOptions(dir)
+async function listOptions(bench: Bench): Promise<void> {
+  const { driver, dir } = bench
+  const options = await answered(bench, () => driver.listOptions(dir))
   for (const id of ['model', 'effort', 'mode'] as const) {
     const option = options[id]
     expect(option && option.choices.length > 1, `there is a choice of ${id}`)
@@ -149,7 +165,6 @@ async function listOptions({ driver, dir, processes }: Bench): Promise<void> {
       `the current ${id} is one of the choices`,
     )
   }
-  expect(noProcess(processes()), 'listing the options leaves no process behind')
   expect((await readdir(dir)).length === 0, 'listing the options leaves the directory empty')
 }
 

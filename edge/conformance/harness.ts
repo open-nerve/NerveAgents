@@ -68,6 +68,8 @@ export interface Bench {
   processes(): Process[]
   /** 等到 `read` 有结果 */
   until<T>(expectation: string, limitMs: number, read: () => T | undefined): Promise<T>
+  /** 写在这一项结果后面的话 */
+  note(text: string): void
 }
 
 async function until<T>(
@@ -104,9 +106,9 @@ export async function within<T>(
   }
 }
 
-/** 我们的子孙，加上在 `root` 里运行的：命令可能已经脱离了起它的进程 */
-export function processesOf(root: string): Process[] {
-  const all = readdirSync('/proc').flatMap((name) => {
+/** 机器上活着的进程 */
+function allProcesses(): Pick<Process, 'pid' | 'parent'>[] {
+  return readdirSync('/proc').flatMap((name) => {
     if (!/^\d+$/.test(name)) return []
     try {
       const stat = readFileSync(`/proc/${name}/stat`, 'latin1')
@@ -116,6 +118,17 @@ export function processesOf(root: string): Process[] {
       return []
     }
   })
+}
+
+/** 其中还活着的，也包括已经脱离了我们的 */
+export function stillRunning(processes: Process[]): Process[] {
+  const running = new Set(allProcesses().map(({ pid }) => pid))
+  return processes.filter(({ pid }) => running.has(pid))
+}
+
+/** 我们的子孙，加上在 `root` 里运行的：命令可能已经脱离了起它的进程 */
+export function processesOf(root: string): Process[] {
+  const all = allProcesses()
   const ours = new Set([process.pid])
   // 子进程的编号不一定比父进程大，所以找到没有新的为止
   for (let before = 0; before !== ours.size;) {
@@ -430,6 +443,7 @@ export async function createBench(input: {
   driver: AgentDriver
   root: string
   signal: AbortSignal
+  note(text: string): void
 }): Promise<Bench & { close(): Promise<void> }> {
   const { agent, root, signal } = input
   const dir = join(root, 'work')
@@ -449,6 +463,7 @@ export async function createBench(input: {
       sessions.push(session)
       return session
     },
+    close: () => input.driver.close(),
   }
   const processes = () => processesOf(root)
   const bench = {
@@ -458,6 +473,7 @@ export async function createBench(input: {
     processes,
     until: <T>(expectation: string, limitMs: number, read: () => T | undefined) =>
       until(signal, expectation, limitMs, read),
+    note: (text: string) => input.note(text),
   }
   return {
     ...bench,
@@ -470,6 +486,7 @@ export async function createBench(input: {
     async close() {
       await Promise.all(chats.map((chat) => chat.stop()))
       await Promise.all(sessions.map((session) => session.close()))
+      await driver.close()
     },
   }
 }

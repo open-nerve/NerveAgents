@@ -28,6 +28,11 @@ export interface AgentDriver {
     /** 中止后不再打开，收拾好进程，抛出它的 `reason`（要是 EdgeError）。`listOptions` 的也一样 */
     signal?: AbortSignal
   }): Promise<DriverSession>
+  /**
+   * `detect` 和 `listOptions` 有了结果就返回，适配器在后台收拾。这里等它们都收拾完，
+   * 正在做的也等；打开的会话不归它管。不会抛出错误，之后驱动照样能用
+   */
+  close(): Promise<void>
 }
 
 export interface DriverSession {

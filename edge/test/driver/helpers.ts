@@ -4,7 +4,12 @@ import { readFile } from 'node:fs/promises'
 import { expect, vi } from 'vitest'
 import { codexProfile } from '../../src/agents/codex.js'
 import { createAcpDriver } from '../../src/driver/acp/acp-driver.js'
-import type { AgentProfile, DriverEvent, DriverSession } from '../../src/driver/types.js'
+import type {
+  AgentDriver,
+  AgentProfile,
+  DriverEvent,
+  DriverSession,
+} from '../../src/driver/types.js'
 import { fakeAgent, type Scenario } from '../fake-agent/scenario.js'
 
 export type Fake = Awaited<ReturnType<typeof fakeAgent>>
@@ -13,9 +18,11 @@ type OpenInput = Parameters<ReturnType<typeof createAcpDriver>['open']>[0]
 
 const fakes: Fake[] = []
 const sessions: DriverSession[] = []
+const drivers: AgentDriver[] = []
 
 export async function cleanup(): Promise<void> {
   await Promise.all(sessions.splice(0).map((session) => session.close()))
+  await Promise.all(drivers.splice(0).map((driver) => driver.close()))
   for (const fake of fakes.splice(0)) await fake.cleanup()
 }
 
@@ -33,8 +40,16 @@ export const profileOf = (f: Fake): AgentProfile => ({
   env: f.env,
 })
 
+export type DriverOptions = Parameters<typeof createAcpDriver>[1]
+
+export function driverOf(f: Fake, opts?: DriverOptions, profile: Partial<AgentProfile> = {}) {
+  const driver = createAcpDriver({ ...profileOf(f), ...profile }, opts)
+  drivers.push(driver)
+  return driver
+}
+
 export async function openOn(f: Fake, input: Omit<OpenInput, 'cwd'> = {}) {
-  const session = await createAcpDriver(profileOf(f)).open({ cwd: f.dir, ...input })
+  const session = await driverOf(f).open({ cwd: f.dir, ...input })
   sessions.push(session)
   return session
 }
@@ -83,12 +98,15 @@ export function groupMembers(group: number): number[] {
     })
 }
 
+/** 假 agent 起过的适配器，和它们组里的进程，这一刻还活着的 */
+export async function adaptersOf(f: Fake): Promise<number[]> {
+  const pids = [...new Set((await f.log()).map((entry) => entry.pid))]
+  return pids.flatMap(groupMembers)
+}
+
 /** 假 agent 起过的适配器进程都没了 */
 export async function expectNoAdapters(f: Fake): Promise<void> {
-  await vi.waitFor(async () => {
-    const pids = [...new Set((await f.log()).map((entry) => entry.pid))]
-    expect(await Promise.all(pids.map(alive))).not.toContain(true)
-  }, slow)
+  await vi.waitFor(async () => expect(await adaptersOf(f)).toEqual([]), slow)
 }
 
 export const methodsSeen = async (f: Fake) => (await f.log()).map((entry) => entry.method)

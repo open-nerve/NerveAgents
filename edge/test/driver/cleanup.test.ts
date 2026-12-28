@@ -2,12 +2,11 @@ import { chmod, readFile, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createAcpDriver } from '../../src/driver/acp/acp-driver.js'
 import { startAdapter, type AdapterProcess } from '../../src/driver/acp/adapter-process.js'
 import type { DriverSession } from '../../src/driver/types.js'
 import { EdgeError } from '../../src/errors.js'
 import type { Step } from '../fake-agent/scenario.js'
-import { alive, cleanup, fake, groupMembers, open, profileOf, slow, type Fake } from './helpers.js'
+import { alive, cleanup, fake, groupMembers, open, driverOf, slow, type Fake } from './helpers.js'
 
 const adapters: AdapterProcess[] = []
 
@@ -182,7 +181,7 @@ describe('closing', { timeout: 30_000 }, () => {
   it('takes a request and its withdrawal that arrive together', async () => {
     const f = await fake({ turns: [[run, { ...ask, withdrawOn: 'now' }]] })
     await writeFile(join(f.dir, 'now'), '')
-    const session: DriverSession = await createAcpDriver(profileOf(f)).open({ cwd: f.dir })
+    const session: DriverSession = await driverOf(f).open({ cwd: f.dir })
     try {
       const events = session.events[Symbol.asyncIterator]()
       session.prompt('go')
@@ -198,7 +197,7 @@ describe('closing', { timeout: 30_000 }, () => {
 describe('an adapter that does not answer', { timeout: 30_000 }, () => {
   it.each(['open', 'reopen', 'listOptions'] as const)('is given up on: %s', async (call) => {
     const f = await fake({ startup: 'hang' })
-    const driver = createAcpDriver(profileOf(f), { responseTimeoutMs: 3000 })
+    const driver = driverOf(f, { responseTimeoutMs: 3000 })
     const result =
       call === 'listOptions'
         ? driver.listOptions(f.dir)
@@ -214,7 +213,7 @@ describe('an adapter that does not answer', { timeout: 30_000 }, () => {
     'is stopped when the caller gives up: %s',
     async (call) => {
       const f = await fake({ startup: 'hang' })
-      const driver = createAcpDriver(profileOf(f))
+      const driver = driverOf(f)
       const caller = new AbortController()
       const { signal } = caller
       const start = () =>

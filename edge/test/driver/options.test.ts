@@ -1,7 +1,6 @@
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { createAcpDriver } from '../../src/driver/acp/acp-driver.js'
 import { toSessionOptions } from '../../src/driver/acp/options.js'
 import type { Scenario, Step } from '../fake-agent/scenario.js'
 import {
@@ -11,7 +10,7 @@ import {
   methodsSeen,
   open,
   openOn,
-  profileOf,
+  driverOf,
   reader,
   type Fake,
 } from './helpers.js'
@@ -115,7 +114,7 @@ describe('toSessionOptions', () => {
 describe('listOptions', { timeout: 20_000 }, () => {
   it('reads the options without creating a session', async () => {
     const f = await fake()
-    expect(await createAcpDriver(profileOf(f)).listOptions(f.dir)).toEqual(defaults)
+    expect(await driverOf(f).listOptions(f.dir)).toEqual(defaults)
     expect(await methodsSeen(f)).toEqual(['initialize', 'session/options'])
     expect((await f.log())[1]?.params).toEqual({ cwd: f.dir })
     expect(await readdir(join(f.env.FAKE_AGENT_STATE!, 'sessions'))).toEqual([])
@@ -127,7 +126,7 @@ describe('listOptions', { timeout: 20_000 }, () => {
     ['refuses', { errors: { options: { message: 'a@b.example' } } }, 'internal', /: …$/],
   ])('fails when the adapter %s', async (_name, scenario, code, message) => {
     const f = await fake(scenario)
-    await expect(createAcpDriver(profileOf(f)).listOptions(f.dir)).rejects.toMatchObject({
+    await expect(driverOf(f).listOptions(f.dir)).rejects.toMatchObject({
       code,
       message: expect.stringMatching(message),
     })
@@ -136,7 +135,7 @@ describe('listOptions', { timeout: 20_000 }, () => {
 
   it('lets no other error out when the directory is nonsense', async () => {
     const f = await fake()
-    await expect(createAcpDriver(profileOf(f)).listOptions('\0')).rejects.toMatchObject({
+    await expect(driverOf(f).listOptions('\0')).rejects.toMatchObject({
       name: 'EdgeError',
       code: 'adapter_exited',
     })
@@ -200,7 +199,7 @@ describe('setting an option', { timeout: 20_000 }, () => {
 
   it('gives up on a change that is never answered, and leaves the adapter alone', async () => {
     const f = await fake({ silentOn: 'setOption' })
-    const driver = createAcpDriver(profileOf(f), { responseTimeoutMs: 3000 })
+    const driver = driverOf(f, { responseTimeoutMs: 3000 })
     const session = await driver.open({ cwd: f.dir })
     try {
       await expect(session.setOption('mode', 'read-only')).rejects.toMatchObject({
@@ -219,7 +218,7 @@ describe('setting an option', { timeout: 20_000 }, () => {
 describe('an answer that comes after the limit', { timeout: 20_000 }, () => {
   async function late() {
     const f = await fake({ holdSetOption: 'read-only' })
-    const driver = createAcpDriver(profileOf(f), { responseTimeoutMs: 3000 })
+    const driver = driverOf(f, { responseTimeoutMs: 3000 })
     const session = await driver.open({ cwd: f.dir })
     await expect(session.setOption('mode', 'read-only')).rejects.toMatchObject({
       code: 'internal',

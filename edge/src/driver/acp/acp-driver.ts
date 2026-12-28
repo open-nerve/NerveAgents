@@ -1,9 +1,11 @@
 import { methods, RequestError } from '@agentclientprotocol/sdk'
 import type { ChosenOptions, OptionId, SessionOptions } from '@nerveagents/protocol'
 import { EdgeError } from '../../errors.js'
+import type { Logger } from '../../log.js'
 import { AsyncQueue } from '../async-queue.js'
 import type { AgentDriver, AgentProfile, DriverEvent, DriverSession } from '../types.js'
 import { checkCli, VERSION_TIMEOUT_MS } from '../version.js'
+import { Background } from './background.js'
 import { AdapterConnection, CANCELLED, type PermissionResponse } from './connection.js'
 import { detectAgent, SIGN_IN_TIMEOUT_MS } from './detect.js'
 import { OPTION_IDS, parseOptions, toSessionOptions, type AgentOptions } from './options.js'
@@ -319,31 +321,41 @@ class AcpSession implements DriverSession {
 export function createAcpDriver(
   profile: AgentProfile,
   // responseTimeoutMs：开会话时适配器多久没有任何消息、改选项多久没应答就放弃
-  opts: { responseTimeoutMs?: number; versionTimeoutMs?: number; signInTimeoutMs?: number } = {},
+  opts: {
+    responseTimeoutMs?: number
+    versionTimeoutMs?: number
+    signInTimeoutMs?: number
+    log?: Logger
+  } = {},
 ): AgentDriver {
   const versionMs = opts.versionTimeoutMs ?? VERSION_TIMEOUT_MS
   const signInMs = opts.signInTimeoutMs ?? SIGN_IN_TIMEOUT_MS
   const responseMs = opts.responseTimeoutMs ?? RESPONSE_TIMEOUT_MS
+  const background = new Background(profile.kind, opts.log)
+
+  async function listOptions(cwd: string, signal?: AbortSignal): Promise<SessionOptions> {
+    await checkCli(profile, versionMs)
+    signal?.throwIfAborted()
+    const connection = new AdapterConnection(profile, cwd)
+    const ask = async () => {
+      await connection.initialize()
+      const response = await connection.agent.request(methods.agent.session.options, { cwd })
+      return toSessionOptions(response.configOptions)
+    }
+    try {
+      const options = await connection.unlessSilent(responseMs, ask, signal)
+      background.cleanUp(connection.close())
+      return options
+    } catch (error) {
+      // 怎么没的要写进错误里，所以这里等它
+      throw await connection.failure(error)
+    }
+  }
+
   return {
     blockedCommands: profile.blockedCommands,
-    detect: () => detectAgent(profile, { versionMs, signInMs }),
-    async listOptions(cwd, signal) {
-      await checkCli(profile, versionMs)
-      signal?.throwIfAborted()
-      const connection = new AdapterConnection(profile, cwd)
-      const ask = async () => {
-        await connection.initialize()
-        const response = await connection.agent.request(methods.agent.session.options, { cwd })
-        return toSessionOptions(response.configOptions)
-      }
-      try {
-        return await connection.unlessSilent(responseMs, ask, signal)
-      } catch (error) {
-        throw await connection.failure(error)
-      } finally {
-        await connection.close()
-      }
-    },
+    detect: () => background.track(detectAgent(profile, { versionMs, signInMs }, background)),
+    listOptions: (cwd, signal) => background.track(listOptions(cwd, signal)),
     async open({ cwd, nativeSessionId, options, replayHistory, skipRefusedOptions, signal }) {
       if (replayHistory && nativeSessionId === undefined) {
         throw new EdgeError('internal', 'there is no history without a session')
@@ -361,5 +373,6 @@ export function createAcpDriver(
       })
       return session
     },
+    close: () => background.finished(),
   }
 }

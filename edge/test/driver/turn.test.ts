@@ -2,19 +2,8 @@ import { chmod, readFile, readlink, writeFile } from 'node:fs/promises'
 import { delimiter, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { codexProfile } from '../../src/agents/codex.js'
-import { createAcpDriver } from '../../src/driver/acp/acp-driver.js'
 import type { Step } from '../fake-agent/scenario.js'
-import {
-  alive,
-  cleanup,
-  fake,
-  open,
-  openOn,
-  profileOf,
-  reader,
-  slow,
-  type Fake,
-} from './helpers.js'
+import { alive, cleanup, fake, open, openOn, driverOf, reader, slow, type Fake } from './helpers.js'
 
 afterEach(async () => {
   vi.unstubAllEnvs()
@@ -86,7 +75,7 @@ describe('opening a session', { timeout: 20_000 }, () => {
     ['not signed in', { auth: { state: 'unauthenticated' } }, 'agent_not_signed_in', /./],
   ] as const)('fails when %s', async (_name, scenario, code, message) => {
     const f = await fake(scenario)
-    await expect(createAcpDriver(profileOf(f)).open({ cwd: f.dir })).rejects.toMatchObject({
+    await expect(driverOf(f).open({ cwd: f.dir })).rejects.toMatchObject({
       code,
       message: expect.stringMatching(message),
     })
@@ -96,8 +85,8 @@ describe('opening a session', { timeout: 20_000 }, () => {
 
   it('fails when the adapter cannot be started', async () => {
     const f = await fake()
-    const profile = { ...profileOf(f), adapterCommand: [join(f.dir, 'missing')] }
-    await expect(createAcpDriver(profile).open({ cwd: f.dir })).rejects.toMatchObject({
+    const driver = driverOf(f, {}, { adapterCommand: [join(f.dir, 'missing')] })
+    await expect(driver.open({ cwd: f.dir })).rejects.toMatchObject({
       code: 'adapter_exited',
       message: expect.stringContaining('ENOENT'),
     })

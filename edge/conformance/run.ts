@@ -83,11 +83,12 @@ async function runCheck(
   driver: AgentDriver,
   agent: AgentProfile['kind'],
   root: string,
+  note: (text: string) => void,
 ): Promise<string | undefined> {
   const tooLong = new AbortController()
   const timer = setTimeout(() => tooLong.abort(stopped()), CHECK_MS)
   const signal = AbortSignal.any([interrupt.signal, tooLong.signal])
-  const bench = await createBench({ agent, driver, root, signal })
+  const bench = await createBench({ agent, driver, root, signal, note })
   const problems: string[] = []
   await settled(check.run(bench), signal).catch((error: unknown) => {
     // 叫停之后它抛出什么都不算数
@@ -122,9 +123,12 @@ async function main([kind, ...names]: string[]): Promise<number> {
     for (const check of chosen) {
       if (interrupt.signal.aborted) break
       const startedAt = performance.now()
-      const problem = await runCheck(check, driver, profile.kind, join(root, check.name))
+      const notes: string[] = []
+      const note = (text: string) => void notes.push(text)
+      const problem = await runCheck(check, driver, profile.kind, join(root, check.name), note)
       const seconds = ((performance.now() - startedAt) / 1000).toFixed(1)
-      print(`${problem ? 'FAILED' : 'passed'}  ${check.name}  ${seconds} s`)
+      const line = [problem ? 'FAILED' : 'passed', check.name, `${seconds} s`, ...notes]
+      print(line.join('  '))
       if (problem) print(`        ${problem}`)
       if (problem) failed++
       else passed++

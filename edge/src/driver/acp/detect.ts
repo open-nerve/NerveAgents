@@ -4,6 +4,7 @@ import { methods } from '@agentclientprotocol/sdk'
 import type { AgentStatus } from '@nerveagents/protocol'
 import type { AgentProfile } from '../types.js'
 import { isTooOld, readCli } from '../version.js'
+import type { Background } from './background.js'
 import { AdapterConnection } from './connection.js'
 import { isRecord } from './translate.js'
 
@@ -23,8 +24,12 @@ function signInOf(status: unknown): SignIn | undefined {
   return { signedIn: true, ...(shown && { plan }) }
 }
 
-/** 起一个适配器问登录状态。问不到（起不来、报错、超时）就什么都不报 */
-async function signIn(profile: AgentProfile, timeoutMs: number): Promise<SignIn> {
+/** 起一个适配器问登录状态，问完在后台收拾。问不到（起不来、报错、超时）就什么都不报 */
+async function signIn(
+  profile: AgentProfile,
+  timeoutMs: number,
+  background: Background,
+): Promise<SignIn> {
   let pushed: (status: SignIn) => void = () => {}
   const push = new Promise<SignIn>((resolve) => (pushed = resolve))
   let connection: AdapterConnection | undefined
@@ -54,13 +59,14 @@ async function signIn(profile: AgentProfile, timeoutMs: number): Promise<SignIn>
     return {}
   } finally {
     clearTimeout(timer)
-    await connection?.close()
+    if (connection) background.cleanUp(connection.close())
   }
 }
 
 export async function detectAgent(
   profile: AgentProfile,
   limits: { versionMs: number; signInMs: number },
+  background: Background,
 ): Promise<AgentStatus> {
   const cli = await readCli(profile, limits.versionMs)
   const status: AgentStatus = {
@@ -70,5 +76,5 @@ export async function detectAgent(
     verifiedVersion: profile.verifiedCliVersion,
   }
   if (!cli.installed || isTooOld(cli, profile)) return status
-  return { ...status, ...(await signIn(profile, limits.signInMs)) }
+  return { ...status, ...(await signIn(profile, limits.signInMs, background)) }
 }

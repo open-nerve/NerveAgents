@@ -43,8 +43,7 @@ export async function cleanup(): Promise<void> {
 
 /** 这一刻假 agent 起过的适配器一个都不在 */
 export async function noAdapters(f: Fake): Promise<void> {
-  const pids = [...new Set((await f.log()).map((entry) => entry.pid))]
-  expect(pids.flatMap(driverHelpers.groupMembers)).toEqual([])
+  expect(await driverHelpers.adaptersOf(f)).toEqual([])
 }
 
 /** 只有 `advance` 才往前走的时钟 */
@@ -193,6 +192,7 @@ export async function start(scenario: Scenario = {}, opts: Options = {}) {
 
   return {
     f,
+    driver: base,
     manager,
     spool,
     spoolDir,
@@ -287,6 +287,7 @@ export function stubDriver(turn: Turn): AgentDriver {
       }
       return Promise.resolve(session)
     },
+    close: () => Promise.resolve(),
   }
 }
 
