@@ -72,7 +72,7 @@ func (s *Service) changeOption(ctx context.Context, sessionID string, option pro
 	}
 	if running != nil {
 		if _, err := running.Wait(ctx); err != nil { // setOptionEnded has stored the result
-			return protocol.Session{}, err
+			return protocol.Session{}, notChanged(err, sessionID, running.ID())
 		}
 	}
 	// The change is made, so not even a stop of the server keeps this back.
@@ -81,12 +81,28 @@ func (s *Service) changeOption(ctx context.Context, sessionID string, option pro
 	session, err := s.Get(ctx, sessionID)
 	var known *apierr.Error
 	if err != nil && !errors.As(err, &known) {
-		// Not a 500, after which the page may repeat the request: the option would be
-		// changed a second time, although somebody else can have changed it since.
+		// Not a 500, see notChanged.
 		slog.Error("an option is changed, but the session cannot be read", "session", sessionID, "error", logsafe.Error(err))
 		return protocol.Session{}, apierr.OutcomeUnknown()
 	}
 	return session, err
+}
+
+// notChanged returns what the user is told when a set_option has not ended well.
+//
+// A machine that has failed at it may have changed the option all the same, or do so
+// later: it does not wait for its agent for ever, and the server may not understand its
+// result, or be unable to store it. The page repeats a request that was answered with a
+// 500. The option would be changed a second time then, although somebody else can have
+// changed it since. So the user is told that nobody knows, and that answer is kept.
+func notChanged(err error, sessionID, commandID string) error {
+	var known *apierr.Error
+	if errors.As(err, &known) && (known.Code == protocol.ErrorCodeInternal || known.Code == protocol.ErrorCodeStorageError) {
+		slog.Error("an option may be changed, although the machine reports a failure",
+			"session", sessionID, "command", commandID, "code", known.Code)
+		return apierr.OutcomeUnknown()
+	}
+	return err
 }
 
 // setTitle stores a title that the user has chosen. From then on, the agent does

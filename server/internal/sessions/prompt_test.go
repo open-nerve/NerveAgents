@@ -410,6 +410,34 @@ func TestOptions_TheSessionCannotBeReadAfterwards_IsNotChangedAgain(t *testing.T
 	assert.Equal(t, ptr("b"), s.get().ChosenOptions.Model)
 }
 
+// These say that something has gone wrong, and not that nothing has happened: the edge
+// program reports internal if the agent does not answer in time, which can still change the
+// option later. As above, a 500 would have it changed once more.
+func TestOptions_TheMachineFailsAtIt_ItMayBeChangedAllTheSame(t *testing.T) {
+	broken := options("b\x00", "", "") // which the database does not take
+	for name, ends := range map[string]func(s *site, id string){
+		"internal":            func(s *site, id string) { s.fail(id, because(protocol.ErrorCodeInternal)) },
+		"storage_error":       func(s *site, id string) { s.fail(id, because(protocol.ErrorCodeStorageError)) },
+		"it makes no sense":   func(s *site, id string) { s.done(id, `{"options":"secret"}`) },
+		"it cannot be stored": func(s *site, id string) { s.done(id, encoded(protocol.SetOptionResult{Options: broken})) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSite(t, sessions.Options{})
+			s.begun()
+			id, answered := s.choosing("b", testutil.WithKey("k"))
+			ends(s, id)
+			first := testutil.Receive(t, "the answer", answered)
+			testutil.RequireError(t, first, 504, protocol.ErrorCodeCommandResultUnknown)
+			assert.Equal(t, "failed", s.commandStatus(id))
+			assert.Contains(t, s.log.String(), `"msg":"an option may be changed, although the machine reports a failure","session":"`+s.session+`","command":"`+id+`"`)
+
+			again := s.Sending("POST", s.path("/options"), encoded(protocol.SetOptionRequest{Option: "model", Value: "b"}), testutil.WithKey("k"))
+			assert.Equal(t, first.Body.String(), testutil.Receive(t, "the answer to the same request", again).Body.String())
+			assert.Len(t, s.machine.commands(protocol.CommandKindSetOption), 1)
+		})
+	}
+}
+
 // The option is changed then, and the answer to this request is kept.
 func TestOptions_TheServerStopsWhenTheResultIsThere_AnswersWithIt(t *testing.T) {
 	s := newSite(t, sessions.Options{})

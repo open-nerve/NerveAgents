@@ -71,6 +71,9 @@ func (r *Running) Wait(ctx context.Context) (json.RawMessage, error) {
 	return r.service.wait(ctx, r)
 }
 
+// ID returns the id of the command.
+func (r *Running) ID() string { return r.id }
+
 func (s *Service) expect(r *Running) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
