@@ -133,48 +133,91 @@ describe('limitApproval', () => {
     expect(limitApproval(over).detail).toEqual({ paths, truncated: true })
   })
 
-  it('cuts the files, the input, the notes, the paths and the command in this order', () => {
-    const quarter = MIB / 4
-    const text = (length: number) => 'x'.repeat(length)
-    const detail = {
-      ...{ command: text(quarter), cwd: '/work', diffs: files(1, text(quarter)) },
-      ...{ paths: ['/a', '/b'], notes: ['first', text(quarter)], otherInput: text(quarter) },
-    }
-    const { diffs, otherInput, notes, ...rest } = detail
-    const dropped = { ...rest, paths: ['/a', '/b', 'f0'], truncated: true }
-    const cut = (more: Detail) => limitApproval(approval({ ...detail, ...more }))
+  const KIB64 = 64 * 1024
+  const text = (length: number) => 'x'.repeat(length)
+
+  it.each<[string, (padding: string) => Detail, Detail]>([
+    ['other input', (x) => ({ otherInput: x }), { otherInput: text(KIB64 - 2) }],
+    [
+      'notes, all together',
+      (x) => ({ notes: ['first', x, 'last'] }),
+      { notes: ['first', text(KIB64 - 18), 'las'] },
+    ],
+    ['a single note', (x) => ({ notes: [x] }), { notes: [text(KIB64 - 4)] }],
+    // 半截的路径是另一个地方，所以整条去掉
+    [
+      'paths, all together',
+      (x) => ({ paths: ['/a', x, '/b'] }),
+      { paths: ['/a', text(KIB64 - 13)] },
+    ],
+  ])('keeps exactly 64 KiB of %s', (_, make, cut) => {
+    const [field] = Object.keys(cut) as (keyof Detail)[]
+    const size = (detail: Detail) => sizeOf(detail[field!])
+    const full = text(KIB64 - size(make('')))
+    expect(size(make(full))).toBe(KIB64)
+    expect(limitApproval(approval(make(full)))).toEqual(approval(make(full)))
+    const limited = limitApproval(approval(make(`${full}x`)))
+    expect(limited).toEqual(approval({ ...limited.detail, truncated: true }))
+    expect(size(limited.detail)).toBeLessThanOrEqual(KIB64)
+    expect(limited.detail).toEqual({ ...cut, truncated: true })
+  })
+
+  it('drops notes from the end until they fit', () => {
+    const notes = [text(100), text(KIB64 / 2), text(KIB64), 'last']
+    const { detail } = limitApproval(approval({ notes }))
     const x = expect.stringMatching(/^x+$/) as string
-    expect(diffs).toHaveLength(1)
+    expect(detail).toEqual({ notes: [notes[0], notes[1], x], truncated: true })
+    expect(sizeOf(detail.notes)).toBe(KIB64)
+  })
 
-    expect(cut({}).detail).toEqual({ ...dropped, notes, otherInput })
+  const extras = {
+    paths: ['/data/in', '/data/out'],
+    notes: ['Enable network access', text(KIB64 - 100)],
+    otherInput: JSON.stringify({ additionalPermissions: { network: { enabled: true } } }, null, 2),
+  }
 
-    // 不是整项去掉的时候，正好占满
-    const input = cut({ command: text(2 * quarter) })
-    expect(input.detail).toEqual({ ...dropped, command: x, notes, otherInput: x })
-    expect(input.detail.command).toHaveLength(2 * quarter)
-    expect(sizeOf(input)).toBe(MIB)
+  it.each([MIB - 1000, MIB, 3 * MIB])(
+    'never lets a command of %d bytes push out what comes with it',
+    (length) => {
+      const body = approval({ command: text(length), cwd: '/work', ...extras })
+      const limited = limitApproval(body)
+      const command = expect.stringMatching(/^x+$/) as string
+      expect(limited).toEqual(approval({ command, cwd: '/work', ...extras, truncated: true }))
+      expect(sizeOf(limited)).toBe(MIB)
+      // 标题一样长的时候也是
+      const { detail, title } = limitApproval({ ...body, title: text(length) })
+      expect(detail).toMatchObject(extras)
+      expect(title.length).toBeGreaterThan(MIB / 2)
+    },
+  )
 
-    const note = cut({ command: text(3 * quarter) })
-    expect(note.detail).toEqual({ ...dropped, command: x, notes: ['first', x] })
-    expect(note.detail.command).toHaveLength(3 * quarter)
-    expect(sizeOf(note)).toBe(MIB)
-
-    // 路径要么整条留下，要么去掉
-    const long = `/${text(quarter)}`
-    const path = cut({ command: text(3 * quarter), paths: ['/a', long, '/b'] })
-    expect(path.detail).toEqual({ command: x, cwd: '/work', paths: ['/a'], truncated: true })
-    expect(path.detail.command).toHaveLength(3 * quarter)
-
-    const command = cut({ command: text(MIB) })
-    expect(command.detail).toEqual({ command: x, cwd: '/work', truncated: true })
-    expect(sizeOf(command)).toBe(MIB)
+  it('drops many large files, and none of what comes with them', () => {
+    // 路径长到放不下全部
+    const path = (i: number) => `/work/${text(90)}/${i}`
+    const large = Array.from({ length: 1500 }, (_, i) => ({
+      ...{ path: path(i), oldText: null, newText: text(20_000) },
+    }))
+    const { detail } = limitApproval(approval({ command: 'patch', diffs: large, ...extras }))
+    const { diffs = [], paths = [], ...rest } = detail
+    const { paths: before, ...others } = extras
+    expect(rest).toEqual({ command: 'patch', ...others, truncated: true })
+    expect(diffs.length).toBeGreaterThan(30)
+    expect(diffs).toEqual(large.slice(0, diffs.length))
+    // 去掉的文件按顺序接在后面，到 64 KiB 为止
+    const all = [...before, ...large.slice(diffs.length).map((file) => file.path)]
+    expect(paths).toEqual(all.slice(0, paths.length))
+    expect(sizeOf(paths)).toBeLessThanOrEqual(KIB64)
+    expect(sizeOf(all.slice(0, paths.length + 1))).toBeGreaterThan(KIB64)
+    // 再多留一个文件就放不下了
+    const more = approval({ ...detail, diffs: large.slice(0, diffs.length + 1) })
+    expect(sizeOf(more)).toBeGreaterThan(MIB)
   })
 
   it('does not cut a pair in two in the input and the notes', () => {
-    const { detail } = limitApproval(approval({ otherInput: 'x' + '😀'.repeat(MIB / 4) }))
+    const long = 'x' + '😀'.repeat(KIB64)
+    const { detail } = limitApproval(approval({ otherInput: long, notes: [long] }))
     expect(detail.otherInput).toMatch(/^x(😀)+$/u)
-    const notes = limitApproval(approval({ notes: ['x' + '😀'.repeat(MIB / 4)] })).detail.notes
-    expect(notes).toEqual([expect.stringMatching(/^x(😀)+$/u)])
+    expect(detail.notes).toEqual([expect.stringMatching(/^x(😀)+$/u)])
   })
 
   it('cuts the command after the files, then the title', () => {
@@ -183,6 +226,7 @@ describe('limitApproval', () => {
     expect(command.detail).toEqual({
       command: expect.stringMatching(/^x+$/) as string,
       cwd: '/work',
+      paths: ['f0', 'f1'],
       truncated: true,
     })
     expect(command.title).toBe('Edit')

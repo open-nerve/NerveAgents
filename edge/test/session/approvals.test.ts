@@ -411,6 +411,21 @@ describe('an approval shows everything it grants', { timeout: 30_000 }, () => {
     ],
   ]
 
+  it('a command so long that it is cut, with everything that comes with it', async () => {
+    const long = `echo ${'x'.repeat(1024 * 1024 - 1000)}`
+    const rawInput = { ...wrapped(long), additionalPermissions: permissions }
+    const s = await start({
+      turns: [[running('echo'), request(long, { rawInput, ...grantedOnWire }, 'c1')]],
+    })
+    // 标题就是命令，命令让给了标题
+    const { title, detail } = await asked(s)
+    expect(title).toMatch(/^echo x+$/)
+    expect(detail).toEqual({
+      ...{ command: expect.any(String) as string, cwd: '/work', ...granted },
+      ...{ otherInput: json({ additionalPermissions: permissions }), truncated: true },
+    })
+  })
+
   it.each(cases)('%s', async (_, turn, detail) => {
     const s = await start({ turns: [turn] })
     expect((await asked(s)).detail).toEqual(detail)
