@@ -1,6 +1,7 @@
 package testutil
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
@@ -15,13 +16,24 @@ type EdgeClient struct{ *client }
 // The connection ends with the test.
 func DialEdge(t *testing.T, url string) *EdgeClient {
 	t.Helper()
-	c, _, err := dial(t, url, nil, maxEdgeMessage, func(data []byte) (any, error) {
-		return protocol.DecodeCenterToEdge(data)
-	})
+	c, _, err := TryDialEdge(t, url) //nolint:bodyclose // see dial
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &EdgeClient{c}
+	return c
+}
+
+// TryDialEdge is DialEdge for when the server may refuse the connection. With the error
+// comes its answer, if there is one.
+func TryDialEdge(t *testing.T, url string) (*EdgeClient, *http.Response, error) {
+	t.Helper()
+	c, res, err := dial(t, url, nil, maxEdgeMessage, func(data []byte) (any, error) {
+		return protocol.DecodeCenterToEdge(data)
+	})
+	if err != nil {
+		return nil, res, err
+	}
+	return &EdgeClient{c}, nil, nil
 }
 
 // Hello introduces the machine, as this version of the edge program. The answer

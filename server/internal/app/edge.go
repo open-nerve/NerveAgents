@@ -108,7 +108,7 @@ func (e *edge) Disconnected(machineID string) {
 	ctx, done := e.limited(context.Background(), e.limits.callback)
 	defer done()
 	if err := e.commands.Disconnected(ctx, machineID); err != nil {
-		logFault("cannot note that the results of the commands of a machine are unknown", machineID, err)
+		e.logFault("cannot note that the results of the commands of a machine are unknown", machineID, err)
 	}
 }
 
@@ -117,7 +117,7 @@ func (e *edge) PresenceChanged(machineID string) {
 	ctx, done := e.limited(context.Background(), e.limits.callback)
 	defer done()
 	if err := e.machines.Announce(ctx, machineID); err != nil {
-		logFault("cannot tell the pages whether a machine is online", machineID, err)
+		e.logFault("cannot tell the pages whether a machine is online", machineID, err)
 	}
 }
 
@@ -131,10 +131,18 @@ func (e *edge) Seen(machineID string) {
 		slog.Info("a machine that is removed is still connected", "machine", machineID)
 		e.gateway.Disconnect(machineID)
 	case err != nil:
-		logFault("cannot note that a machine was heard from", machineID, err)
+		e.logFault("cannot note that a machine was heard from", machineID, err)
 	}
 }
 
-func logFault(what, machineID string, err error) {
-	slog.Error(what, "machine", machineID, "error", logsafe.Error(err))
+// logFault says what a callback could not do. If a request has needed all of the time
+// that there is when the server stops, the callbacks of the machines are cut off with it.
+// Nothing is missing then: the next start knows that the results are unknown, and there
+// are no pages any more.
+func (e *edge) logFault(what, machineID string, err error) {
+	level := slog.LevelError
+	if e.stop.Err() != nil && errors.Is(err, context.Canceled) {
+		level = slog.LevelInfo
+	}
+	slog.Log(context.Background(), level, what, "machine", machineID, "error", logsafe.Error(err))
 }

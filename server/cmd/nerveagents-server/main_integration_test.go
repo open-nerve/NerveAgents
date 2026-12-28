@@ -204,51 +204,73 @@ func TestRun_DatabaseNewerThanProgram_TellsToUpgrade(t *testing.T) {
 	assertStartupFailure(t, stderr.String(), "the database is newer than this program", "upgrade nerveagents-server")
 }
 
-// busyServer runs the whole program with a machine, a page, and a request that waits
-// for the machine.
-func busyServer(t *testing.T, stopTime time.Duration) (stop func(), exited <-chan int, waiting <-chan *httptest.ResponseRecorder, log *testutil.Log) {
+// busyServer is the whole program with a machine, a page, and a request that waits for the
+// machine.
+type busyServer struct {
+	stop    context.CancelFunc
+	exited  <-chan int
+	log     *testutil.Log
+	page    *testutil.WebClient
+	machine *testutil.EdgeClient
+	command string // that the machine has got for the request
+	waiting <-chan *httptest.ResponseRecorder
+}
+
+func newBusyServer(t *testing.T, stopTime time.Duration) *busyServer {
 	t.Helper()
 	testutil.RestoreLog(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	env := serverEnv(testutil.EmptyDB(t), testutil.StartRedis(t), "127.0.0.1:0")
-	log = &testutil.Log{}
-	code := make(chan int, 1)
-	go func() { code <- run(ctx, env, log, stopTime) }()
+	log := &testutil.Log{}
+	exited := make(chan int, 1)
+	go func() { exited <- run(ctx, env, log, stopTime) }()
 	address := waitUntilListening(t, log)
 
-	page := testutil.NewBrowser(t, "http://localhost:8080", func() string { return "http://" + address + "/api" })
-	page.SignIn("initial-secret")
-	id, credential := page.Enroll("build-box")
-	socket := page.Connect()
-	edge := testutil.DialEdge(t, "http://"+address+"/api/edge/ws")
-	edge.Hello(id, credential)
-	assert.Equal(t, protocol.MachineStateOnline, testutil.Pushed[protocol.MachinePush](socket).Machine.Status)
-	waiting = page.Sending("POST", "/machines/"+id+"/projects", `{"path":"/a"}`)
-	testutil.Expect[*protocol.Command](edge)
-	return func() {
-		cancel()
-		edge.ExpectClosed()
-		assert.Equal(t, websocket.StatusGoingAway, socket.ExpectClosed())
-	}, code, waiting, log
+	browser := testutil.NewBrowser(t, "http://localhost:8080", func() string { return "http://" + address + "/api" })
+	browser.SignIn("initial-secret")
+	id, credential := browser.Enroll("build-box")
+	page := browser.Connect()
+	machine := testutil.DialEdge(t, "http://"+address+"/api/edge/ws")
+	machine.Hello(id, credential)
+	assert.Equal(t, protocol.MachineStateOnline, testutil.Pushed[protocol.MachinePush](page).Machine.Status)
+	waiting := browser.Sending("POST", "/machines/"+id+"/projects", `{"path":"/a"}`)
+	return &busyServer{cancel, exited, log, page, machine, testutil.Expect[*protocol.Command](machine).CommandID, waiting}
 }
 
 func TestRun_StopsWhileARequestWaitsForAMachine(t *testing.T) {
-	stop, exited, waiting, log := busyServer(t, stopTimeout)
+	s := newBusyServer(t, stopTimeout)
 	begun := time.Now()
-	stop()
-	assert.Less(t, time.Since(begun), 4*time.Second, "web sockets do not wait for the requests")
-	testutil.RequireError(t, testutil.Receive(t, "the answer", waiting), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
-	assert.Equal(t, 0, testutil.Receive(t, "the end of the program", exited), log.String())
-	assert.Contains(t, log.String(), `"msg":"server stopped"`)
+	s.stop()
+	assert.Equal(t, websocket.StatusGoingAway, s.page.ExpectClosed())
+	assert.Less(t, time.Since(begun), 4*time.Second, "the pages do not wait for the requests")
+	assert.False(t, s.machine.Closed())
+	testutil.RequireError(t, testutil.Receive(t, "the answer", s.waiting), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
+	s.machine.ExpectClosed()
+	assert.Equal(t, 0, testutil.Receive(t, "the end of the program", s.exited), s.log.String())
+	assert.Contains(t, s.log.String(), `"msg":"server stopped"`)
+	assert.NotContains(t, s.log.String(), "ERROR")
+}
+
+func TestRun_TheMachineAnswersWhileTheServerStops_EndsSoonAfter(t *testing.T) {
+	s := newBusyServer(t, stopTimeout)
+	begun := time.Now()
+	s.stop()
+	s.page.ExpectClosed()
+	result := json.RawMessage(`{"resolvedPath":"/a"}`)
+	s.machine.Send(&protocol.CommandResult{Type: protocol.CommandResultTypeCommandResult, CommandID: s.command, OK: true, Result: &result})
+	assert.Equal(t, "/a", testutil.Decode[protocol.Project](t, testutil.Receive(t, "the answer", s.waiting)).Path)
+	assert.Equal(t, 0, testutil.Receive(t, "the end of the program", s.exited), s.log.String())
+	assert.Less(t, time.Since(begun), 4*time.Second, "requests have 5 seconds, but do not need them")
+	s.machine.ExpectClosed()
 }
 
 func TestRun_DoesNotStopInTime_SaysWhyAndEndsAllTheSame(t *testing.T) {
-	stop, exited, waiting, log := busyServer(t, time.Second)
-	stop()
-	assert.Equal(t, 1, testutil.Receive(t, "the end of the program", exited))
-	assert.Contains(t, log.String(), "the requests have not ended")
+	s := newBusyServer(t, time.Second)
+	s.stop()
+	assert.Equal(t, 1, testutil.Receive(t, "the end of the program", s.exited))
+	assert.Contains(t, s.log.String(), "the requests have not ended")
 	// It is cut off now. Whether the answer still gets out is a matter of luck.
-	assert.Contains(t, []int{http.StatusGatewayTimeout, testutil.NoAnswer}, testutil.Receive(t, "the answer", waiting).Code)
+	assert.Contains(t, []int{http.StatusGatewayTimeout, testutil.NoAnswer}, testutil.Receive(t, "the answer", s.waiting).Code)
 	testutil.NothingRunning(t, "internal/commands.") // which only a test can wait for
 }

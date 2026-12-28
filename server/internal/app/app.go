@@ -4,6 +4,7 @@ package app
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/httpx"
 	"github.com/open-nerve/nerveagents/server/internal/idempotency"
 	"github.com/open-nerve/nerveagents/server/internal/live"
+	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/machines"
 	"github.com/open-nerve/nerveagents/server/internal/projects"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
@@ -147,7 +149,7 @@ func start(ctx context.Context, d Deps, l limits) (*App, error) {
 			"redis":    func(ctx context.Context) error { return d.Redis.Ping(ctx).Err() },
 		}),
 		account: a.auth,
-		pages:   a.pages,
+		pages:   untracked(a.pages),
 		webRoutes: func(r chi.Router) {
 			enrolment.Routes(r)
 			workers.Routes(r)
@@ -156,7 +158,7 @@ func start(ctx context.Context, d Deps, l limits) (*App, error) {
 		},
 		edgeRoutes: func(r chi.Router) {
 			enrolment.EdgeRoutes(r)
-			r.Method(http.MethodGet, "/edge/ws", a.gateway)
+			r.Method(http.MethodGet, "/edge/ws", untracked(a.gateway))
 		},
 	})
 	return a, nil
@@ -170,7 +172,7 @@ func (a *App) Handler() http.Handler { return a.handler }
 func (a *App) watch(machineID, sessionID string, on bool) {
 	err := a.gateway.Send(machineID, &protocol.Watch{Type: protocol.WatchTypeWatch, SessionID: sessionID, On: on})
 	if err != nil && !errors.Is(err, edgegw.ErrOffline) {
-		logFault("cannot tell a machine whether a session is watched", machineID, err)
+		slog.Error("cannot tell a machine whether a session is watched", "machine", machineID, "error", logsafe.Error(err))
 	}
 }
 

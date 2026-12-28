@@ -75,7 +75,9 @@ func TestClose_ARequestWaitsForAMachine_IsUnknown_NowAndAfterTheRestart(t *testi
 	id, _ := command[protocol.CheckDirParams](m, protocol.CommandKindCheckDir)
 	c.stop()
 	testutil.RequireError(t, testutil.Receive(t, "the answer", waiting), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
+	m.ExpectClosed()
 	nothingRunning(t)
+	assert.Empty(t, c.faults())
 
 	c.start()
 	assert.Equal(t, []string{id}, m.connect())
@@ -84,6 +86,75 @@ func TestClose_ARequestWaitsForAMachine_IsUnknown_NowAndAfterTheRestart(t *testi
 	m.done(id, protocol.CheckDirResult{ResolvedPath: "/secret/place"})
 	assert.Equal(t, 1, c.Number(`SELECT count(*) FROM command`))
 	assert.Empty(t, m.Unexpected())
+}
+
+// The machine is still there, although nobody else can come.
+func TestClose_TheMachineAnswersInTime_TheRequestGetsIt(t *testing.T) {
+	c := newCenter(t, patient)
+	b := c.signIn()
+	m := c.addMachine(b)
+	m.connect()
+	page := b.Connect()
+	waiting := b.Sending("POST", "/machines/"+m.id+"/projects", `{"path":"/secret/place"}`)
+	id, _ := command[protocol.CheckDirParams](m, protocol.CommandKindCheckDir)
+
+	stopped := c.stopping()
+	assert.Equal(t, websocket.StatusGoingAway, page.ExpectClosed())
+	_, refused, err := testutil.TryDialEdge(t, c.url("/edge/ws")) //nolint:bodyclose // the library has read it
+	require.Error(t, err)
+	assert.Equal(t, http.StatusServiceUnavailable, refused.StatusCode)
+	testutil.MustWait(t, stopped)
+	m.result(id, protocol.CheckDirResult{ResolvedPath: "/secret/place"})
+	testutil.Decode[protocol.Project](t, testutil.Receive(t, "the answer", waiting))
+	testutil.Receive(t, "the end", stopped)
+	m.ExpectClosed()
+	nothingRunning(t)
+	assert.NotContains(t, c.log.String(), "cut off")
+}
+
+func TestClose_AMachineReportsWhileARequestIsOpen_IsConfirmed(t *testing.T) {
+	c := newCenter(t, patient)
+	b := c.signIn()
+	m := c.addMachine(b)
+	m.connect()
+	session := m.addSession(b)
+	turn, _ := m.prompt(b, session)
+	project := c.Text(`SELECT id FROM project`)
+	waiting := b.Sending("GET", "/projects/"+project+"/options?agent=codex", "")
+	id, _ := command[protocol.ListOptionsParams](m, protocol.CommandKindListOptions)
+
+	stopped := c.stopping()
+	m.reported(session, message(t, 1, turn))
+	assert.Equal(t, 1, c.Number(`SELECT count(*) FROM record WHERE seq = 1`))
+	m.result(id, protocol.ListOptionsResult{})
+	assert.Equal(t, http.StatusOK, testutil.Receive(t, "the options", waiting).Code)
+	testutil.Receive(t, "the end", stopped)
+}
+
+func TestClose_AMachineReportsAtTheLastMoment_IsNotConfirmed(t *testing.T) {
+	c := newCenter(t, impatient)
+	b := c.signIn()
+	m := c.addMachine(b)
+	m.connect()
+	session := m.addSession(b)
+	turn, prompt := m.prompt(b, session)
+	project := c.Text(`SELECT id FROM project`)
+	waiting := b.Sending("GET", "/projects/"+project+"/options?agent=codex", "")
+	open, _ := command[protocol.ListOptionsParams](m, protocol.CommandKindListOptions)
+	release := c.Lock(`LOCK TABLE record`)
+	m.report(session, message(t, 1, turn))
+	c.WaitForBlocked(1)
+
+	c.stop()
+	m.ExpectClosed()
+	assert.Empty(t, m.Unexpected(), "confirmed without being stored")
+	testutil.RequireError(t, testutil.Receive(t, "the answer", waiting), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
+	release()
+	assert.Zero(t, c.Number(`SELECT count(*) FROM record WHERE seq = 1`))
+	c.start()
+	assert.ElementsMatch(t, []string{prompt, open}, m.connect())
+	m.reported(session, message(t, 1, turn))
+	assert.Equal(t, 1, c.Number(`SELECT count(*) FROM record WHERE seq = 1`))
 }
 
 func TestClose_ARequestWithoutAKeyWaitsForAMachine_IsUnknown(t *testing.T) {
@@ -299,7 +370,8 @@ func TestClose_TimeIsOver_SaysWhatHasNotEnded(t *testing.T) {
 	err := c.running().app.Close(ctx)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Contains(t, err.Error(), "the requests have not ended")
-	assert.Equal(t, 1, strings.Count(err.Error(), "not ended"), err)
+	assert.Contains(t, err.Error(), "the connections of the machines have not ended", "which wait for the requests")
+	assert.Equal(t, 2, strings.Count(err.Error(), "not ended"), err)
 	// The session is marked as removed, and that is all that the page has asked for.
 	assert.Equal(t, http.StatusNoContent, testutil.Receive(t, "the answer", deleting).Code, "cut off now")
 	release()

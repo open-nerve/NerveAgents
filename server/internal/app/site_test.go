@@ -239,9 +239,15 @@ func command[T any](m *machine, kind protocol.CommandKind) (id string, params T)
 // done reports the result of a command, and waits until the server has it.
 func (m *machine) done(commandID string, result any) {
 	m.c.t.Helper()
+	m.result(commandID, result)
+	require.Equal(m.c.t, commandID, testutil.Expect[*protocol.CommandResultAck](m.EdgeClient).CommandID)
+}
+
+// result is done for a server that may be gone before it can confirm the result.
+func (m *machine) result(commandID string, result any) {
+	m.c.t.Helper()
 	encoded := encode(m.c.t, result)
 	m.Send(&protocol.CommandResult{Type: protocol.CommandResultTypeCommandResult, CommandID: commandID, OK: true, Result: &encoded})
-	require.Equal(m.c.t, commandID, testutil.Expect[*protocol.CommandResultAck](m.EdgeClient).CommandID)
 }
 
 func encode(t *testing.T, v any) json.RawMessage {
@@ -348,4 +354,14 @@ func next(t *testing.T, page *testutil.WebClient, n int) []string {
 func (c *center) logged(message string) {
 	c.t.Helper()
 	require.Eventually(c.t, func() bool { return strings.Contains(c.log.String(), message) }, 20*time.Second, time.Millisecond, message)
+}
+
+// faults returns what the log says about errors.
+func (c *center) faults() (lines []string) {
+	for line := range strings.Lines(c.log.String()) {
+		if strings.Contains(line, `"level":"ERROR"`) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
 }

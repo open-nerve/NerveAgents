@@ -15,11 +15,13 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/stopping"
 )
 
-// Close ends all that the server does. At once it takes no more requests, the sweeps
-// end, and so do the connections of the machines and the pages. The requests in
-// progress have five seconds to come to their end by themselves. Then everything that
-// goes on without its client is cut off too, see package stopping: a deletion is rolled
-// back, and what a machine has made of a command is not waited for.
+// Close ends all that the server does. At once it takes no more requests and
+// connections, and the sweeps and the connections of the pages end. The requests in
+// progress have five seconds to come to their end by themselves. Until they have, the
+// connections of the machines stay, as a request may be waiting for one of them. After
+// that time, everything that goes on without its client is cut off too, see package
+// stopping: a deletion is rolled back, and what a machine has made of a command is not
+// waited for.
 //
 // It returns when nothing is left, which normally takes no more than a moment, or when
 // ctx ends; the error then says what is still going on, and that is cut off at once.
@@ -37,7 +39,14 @@ func (a *App) Close(ctx context.Context) error {
 		name string
 		end  func(context.Context) error
 	}{
-		{"the connections of the machines", a.gateway.Close},
+		{"the connections of the machines", func(ctx context.Context) error {
+			select {
+			case <-a.requests.idle:
+			case <-a.stopped.Done():
+			case <-ctx.Done():
+			}
+			return a.gateway.Close(ctx)
+		}},
 		{"the connections of the pages", a.pages.Close},
 		{"the sweeps", func(ctx context.Context) error { return ended(ctx, a.swept) }},
 		{"the requests", func(ctx context.Context) error { return ended(ctx, a.requests.idle) }},
@@ -80,6 +89,8 @@ func ended(ctx context.Context, done <-chan struct{}) error {
 	}
 }
 
+type leaveKey struct{} // of the context of a request, for the function that ends the tracking
+
 // track has every request end when the server stops, and Close wait for it.
 func (a *App) track(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -90,7 +101,6 @@ func (a *App) track(next http.Handler) http.Handler {
 			})
 			return
 		}
-		defer a.requests.end()
 		ctx, done := stopping.With(r.Context(), a.stopped)
 		defer done()
 		// The context ends neither the wait for the rest of a body nor that for a client
@@ -100,12 +110,22 @@ func (a *App) track(next http.Handler) http.Handler {
 			_ = network.SetReadDeadline(time.Now()) // only tests have no network
 			_ = network.SetWriteDeadline(time.Now().Add(a.limits.answer))
 		})
-		defer forget()
-		next.ServeHTTP(w, r.WithContext(ctx))
+		leave := sync.OnceFunc(func() { forget(); a.requests.end() })
+		defer leave()
+		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, leaveKey{}, leave)))
 	})
 }
 
-// requests counts what is going on.
+// untracked is for the web sockets, inside track. They stay open until Close ends them,
+// so it must not wait for them as for a request.
+func untracked(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Context().Value(leaveKey{}).(func())()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// requests counts those that are being answered.
 type requests struct {
 	mu       sync.Mutex
 	open     int
