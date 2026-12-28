@@ -284,6 +284,25 @@ func TestRemove_DataCannotBeDeleted_IsNoErrorAndTheNextSweepDoesIt(t *testing.T)
 	assert.Empty(t, s.pushes(func() { s.sessions.Sweep(t.Context()) }))
 }
 
+// For the machine and the pages the session is gone, whatever becomes of its data.
+func TestRemove_TheServerStopsWhileTheDataIsDeleted_TheNextOneDoesIt(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.work()
+	ctx, stop := testutil.Stoppable(t)
+	release := s.holdData()
+	removed := s.Sending("DELETE", s.path(""), "", testutil.Until(ctx))
+	s.WaitForBlocked(1)
+	testutil.MustWait(t, removed)
+	stop()
+	assert.Equal(t, http.StatusNoContent, testutil.Receive(t, "the answer", removed).Code)
+	s.WaitForBlocked(0)
+	release()
+	assert.Equal(t, 1, s.Number(`SELECT count(*) FROM session WHERE removed_at IS NOT NULL`))
+	s.closed()
+	s.sessions.Sweep(t.Context())
+	s.assertNothingLeft()
+}
+
 // sweepTells returns the sessions of which the pages learn by a sweep that they are gone.
 func (s *site) sweepTells() (list []string) {
 	s.t.Helper()

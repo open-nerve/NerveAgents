@@ -23,6 +23,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/push"
 	"github.com/open-nerve/nerveagents/server/internal/runs"
+	"github.com/open-nerve/nerveagents/server/internal/stopping"
 	"github.com/open-nerve/nerveagents/server/internal/store"
 )
 
@@ -162,7 +163,7 @@ func (s *Service) publishCurrent(ctx context.Context, id string, orRemoval bool)
 	s.announcing.Lock()
 	defer s.announcing.Unlock()
 	// The time counts from here, not while waiting for others.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.timeout)
+	ctx, cancel := context.WithTimeout(stopping.Detach(ctx), s.timeout)
 	defer cancel()
 	row, err := s.store.Read().GetMachine(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {

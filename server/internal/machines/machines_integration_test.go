@@ -792,6 +792,37 @@ func TestRemove_DataCannotBeDeletedInTime_TheMachineStaysOutAndCanBeRemovedAgain
 	s.waitFor(`SELECT NOT EXISTS (SELECT FROM machine)`)
 }
 
+// The machine stays out, and can be removed again after the start.
+func TestRemove_TheServerStopsWhileTheDataIsDeleted_EndsAtOnce(t *testing.T) {
+	s := newSite(t)
+	id, credential := s.add(linux)
+	release := s.holdDeletion()
+	ctx, stop := testutil.Stoppable(t)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- s.send("DELETE", "/machines/"+id, "", until(ctx)) }()
+	s.waitFor(blocked)
+	testutil.MustWait(t, done)
+	stop()
+	requireError(t, testutil.Receive(t, "the answer", done), 500, protocol.ErrorCodeInternal)
+	s.waitFor(`SELECT NOT (` + blocked + `)`)
+	release()
+	s.requireRefused(id, credential)
+	assert.Equal(t, http.StatusNoContent, s.send("DELETE", "/machines/"+id, "").Code)
+}
+
+func TestAnnounce_TheServerStops_ReturnsAtOnce(t *testing.T) {
+	s := newSite(t)
+	id, _ := s.add(linux)
+	release := testutil.NewConsole(t, s.pool).Lock(`LOCK TABLE machine`)
+	ctx, stop := testutil.Stoppable(t)
+	done := make(chan error, 1)
+	go func() { done <- s.machines.Announce(ctx, id) }()
+	s.waitFor(blocked)
+	stop()
+	assert.ErrorIs(t, testutil.Receive(t, "the end", done), context.Canceled)
+	release()
+}
+
 // The browser leaves between the two steps: the second one is still carried out.
 func TestRemove_ClientGoesAwayBetweenTheSteps_IsFinished(t *testing.T) {
 	s := newSite(t)

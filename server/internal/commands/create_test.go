@@ -218,3 +218,28 @@ func TestCreate_GatewayRefusesItForGood_Fails(t *testing.T) {
 	assert.Equal(t, protocol.ErrorCodeInternal, calls.all()[0].Err.Code)
 	assert.Equal(t, []protocol.CommandStatus{"pending", "failed"}, s.statuses(id))
 }
+
+// It is in the queue of the machine already, which is what counts. The status is put
+// right when the server starts again.
+func TestCreate_TheServerStopsWhileTheStatusIsNoted_ReturnsAtOnce(t *testing.T) {
+	s := newSite(t, commands.Options{Timeout: never})
+	console := testutil.NewConsole(t, s.pool)
+	var release func()
+	s.machine.set(func() {
+		s.machine.onCommand = func(*protocol.Command) { release = console.Lock(`LOCK TABLE command IN SHARE MODE`) }
+	})
+	ctx, stop := testutil.Stoppable(t)
+	created := make(chan error, 1)
+	go func() {
+		created <- s.store.Tx(ctx, func(tx *store.Tx) error {
+			_, err := s.commands.Create(ctx, tx, s.machine.id, nil, protocol.CommandKindCheckDir, checkDir)
+			return err
+		})
+	}()
+	console.WaitForBlocked(1)
+	testutil.MustWait(t, created)
+	stop()
+	require.NoError(t, testutil.Receive(t, "the end", created))
+	release()
+	assert.Equal(t, 1, console.Number(`SELECT count(*) FROM command WHERE status = 'pending'`))
+}

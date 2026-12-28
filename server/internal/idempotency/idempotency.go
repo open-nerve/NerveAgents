@@ -24,6 +24,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/stopping"
 	"github.com/open-nerve/nerveagents/server/internal/store"
 )
 
@@ -67,10 +68,13 @@ func New(st *store.Store, now func() time.Time) *Service {
 // waits for it if necessary; if its content is another, it is refused. Keys are
 // kept for a day.
 //
-// The context of next does not end when the client goes away, nor at any other
-// time: the answer is for the client that comes back. An answer with the status
-// 500 is not kept, nor is a panic, so that the client can try again. next has to
-// answer with JSON, or nothing.
+// The context of next does not end when the client goes away, as the answer is for the
+// client that comes back. An answer with the status 500 is not kept, nor is a panic, so
+// that the client can try again. next has to answer with JSON, or nothing.
+//
+// The context does end when the server stops, see package stopping. What next has made
+// of that is not known: a command can be on its way to a machine. So instead of a 500
+// the answer is command_result_unknown then, now and whenever the request comes again.
 func (s *Service) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key, err := keyOf(r)
@@ -86,7 +90,7 @@ func (s *Service) Wrap(next http.Handler) http.Handler {
 		request := fingerprint(r, body)
 		found, first := s.join(key, request)
 		if first {
-			r := r.WithContext(context.WithoutCancel(r.Context()))
+			r := r.WithContext(stopping.Detach(r.Context()))
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			s.carryOut(&recorder{header: w.Header()}, r, key, found, next)
 			w.WriteHeader(found.answer.status)
@@ -103,7 +107,11 @@ func (s *Service) Wrap(next http.Handler) http.Handler {
 		case <-found.done:
 			httpx.WriteEncoded(w, found.answer.status, found.answer.body)
 		case <-r.Context().Done():
-			httpx.WriteError(w, r, r.Context().Err())
+			err := r.Context().Err()
+			if stopping.Now(r.Context()) {
+				err = cutOff()
+			}
+			httpx.WriteError(w, r, err)
 		}
 	})
 }
@@ -182,14 +190,25 @@ func (s *Service) carryOut(response *recorder, r *http.Request, key string, curr
 	}
 	panicked := true
 	defer func() {
-		if panicked { // which goes on after this, and is answered further out
-			*response = recorder{header: http.Header{}}
-			httpx.WriteError(response, r, errors.New("the handler has panicked"))
+		var instead error
+		switch {
+		case stopping.Now(r.Context()) && (panicked || response.status == http.StatusInternalServerError):
+			instead = cutOff()
+		case panicked: // which goes on after this, and is answered further out
+			instead = errors.New("the handler has panicked")
+		}
+		if instead != nil {
+			*response = recorder{header: response.header}
+			httpx.WriteError(response, r, instead)
 		}
 		s.end(r.Context(), key, response.answer())
 	}()
 	next.ServeHTTP(response, r)
 	panicked = false
+}
+
+func cutOff() error {
+	return apierr.New(protocol.ErrorCodeCommandResultUnknown, "the server stops before it is known what has become of this request")
 }
 
 // begin stores the key, or returns the answer that is stored with it.
@@ -224,9 +243,10 @@ func (s *Service) begin(ctx context.Context, key string, request []byte) (*answe
 }
 
 // end stores the answer with the key. If that fails, the request counts as one
-// whose outcome is unknown.
+// whose outcome is unknown. A stop of the server does not end it, as the answer is
+// known now.
 func (s *Service) end(ctx context.Context, key string, a answer) {
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.timeout)
 	defer cancel()
 	var err error
 	if a.status == http.StatusInternalServerError {

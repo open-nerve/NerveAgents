@@ -10,6 +10,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/stopping"
 	"github.com/open-nerve/nerveagents/server/internal/store"
 )
 
@@ -62,9 +63,9 @@ func (s *Service) Start(ctx context.Context, tx *store.Tx, machineID string, ses
 
 // Wait waits until the command has ended, and returns its result, or why it failed.
 // The error is command_result_unknown if the machine is not connected after the
-// deadline of the command, or no result has come after RunLimit; the command then
-// goes on without Wait. Wait ends with ctx. It is to be called once, without any
-// lock or transaction.
+// deadline of the command, if no result has come after RunLimit, or if the server
+// stops; the command then goes on without Wait. Wait ends with ctx. It is to be called
+// once, without any lock or transaction.
 func (r *Running) Wait(ctx context.Context) (json.RawMessage, error) {
 	defer r.service.forget(r)
 	return r.service.wait(ctx, r)
@@ -131,7 +132,12 @@ func (s *Service) wait(ctx context.Context, r *Running) (json.RawMessage, error)
 		case <-limit:
 			last = true
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			if !stopping.Now(ctx) {
+				return nil, ctx.Err()
+			}
+			// One last look, which the stop must not cut off: the result may have come at
+			// the last moment.
+			last, ctx = true, context.WithoutCancel(ctx)
 		}
 		status, result, err := s.outcome(ctx, r)
 		var known *apierr.Error

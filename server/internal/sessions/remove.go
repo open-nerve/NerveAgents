@@ -11,6 +11,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/push"
+	"github.com/open-nerve/nerveagents/server/internal/stopping"
 	"github.com/open-nerve/nerveagents/server/internal/store"
 )
 
@@ -22,8 +23,8 @@ import (
 //
 // The error is about the first step only, for which the user waits as for any other
 // write; session_not_found also if the session is removed already, machine_not_found
-// if its machine is being removed. If the second step fails, Sweep tries again. Both
-// are carried out even if the client goes away.
+// if its machine is being removed. If the second step fails, or is cut off as the
+// server stops, Sweep tries again. Both are carried out even if the client goes away.
 func (s *Service) Remove(ctx context.Context, sessionID string) error {
 	var machineID string
 	told := false
@@ -41,7 +42,7 @@ func (s *Service) Remove(ctx context.Context, sessionID string) error {
 	}
 	s.commands.SessionRemoved(sessionID)
 
-	ctx = context.WithoutCancel(ctx)
+	ctx = stopping.Detach(ctx)
 	if !told {
 		// It was offline. If it has come back before the mark was committed, the
 		// ClearTombstones of that connection has not seen it.

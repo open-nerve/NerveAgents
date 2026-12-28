@@ -216,6 +216,32 @@ func TestRun_CallerGivesUp_ReturnsAtOnce(t *testing.T) {
 	assert.Equal(t, protocol.CommandStatusDone, s.status(id))
 }
 
+// The command goes on: the machine may carry it out.
+func TestRun_TheServerStops_IsUnknownAtOnce(t *testing.T) {
+	s := newSite(t, patient)
+	ctx, stop := testutil.Stoppable(t)
+	id, answered := s.run(ctx, nil, protocol.CommandKindCheckDir, checkDir)
+	s.waitForStatus(id, protocol.CommandStatusSent)
+	testutil.MustWait(t, answered)
+	stop()
+	requireCode(t, testutil.Receive(t, "the answer", answered).err, protocol.ErrorCodeCommandResultUnknown)
+	assert.Equal(t, protocol.CommandStatusSent, s.status(id))
+	assert.Zero(t, s.commands.Waiting())
+}
+
+// Whoever waits may just be looking at the command when the server stops.
+func TestRun_TheResultIsThereWhenTheServerStops_ReturnsIt(t *testing.T) {
+	s := newSite(t, patient)
+	ctx, stop := testutil.Stoppable(t)
+	id, answered := s.run(ctx, nil, protocol.CommandKindCheckDir, checkDir)
+	s.waitForStatus(id, protocol.CommandStatusSent)
+	s.execute(`UPDATE command SET status = 'done', result = $2, finished_at = now() WHERE id = $1`, id, resolved)
+	stop()
+	got := testutil.Receive(t, "the answer", answered)
+	require.NoError(t, got.err)
+	assert.JSONEq(t, resolved, string(got.result))
+}
+
 func TestRun_MachineIsRemoved_ReturnsAtOnce(t *testing.T) {
 	for name, remove := range map[string]string{
 		"its data is still there": `UPDATE machine SET credential_hash = '' WHERE id = $1`,

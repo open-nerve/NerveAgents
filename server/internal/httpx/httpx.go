@@ -64,7 +64,7 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 	if !errors.As(err, &forUser) {
 		level := slog.LevelError
 		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
-			level = slog.LevelDebug // the client did not wait for the answer
+			level = slog.LevelDebug // the client did not wait for the answer, or the server stops
 		}
 		// The pattern of the path, as the path itself is content.
 		slog.Log(r.Context(), level, "a request failed", "method", r.Method, "route", r.Pattern, "error", logsafe.Error(err))

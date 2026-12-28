@@ -83,3 +83,22 @@ func TestDo_Panics_TheOthersGetAnError(t *testing.T) {
 	assert.Equal(t, "broken", testutil.Receive(t, "the panic", first))
 	assert.Error(t, testutil.Receive(t, "the follower", second))
 }
+
+func TestDo_TheServerStops_EndsTheRunAndTheWaiting(t *testing.T) {
+	var g runs.Group
+	ctx, stop := testutil.Stoppable(t)
+	begun, first := make(chan struct{}), make(chan error, 1)
+	go func() {
+		first <- g.Do(ctx, "a", func(ctx context.Context) error {
+			close(begun)
+			<-ctx.Done()
+			return assert.AnError
+		})
+	}()
+	testutil.Receive(t, "the run", begun)
+	second := follow(ctx, t, &g, "a")
+	testutil.MustWait(t, first)
+	stop()
+	assert.Equal(t, assert.AnError, testutil.Receive(t, "the run", first))
+	assert.Error(t, testutil.Receive(t, "the one who waited", second))
+}

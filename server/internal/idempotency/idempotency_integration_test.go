@@ -402,3 +402,73 @@ func TestWrap_AnswerCannotBeStored_IsGivenButNotRepeated(t *testing.T) {
 	testutil.RequireError(t, s.post("k", "x"), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
 	assert.Equal(t, 1, s.called())
 }
+
+// A command may be on its way to the machine, whatever the request has come to.
+func TestWrap_CutOffWhenTheServerStops_IsUnknownForEver(t *testing.T) {
+	s := newEcho(t)
+	unknown := func(t *testing.T, res *httptest.ResponseRecorder) {
+		t.Helper()
+		testutil.RequireError(t, res, http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
+		assert.Equal(t, "application/json", res.Header().Get("Content-Type"))
+	}
+	for name, cut := range map[string]http.HandlerFunc{
+		"fails":  func(w http.ResponseWriter, r *http.Request) { httpx.WriteError(w, r, r.Context().Err()) },
+		"panics": func(http.ResponseWriter, *http.Request) { panic("cut off") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s.does(func(w http.ResponseWriter, r *http.Request) {
+				<-r.Context().Done()
+				cut(w, r)
+			})
+			calls := s.called()
+			ctx, stop := testutil.Stoppable(t)
+			first := s.begin(ctx, name, "x")
+			s.WaitFor(`SELECT count(*) = 1 FROM idempotency_key WHERE key = $1`, name)
+			second := s.begin(ctx, name, "x")
+			testutil.MustWait(t, second)
+			stop()
+			unknown(t, testutil.Receive(t, "the second answer", second))
+			answer := testutil.Receive(t, "the first answer", first)
+			if name == "panics" { // which is a fault, whatever else happens
+				testutil.RequireError(t, answer, http.StatusInternalServerError, protocol.ErrorCodeInternal)
+			} else {
+				unknown(t, answer)
+			}
+
+			s.restart()
+			s.does(status(http.StatusCreated, "carried out twice"))
+			unknown(t, s.post(name, "x"))
+			assert.Equal(t, calls+1, s.called())
+		})
+	}
+}
+
+func TestWrap_FinishedWhenTheServerStops_KeepsItsAnswer(t *testing.T) {
+	s := newEcho(t)
+	ctx, stop := testutil.Stoppable(t)
+	s.does(func(w http.ResponseWriter, r *http.Request) {
+		stop()
+		<-r.Context().Done()
+		httpx.WriteJSON(w, http.StatusCreated, "made")
+	})
+	first := testutil.Receive(t, "the answer", s.begin(ctx, "k", "x"))
+	s.restart()
+	for _, res := range []*httptest.ResponseRecorder{first, s.post("k", "x")} {
+		assert.Equal(t, http.StatusCreated, res.Code)
+		assert.JSONEq(t, `"made"`, res.Body.String())
+	}
+	assert.Equal(t, 1, s.called())
+}
+
+func TestWrap_TheServerStopsBeforeTheKeyIsStored_NothingIsCarriedOut(t *testing.T) {
+	s := newEcho(t)
+	release := s.Lock(`LOCK TABLE idempotency_key`)
+	ctx, stop := testutil.Stoppable(t)
+	first := s.begin(ctx, "k", "x")
+	s.WaitForBlocked(1)
+	stop()
+	testutil.RequireError(t, testutil.Receive(t, "the answer", first), http.StatusInternalServerError, protocol.ErrorCodeInternal)
+	release()
+	assert.Zero(t, s.called())
+	assert.Equal(t, http.StatusCreated, s.post("k", "x").Code)
+}

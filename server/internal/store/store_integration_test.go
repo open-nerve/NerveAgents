@@ -571,3 +571,86 @@ func TestInSessionToEnd_OnceBegun_DoesNotStopWithItsCaller(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assertUsable(t, st, "s")
 }
+
+// toEnd is all that goes on when its caller is gone.
+func toEnd(st *store.Store) map[string]func(context.Context, func(context.Context, *store.Tx) error) error {
+	return map[string]func(context.Context, func(context.Context, *store.Tx) error) error{
+		"without a session": func(ctx context.Context, fn func(context.Context, *store.Tx) error) error {
+			return st.TxToEnd(ctx, time.Hour, fn)
+		},
+		"in a session": func(ctx context.Context, fn func(context.Context, *store.Tx) error) error {
+			return st.InSessionToEnd(ctx, time.Hour, "s", func(ctx context.Context, tx *store.Tx, _ dbgen.Session) error { return fn(ctx, tx) })
+		},
+		"for a new session": func(ctx context.Context, fn func(context.Context, *store.Tx) error) error {
+			return st.NewSessionToEnd(ctx, time.Hour, "new", fn)
+		},
+	}
+}
+
+func TestToEnd_TheServerStops_IsCutOffAndRolledBack(t *testing.T) {
+	pool := testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	console := testutil.NewConsole(t, pool)
+	var published messages
+	st := store.New(pool, publisherFunc(published.add))
+	for name, run := range toEnd(st) {
+		t.Run(name, func(t *testing.T) {
+			ctx, stop := testutil.Stoppable(t)
+			release := console.Lock(`UPDATE project SET name = 'held'`)
+			defer release()
+			ended := make(chan error, 1)
+			go func() {
+				ended <- run(ctx, func(ctx context.Context, tx *store.Tx) error {
+					tx.Publish(push.Event{Message: "changed"})
+					if err := setTitle(ctx, tx, "s", "changed"); err != nil {
+						return err
+					}
+					_, err := tx.RenameProject(ctx, dbgen.RenameProjectParams{ID: "p", Name: "changed"})
+					return err
+				})
+			}()
+			console.WaitForBlocked(1)
+			testutil.MustWait(t, ended)
+			stop()
+			assert.ErrorIs(t, testutil.Receive(t, "the end", ended), context.Canceled)
+			console.WaitForBlocked(0) // the database does not go on by itself either
+			assert.Equal(t, "0", title(t, st.Read(), "s"))
+			assert.Empty(t, published.list)
+		})
+	}
+}
+
+// What is decided is also carried out: if the commit were cut off, nobody would know
+// whether the database has done it.
+func TestToEnd_TheServerStopsBeforeTheCommit_IsCommittedAndPublished(t *testing.T) {
+	pool := testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	var published messages
+	st := store.New(pool, publisherFunc(published.add))
+	for name, run := range toEnd(st) {
+		ctx, stop := testutil.Stoppable(t)
+		require.NoError(t, run(ctx, func(ctx context.Context, tx *store.Tx) error {
+			tx.Publish(push.Event{Message: name})
+			defer func() { <-ctx.Done() }()
+			defer stop()
+			return setTitle(ctx, tx, "s", name)
+		}), name)
+		assert.Equal(t, name, title(t, st.Read(), "s"))
+		assert.Equal(t, name, published.list[len(published.list)-1])
+	}
+}
+
+func TestInSessionToEnd_TheServerStopsWhileItWaitsForTheSession_ReturnsAtOnce(t *testing.T) {
+	pool := testutil.NewDB(t)
+	newSessions(t, pool, "s")
+	st := store.New(pool, testutil.NewRecorder(t))
+	defer occupy(t, st, "s")()
+	ctx, stop := testutil.Stoppable(t)
+	ended := make(chan error, 1)
+	go func() {
+		ended <- st.InSessionToEnd(ctx, time.Hour, "s", func(context.Context, *store.Tx, dbgen.Session) error { return nil })
+	}()
+	require.Eventually(t, func() bool { return st.Writers("s") == 2 }, timeout, time.Millisecond)
+	stop()
+	assert.ErrorIs(t, testutil.Receive(t, "the end", ended), context.Canceled)
+}

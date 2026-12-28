@@ -18,6 +18,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/stopping"
 	"github.com/open-nerve/nerveagents/server/internal/store"
 )
 
@@ -169,7 +170,7 @@ func messageOf(c dbgen.Command) *protocol.Command {
 // limited is for what has to be done although the caller may be gone, such as in
 // an AfterCommit function.
 func (s *Service) limited(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), s.options.Timeout)
+	return context.WithTimeout(stopping.Detach(ctx), s.options.Timeout)
 }
 
 // write runs fn in a transaction, for a command of a session in one of the

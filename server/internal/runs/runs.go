@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"sync"
+
+	"github.com/open-nerve/nerveagents/server/internal/stopping"
 )
 
 // Group is the runs that are going on, by their keys. The zero value is ready to
@@ -24,7 +26,7 @@ type run struct {
 // Do runs fn. If a run with this key is going on already, it waits for that one
 // instead, and returns its error. Those who wait may give up, by their ctx, without
 // stopping the run. As others may depend on it, fn gets a context that does not end
-// with ctx either, and needs limits of its own.
+// with ctx either, only when the server stops, and needs limits of its own.
 func (g *Group) Do(ctx context.Context, key string, fn func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -57,7 +59,7 @@ func (g *Group) Do(ctx context.Context, key string, fn func(context.Context) err
 		close(begun.done)
 	}()
 
-	err := fn(context.WithoutCancel(ctx))
+	err := fn(stopping.Detach(ctx))
 	begun.err = err // not before fn has returned, as it could panic
 	return err
 }

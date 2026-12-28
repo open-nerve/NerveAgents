@@ -15,6 +15,7 @@ import (
 
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/push"
+	"github.com/open-nerve/nerveagents/server/internal/stopping"
 )
 
 // ErrNotFound means that there is no such row.
@@ -88,12 +89,14 @@ func (s *Store) Tx(ctx context.Context, fn func(*Tx) error) error {
 // TxToEnd is Tx for changes that have to be followed up, such as by closing a
 // connection. Once it has begun, it does not stop when ctx is cancelled: the
 // database could have carried the change out, and nobody would be told. Instead
-// it has limit, and fn has to use the context that it is given.
+// it has limit, and fn has to use the context that it is given. That also ends when
+// the server stops, see package stopping; then the change is rolled back, unless it
+// is being committed already.
 func (s *Store) TxToEnd(ctx context.Context, limit time.Duration, fn func(context.Context, *Tx) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
+	ctx, cancel := context.WithTimeout(stopping.Detach(ctx), limit)
 	defer cancel()
 	return s.Tx(ctx, func(tx *Tx) error { return fn(ctx, tx) })
 }
@@ -105,7 +108,8 @@ func (s *Store) commit(ctx context.Context, fn func(*Tx) error) (*Tx, error) {
 		return nil, fmt.Errorf("begin a transaction: %w", err)
 	}
 	// If ctx were cancelled during the commit, nobody would know its outcome,
-	// and rolling back would cost the connection.
+	// and rolling back would cost the connection. So not even a stop of the server ends
+	// this.
 	end := func(how func(context.Context) error) error {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.endTimeout)
 		defer cancel()
@@ -177,7 +181,7 @@ func (s *Store) InSessionToEnd(ctx context.Context, limit time.Duration, session
 	waiting, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	return s.inSession(waiting, sessionID, keepMachine, func(tx *Tx, session dbgen.Session) error {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
+		ctx, cancel := context.WithTimeout(stopping.Detach(ctx), limit)
 		defer cancel()
 		return fn(ctx, tx, session)
 	})
