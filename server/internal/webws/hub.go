@@ -4,12 +4,13 @@
 //
 // # How a connection ends
 //
-// The page has to connect again, whatever the reason, and to fetch what it may have
-// missed. Only after StatusLoginEnded it has to ask for the password. The status can
-// get lost: a page that is too slow to take it only sees 1006, like one whose network
-// is gone. A connection that is refused is 1006 too, as browsers do not tell more. So
-// if the page cannot connect, it asks who is signed in (GET /me), where 401 has the
-// same meaning.
+// Whatever the reason, the page asks who is signed in (GET /me). Only if the answer is
+// 401 it shows the login. Otherwise it connects again, and fetches what it may have
+// missed. The status does not decide that, not even StatusLoginEnded: signing in ends
+// the previous login of the same browser, and with it the connections of its other
+// tabs, although these have the cookie of the new login by then. And it can get lost: a
+// page that is too slow to take it only sees 1006, like one whose network is gone, or
+// one that is refused, as browsers do not tell more.
 //
 //	4401  the login has ended
 //	1001  the server is stopping
@@ -35,8 +36,8 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/push"
 )
 
-// StatusLoginEnded tells the page that connecting again is of no use before somebody
-// signs in.
+// StatusLoginEnded tells the page that the login with which it has connected has ended.
+// Its browser can have a new one, see above.
 const StatusLoginEnded websocket.StatusCode = 4401
 
 const maxWatched = 100 // sessions of one page
