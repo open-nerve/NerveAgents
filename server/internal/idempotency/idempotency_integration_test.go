@@ -45,6 +45,7 @@ type site struct {
 
 	mu    sync.Mutex
 	now   time.Time
+	tick  func() // or nil; called whenever the server looks at the clock
 	calls int
 	serve http.HandlerFunc
 }
@@ -80,8 +81,18 @@ func (s *site) restart() {
 
 func (s *site) clock() time.Time {
 	s.mu.Lock()
+	now, tick := s.now, s.tick
+	s.mu.Unlock()
+	if tick != nil {
+		tick()
+	}
+	return now
+}
+
+func (s *site) onTick(tick func()) {
+	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.now
+	s.tick = tick
 }
 
 func (s *site) pass(d time.Duration) {
@@ -329,6 +340,26 @@ func TestWrap_Panics_IsUnknownForEver(t *testing.T) {
 	assert.Contains(t, s.log.String(), "a request handler panicked")
 	assert.Contains(t, s.log.String(), "TestWrap_Panics_IsUnknownForEver", "the stack")
 	assert.NotContains(t, s.log.String(), "my secret")
+}
+
+// Those that wait for the first one must not take it for a success. As nothing was carried
+// out, the next one is.
+func TestWrap_PanicsBeforeItIsCarriedOut_IsNoSuccess(t *testing.T) {
+	s := newEcho(t)
+	entered, open := make(chan struct{}), make(chan struct{})
+	s.onTick(func() { close(entered); <-open; panic("my secret") })
+	first := s.begin(t.Context(), "k", "x")
+	testutil.Receive(t, "the first", entered)
+	second := s.begin(t.Context(), "k", "x")
+	testutil.MustWait(t, second)
+	close(open)
+	testutil.RequireError(t, testutil.Receive(t, "the first answer", first), http.StatusInternalServerError, protocol.ErrorCodeInternal)
+	testutil.RequireError(t, testutil.Receive(t, "the second answer", second), http.StatusGatewayTimeout, protocol.ErrorCodeCommandResultUnknown)
+	assert.Zero(t, s.called())
+	assert.NotContains(t, s.log.String(), "my secret")
+
+	s.onTick(nil)
+	assert.Equal(t, http.StatusCreated, s.post("k", "x").Code)
 }
 
 func TestWrap_ClientGoesAway_IsFinishedAndAnsweredLater(t *testing.T) {

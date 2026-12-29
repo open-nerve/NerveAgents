@@ -4,7 +4,6 @@ package idempotency
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -175,6 +174,9 @@ func (s *Service) join(key string, request []byte) (found *work, first bool) {
 // answered before, if it is not in the memory of this server any more.
 func (s *Service) carryOut(response *recorder, r *http.Request, key string, current *work, next http.Handler) {
 	defer func() {
+		if response.status == 0 { // begin has panicked; those that wait must not take this for a success
+			httpx.WriteError(response, r, apierr.OutcomeUnknown())
+		}
 		current.answer = response.answer()
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -202,6 +204,7 @@ func (s *Service) carryOut(response *recorder, r *http.Request, key string, curr
 		s.end(r.Context(), key, response.answer())
 	}()
 	next.ServeHTTP(response, r)
+	response.WriteHeader(http.StatusOK) // which package http takes for granted if next says nothing
 }
 
 // begin stores the key, or returns the answer that is stored with it.
@@ -316,6 +319,4 @@ func (r *recorder) Write(p []byte) (int, error) {
 	return r.body.Write(p)
 }
 
-func (r *recorder) answer() answer {
-	return answer{cmp.Or(r.status, http.StatusOK), r.body.Bytes()}
-}
+func (r *recorder) answer() answer { return answer{r.status, r.body.Bytes()} }
