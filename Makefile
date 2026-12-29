@@ -20,6 +20,14 @@ dev-up:
 dev-down:
 	docker compose -f deploy/dev/compose.yaml down
 
+# The real programs against each other, while the line between them breaks: make test-sync
+# T="part of a name" runs only these tests
+.PHONY: test-sync
+test-sync:
+	cd server && go build -race -o ../e2e/dist/nerveagents-server ./cmd/nerveagents-server
+	pnpm --filter @nerveagents/edge build
+	pnpm --filter @nerveagents/e2e test-sync $(if $(T),-t "$(T)")
+
 .PHONY: node-lint node-typecheck node-test node-build server-build
 node-lint:
 	pnpm -r lint
@@ -52,4 +60,4 @@ typecheck: node-typecheck
 test: server-test node-test
 test-integration: server-test-integration
 build: node-build server-build
-check: gen-check lint typecheck test test-integration build
+check: gen-check lint typecheck test test-integration build test-sync

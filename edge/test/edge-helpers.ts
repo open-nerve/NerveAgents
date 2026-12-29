@@ -97,14 +97,34 @@ export async function writeHome({ home, credential, codex, ...rest }: EdgeConfig
 export const stateDir = ({ home, machineId }: EdgeConfig, ...names: string[]) =>
   join(home, 'machines', machineId, ...names)
 
-export interface Program {
+/** 起来了的程序，标准错误要接着管道 */
+export interface Started {
   child: ChildProcess
-  home: string
   /** 写到标准错误的全部 */
   stderr(): string
   /** 其中的日志 */
   logs(): ({ level: string; message: string } & Fields)[]
   exited: Promise<[code: number | null, signal: NodeJS.Signals | null]>
+}
+
+export interface Program extends Started {
+  home: string
+}
+
+export function follow(child: ChildProcess): Started {
+  let stderr = ''
+  child.stderr!.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk))
+  return {
+    child,
+    stderr: () => stderr,
+    logs: () =>
+      stderr
+        .split('\n')
+        .filter((line) => line.startsWith('{'))
+        .map((line) => JSON.parse(line) as ReturnType<Started['logs']>[number]),
+    // 输出也读完了才算
+    exited: once(child, 'close') as Started['exited'],
+  }
 }
 
 const programs: Program[] = []
@@ -114,26 +134,13 @@ export function startProgram(cli: string, home: string, nodeArgs: string[] = [])
     env: { ...process.env, NERVEAGENTS_HOME: home },
     stdio: ['ignore', 'ignore', 'pipe'],
   })
-  let stderr = ''
-  child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk))
-  const program: Program = {
-    child,
-    home,
-    stderr: () => stderr,
-    logs: () =>
-      stderr
-        .split('\n')
-        .filter((line) => line.startsWith('{'))
-        .map((line) => JSON.parse(line) as ReturnType<Program['logs']>[number]),
-    // 输出也读完了才算
-    exited: once(child, 'close') as Program['exited'],
-  }
+  const program: Program = { ...follow(child), home }
   programs.push(program)
   return program
 }
 
 /** 程序起的进程，刚起来、还什么都没做的也算：它们的环境里都有它的 `home` */
-async function startedBy(home: string): Promise<string[]> {
+export async function startedBy(home: string): Promise<string[]> {
   const found: string[] = []
   for (const pid of (await readdir('/proc')).filter((name) => /^\d+$/.test(name))) {
     // 别的用户的读不到，正在死的是空的
@@ -147,8 +154,7 @@ async function startedBy(home: string): Promise<string[]> {
  * 测试没走到最后的话，它们可能还在。适配器看到输入断了会自己结束，要等它：
  * 刚起来的那个会在假 agent 的目录删掉以后，又把它建出来
  */
-export async function endPrograms(): Promise<void> {
-  const ended = programs.splice(0)
+export async function endPrograms(ended = programs.splice(0)): Promise<void> {
   for (const { child, exited } of ended) {
     child.kill('SIGKILL')
     await exited

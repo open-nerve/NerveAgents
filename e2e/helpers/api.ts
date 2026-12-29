@@ -1,0 +1,208 @@
+// 登录好的浏览器：HTTP 接口加一条 WebSocket。每个响应、每条推送都按定义校验
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { expect, vi } from 'vitest'
+import { WebSocket } from 'ws'
+import type * as P from '@nerveagents/protocol'
+// 网页接口的定义不在 `@nerveagents/protocol/validate` 里：产品的 TypeScript 代码都用不着校验它
+import { validatorFor } from '../../protocol/ts/test/schemas.js'
+
+/** 等一件事：机器忙的时候也够 */
+export const patient = { timeout: 30_000, interval: 50 }
+
+/** 中心没有答应 */
+export class Refused extends Error {
+  constructor(
+    request: string,
+    readonly status: number,
+    readonly detail: P.ErrorDetail,
+  ) {
+    super(`${request}: ${status} ${detail.code}`)
+  }
+}
+
+/** 没有答应的话，为什么；答应了就算没通过 */
+export async function refusal(asked: Promise<unknown>): Promise<P.ErrorDetail> {
+  const error = await asked.then(
+    () => new Error('it was not refused'),
+    (error: unknown) => error,
+  )
+  if (error instanceof Refused) return error.detail
+  throw error
+}
+
+type Push<T extends P.CenterToWeb['type']> = Extract<P.CenterToWeb, { type: T }>
+type Kind = P.TimelineRecord['kind']
+type RecordOf<K extends Kind> = Extract<P.TimelineRecord, { kind: K }>
+
+/** 说明里只有位置和规则的名字 */
+function check(name: string, value: unknown, from: string): void {
+  const valid = validatorFor(name)
+  if (valid(value)) return
+  const faults = valid.errors!.map(({ instancePath, keyword }) => `${instancePath} ${keyword}`)
+  throw new Error(`${from} is not a ${name}: ${faults.join(', ')}`)
+}
+
+/** `fault` 在推送的消息不合定义时叫到 */
+export function createApi(url: string, fault: (error: Error) => void) {
+  const cookies = new Map<string, string>()
+  const pushes: P.CenterToWeb[] = []
+  const watched = new Set<string>()
+  let socket: WebSocket | undefined
+
+  const headers = () => ({
+    origin: url,
+    cookie: [...cookies].map((pair) => pair.join('=')).join('; '),
+  })
+
+  /** `answer` 是响应的定义，没有就是不带内容 */
+  async function ask<T>(method: string, path: string, answer?: string, body?: object): Promise<T> {
+    const request = `${method} ${path}`
+    const response = await fetch(`${url}/api${path}`, {
+      method,
+      headers: {
+        ...headers(),
+        // 中心重启之后，旧的连接上发不出去
+        connection: 'close',
+        ...(body && { 'content-type': 'application/json' }),
+        ...(method === 'POST' && { 'idempotency-key': randomUUID() }),
+      },
+      ...(body && { body: JSON.stringify(body) }),
+    })
+    for (const cookie of response.headers.getSetCookie()) {
+      const [, name, value] = /^([^=]+)=([^;]*)/.exec(cookie)!
+      cookies.set(name!, value!)
+    }
+    const text = await response.text()
+    const value: unknown = text === '' ? undefined : JSON.parse(text)
+    if (!response.ok) {
+      check('ErrorBody', value, request)
+      throw new Refused(request, response.status, (value as P.ErrorBody).error)
+    }
+    if (answer !== undefined) check(answer, value, request)
+    else if (value !== undefined) throw new Error(`${request} has an answer`)
+    return value as T
+  }
+
+  /** 会话的全部记录，一页一页读完 */
+  async function records(sessionId: string): Promise<P.TimelineRecord[]> {
+    const all: P.TimelineRecord[] = []
+    for (let more = true; more;) {
+      const query = all.length > 0 ? `?before=${all[0]!.id}` : ''
+      const path = `/sessions/${sessionId}/records${query}`
+      const page = await ask<P.RecordPage>('GET', path, 'RecordPage')
+      all.unshift(...page.records)
+      more = page.hasMore
+    }
+    return all
+  }
+
+  const api = {
+    signIn: (password: string) => ask<P.Me>('POST', '/login', 'Me', { password }),
+    me: () => ask<P.Me>('GET', '/me', 'Me'),
+    changePassword: (currentPassword: string, newPassword: string) =>
+      ask<void>('POST', '/password', undefined, { currentPassword, newPassword }),
+
+    createCode: () => ask<P.CreatedEnrollCode>('POST', '/enroll-codes', 'CreatedEnrollCode'),
+    codes: () => ask<P.EnrollCodeList>('GET', '/enroll-codes', 'EnrollCodeList'),
+    revokeCode: (id: string) => ask<void>('DELETE', `/enroll-codes/${id}`),
+    enroll: (code: string) =>
+      ask<P.EnrollResponse>('POST', '/edge/enroll', 'EnrollResponse', {
+        ...{ code, hostname: 'e2e', platform: 'linux', arch: process.arch },
+      }),
+
+    machine: (id: string) => ask<P.Machine>('GET', `/machines/${id}`, 'Machine'),
+    removeMachine: (id: string) => ask<void>('DELETE', `/machines/${id}`),
+    createProject: (machineId: string, path: string) =>
+      ask<P.Project>('POST', `/machines/${machineId}/projects`, 'Project', { path }),
+    options: (projectId: string) =>
+      ask<P.SessionOptions>('GET', `/projects/${projectId}/options?agent=codex`, 'SessionOptions'),
+
+    createSession: (projectId: string, options: P.ChosenOptions = {}) =>
+      ask<P.Session>('POST', `/projects/${projectId}/sessions`, 'Session', {
+        ...{ agent: 'codex', options },
+      }),
+    session: (id: string) => ask<P.Session>('GET', `/sessions/${id}`, 'Session'),
+    removeSession: (id: string) => ask<void>('DELETE', `/sessions/${id}`),
+    records,
+    prompt: (id: string, text: string) =>
+      ask<P.PromptResponse>('POST', `/sessions/${id}/prompt`, 'PromptResponse', { text }),
+    cancel: (id: string) =>
+      ask<P.CommandAccepted>('POST', `/sessions/${id}/cancel`, 'CommandAccepted'),
+    answer: (id: string, approvalId: string, optionId: string) =>
+      ask<P.CommandAccepted>(
+        'POST',
+        `/sessions/${id}/approvals/${encodeURIComponent(approvalId)}/answer`,
+        'CommandAccepted',
+        { optionId },
+      ),
+    setOption: (id: string, option: P.OptionId, value: string) =>
+      ask<P.Session>('POST', `/sessions/${id}/options`, 'Session', { option, value }),
+
+    /** 等到会话里有这种记录，`turnId` 不写就不管是哪个回合的。返回最早的一条 */
+    recorded: <K extends Kind>(id: string, kind: K, turnId?: string): Promise<RecordOf<K>> =>
+      vi.waitFor(async () => {
+        const found = (await records(id)).find(
+          (record) => record.kind === kind && (turnId ?? record.turnId) === record.turnId,
+        )
+        if (!found) throw new Error(`there is no ${kind} yet`)
+        return found as RecordOf<K>
+      }, patient),
+    /** 等到回合结束 */
+    ended: async (id: string, turnId: string): Promise<P.TurnEndBody> =>
+      (await api.recorded(id, 'turn_end', turnId)).body,
+    /** agent 说过的话 */
+    texts: async (id: string): Promise<string[]> =>
+      (await records(id)).flatMap((r) => (r.kind === 'agent_message' ? [r.body.text] : [])),
+    /** 等到机器是这个状态 */
+    until: (machineId: string, status: P.MachineState): Promise<P.Machine> =>
+      vi.waitFor(async () => {
+        const machine = await api.machine(machineId)
+        expect(machine.status).toBe(status)
+        return machine
+      }, patient),
+
+    /** 连上 WebSocket，看着的会话接着看 */
+    async connect(): Promise<void> {
+      const mine = new WebSocket(`${url}/api/ws`, { headers: headers() })
+      socket = mine
+      mine.on('message', (data) => {
+        const push = JSON.parse((data as Buffer).toString()) as P.CenterToWeb
+        try {
+          check('CenterToWeb', push, 'a pushed message')
+        } catch (error) {
+          fault(error as Error)
+        }
+        pushes.push(push)
+      })
+      await once(mine, 'open')
+      for (const id of watched) await api.watch(id)
+    },
+    /** 推送里看着这个会话 */
+    async watch(id: string): Promise<P.Session> {
+      watched.add(id)
+      const before = pushes.length
+      socket!.send(JSON.stringify({ type: 'subscribe', sessionId: id }))
+      return (await api.pushed('subscribed', (push) => push.session.id === id, before)).session
+    },
+    /** 收到过的推送，按先后 */
+    pushes,
+    /** 等到有这样一条推送，从第 `after` 条看起 */
+    pushed: <T extends P.CenterToWeb['type']>(
+      type: T,
+      fits: (push: Push<T>) => boolean = () => true,
+      after = 0,
+    ): Promise<Push<T>> =>
+      vi.waitFor(() => {
+        const found = pushes.slice(after).find((p) => p.type === type && fits(p as Push<T>))
+        if (!found) throw new Error(`no ${type} was pushed`)
+        return found as Push<T>
+      }, patient),
+    /** WebSocket 关了没有，代号是什么 */
+    closed: async () => (await once(socket!, 'close'))[0] as number,
+    close: () => socket?.terminate(),
+  }
+  return api
+}
+
+export type Api = ReturnType<typeof createApi>
