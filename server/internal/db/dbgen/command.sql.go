@@ -149,6 +149,28 @@ func (q *Queries) HasOpenPrompt(ctx context.Context, sessionID string) (bool, er
 	return exists, err
 }
 
+const hasUserCancelled = `-- name: HasUserCancelled :one
+SELECT EXISTS (
+    SELECT 1 FROM command WHERE session_id = $1::text AND kind = 'cancel'
+      AND (finished_at IS NULL OR error->>'code' = 'no_turn_in_progress')
+      AND params->>'turnId' = $2::text
+)
+`
+
+type HasUserCancelledParams struct {
+	SessionID string
+	TurnID    string
+}
+
+// For a turn that has not begun: whether a cancel is on its way, or has come before the
+// prompt and found no turn.
+func (q *Queries) HasUserCancelled(ctx context.Context, arg HasUserCancelledParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasUserCancelled, arg.SessionID, arg.TurnID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const isOptionChangedLater = `-- name: IsOptionChangedLater :one
 SELECT EXISTS (
     SELECT 1 FROM command WHERE session_id = $1::text AND kind = 'set_option' AND id > $2::text
@@ -170,20 +192,22 @@ func (q *Queries) IsOptionChangedLater(ctx context.Context, arg IsOptionChangedL
 	return exists, err
 }
 
-const isTurnBeingCancelled = `-- name: IsTurnBeingCancelled :one
+const isPromptSent = `-- name: IsPromptSent :one
 SELECT EXISTS (
-    SELECT 1 FROM command WHERE session_id = $1::text AND kind = 'cancel' AND finished_at IS NULL
+    SELECT 1 FROM command WHERE session_id = $1::text AND kind = 'prompt' AND status = 'sent'
       AND params->>'turnId' = $2::text
 )
 `
 
-type IsTurnBeingCancelledParams struct {
+type IsPromptSentParams struct {
 	SessionID string
 	TurnID    string
 }
 
-func (q *Queries) IsTurnBeingCancelled(ctx context.Context, arg IsTurnBeingCancelledParams) (bool, error) {
-	row := q.db.QueryRow(ctx, isTurnBeingCancelled, arg.SessionID, arg.TurnID)
+// Whether the machine has been sent the prompt of the turn, and has not said yet what
+// has become of it.
+func (q *Queries) IsPromptSent(ctx context.Context, arg IsPromptSentParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isPromptSent, arg.SessionID, arg.TurnID)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err

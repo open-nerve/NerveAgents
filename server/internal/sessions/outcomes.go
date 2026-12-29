@@ -80,7 +80,7 @@ func (c *change) promptEnded(ctx context.Context, cmd dbgen.Command, o commands.
 	// The user has cancelled it before the agent got it, or before the machine did.
 	cancelled := o.Err.Code == protocol.ErrorCodeNoTurnInProgress
 	if o.Status == protocol.CommandStatusUndelivered {
-		if cancelled, err = isBeingCancelled(ctx, c.tx, c.sessionID, params.TurnID); err != nil {
+		if cancelled, err = hasUserCancelled(ctx, c.tx, c.sessionID, params.TurnID); err != nil {
 			return err
 		}
 	}
@@ -98,7 +98,7 @@ func (c *change) promptEnded(ctx context.Context, cmd dbgen.Command, o commands.
 }
 
 // promptWanted says no if the prompt would start a turn that is over, or that the
-// user is cancelling: the cancel would get to the machine first.
+// user has cancelled: the cancel would get to the machine first, or has already.
 func promptWanted(ctx context.Context, tx *store.Tx, cmd dbgen.Command) (bool, error) {
 	params, err := paramsOf[protocol.PromptParams](cmd)
 	if err != nil {
@@ -114,12 +114,12 @@ func promptWanted(ctx context.Context, tx *store.Tx, cmd dbgen.Command) (bool, e
 	if t.HasEnd {
 		return false, nil
 	}
-	cancelled, err := isBeingCancelled(ctx, tx, t.Turn.SessionID, params.TurnID)
+	cancelled, err := hasUserCancelled(ctx, tx, t.Turn.SessionID, params.TurnID)
 	return !cancelled, err
 }
 
-func isBeingCancelled(ctx context.Context, tx *store.Tx, sessionID, turnID string) (bool, error) {
-	found, err := tx.IsTurnBeingCancelled(ctx, dbgen.IsTurnBeingCancelledParams{SessionID: sessionID, TurnID: turnID})
+func hasUserCancelled(ctx context.Context, tx *store.Tx, sessionID, turnID string) (bool, error) {
+	found, err := tx.HasUserCancelled(ctx, dbgen.HasUserCancelledParams{SessionID: sessionID, TurnID: turnID})
 	if err != nil {
 		return false, fmt.Errorf("look for a cancel of the turn: %w", err)
 	}
@@ -129,6 +129,9 @@ func isBeingCancelled(ctx context.Context, tx *store.Tx, sessionID, turnID strin
 // cancelEnded ends a turn that the machine does not know, as it or the server has
 // lost its data. After any other outcome the machine ends it, or the user can
 // cancel once more.
+//
+// So it is while the prompt is still with the machine, which can have looked at the
+// cancel first, and starts the turn all the same.
 func (c *change) cancelEnded(ctx context.Context, cmd dbgen.Command, o commands.Outcome) error {
 	if o.Err == nil || o.Err.Code != protocol.ErrorCodeNoTurnInProgress {
 		return nil
@@ -140,6 +143,13 @@ func (c *change) cancelEnded(ctx context.Context, cmd dbgen.Command, o commands.
 	t, err := c.turn(ctx, params.TurnID)
 	if err != nil || t == nil || t.hasEnd {
 		return err
+	}
+	sent, err := c.tx.IsPromptSent(ctx, dbgen.IsPromptSentParams{SessionID: c.sessionID, TurnID: params.TurnID})
+	if err != nil {
+		return fmt.Errorf("look for the prompt of the turn: %w", err)
+	}
+	if sent {
+		return nil
 	}
 	return c.concludeTurn(ctx, t, protocol.TurnEndReasonInterrupted)
 }

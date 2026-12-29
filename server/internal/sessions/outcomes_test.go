@@ -13,6 +13,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/sessions"
+	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
 
 func TestPrompt_Done_StoresTheNativeSession(t *testing.T) {
@@ -178,11 +179,33 @@ func TestPrompt_NeitherItNorItsCancelHasArrived_IsNotSentAgain(t *testing.T) {
 	assert.Equal(t, []string{"- turn_end cancelled"}, s.stored())
 }
 
-func TestPrompt_CancelOfAnotherTurnIsOpen_IsSentAgain(t *testing.T) {
+// The machine was still busy with the prompt when it answered the cancel, and has lost it
+// since. The user has cancelled it all the same.
+func TestPrompt_HasNotArrived_ItsCancelFoundNoTurnBeforeTheReconnect_IsNotSentAgain(t *testing.T) {
+	for name, passed := range map[string]time.Duration{"in time": 0, "too late": time.Minute} {
+		t.Run(name, func(t *testing.T) {
+			s := newSite(t, sessions.Options{})
+			turn, prompt := s.prompt()
+			s.fail(s.cancel(turn), because(protocol.ErrorCodeNoTurnInProgress))
+			require.Equal(t, "running", s.turn(turn).Status)
+			s.reconnect()
+			s.pass(passed)
+			assert.Equal(t, []string{"record turn_end", "turn cancelled", "session idle"}, s.pushes(func() { s.unseen(prompt) }))
+			assert.Equal(t, 1, s.machine.times(prompt))
+			assert.Equal(t, "undelivered", s.commandStatus(prompt))
+			assert.Equal(t, []string{"- turn_end cancelled"}, s.stored())
+			s.said("the next one")
+		})
+	}
+}
+
+func TestPrompt_CancelOfAnotherTurn_IsSentAgain(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	previous := s.startTurn()
 	s.cancel(previous)
+	late := s.cancel(previous)
 	s.report(ended(1, previous, "completed"))
+	s.fail(late, because(protocol.ErrorCodeNoTurnInProgress))
 	turn, prompt := s.prompt()
 	s.reconnect()
 	s.unseen(prompt)
@@ -202,6 +225,56 @@ func TestCancel_MachineHasNoSuchTurn_EndsIt(t *testing.T) {
 	// It comes after all.
 	assert.Empty(t, s.pushes(func() { s.report(ended(2, turn, "completed")) }))
 	assert.Equal(t, "interrupted", s.turn(turn).Status)
+}
+
+// The machine has carried the prompt out, and does not know the turn any more.
+func TestCancel_MachineHasForgottenTheTurn_EndsIt(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn, prompt := s.prompt()
+	s.done(prompt, `{"nativeSessionId":"n1"}`)
+	assert.Equal(t, []string{"record turn_end", "turn interrupted", "session idle"},
+		s.pushes(func() { s.fail(s.cancel(turn), because(protocol.ErrorCodeNoTurnInProgress)) }))
+	assert.Equal(t, []string{"- turn_end interrupted"}, s.stored())
+	s.said("the next one")
+}
+
+// While the machine checks the directory of a prompt, it does not know the turn yet. It
+// starts it all the same, so the turn must not be over for the server.
+func TestCancel_OvertakesItsPrompt_TheTurnGoesOn(t *testing.T) {
+	for name, before := range map[string]func(s *site, prompt string){
+		"on the same connection": func(*site, string) {},
+		"after a reconnect": func(s *site, prompt string) {
+			s.reconnect()
+			require.NoError(s.t, s.commands.HandleState(context.Background(), s.machine.id,
+				&protocol.CommandsState{Type: protocol.CommandsStateTypeCommandsState, Running: []string{prompt}}))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSite(t, sessions.Options{})
+			cancel := func() string {
+				return testutil.Decode[protocol.CommandAccepted](t, s.Send("POST", s.path("/cancel"), "")).CommandID
+			}
+			prompt, _ := s.said("a secret question")
+			before(s, prompt.CommandID)
+			assert.Empty(t, s.pushes(func() { s.fail(cancel(), because(protocol.ErrorCodeNoTurnInProgress)) }))
+			assert.Equal(t, "running", s.turn(prompt.TurnID).Status)
+
+			s.done(prompt.CommandID, `{"nativeSessionId":"native"}`)
+			s.report(message(1, prompt.TurnID, "n1"), requested(2, prompt.TurnID, "a1"))
+			assert.Equal(t, "awaiting_approval", s.turn(prompt.TurnID).Status)
+			s.done(testutil.Decode[protocol.CommandAccepted](t, s.reply("a1", "yes")).CommandID, `{}`)
+			s.report(answered(3, prompt.TurnID, "a1", "yes"))
+			assert.Equal(t, "answered", s.approval("a1").Status)
+
+			s.done(cancel(), `{}`)
+			s.report(ended(4, prompt.TurnID, "cancelled"))
+			assert.Equal(t, "cancelled", s.turn(prompt.TurnID).Status)
+			assert.Equal(t, []string{"- user_message", "1 agent_message n1", "2 approval_requested a1", "3 approval_resolved a1", "4 turn_end cancelled"}, s.stored())
+			next, params := s.said("the next one")
+			assert.Equal(t, 1, s.machine.times(next.CommandID))
+			assert.Equal(t, ptr("native"), params.NativeSessionID)
+		})
+	}
 }
 
 func TestCancel_AnyOtherOutcome_LeavesTheTurnToTheMachine(t *testing.T) {

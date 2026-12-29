@@ -50,9 +50,20 @@ SELECT EXISTS (
     SELECT 1 FROM command WHERE session_id = @session_id::text AND kind = 'prompt' AND finished_at IS NULL
 );
 
--- name: IsTurnBeingCancelled :one
+-- Whether the machine has been sent the prompt of the turn, and has not said yet what
+-- has become of it.
+-- name: IsPromptSent :one
 SELECT EXISTS (
-    SELECT 1 FROM command WHERE session_id = @session_id::text AND kind = 'cancel' AND finished_at IS NULL
+    SELECT 1 FROM command WHERE session_id = @session_id::text AND kind = 'prompt' AND status = 'sent'
+      AND params->>'turnId' = @turn_id::text
+);
+
+-- For a turn that has not begun: whether a cancel is on its way, or has come before the
+-- prompt and found no turn.
+-- name: HasUserCancelled :one
+SELECT EXISTS (
+    SELECT 1 FROM command WHERE session_id = @session_id::text AND kind = 'cancel'
+      AND (finished_at IS NULL OR error->>'code' = 'no_turn_in_progress')
       AND params->>'turnId' = @turn_id::text
 );
 
