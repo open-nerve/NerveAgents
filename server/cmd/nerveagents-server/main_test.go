@@ -706,3 +706,25 @@ func TestServer_WebSocket_OutlivesTheLimit(t *testing.T) {
 	require.NoError(t, conn.Write(t.Context(), websocket.MessageText, []byte("late")))
 	require.NoError(t, testutil.Receive(t, "the message", received))
 }
+
+func TestDownloads_ReleaseBuildChecksThePackageBeforeTheDatabase(t *testing.T) {
+	old := version
+	t.Cleanup(func() { version = old })
+	version = "1.2.3"
+	env := map[string]string{
+		"NA_PUBLIC_URL":       "https://na.example",
+		"NA_DATABASE_URL":     "://",
+		"NA_REDIS_URL":        "://",
+		"NA_INITIAL_PASSWORD": t.Name(),
+	}
+	var stderr bytes.Buffer
+	code := runServer(t, func(k string) string { return env[k] }, &stderr)
+	require.Equal(t, 1, code)
+	assert.Contains(t, stderr.String(), "edge")
+	assert.Contains(t, stderr.String(), "remedy")
+	assert.NotContains(t, stderr.String(), "database")
+	assert.NotContains(t, stderr.String(), t.Name())
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	assert.NotContains(t, stderr.String(), exe)
+}

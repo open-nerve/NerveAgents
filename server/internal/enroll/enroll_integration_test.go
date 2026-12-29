@@ -206,12 +206,36 @@ func runInstallCommand(t *testing.T, url, installCommand, code string) {
 	fake := func(name, script string) {
 		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script), 0o700)) //nolint:gosec // it is run
 	}
-	fake("curl", `printf '%s\n' "$@" >"$OUT/curl"; echo the-script`)
+	fake("curl", `
+ printf '%s\n' "$@" >"$OUT/curl"
+ while [ "$#" -gt 0 ]; do
+   if [ "$1" = "-o" ]; then
+     if [ "$MODE" != empty ]; then echo the-script > "$2"; fi
+     break
+   fi
+   shift
+ done
+ case "$MODE" in
+   failed) echo 200; exit 18 ;;
+   redirect) echo 302 ;;
+   *) echo 200 ;;
+ esac`)
 	fake("sh", `printf '%s\n' "$@" >"$OUT/sh"; cat >"$OUT/stdin"`)
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	command := exec.CommandContext(ctx, "/bin/sh", "-c", installCommand) //nolint:gosec // that is what is tested
-	command.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "OUT=" + out}
+	tmp := t.TempDir()
+	command.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "OUT=" + out, "TMPDIR=" + tmp}
+	for _, mode := range []string{"failed", "redirect", "empty"} {
+		bad := exec.CommandContext(ctx, "/bin/sh", "-c", installCommand) //nolint:gosec // exercise the generated command
+		bad.Env = append(slices.Clone(command.Env), "MODE="+mode)
+		require.Error(t, bad.Run())
+		require.NoFileExists(t, filepath.Join(out, "sh"))
+		entries, err := os.ReadDir(tmp)
+		require.NoError(t, err)
+		require.Empty(t, entries)
+	}
+
 	output, err := command.CombinedOutput()
 	require.NoError(t, err, "%s", output)
 
@@ -220,7 +244,12 @@ func runInstallCommand(t *testing.T, url, installCommand, code string) {
 		require.NoError(t, err)
 		return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
 	}
-	assert.Equal(t, []string{"-fsSL", url + "/edge/install.sh"}, read("curl"))
+	args := read("curl")
+	require.Len(t, args, 12)
+	assert.Equal(t, []string{"-qfsS", "--proto", "=https", "--max-time", "60", "--max-filesize", "1048576", "-w", "%{http_code}", "-o"}, args[:10])
+	assert.Equal(t, tmp, filepath.Dir(args[10]))
+	assert.NoFileExists(t, args[10])
+	assert.Equal(t, url+"/edge/install.sh", args[11])
 	assert.Equal(t, []string{"-s", "--", "--server=" + url, "--code=" + code}, read("sh"))
 	assert.Equal(t, []string{"the-script"}, read("stdin"))
 }

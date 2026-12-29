@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,6 +23,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/app"
 	"github.com/open-nerve/nerveagents/server/internal/config"
 	"github.com/open-nerve/nerveagents/server/internal/db"
+	"github.com/open-nerve/nerveagents/server/internal/edgepkg"
 	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
@@ -114,6 +116,16 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 		return &startupError{"invalid configuration", fixConfig, err.Error()}, nil
 	}
 
+	const fixDownloads = "install the complete edge directory next to the server from the same release"
+	executable, err := os.Executable()
+	if err != nil {
+		return &startupError{"cannot locate edge downloads", fixDownloads, "cannot locate the server executable"}, nil
+	}
+	downloads, err := edgepkg.Load(filepath.Join(filepath.Dir(executable), "edge"), version)
+	if err != nil {
+		return &startupError{"cannot load edge downloads", fixDownloads, err.Error()}, nil
+	}
+
 	// There is one time for all that has to end, and it begins once.
 	over, end := context.WithCancel(context.Background())
 	defer end()
@@ -158,7 +170,11 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 		}
 	}()
 
-	application, err := app.New(ctx, app.Deps{Config: cfg, Pool: pool, Redis: redisClient, Version: version, Now: time.Now})
+	deps := app.Deps{Config: cfg, Pool: pool, Redis: redisClient, Version: version, Now: time.Now}
+	if downloads != nil {
+		deps.Downloads = downloads.Routes
+	}
+	application, err := app.New(ctx, deps)
 	if err != nil {
 		var refused *apierr.Error
 		if errors.As(err, &refused) && refused.Code == protocol.ErrorCodePasswordTooWeak {

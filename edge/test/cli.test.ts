@@ -38,7 +38,15 @@ describe('nerveagents-edge', () => {
 it('lists every management command on --help and never runs it', async () => {
   const c = capture()
   expect(await runCli(['--help'], c.io)).toBe(0)
-  for (const command of ['enroll', 'run', 'logs', 'upgrade', 'status', 'uninstall']) {
+  for (const command of [
+    'enroll',
+    'install-service',
+    'run',
+    'logs',
+    'upgrade',
+    'status',
+    'uninstall',
+  ]) {
     expect(c.out.join('')).toContain(command)
   }
   expect(c.err).toEqual([])
@@ -51,6 +59,7 @@ it.each([
   ['status', '--more'],
   ['logs', '--more'],
   ['uninstall', '--all'],
+  ['install-service', '--extra'],
   ['upgrade', '--yes', '--yes'],
   ['enroll'],
   ['enroll', '--server=https://center.test'],

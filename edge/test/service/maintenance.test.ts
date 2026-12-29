@@ -19,7 +19,12 @@ import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { uninstall } from '../../src/cli/uninstall.js'
 import { upgrade } from '../../src/cli/upgrade.js'
-import { installInitial, verifyHome, withMaintenance } from '../../src/service/installation.js'
+import {
+  installationId,
+  installInitial,
+  verifyHome,
+  withMaintenance,
+} from '../../src/service/installation.js'
 import { unitMarker, unitPath, UNIT } from '../../src/service/systemd.js'
 import { acquireLock } from '../../src/service/lock.js'
 
@@ -80,6 +85,7 @@ echo "$*" >> "$HOME/calls"
 if [ "$1" = show ]; then
  case "$*" in
    *FragmentPath*) echo "$FRAGMENT";;
+   *DropInPaths*) echo "$DROP_INS";;
    *ActiveState*)
     if [ "$ACTIVE_STATE" = failed-query ];then exit 4;fi
     if [ -f "$HOME/stopped" ];then echo inactive;exit 0;fi
@@ -110,6 +116,7 @@ fi
   vi.stubEnv('ACTIVE_STATE', 'active')
   vi.stubEnv('BAD_START', '')
   vi.stubEnv('FRAGMENT', unitPath())
+  vi.stubEnv('DROP_INS', '/usr/lib/systemd/user/service.d/global.conf')
   status.mockReset().mockImplementation(async () => ({
     version: await version(),
     runningTurns: 0,
@@ -246,6 +253,26 @@ describe('installation boundary', () => {
     await withMaintenance(home, async () => verifyHome(home))
   })
 })
+it.each(['nerveagents-edge.service.d', 'nerveagents-.service.d'])(
+  'refuses upgrade and uninstall when a foreign %s override is loaded',
+  async (name) => {
+    await installed()
+    await serve()
+    vi.stubEnv(
+      'DROP_INS',
+      '/usr/lib/systemd/user/service.d/global.conf ' + join(root, name, 'override.conf'),
+    )
+    expect(await upgrade(io, true)).toBe(2)
+    expect(output).toMatch(/override/)
+    output = ''
+    expect(await uninstall(io)).toBe(2)
+    expect(output).toMatch(/override/)
+    expect(await calls()).toEqual([])
+    expect(await version()).toBe('0.1.0')
+    expect(existsSync(unitPath())).toBe(true)
+  },
+)
+
 describe('upgrade', () => {
   it('recovers the unchanged release if the idle shutdown reply is lost after exit', async () => {
     await installed()
@@ -510,6 +537,20 @@ describe('upgrade', () => {
   })
 })
 describe('uninstall', () => {
+  it('removes the interrupted bootstrap link only, leaving unrelated files alone', async () => {
+    await installed()
+    const stage = await mkdtemp(
+      join(dirname(unitPath()), '.nerveagents-' + (await installationId(home)) + '-'),
+    )
+    await link(unitPath(), join(stage, UNIT))
+    await writeFile(join(stage, 'other'), 'keep')
+    expect(await uninstall(io)).toBe(0)
+    expect(await calls()).toEqual(['stop ' + UNIT, 'disable ' + UNIT, 'daemon-reload'])
+    expect(existsSync(unitPath())).toBe(false)
+    expect(existsSync(join(stage, UNIT))).toBe(false)
+    expect(await readFile(join(stage, 'other'), 'utf8')).toBe('keep')
+  })
+
   it('leaves the project, CLI data and unrelated units alone', async () => {
     await installed()
     const otherUnit = join(dirname(unitPath()), 'unrelated.service')

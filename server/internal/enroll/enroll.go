@@ -74,7 +74,12 @@ func (s *Service) Create(ctx context.Context) (protocol.CreatedEnrollCode, error
 // escaping inside single quotes: see what a public URL and a secret consist of.
 // A code may begin with "-", so it is joined to its option with "=".
 func (s *Service) installCommand(code string) string {
-	return fmt.Sprintf("curl -fsSL '%[1]s/edge/install.sh' | sh -s -- --server='%[1]s' --code='%[2]s'", s.publicURL, code)
+	// A shell pipeline can report success after a failed or partial download.
+	// Ignore curl configuration and accept exactly one complete HTTPS response.
+	return fmt.Sprintf(`(f=$(mktemp) || exit 1; trap 'rm -f -- "$f"' EXIT; `+
+		`r=$(curl -qfsS --proto '=https' --max-time 60 --max-filesize 1048576 -w '%%{http_code}' -o "$f" '%[1]s/edge/install.sh') && `+
+		`[ "$r" = 200 ] && [ -s "$f" ] || { echo 'Cannot download the installer. Check the HTTPS address.' >&2; exit 1; }; `+
+		`sh -s -- --server='%[1]s' --code='%[2]s' <"$f")`, s.publicURL, code)
 }
 
 // List returns the codes of the last 24 hours, the newest first.

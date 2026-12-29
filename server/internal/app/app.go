@@ -35,11 +35,12 @@ import (
 // Deps is what the server is made from. Whoever opened the connections closes
 // them, after Close.
 type Deps struct {
-	Config  config.Config
-	Pool    *pgxpool.Pool // of a database with the latest schema
-	Redis   *redis.Client // with ContextTimeoutEnabled; it need not be there
-	Version string
-	Now     func() time.Time
+	Config    config.Config
+	Pool      *pgxpool.Pool // of a database with the latest schema
+	Redis     *redis.Client // with ContextTimeoutEnabled; it need not be there
+	Version   string
+	Downloads func(chi.Router) // public edge downloads, if supplied
+	Now       func() time.Time
 }
 
 // limits are the times that nobody but a test changes.
@@ -153,9 +154,10 @@ func start(ctx context.Context, d Deps, l limits) (*App, error) {
 		every(sweeping, l.sweeps, conversations.Sweep, repeated.Sweep)
 	}()
 	a.handler = newRouter(routing{
-		base:   config.BasePath(d.Config.PublicURL),
-		around: a.track,
-		reads:  l.reads,
+		base:      config.BasePath(d.Config.PublicURL),
+		downloads: d.Downloads,
+		around:    a.track,
+		reads:     l.reads,
 		health: httpapi.Health(d.Version,
 			map[string]httpapi.Check{"database": d.Pool.Ping},
 			map[string]httpapi.Check{"redis": func(ctx context.Context) error { return d.Redis.Ping(ctx).Err() }}),
@@ -205,12 +207,13 @@ func every(ctx context.Context, interval time.Duration, work ...func(context.Con
 
 // routing is what the paths of the server lead to.
 type routing struct {
-	base    string // the path of the public URL; everything is below it
-	around  func(http.Handler) http.Handler
-	reads   time.Duration // see limitReads
-	health  http.HandlerFunc
-	account *auth.Service
-	pages   http.Handler // the web sockets of the pages
+	base      string // the path of the public URL; everything is below it
+	downloads func(chi.Router)
+	around    func(http.Handler) http.Handler
+	reads     time.Duration // see limitReads
+	health    http.HandlerFunc
+	account   *auth.Service
+	pages     http.Handler // the web sockets of the pages
 	// Whatever webRoutes adds needs a login and, except for GET and HEAD, our own
 	// origin.
 	webRoutes func(chi.Router)
@@ -247,6 +250,9 @@ func newRouter(to routing) http.Handler {
 	r.Get("/healthz", to.health)
 	if to.base != "" {
 		r.Get(to.base+"/healthz", to.health)
+	}
+	if to.downloads != nil {
+		r.Route(to.base+"/edge", to.downloads)
 	}
 	r.Route(to.base+"/api", func(r chi.Router) {
 		r.Group(to.edgeRoutes)

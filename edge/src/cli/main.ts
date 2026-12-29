@@ -10,6 +10,7 @@ import {
   withMaintenance,
 } from '../service/installation.js'
 import { EnrollmentError, registerMachine, type Enrollment } from './enroll.js'
+import { installService } from './install-service.js'
 import { logs } from './logs.js'
 import { run } from './run.js'
 import { status } from './status.js'
@@ -26,6 +27,8 @@ const usage = `Usage: nerveagents-edge [command]
 Commands:
   enroll --server=URL --code=CODE [--insecure]
                Connect this machine for the first time. HTTP requires --insecure.
+  install-service
+               Enable the user service after enrollment
   run          Run until stopped
   status       Show the current connection, Codex and any local problems
   logs         Show recent service logs
@@ -89,6 +92,8 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         io.stdout('Machine enrolled. Run nerveagents-edge install-service to start the service.\n')
         return 0
       }
+      case 'install-service':
+        return await installService(io)
       case 'status':
         return await status(io)
       case 'logs':
