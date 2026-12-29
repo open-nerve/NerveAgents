@@ -808,6 +808,21 @@ describe('fake agent', { timeout: 20_000 }, () => {
     expect((await prompt(c.agent, sessionId)).stopReason).toBe('end_turn')
   })
 
+  it('stops on a cancelled approval even without a session/cancel notification', async () => {
+    // 边缘程序正常停止时只退回等待中的审批，随后就关掉适配器。
+    const f = await fake({
+      turns: [
+        [
+          { do: 'permission', title: 'read a file' },
+          { do: 'message', id: 'm1', parts: ['never said'] },
+        ],
+      ],
+    })
+    const c = await initialized(f, async () => ({ outcome: { outcome: 'cancelled' } }))
+    expect((await prompt(c.agent, await newSession(c.agent))).stopReason).toBe('cancelled')
+    expect(chunks(c.updates.items)).toEqual([])
+  })
+
   it('ends the turn when an approval is rejected', async () => {
     const f = await fake({
       turns: [

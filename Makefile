@@ -22,11 +22,17 @@ dev-down:
 
 # The real programs against each other, while the line between them breaks: make test-sync
 # T="part of a name" runs only these tests
-.PHONY: test-sync
-test-sync:
+.PHONY: build-sync test-sync test-sync-random check-sync
+build-sync:
 	cd server && go build -race -o ../e2e/dist/nerveagents-server ./cmd/nerveagents-server
 	pnpm --filter @nerveagents/edge build
+test-sync: build-sync
 	pnpm --filter @nerveagents/e2e test-sync $(if $(T),-t "$(T)")
+# Consecutive seeds. Repeat just one with make test-sync-random ROUNDS=1 SEED=...
+test-sync-random: build-sync
+	NA_SYNC_ROUNDS=$(ROUNDS) NA_SYNC_SEED=$(SEED) pnpm --filter @nerveagents/e2e test-sync
+check-sync: test-sync
+	NA_SYNC_ROUNDS=5 NA_SYNC_SEED=4 pnpm --filter @nerveagents/e2e test-sync
 
 .PHONY: node-lint node-typecheck node-test node-build server-build
 node-lint:
@@ -60,4 +66,4 @@ typecheck: node-typecheck
 test: server-test node-test
 test-integration: server-test-integration
 build: node-build server-build
-check: gen-check lint typecheck test test-integration build test-sync
+check: gen-check lint typecheck test test-integration build check-sync

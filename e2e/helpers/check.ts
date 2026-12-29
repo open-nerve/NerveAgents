@@ -8,6 +8,7 @@ import type { Machine, Session, TimelineRecord } from '@nerveagents/protocol'
 import { adaptersOf } from '../../edge/test/driver/helpers.js'
 import { startedBy, stateDir } from '../../edge/test/edge-helpers.js'
 import { patient, type Api } from './api.js'
+import { hiddenValues, keepText } from './report.js'
 import type { Stack } from './stack.js'
 
 export async function checkAll(s: Stack): Promise<void> {
@@ -235,7 +236,7 @@ function checkPushed(api: Api, id: string, records: TimelineRecord[]): void {
 }
 
 /** agent 那边存下的：用户的消息，和它说完了的话 */
-async function historyOf(s: Stack, native: string): Promise<Said[]> {
+export async function historyOf(s: Stack, native: string): Promise<Said[]> {
   const file = join(s.agent.dir, 'state/sessions', `${native}.json`)
   // 收到第一条消息才有这个文件
   const saved = existsSync(file) ? await readFile(file, 'utf8') : '{"history":[]}'
@@ -335,16 +336,15 @@ export function complaints(written: string, warnings: string[]): string[] {
 }
 
 /** 两边只写日志，没有不该有的警告和错误，里面没有凭证、目录，也没有对话的内容 */
-function checkLogs(s: Stack, texts: string[]): void {
+export function checkLogs(
+  s: Pick<Stack, 'written' | 'warnings' | 'secrets'>,
+  texts: string[],
+): void {
   const written = s.written()
-  expect(complaints(written, s.warnings)).toEqual([])
-  const titles = s.api.pushes.flatMap((push) => {
-    if ('session' in push) return push.session.title ?? []
-    if (push.type === 'live') return 'title' in push.event ? push.event.title : []
-    return push.type === 'record' && 'title' in push.record.body ? push.record.body.title : []
-  })
-  for (const secret of [...s.secrets, s.agent.dir, ...titles, ...texts]) {
-    // 不能把它打出来
-    expect(written.includes(secret), 'something private is in a log').toBe(false)
+  for (const text of texts) keepText(s.secrets, text)
+  // 先检查原文，连断言失败也不把泄露的内容打印出来
+  for (const value of hiddenValues(s.secrets, written.length)) {
+    expect(written.includes(value), 'something private is in a log').toBe(false)
   }
+  expect(complaints(written, s.warnings)).toEqual([])
 }

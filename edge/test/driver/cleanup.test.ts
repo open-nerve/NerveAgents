@@ -401,7 +401,14 @@ describe('commands outside the group of the adapter', { timeout: 40_000 }, () =>
   it('stay when the turn completes while the session is being closed', async () => {
     // 关闭时审批被回了取消，它接着就做完了，应答还来得及
     const { f, session, approval } = await open({
-      turns: [[call('t1'), command('t1', 'command'), { do: 'permission', title: 'May I?' }]],
+      turns: [
+        [
+          call('t1'),
+          command('t1', 'command'),
+          { do: 'ignore_cancel' },
+          { do: 'permission', title: 'May I?' },
+        ],
+      ],
       linger: 500,
     })
     session.prompt('go')
@@ -428,6 +435,7 @@ describe('commands outside the group of the adapter', { timeout: 40_000 }, () =>
       turns: [
         [
           ...[call('t1'), command('t1', 'command')],
+          { do: 'ignore_cancel' },
           { do: 'permission', title: 'May I?' },
           { do: 'cli_gone', exitCode: null, signal: 'SIGKILL' },
         ],

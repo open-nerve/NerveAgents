@@ -35,6 +35,7 @@ export type Scenario = {
   options?: FakeOption[] // 默认 model、thought_level、mode 各一项，编号故意和 Codex 不同
   linkedReset?: { when: { option: string; value: string }; drop: string } // 改成某个值后，另一项消失
   turns?: Step[][] // 第 n 条消息演第 n 段；演完了就只回一句话
+  byPrompt?: Record<string, Step[]> // 多个会话同时演：按用户消息选剧本，并把回合应答也记下
   startup?: 'hang' | 'exit' // initialize 不应答，或立即退出
   protocolVersion?: number // initialize 报的版本，默认 1
   replayGapMs?: number // 重放时每条之前停这么久
@@ -75,7 +76,7 @@ export type Step =
     }
   | { do: 'gate'; file: string } // 等到这个文件出现才往下走，测试靠它控制时机
   | { do: 'wait' } // 等到被取消
-  | { do: 'ignore_cancel' }
+  | { do: 'ignore_cancel' } // 取消回合或把审批退回为 cancelled 都继续演，明确拒绝仍结束回合
   | { do: 'hang' }
   | { do: 'exit'; code: number }
   // 只有 CLI 没了：回合以 1001 的错误结束，说明里带着 CLI 的错误输出
@@ -103,8 +104,10 @@ export type Step =
 export type LogEntry = {
   pid: number
   // withdrawn：agent 撤回了自己发出的审批，method 和 params 是那个审批的
-  kind: 'request' | 'notification' | 'response' | 'withdrawn'
+  kind: 'request' | 'notification' | 'response' | 'withdrawn' | 'reply'
   method: string
+  /** 按用户消息演剧本时，收到 prompt 那一刻的全部选项 */
+  offered?: FakeOption[]
   params?: unknown
   result?: unknown
   error?: unknown

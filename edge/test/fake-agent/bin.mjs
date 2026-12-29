@@ -148,6 +148,7 @@ const SCENARIO_FIELDS = {
   options: optional(listOf(isOption)),
   linkedReset: optional(isLink),
   turns: optional(listOf(Array.isArray)),
+  byPrompt: optional((v) => isObject(v) && Object.values(v).every(Array.isArray)),
   startup: optional((v) => v === 'hang' || v === 'exit'),
   protocolVersion: optional(isInteger),
   replayGapMs: optional(isInteger),
@@ -186,6 +187,7 @@ function loadScenario(path) {
   if (!isObject(scenario)) die('the scenario is not an object')
   checkFields(scenario, SCENARIO_FIELDS, 'scenario')
   for (const turn of scenario.turns ?? []) turn.forEach(checkStep)
+  for (const turn of Object.values(scenario.byPrompt ?? {})) turn.forEach(checkStep)
   return scenario
 }
 
@@ -319,6 +321,7 @@ async function setOption({ sessionId, configId, value }) {
 
 const sentMethods = new Map() // 我们发出的请求：id -> { method, params }
 const receivedMethods = new Map() // 对方发来的请求：id -> method
+const prompts = new Map() // 用 byPrompt 时，记下回合真正答了什么
 const reopened = new Map() // 应答发出后还要补发用量的 session/load 和 session/resume：id -> 会话
 const followUps = new Map() // 应答发出后还要接着演的回合：id -> 演它的函数
 
@@ -331,6 +334,9 @@ function record(message) {
     params: message.params ?? answered?.params,
     result: message.result,
     error: message.error,
+  }
+  if (scenario.byPrompt && message.method === 'session/prompt') {
+    entry.offered = configOptions(sessions.get(message.params.sessionId)?.values)
   }
   appendLog(entry)
 }
@@ -356,6 +362,9 @@ const incoming = wire.readable.pipeThrough(
   new TransformStream({
     transform(message, controller) {
       record(message)
+      if (scenario.byPrompt && message.method === 'session/prompt') {
+        prompts.set(message.id, message.params)
+      }
       if ('method' in message && 'id' in message) receivedMethods.set(message.id, message.method)
       controller.enqueue(message)
     },
@@ -365,6 +374,19 @@ const incoming = wire.readable.pipeThrough(
 const outgoing = new WritableStream({
   async write(message) {
     if ('method' in message && 'id' in message) sentMethods.set(message.id, message)
+    if (!('method' in message) && prompts.has(message.id)) {
+      const params = prompts.get(message.id)
+      prompts.delete(message.id)
+      const { result, error } = message
+      appendLog({
+        pid: process.pid,
+        kind: 'reply',
+        method: 'session/prompt',
+        params,
+        result,
+        error,
+      })
+    }
     const writer = wire.writable.getWriter()
     try {
       await writer.write(message)
@@ -568,7 +590,10 @@ async function askPermission(session, turn, step) {
   // 和真实适配器一样，拒绝了整个回合就停下。取消时不等回答；回答晚到也照样记进日志
   answer.then(
     ({ outcome }) => {
-      if (outcome.optionId === REJECT) turn.abort.abort()
+      // 正常停机时驱动只回 cancelled，不会另发 session/cancel。
+      if (outcome.optionId === REJECT || (outcome.outcome === 'cancelled' && !turn.ignoresCancel)) {
+        turn.abort.abort()
+      }
     },
     () => {},
   )
@@ -781,9 +806,12 @@ async function playTurn({ sessionId, prompt }, requestId) {
     }))
     for (const update of turn.asked) remember(session, update)
     save(session)
-    const steps = scenario.turns?.[session.turns - 1] ?? [
-      { do: 'message', id: `fake-reply-${session.turns}`, parts: ['Done.'] },
-    ]
+    const text = prompt[0]?.text
+    if (scenario.byPrompt && !Object.hasOwn(scenario.byPrompt, text)) die('unexpected prompt')
+    const steps = scenario.byPrompt?.[text] ??
+      scenario.turns?.[session.turns - 1] ?? [
+        { do: 'message', id: `fake-reply-${session.turns}`, parts: ['Done.'] },
+      ]
     for (const step of steps) {
       if (turn.abort.signal.aborted) break
       await playStep(session, turn, step)

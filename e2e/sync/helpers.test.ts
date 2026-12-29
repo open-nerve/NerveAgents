@@ -1,10 +1,262 @@
 // 跨进程测试自己也要经得住这些故障
 import { randomUUID } from 'node:crypto'
-import { expect, test, vi } from 'vitest'
+import { once } from 'node:events'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer, type RequestListener } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { inspect } from 'node:util'
+import { expect, test, vi, type TestContext } from 'vitest'
+import { WebSocketServer } from 'ws'
+import type { CenterToWeb } from '@nerveagents/protocol'
 import { say } from '../../edge/test/edge-helpers.js'
-import { patient } from '../helpers/api.js'
-import { checkSaid, complaints } from '../helpers/check.js'
+import { createApi, patient } from '../helpers/api.js'
+import { checkLogs, checkSaid, complaints } from '../helpers/check.js'
+import { explain, keepPush, redact } from '../helpers/report.js'
 import { scene, work } from '../helpers/stack.js'
+
+/** 让测试决定中心如何拒绝请求、发出不合定义的推送 */
+async function browser({ onTestFinished }: TestContext, handle: RequestListener) {
+  const server = createServer(handle)
+  const hub = new WebSocketServer({ server })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  const errors: Error[] = []
+  const secrets = new Set<string>()
+  const api = createApi(url, (error) => errors.push(error), secrets)
+  onTestFinished(async () => {
+    api.close()
+    hub.close()
+    server.close()
+    await once(server, 'close')
+  })
+  return { api, errors, hub, secrets }
+}
+
+test('核对：不合定义的推送不能进记录，失败报告仍看得到原错和步骤', async (ctx) => {
+  const dir = await mkdtemp(join(tmpdir(), 'report-'))
+  ctx.onTestFinished(() => rm(dir, { recursive: true, force: true }))
+  const { api, errors, hub, secrets } = await browser(ctx, (_, res) => res.end('{"items":[]}'))
+  const marker = randomUUID()
+  hub.on('connection', (peer) => {
+    peer.send('{"type":"record"}')
+    peer.send(`[${marker}`)
+    peer.send(
+      JSON.stringify({
+        type: 'live',
+        sessionId: '1',
+        turnId: '1',
+        event: { kind: 'message_delta', messageId: '1', offset: 0, text: marker },
+      }),
+    )
+  })
+  await api.connect()
+  await api.pushed('live')
+  expect(errors.length).toBe(2)
+  expect(errors[1]?.message.includes('not JSON')).toBe(true)
+  expect(errors[1]?.message.includes(marker.slice(0, 8))).toBe(false)
+  expect(api.pushes.length).toBe(1)
+  expect(secrets.has(marker)).toBe(true)
+  // 即使核对时发现内存里的数据已经坏了，也不能用读报告的异常覆盖原错
+  api.pushes.push({ type: 'record' } as never)
+  const report = () => {
+    throw new TypeError('broken record')
+  }
+  const stack = { api, secrets, report }
+  const result = await explain(errors[0], 'random 44', stack, ['cut'], dir)
+  expect(result.message.includes('a pushed message is not a CenterToWeb')).toBe(true)
+  expect(result.message.includes('random 44\ncut')).toBe(true)
+})
+
+const offline = {
+  question: randomUUID(),
+  title: randomUUID(),
+  part: randomUUID(),
+  tool: randomUUID(),
+  failure: randomUUID(),
+}
+
+scene(
+  '核对：断线时还没有传来的剧本内容也不能进失败报告',
+  {
+    scenario: {
+      byPrompt: {
+        [offline.question]: [
+          { do: 'title', title: offline.title },
+          { do: 'message', id: 'm1', parts: [offline.part] },
+          { do: 'tool', id: 't1', kind: 'execute', titles: [offline.tool] },
+          { do: 'fail', message: offline.failure },
+        ],
+      },
+    },
+  },
+  async (s) => {
+    const values = Object.values(offline)
+    const stderr = vi.spyOn(s.edge, 'stderr').mockReturnValue(`edge stopped: ${values.join(' ')}`)
+    try {
+      const report = s.report()
+      expect(values.some((value) => report.includes(value))).toBe(false)
+      expect(report.includes('edge stopped')).toBe(true)
+      expect(() => checkLogs(s, [])).toThrow('something private is in a log')
+    } finally {
+      stderr.mockRestore()
+    }
+  },
+)
+
+scene('核对：失败报告隐去凭证，核对日志仍能发现泄露', {}, async (s) => {
+  const { id } = await s.newSession()
+  const prompt = randomUUID()
+  await s.api.finished(id, await s.api.prompt(id, prompt))
+  const secret = randomUUID()
+  s.secrets.add(secret)
+  const stderr = vi.spyOn(s.edge, 'stderr').mockReturnValue(`edge stopped: ${secret} ${prompt}`)
+  try {
+    const report = s.report()
+    expect(report.includes(secret) || report.includes(prompt)).toBe(false)
+    expect(report.includes('edge stopped')).toBe(true)
+    expect(s.written().includes(secret)).toBe(true)
+  } finally {
+    stderr.mockRestore()
+  }
+})
+
+test('核对：失败报告隐去没收到推送的请求和从历史记录补到的内容', async (ctx) => {
+  const path = `/${randomUUID()}`
+  const code = randomUUID()
+  const current = randomUUID()
+  const changed = randomUUID()
+  const prompt = randomUUID()
+  const title = randomUUID()
+  const text = randomUUID()
+  const at = new Date(0).toISOString()
+  const record = { id: 1, at, turnId: '1', kind: 'agent_message', messageId: '1', body: { text } }
+  const { api, secrets } = await browser(ctx, (req, res) => {
+    if (req.url?.endsWith('/records')) {
+      res.end(JSON.stringify({ records: [record], hasMore: false }))
+    } else {
+      res.statusCode = 400
+      res.end(JSON.stringify({ error: { code: 'invalid_request', message: 'refused' } }))
+    }
+  })
+  for (const request of [
+    () => api.createProject('1', path),
+    () => api.enroll(code),
+    () => api.changePassword(current, changed),
+    () => api.prompt('1', prompt),
+    () => api.rename('1', title),
+  ])
+    await expect(request()).rejects.toThrow('invalid_request')
+  await api.records('1')
+  const markers = [path, code, current, changed, prompt, title, text]
+  const report = redact(markers.join(' '), secrets)
+  expect(markers.some((value) => report.includes(value))).toBe(false)
+  for (const value of markers) {
+    const written = () => JSON.stringify({ level: 'INFO', msg: value })
+    expect(() => checkLogs({ written, secrets, warnings: [] }, [])).toThrow('something private')
+  }
+})
+
+test('核对：失败报告隐去片段、回合说明、标题和审批详情，短消息不会抹掉整个报错', () => {
+  const title = randomUUID()
+  const command = randomUUID()
+  const cwd = randomUUID()
+  const delta = randomUUID()
+  const message = randomUUID()
+  const body = {
+    approvalId: '1',
+    toolKind: 'execute',
+    title,
+    detail: { command, cwd },
+    options: [],
+    state: { status: 'pending' as const },
+  }
+  const record = { id: 1, turnId: '1', at: '' }
+  const values = [title, command, cwd, delta, message]
+  const pushes: CenterToWeb[] = [
+    {
+      type: 'live',
+      sessionId: '1',
+      turnId: '1',
+      event: { kind: 'message_delta', messageId: '1', offset: 0, text: delta },
+    },
+    {
+      type: 'record',
+      sessionId: '1',
+      record: { ...record, kind: 'turn_end', body: { reason: 'failed', message } },
+    },
+    { type: 'record', sessionId: '1', record: { ...record, kind: 'approval', body } },
+    {
+      type: 'record',
+      sessionId: '1',
+      record: { ...record, kind: 'user_message', body: { text: 'a' } },
+    },
+  ]
+  const secrets = new Set<string>()
+  for (const push of pushes) keepPush(secrets, push)
+  const text = redact(`a command failed: "a" ${values.join(' ')}`, secrets)
+  expect(values.some((value) => text.includes(value)) || text.includes('"a"')).toBe(false)
+  expect(text.includes('a command failed')).toBe(true)
+  const check = (msg: string) =>
+    checkLogs(
+      {
+        written: () => JSON.stringify({ level: 'INFO', msg }),
+        secrets,
+        warnings: [],
+      },
+      ['a'],
+    )
+  check('a command failed')
+  for (const value of [...values, 'a']) expect(() => check(value)).toThrow('something private')
+})
+
+test('核对：失败报告在文件和报错里都保留种子、步骤和原因，隐去凭证', async ({ onTestFinished }) => {
+  const dir = await mkdtemp(join(tmpdir(), 'report-'))
+  onTestFinished(() => rm(dir, { recursive: true, force: true }))
+  const first = randomUUID()
+  const second = randomUUID()
+  const quoted = `${first}"\n${second}`
+  const secrets = new Set([first, first + second, quoted])
+  const report = () => `edge → center  hello\n${first + second} ${first} ${JSON.stringify(quoted)}`
+  const error = new Error(`lost connection ${first}`, {
+    cause: new Error(`closed ${first + second}`),
+  })
+  // 断言失败时 Vitest 还会单独打印原始值
+  Object.assign(error, { actual: first, expected: first + second })
+  const steps = ['1 cut', `2 restore ${first}`]
+  const result = await explain(error, `random 42 ${first}`, { secrets, report }, steps, dir)
+  const [file] = await readdir(dir)
+  const saved = await readFile(join(dir, file!), 'utf8')
+  for (const text of [file!, saved, inspect(result, { depth: null }), result.message]) {
+    expect(text.includes(first) || text.includes(second)).toBe(false)
+  }
+  for (const text of [saved, result.message]) {
+    expect(text.includes('random 42')).toBe(true)
+    expect(text.includes('1 cut\n2 restore')).toBe(true)
+    expect(text.includes('lost connection')).toBe(true)
+    expect(text.includes('closed')).toBe(true)
+  }
+  expect(saved.includes('edge → center  hello')).toBe(true)
+  expect(result.message.includes(file!)).toBe(true)
+  expect(result.stack?.includes('helpers.test.ts')).toBe(true)
+})
+
+test('核对：失败报告写不进去时仍看得到原因和触发步骤', async ({ onTestFinished }) => {
+  const dir = await mkdtemp(join(tmpdir(), 'report-'))
+  onTestFinished(() => rm(dir, { recursive: true, force: true }))
+  const secret = randomUUID()
+  const path = join(dir, secret)
+  await writeFile(path, '')
+  const stack = { secrets: new Set([secret]), report: () => '' }
+  const error = await explain(`timeout ${secret}`, 'random 43', stack, ['freeze'], path)
+  expect(inspect(error).includes(secret)).toBe(false)
+  expect(error.message.includes('timeout')).toBe(true)
+  expect(error.message.includes('random 43')).toBe(true)
+  expect(error.message.includes('freeze')).toBe(true)
+  expect(error.message.includes('经过没有写成')).toBe(true)
+})
 
 scene('核对：握手时断线，离线时间没有推送也能重启中心', {}, async (s) => {
   s.link.cut()

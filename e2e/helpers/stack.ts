@@ -28,6 +28,7 @@ import { fakeAgent, type Scenario, type Step } from '../../edge/test/fake-agent/
 import { createApi, patient, type Api } from './api.js'
 import { caughtUp, checkAll } from './check.js'
 import { startProxy, type Proxy } from './flaky-proxy.js'
+import { explain, keepScenario, redact } from './report.js'
 import type { Run } from './run.js'
 
 const SERVER = fileURLToPath(new URL('../dist/nerveagents-server', import.meta.url))
@@ -88,7 +89,7 @@ export interface Stack {
   secrets: Set<string>
   warnings: string[]
   ends: unknown[]
-  /** 线上经过的和两边的日志，没通过时看 */
+  /** 线上经过的和两边的日志，没通过时看。和 written 不同，已经隐去了凭证 */
   report(): string
   /** 有一边自己退出，或者哪条消息不合定义，就在这里报错 */
   broken: Promise<never>
@@ -126,23 +127,6 @@ async function psql(run: Run, database: string, query: string): Promise<unknown[
   return lines.map((line) => JSON.parse(line) as unknown)
 }
 
-/**
- * 写进一个文件，在错误里说是哪个。直接打出来的话，同时跑的测试会混在一起。
- * 写不成的话，原来的错误也还在
- */
-async function explain(error: unknown, name: string, report: string): Promise<Error> {
-  const { reports } = inject('run')
-  const file = join(reports, `${name.replace(/[^\p{L}\p{N}]+/gu, '-').slice(0, 80)}.log`)
-  const what = error instanceof Error ? error.message : String(error)
-  const where = await mkdir(reports, { recursive: true })
-    .then(() => writeFile(file, `${name}\n${what}\n${report}\n`))
-    .then(
-      () => `经过见 ${file}`,
-      (failure: Error) => `经过没有写成：${failure.message}`,
-    )
-  return new Error(`${what}\n${where}`, { cause: error })
-}
-
 /** `name` 是没起来的时候，写经过的文件的名字 */
 export async function startStack(options: Options = {}, name = 'stack'): Promise<Stack> {
   const { scenario = {}, config: over, warnings = [], ends = [] } = options
@@ -155,6 +139,7 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
   const centers: Started[] = []
   const edges: Program[] = []
   const secrets = new Set([password, run.postgres.password])
+  keepScenario(secrets, scenario)
 
   let fault!: (error: Error) => void
   const broken = new Promise<never>((_, reject) => (fault = reject))
@@ -214,12 +199,14 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
     await Promise.race([ready, broken])
   }
 
-  const report = () =>
-    [
+  const report = () => {
+    const text = [
       ...['==== between the edge and the center ====', link?.trace()],
       ...centers.flatMap((center) => ['==== the center ====', center.stderr()]),
       ...edges.flatMap((edge) => ['==== the edge program ====', edge.stderr()]),
     ].join('\n')
+    return redact(text, secrets)
+  }
   let link: Proxy | undefined
 
   const stop = () => doAll(...undo.splice(0).reverse())
@@ -245,6 +232,9 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
     const agent = await fakeAgent({ linger: 300, ...scenario })
     undo.push(() => agent.cleanup())
     const config = { ...configOf(agent, proxy.url), machineId, credential, ...over }
+    secrets.add(agent.dir)
+    secrets.add(config.home)
+    secrets.add(config.credential)
     await writeHome(config)
     undo.push(() => {
       edges.forEach((edge) => expected.add(edge))
@@ -259,6 +249,7 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
         return edges.at(-1)!
       },
       async startEdge(home = config.home) {
+        secrets.add(home)
         proxy.back('edge')
         const edge = startProgram(CLI, home)
         stack.homes.add(home)
@@ -323,7 +314,7 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
     await Promise.race([online, broken])
     return stack
   } catch (error) {
-    const explained = await explain(error, name, report())
+    const explained = await explain(error, name, { secrets, report })
     await stop().catch(() => {})
     throw explained
   }
@@ -350,7 +341,7 @@ export function scene(name: string, options: Options, body: (s: Stack) => Promis
     try {
       await Promise.race([play(), stack.broken, late])
     } catch (error) {
-      throw await explain(error, name, stack.report())
+      throw await explain(error, name, stack)
     }
   })
 }

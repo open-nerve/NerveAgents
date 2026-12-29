@@ -10,6 +10,7 @@ import { parseCenterToEdge, parseEdgeToCenter } from '@nerveagents/protocol/vali
 export type From = 'edge' | 'center'
 type MessageFrom<F extends From> = F extends 'edge' ? EdgeToCenter : CenterToEdge
 type TypeFrom<F extends From> = MessageFrom<F>['type']
+type Upload = Extract<EdgeToCenter, { type: 'records' | 'command_result' | 'commands_state' }>
 
 export interface Proxy {
   /** 边缘程序的 `serverUrl` */
@@ -37,6 +38,8 @@ export interface Proxy {
     from: F,
     type: T,
   ): Extract<MessageFrom<F>, { type: T }>[]
+  /** 记录、指令结果和对账的先后，不含握手 */
+  readonly uploads: readonly Upload[]
   /** 这一边要停了：到 `back` 之前，断开是应该的。停的是中心的话，连不上也是 */
   leaving(from: From): void
   back(from: From): void
@@ -258,6 +261,12 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
       void rules.push({ from, type, change: change as (message: object) => object }),
     passed: <F extends From, T extends TypeFrom<F>>(from: F, type: T) =>
       messages[from].filter((m): m is Extract<MessageFrom<F>, { type: T }> => m.type === type),
+    get uploads() {
+      return messages.edge.filter(
+        (m): m is Upload =>
+          m.type === 'records' || m.type === 'command_result' || m.type === 'commands_state',
+      )
+    },
     leaving(from) {
       away.add(from)
       // 冻结的旧连接要等解冻后才读到关闭，那个时候另一头可能已经起来了。

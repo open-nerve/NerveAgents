@@ -6,6 +6,7 @@ import { WebSocket } from 'ws'
 import type * as P from '@nerveagents/protocol'
 // 网页接口的定义不在 `@nerveagents/protocol/validate` 里：产品的 TypeScript 代码都用不着校验它
 import { validatorFor } from '../../protocol/ts/test/schemas.js'
+import { keepPush, keepRecord, keepText } from './report.js'
 
 /** 等一件事：机器忙的时候也够 */
 export const patient = { timeout: 30_000, interval: 50 }
@@ -35,6 +36,15 @@ type Push<T extends P.CenterToWeb['type']> = Extract<P.CenterToWeb, { type: T }>
 type Kind = P.TimelineRecord['kind']
 type RecordOf<K extends Kind> = Extract<P.TimelineRecord, { kind: K }>
 const ended = ({ status }: P.CommandState) => /^(done|failed|undelivered)$/.test(status)
+
+/** JSON.parse 的报错可能带着原文 */
+function parse(text: string, from: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    throw new Error(`${from} is not JSON`)
+  }
+}
 
 /** 说明里只有位置和规则的名字 */
 function check(name: string, value: unknown, from: string): void {
@@ -81,13 +91,15 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
       if (value) secrets.add(value)
     }
     const text = await response.text()
-    const value: unknown = text === '' ? undefined : JSON.parse(text)
+    const value = text === '' ? undefined : parse(text, request)
     if (!response.ok) {
       check('ErrorBody', value, request)
       throw new Refused(request, response.status, (value as P.ErrorBody).error)
     }
     if (answer !== undefined) check(answer, value, request)
     else if (value !== undefined) throw new Error(`${request} has an answer`)
+    if (answer === 'Session') keepText(secrets, (value as P.Session).title)
+    if (answer === 'Project') secrets.add((value as P.Project).path)
     return value as T
   }
 
@@ -98,6 +110,7 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
       const query = all.length > 0 ? `?before=${all[0]!.id}` : ''
       const path = `/sessions/${sessionId}/records${query}`
       const page = await ask<P.RecordPage>('GET', path, 'RecordPage')
+      for (const record of page.records) keepRecord(secrets, record)
       all.unshift(...page.records)
       more = page.hasMore
     }
@@ -139,8 +152,11 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
       return ask<P.Me>('POST', '/login', 'Me', { password })
     },
     me: () => ask<P.Me>('GET', '/me', 'Me'),
-    changePassword: (currentPassword: string, newPassword: string) =>
-      ask<void>('POST', '/password', undefined, { currentPassword, newPassword }),
+    changePassword(currentPassword: string, newPassword: string) {
+      secrets.add(currentPassword)
+      secrets.add(newPassword)
+      return ask<void>('POST', '/password', undefined, { currentPassword, newPassword })
+    },
 
     async createCode() {
       const made = await ask<P.CreatedEnrollCode>('POST', '/enroll-codes', 'CreatedEnrollCode')
@@ -150,6 +166,7 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
     codes: () => ask<P.EnrollCodeList>('GET', '/enroll-codes', 'EnrollCodeList'),
     revokeCode: (id: string) => ask<void>('DELETE', `/enroll-codes/${id}`),
     async enroll(code: string) {
+      secrets.add(code)
       const made = await ask<P.EnrollResponse>('POST', '/edge/enroll', 'EnrollResponse', {
         ...{ code, hostname: 'e2e', platform: 'linux', arch: process.arch },
       })
@@ -159,8 +176,10 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
 
     machine: (id: string) => ask<P.Machine>('GET', `/machines/${id}`, 'Machine'),
     removeMachine: (id: string) => ask<void>('DELETE', `/machines/${id}`),
-    createProject: (machineId: string, path: string) =>
-      ask<P.Project>('POST', `/machines/${machineId}/projects`, 'Project', { path }),
+    createProject(machineId: string, path: string) {
+      secrets.add(path)
+      return ask<P.Project>('POST', `/machines/${machineId}/projects`, 'Project', { path })
+    },
     options: (projectId: string) =>
       ask<P.SessionOptions>('GET', `/projects/${projectId}/options?agent=codex`, 'SessionOptions'),
 
@@ -169,10 +188,16 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
         ...{ agent: 'codex', options },
       }),
     session: (id: string) => ask<P.Session>('GET', `/sessions/${id}`, 'Session'),
+    rename(id: string, title: string) {
+      keepText(secrets, title)
+      return ask<P.Session>('PATCH', `/sessions/${id}`, 'Session', { title })
+    },
     removeSession: (id: string) => ask<void>('DELETE', `/sessions/${id}`),
     records,
-    prompt: (id: string, text: string) =>
-      ask<P.PromptResponse>('POST', `/sessions/${id}/prompt`, 'PromptResponse', { text }),
+    prompt(id: string, text: string) {
+      keepText(secrets, text)
+      return ask<P.PromptResponse>('POST', `/sessions/${id}/prompt`, 'PromptResponse', { text })
+    },
     cancel: (id: string) =>
       ask<P.CommandAccepted>('POST', `/sessions/${id}/cancel`, 'CommandAccepted'),
     answer: (id: string, approvalId: string, optionId: string) =>
@@ -222,12 +247,14 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
       const mine = new WebSocket(`${url}/api/ws`, { headers: headers() })
       socket = mine
       mine.on('message', (data) => {
-        const push = JSON.parse((data as Buffer).toString()) as P.CenterToWeb
+        let push: P.CenterToWeb
         try {
+          push = parse((data as Buffer).toString(), 'a pushed message') as P.CenterToWeb
           check('CenterToWeb', push, 'a pushed message')
         } catch (error) {
-          fault(error as Error)
+          return fault(error as Error)
         }
+        keepPush(secrets, push)
         if (push.type === 'session_removed') watched.delete(push.sessionId)
         pushes.push(push)
       })
