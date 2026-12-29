@@ -23,7 +23,7 @@ import {
   type Program,
   type Started,
 } from '../../edge/test/edge-helpers.js'
-import { fakeAgent, type Scenario } from '../../edge/test/fake-agent/scenario.js'
+import { fakeAgent, type Scenario, type Step } from '../../edge/test/fake-agent/scenario.js'
 import { createApi, patient, type Api } from './api.js'
 import { checkAll } from './check.js'
 import { startProxy, type Proxy } from './flaky-proxy.js'
@@ -31,6 +31,11 @@ import type { Run } from './run.js'
 
 const SERVER = fileURLToPath(new URL('../dist/nerveagents-server', import.meta.url))
 export const CLI = fileURLToPath(new URL('../../edge/dist/cli.js', import.meta.url))
+
+/** 做完一个工具调用。前面那句话到这里才算说完，才有记录 */
+export const work = (id: string): Step => ({
+  ...{ do: 'tool', id, kind: 'execute', titles: ['查看文件'], status: 'completed' },
+})
 
 export interface Options {
   scenario?: Scenario

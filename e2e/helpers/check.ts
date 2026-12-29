@@ -120,12 +120,18 @@ function joined(shown: Said[], said: Said[]): Said[] {
   return result
 }
 
+/** 故障带来的，不说明哪里做错了 */
+const USUAL = ['not connected to the center', 'adapter exited', 'a record is skipped']
+
 /** 两边都没有报过错，日志里没有凭证，也没有对话的内容 */
 function checkLogs(s: Stack, texts: string[]): void {
   const { center, edge } = s.logs()
   expect(center).not.toContain('DATA RACE')
-  const failures = `${center}\n${edge}`.split('\n').filter((line) => /"level":"error"/i.test(line))
-  expect(failures).toEqual([])
+  const complaints = `${center}\n${edge}`
+    .split('\n')
+    .filter((line) => /"level":"(warn|error)"/i.test(line))
+    .filter((line) => !USUAL.some((message) => line.includes(`"${message}"`)))
+  expect(complaints).toEqual([])
   for (const secret of [...s.secrets, ...texts]) {
     // 不能把它打出来
     expect(center.includes(secret) || edge.includes(secret), 'a secret is in a log').toBe(false)

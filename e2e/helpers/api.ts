@@ -154,6 +154,9 @@ export function createApi(url: string, fault: (error: Error) => void) {
     /** agent 说过的话 */
     texts: async (id: string): Promise<string[]> =>
       (await records(id)).flatMap((r) => (r.kind === 'agent_message' ? [r.body.text] : [])),
+    /** 等到 agent 说过的话是这些 */
+    shows: (id: string, texts: string[]) =>
+      vi.waitFor(async () => expect(await api.texts(id)).toEqual(texts), patient),
     /** 等到机器是这个状态 */
     until: (machineId: string, status: P.MachineState): Promise<P.Machine> =>
       vi.waitFor(async () => {
@@ -198,6 +201,16 @@ export function createApi(url: string, fault: (error: Error) => void) {
         if (!found) throw new Error(`no ${type} was pushed`)
         return found as Push<T>
       }, patient),
+    /** 推送过的这条指令的状态，按先后 */
+    statuses: (commandId: string): P.CommandState[] =>
+      pushes.flatMap((p) => (p.type === 'command' && p.command.id === commandId ? p.command : [])),
+    /** 等到这条指令有了结局 */
+    settled: (commandId: string, limit = patient): Promise<P.CommandState> =>
+      vi.waitFor(() => {
+        const last = api.statuses(commandId).at(-1)
+        expect(last?.status).toMatch(/^(done|failed|undelivered)$/)
+        return last!
+      }, limit),
     /** WebSocket 关了没有，代号是什么 */
     closed: async () => (await once(socket!, 'close'))[0] as number,
     close: () => socket?.terminate(),
