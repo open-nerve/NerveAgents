@@ -107,11 +107,20 @@ func TestRecords_PagesTogetherHaveEveryRecordOnce(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newSite(t, sessions.Options{})
-			mine := s.session
-			s.session = s.addSession(s.machine.id)
-			s.fill(2, 100) // the records of others are not shown
+			// Those of others are not shown, whether their sessions or their records come
+			// before or after.
+			var all [5]string
+			for i := range all {
+				all[i] = s.addSession(s.machine.id)
+			}
+			fill := func(session string, n, size int) []int64 { s.session = session; return s.fill(n, size) }
+			fill(all[0], 2, 100)
+			fill(all[4], 2, 100)
+			mine := all[2]
+			want := fill(mine, tt.n, tt.size)
+			fill(all[1], 2, 100)
+			fill(all[3], 2, 100)
 			s.session = mine
-			want := s.fill(tt.n, tt.size)
 
 			pages := s.backwards()
 			assert.Equal(t, tt.backwards, lengths(pages))

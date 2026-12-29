@@ -317,8 +317,11 @@ func TestChanges_TheDatabaseDoesNotAnswer_AreGivenUp(t *testing.T) {
 	var line testutil.Line
 	service := enroll.New(store.New(line.Pool(t, s.pool, 2), s.recorder), publicURL, s.clock, s.machines)
 	service.SetTimeout(50 * time.Millisecond)
+	_, err := service.List(t.Context()) // has it connect, as attempts to do so have a limit of their own
+	require.NoError(t, err)
 	line.Hold()
 	defer line.Release()
+	begun := time.Now()
 	for what, change := range map[string]func(context.Context) error{
 		"create": func(ctx context.Context) error { _, err := service.Create(ctx); return err },
 		"revoke": func(ctx context.Context) error { return service.Revoke(ctx, code.ID) },
@@ -328,6 +331,7 @@ func TestChanges_TheDatabaseDoesNotAnswer_AreGivenUp(t *testing.T) {
 		go func() { done <- change(t.Context()) }()
 		assert.ErrorIs(t, testutil.Receive(t, what, done), context.DeadlineExceeded)
 	}
+	assert.Less(t, time.Since(begun), 4*time.Second, "that was the limit for connecting")
 }
 
 func TestList_TheCodesOfTheLastDay_NewestFirst(t *testing.T) {
