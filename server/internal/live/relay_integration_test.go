@@ -104,7 +104,10 @@ func TestRelay_RedisIsSlow_TheRestIsDropped(t *testing.T) {
 			l := newLine(t, testutil.StartRedis(t))
 			l.patience = time.Hour
 			r := l.relay(limits)
-			t.Cleanup(l.cut)
+			t.Cleanup(func() {
+				l.hold(false) // or a connection that the library makes at this moment would wait for an hour
+				l.cut()
+			})
 			r.works()
 			l.hold(true)
 			r.Publish(tc.message) // on its way, without an answer
