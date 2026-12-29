@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"io"
 	"net"
@@ -60,6 +61,35 @@ func waitUntilListening(t *testing.T, log *testutil.Log) (address string) {
 		return address != ""
 	}, 30*time.Second, 10*time.Millisecond, "server did not start listening")
 	return address
+}
+
+func TestRun_DatabaseRefuses_SaysWhyWithoutQuotingTheSettings(t *testing.T) {
+	database, err := url.Parse(testutil.EmptyDB(t))
+	require.NoError(t, err)
+	for _, tc := range []struct{ code, explanation string }{
+		{"28P01", "password authentication failed"},
+		{"3D000", "database does not exist"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			bad, marker := *database, rand.Text()
+			if tc.code == "28P01" {
+				bad.User = url.UserPassword(database.User.Username(), marker)
+			} else {
+				bad.Path = "/" + marker
+			}
+			var stderr bytes.Buffer
+			env := serverEnv(bad.String(), "redis://127.0.0.1:1/0", "127.0.0.1:0")
+			require.Equal(t, 1, runServer(t, env, &stderr))
+			require.False(t, strings.Contains(stderr.String(), marker), "the log contains the setting")
+			assertStartupFailure(t, stderr.String(), "cannot connect to the database", "NA_DATABASE_URL")
+			assert.Contains(t, stderr.String(), tc.explanation)
+			if tc.code == "28P01" {
+				assert.Contains(t, stderr.String(), "POSTGRES_PASSWORD")
+				assert.Contains(t, stderr.String(), "PGPASSWORD")
+			}
+			assert.Contains(t, stderr.String(), "SQLSTATE "+tc.code)
+		})
+	}
 }
 
 func TestRun_Starts_ServesHealth_AndStopsWhenCancelled(t *testing.T) {

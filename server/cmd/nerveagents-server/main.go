@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,8 +23,10 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/app"
 	"github.com/open-nerve/nerveagents/server/internal/config"
 	"github.com/open-nerve/nerveagents/server/internal/db"
+	"github.com/open-nerve/nerveagents/server/internal/edgepkg"
 	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/webui"
 )
 
 // version is set at build time: -ldflags "-X main.version=1.2.3".
@@ -84,7 +87,7 @@ func run(ctx context.Context, getenv func(string) string, stderr io.Writer, l li
 	var notStarted *startupError
 	switch {
 	case errors.As(failed, &notStarted) && ctx.Err() != nil:
-		logger.Info("server stopped before it had started", "error", notStarted)
+		logger.Info("server stopped before it had started")
 	case errors.As(failed, &notStarted):
 		logger.Error(notStarted.problem, "impact", "the server did not start", "remedy", notStarted.remedy, "error", notStarted.cause)
 		code = 1
@@ -112,6 +115,21 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 	}
 	if err := level.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
 		return &startupError{"invalid configuration", fixConfig, err.Error()}, nil
+	}
+
+	const fixDownloads = "install the complete edge directory next to the server from the same release"
+	executable, err := os.Executable()
+	if err != nil {
+		return &startupError{"cannot locate edge downloads", fixDownloads, "cannot locate the server executable"}, nil
+	}
+	downloads, err := edgepkg.Load(filepath.Join(filepath.Dir(executable), "edge"), version)
+	if err != nil {
+		return &startupError{"cannot load edge downloads", fixDownloads, err.Error()}, nil
+	}
+
+	website, err := webui.Load(filepath.Join(filepath.Dir(executable), "web"), config.BasePath(cfg.PublicURL), version != "dev")
+	if err != nil {
+		return &startupError{"cannot load the website", "install the complete web directory next to the server from the same release", err.Error()}, nil
 	}
 
 	// There is one time for all that has to end, and it begins once.
@@ -158,7 +176,11 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 		}
 	}()
 
-	application, err := app.New(ctx, app.Deps{Config: cfg, Pool: pool, Redis: redisClient, Version: version, Now: time.Now})
+	deps := app.Deps{Config: cfg, Pool: pool, Redis: redisClient, Version: version, Website: website, Now: time.Now}
+	if downloads != nil {
+		deps.Downloads = downloads.Routes
+	}
+	application, err := app.New(ctx, deps)
 	if err != nil {
 		var refused *apierr.Error
 		if errors.As(err, &refused) && refused.Code == protocol.ErrorCodePasswordTooWeak {
@@ -196,7 +218,7 @@ func openRedis(ctx context.Context, rawURL string) (*redis.Client, error) {
 	opts, err := redis.ParseURL(rawURL)
 	if err != nil || misreadURL(rawURL) {
 		// The parser's message quotes the URL, password included.
-		return nil, errors.New("invalid redis URL: check its format, and percent-encode special characters in the password")
+		return nil, errors.New("invalid redis URL: check NA_REDIS_URL and percent-encode special characters in the password, for example @ as %40")
 	}
 	// Without this, commands ignore the deadline of their context.
 	opts.ContextTimeoutEnabled = true
@@ -215,10 +237,11 @@ func openRedis(ctx context.Context, rawURL string) (*redis.Client, error) {
 // "#", "?" or "/" in a password that is not percent-encoded ends the host part
 // early: the user name is then read as the host and the start of the password
 // as the port, and connection errors repeat both. The "@" that should have
-// ended the password is left behind it.
+// ended the password is left behind it. With two "@" signs the parser silently
+// picks the last one, even though neither user nor password may contain a raw "@".
 func misreadURL(rawURL string) bool {
 	u, err := url.Parse(rawURL)
-	return err != nil || u.Fragment != "" || strings.Contains(u.EscapedPath()+u.RawQuery, "@")
+	return err != nil || u.Fragment != "" || strings.Count(rawURL, "@") > 1 || strings.Contains(u.EscapedPath()+u.RawQuery, "@")
 }
 
 // newServer returns the HTTP server for handler. Its limits are for the clients: a

@@ -1,4 +1,5 @@
-import { chmod, mkdir, rm, stat, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { chmod, link, mkdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -174,19 +175,22 @@ describe('loadConfig', () => {
     expect(await refusal()).toBe('credential: cannot be read (ENOENT)')
   })
 
-  it('warns of settings that it does not know, by name only', async () => {
+  it('warns about unknown settings without logging arbitrary names or values', async () => {
+    const privateKey = crypto.randomUUID()
     const config = await load({
       ...minimal,
       alowedRoots: ['secret-value'],
+      [privateKey]: true,
       agents: { claude: { cliPath: 'secret-value' }, codex: { cliPaht: 'secret-value' } },
     })
     expect(config.allowedRoots).toEqual(['~'])
     expect(warnings()).toEqual([
       expect.objectContaining({
         level: 'warn',
-        settings: 'alowedRoots, agents.claude, agents.codex.cliPaht',
+        count: 4,
       }),
     ])
+    expect(written.join('').includes(privateKey)).toBe(false)
     expect(written.join('')).not.toContain('secret-value')
   })
 })
@@ -229,4 +233,38 @@ describe('the credential', () => {
     expect(written).toEqual([])
     await rm(join(home, 'credential'))
   })
+})
+
+describe('local files', () => {
+  it.each(['config.json', 'credential'])(
+    'never follows a soft or hard link at %s',
+    async (name) => {
+      await write(minimal)
+      const outside = join(home, 'unrelated')
+      await writeFile(
+        outside,
+        name === 'credential' ? crypto.randomUUID() : JSON.stringify(minimal),
+      )
+      await chmod(outside, 0o644)
+      const path = join(home, name)
+      for (const connect of [symlink, link]) {
+        await rm(path)
+        await connect(outside, path)
+        const reason = await refusal()
+        expect(reason).toContain(name)
+        if (connect === symlink) expect(reason).toContain('ELOOP')
+        expect((await stat(outside)).mode & 0o777).toBe(0o644)
+      }
+    },
+  )
+  it.each(['config.json', 'credential'])(
+    'rejects a pipe at %s even when no writer has connected',
+    async (name) => {
+      await write(minimal)
+      const path = join(home, name)
+      await rm(path)
+      execFileSync('mkfifo', [path])
+      expect(await refusal()).toContain(name)
+    },
+  )
 })

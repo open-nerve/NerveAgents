@@ -47,6 +47,8 @@ type quotation struct {
 // quoting returns the errors in the tree of err whose texts can quote a value.
 func quoting(err error) []quotation {
 	switch err := err.(type) { //nolint:errorlint // looks at each error of the tree by itself
+	case *pgconn.ConnectError:
+		return []quotation{{err, DatabaseConnection(err).Error()}}
 	case *pgconn.PgError:
 		return []quotation{{err, "refused by the database (SQLSTATE " + err.Code + ")"}}
 	case pgx.ScanArgError:

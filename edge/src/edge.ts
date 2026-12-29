@@ -187,9 +187,7 @@ export async function runEdge(
         recovering,
         ...(agents && { agents }),
         runningTurns: sessions.runningTurns().length,
-        waitingRecords: spool
-          .sessions()
-          .reduce((sum, sessionId) => sum + spool.pending(sessionId).length, 0),
+        waitingRecords: spool.pendingCount(),
         damaged,
       }
     },

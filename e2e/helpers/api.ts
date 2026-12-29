@@ -198,8 +198,13 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
       keepText(secrets, text)
       return ask<P.PromptResponse>('POST', `/sessions/${id}/prompt`, 'PromptResponse', { text })
     },
-    cancel: (id: string) =>
-      ask<P.CommandAccepted>('POST', `/sessions/${id}/cancel`, 'CommandAccepted'),
+    cancel: (id: string, expectedTurnId?: string) =>
+      ask<P.CommandAccepted>(
+        'POST',
+        `/sessions/${id}/cancel`,
+        'CommandAccepted',
+        expectedTurnId === undefined ? undefined : { expectedTurnId },
+      ),
     answer: (id: string, approvalId: string, optionId: string) =>
       ask<P.CommandAccepted>(
         'POST',

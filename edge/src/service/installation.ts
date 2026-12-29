@@ -1,0 +1,279 @@
+// 程序目录和用户的凭证、配置、暂存分开。只有 current 这条相对链接参与升级。
+import { execFile } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  chmod,
+  cp,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  readlink,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
+import { acquireLock, AlreadyRunningError } from './lock.js'
+
+export class InstallationError extends Error {}
+
+const MARKER = '.nerveagents-install'
+const RELEASE_MARKER = '.nerveagents-release'
+const BIN = '../current/dist/cli.js'
+const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
+export const VERSION = /^(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}$/
+const unsafe = () =>
+  new InstallationError(
+    'This is not a private NerveAgents installation. Check the installation directory and its owner.',
+  )
+const executable = promisify(execFile)
+
+export async function withMaintenance<T>(home: string, task: () => Promise<T>): Promise<T> {
+  let release
+  try {
+    release = await acquireLock(home, 'manage')
+  } catch (error) {
+    throw new InstallationError(
+      error instanceof AlreadyRunningError ? error.message : 'Cannot lock this installation.',
+    )
+  }
+  try {
+    return await task()
+  } finally {
+    await release()
+  }
+}
+
+export const info = (path: string) =>
+  lstat(path).catch((e: NodeJS.ErrnoException) => {
+    if (e.code === 'ENOENT') return undefined
+    throw e
+  })
+
+function identity(home: string) {
+  return createHash('sha256').update(home).digest('hex')
+}
+
+async function checkPath(home: string) {
+  const parent = dirname(home)
+  const user = resolve(homedir())
+  if (
+    home !== resolve(home) ||
+    home === parent ||
+    user === home ||
+    user.startsWith(home + '/') ||
+    (await realpath(parent)) !== parent
+  )
+    throw unsafe()
+}
+
+export async function installationId(home: string) {
+  await checkPath(home)
+  const dir = await info(home)
+  const marker = join(home, MARKER)
+  const file = await info(marker)
+  if (
+    !dir?.isDirectory() ||
+    dir.uid !== process.getuid!() ||
+    dir.mode & 0o077 ||
+    !file?.isFile() ||
+    file.uid !== dir.uid ||
+    file.nlink !== 1 ||
+    file.size > 160
+  )
+    throw unsafe()
+  const [id, hash] = (await readFile(marker, 'utf8')).trim().split(' ')
+  if (!id || !UUID.test(id) || hash !== identity(home)) throw unsafe()
+  return id
+}
+
+export async function verifyHome(home: string): Promise<void> {
+  await installationId(home)
+  // loadConfig 会主动修正凭证权限，所以连读取前也要拒绝链接。
+  for (const name of ['config.json', 'credential']) {
+    const file = await info(join(home, name))
+    if (!file) continue
+    if (!file.isFile() || file.uid !== process.getuid!()) throw unsafe()
+    if (file.nlink === 1) continue
+    // 接入中断后，.enroll 里可能还有同一文件的临时硬链接。
+    const stage = join(home, '.enroll')
+    await ownDir(stage)
+    const staged = await info(join(stage, name))
+    if (file.nlink !== 2 || staged?.dev !== file.dev || staged.ino !== file.ino) throw unsafe()
+  }
+}
+
+async function prepare(home: string) {
+  await checkPath(home)
+  const existing = await info(home)
+  if (existing) {
+    if (!existing.isDirectory() || existing.uid !== process.getuid!()) throw unsafe()
+    if ((await readdir(home)).length > 0) {
+      await verifyHome(home)
+      if ((await info(join(home, 'config.json'))) || (await info(join(home, 'credential'))))
+        throw new InstallationError(
+          'This installation already has registration data. Do not enroll it again.',
+        )
+      return
+    }
+  }
+  // 安装前中断，不留下只有一半内容的归属标记。rename 也不能覆盖非空目录。
+  const stage = await mkdtemp(join(dirname(home), '.nerveagents-new-'))
+  try {
+    await writeFile(join(stage, MARKER), randomUUID() + ' ' + identity(home) + '\n', {
+      mode: 0o600,
+    })
+    await rename(stage, home)
+  } finally {
+    await rm(stage, { recursive: true, force: true })
+  }
+}
+
+async function ownDir(path: string, create = false) {
+  if (create) await mkdir(path, { mode: 0o700, recursive: true })
+  const stats = await info(path)
+  if (!stats?.isDirectory() || stats.uid !== process.getuid!() || stats.mode & 0o022) throw unsafe()
+}
+
+export async function currentRelease(home: string): Promise<string> {
+  await verifyHome(home)
+  await ownDir(join(home, 'releases'))
+  const target = await readlink(join(home, 'current'))
+  if (!target.startsWith('releases/') || !UUID.test(target.slice('releases/'.length)))
+    throw unsafe()
+  await verifyRelease(home, target)
+  return target
+}
+
+async function verifyRelease(home: string, target: string) {
+  const dir = join(home, target)
+  await ownDir(dir)
+  const marker = join(dir, RELEASE_MARKER)
+  await regularFile(marker)
+  if ((await readFile(marker, 'utf8')) !== (await releaseMarker(home, target))) throw unsafe()
+}
+
+// 卸载还会删除 current 以外的版本。中断安装可以没有 current，不能替外来目录认领归属。
+export async function verifyRemoval(home: string) {
+  await verifyHome(home)
+  if (await info(join(home, 'current'))) await currentRelease(home)
+  const dir = join(home, 'releases')
+  if (!(await info(dir))) return
+  await ownDir(dir)
+  for (const name of await readdir(dir)) {
+    if (!UUID.test(name)) throw unsafe()
+    await verifyRelease(home, 'releases/' + name)
+  }
+}
+
+async function releaseMarker(home: string, target: string) {
+  return (await installationId(home)) + ' ' + target + '\n'
+}
+
+/** 以后只有本程序实际安装过的目录可以在升级成功后清理。 */
+export async function markRelease(home: string, target: string) {
+  const dir = join(home, target)
+  await chmod(dir, 0o700)
+  await writeFile(join(dir, RELEASE_MARKER), await releaseMarker(home, target), {
+    flag: 'wx',
+    mode: 0o600,
+  })
+}
+
+export async function activate(home: string, target: string) {
+  const swap = join(home, '.current-' + randomUUID())
+  try {
+    await symlink(target, swap)
+    await rename(swap, join(home, 'current'))
+  } finally {
+    await rm(swap, { force: true })
+  }
+}
+
+async function regularFile(path: string) {
+  const file = await info(path)
+  if (!file?.isFile() || file.nlink !== 1)
+    throw new InstallationError('The package is missing a regular program file. Download it again.')
+}
+
+export async function checkRelease(dir: string, expected?: string) {
+  const entry = join(dir, 'dist', 'cli.js')
+  const release = join(dir, 'RELEASE')
+  const manifest = join(dir, 'package.json')
+  for (const name of ['dist', 'node_modules']) {
+    const path = join(dir, name)
+    if (!(await info(path))?.isDirectory()) throw unsafe()
+    await chmod(path, 0o700)
+  }
+  for (const path of [release, manifest, entry, join(dir, 'dist', 'checkdir-child.js')])
+    await regularFile(path)
+  const version = (await readFile(release, 'utf8')).trim()
+  const pkg: unknown = JSON.parse(await readFile(manifest, 'utf8'))
+  if (
+    !VERSION.test(version) ||
+    (expected !== undefined && version !== expected) ||
+    !pkg ||
+    typeof pkg !== 'object' ||
+    !('version' in pkg) ||
+    pkg.version !== version
+  )
+    throw new InstallationError(
+      'The package version does not match the download. Check the center and try again.',
+    )
+  await chmod(entry, 0o700)
+  // 实际启动一次，不能只校验两个版本文件。
+  const { stdout } = await executable(process.execPath, [entry, '--version'], {
+    cwd: dir,
+    timeout: 15000,
+    maxBuffer: 8192,
+  })
+  const match = /^([0-9.]+) \(protocol [0-9]+\)$/.exec(stdout.trim())
+  if (match?.[1] !== version)
+    throw new InstallationError('The executable and the release have different versions.')
+}
+
+export async function installInitial(home: string, source: string): Promise<void> {
+  try {
+    await prepare(home)
+    await ownDir(join(home, 'releases'), true)
+    await ownDir(join(home, 'bin'), true)
+    const bin = join(home, 'bin', 'nerveagents-edge')
+    const command = await info(bin)
+    if (command && (!command.isSymbolicLink() || (await readlink(bin)) !== BIN)) throw unsafe()
+    const old = (await info(join(home, 'current'))) ? await currentRelease(home) : undefined
+    const next = 'releases/' + randomUUID()
+    const dest = join(home, next)
+    try {
+      await cp(source, dest, {
+        recursive: true,
+        force: false,
+        errorOnExist: true,
+        filter: async (path) => {
+          if (path === join(source, RELEASE_MARKER)) return false
+          const file = await lstat(path)
+          if (!file.isDirectory() && !(file.isFile() && file.nlink === 1)) throw unsafe()
+          return true
+        },
+      })
+      await checkRelease(dest)
+      await markRelease(home, next)
+      if (!command) await symlink(BIN, bin)
+      await activate(home, next)
+    } catch (error) {
+      await rm(dest, { recursive: true, force: true })
+      throw error
+    }
+    if (old) await rm(join(home, old), { recursive: true, force: true })
+  } catch (error) {
+    if (error instanceof InstallationError) throw error
+    throw new InstallationError(
+      'Could not install the package. Check the download, disk space and directory permissions, then try again.',
+    )
+  }
+}

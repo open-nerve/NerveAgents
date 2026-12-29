@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -229,6 +230,56 @@ func TestOpenRedis_MisreadURL_IsRejectedWithoutQuotingIt(t *testing.T) { // ÈáçÁ
 			}
 		})
 	}
+}
+
+func TestOpenRedis_AtSignInThePassword_MustBePercentEncoded(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // only check the address
+	logged := testutil.CaptureLog(t)
+	marker := rand.Text()
+	address := func(separator string) string {
+		return "redis://:" + marker + separator + marker + "@127.0.0.1:1/0"
+	}
+	client, err := openRedis(ctx, address("@"))
+	if client != nil {
+		require.NoError(t, client.Close())
+	}
+	require.Error(t, err)
+	require.False(t, strings.Contains(err.Error()+logged.String(), marker), "the error quotes the setting")
+	assert.ErrorContains(t, err, "NA_REDIS_URL")
+	assert.ErrorContains(t, err, "@ as %40")
+
+	client, err = openRedis(ctx, address("%40"))
+	require.NoError(t, err)
+	require.NoError(t, client.Close())
+	assert.True(t, client.Options().Password == marker+"@"+marker)
+}
+
+func TestRun_StopDuringDatabaseConnection_DoesNotReportAFailure(t *testing.T) {
+	testutil.RestoreLog(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	env := map[string]string{
+		"NA_PUBLIC_URL":       "http://localhost:8080",
+		"NA_DATABASE_URL":     "postgres://" + listener.Addr().String() + "/db?sslmode=disable",
+		"NA_REDIS_URL":        "redis://127.0.0.1:1/0",
+		"NA_INITIAL_PASSWORD": rand.Text(),
+	}
+	var logged testutil.Log
+	exited := make(chan int, 1)
+	go func() { exited <- run(ctx, func(k string) string { return env[k] }, &logged, defaults()) }()
+	require.NoError(t, listener.(*net.TCPListener).SetDeadline(time.Now().Add(5*time.Second)))
+	conn, err := listener.Accept()
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	cancel()
+	require.Equal(t, 0, testutil.Receive(t, "the end of the program", exited))
+	assert.Contains(t, logged.String(), "stopped before it had started")
+	assert.NotContains(t, logged.String(), "cannot connect")
+	assert.NotContains(t, logged.String(), "ERROR")
 }
 
 func TestRun_StartupFailure_SaysWhatHappenedAndWhatToDo(t *testing.T) {
@@ -705,4 +756,26 @@ func TestServer_WebSocket_OutlivesTheLimit(t *testing.T) {
 	}
 	require.NoError(t, conn.Write(t.Context(), websocket.MessageText, []byte("late")))
 	require.NoError(t, testutil.Receive(t, "the message", received))
+}
+
+func TestDownloads_ReleaseBuildChecksThePackageBeforeTheDatabase(t *testing.T) {
+	old := version
+	t.Cleanup(func() { version = old })
+	version = "1.2.3"
+	env := map[string]string{
+		"NA_PUBLIC_URL":       "https://na.example",
+		"NA_DATABASE_URL":     "://",
+		"NA_REDIS_URL":        "://",
+		"NA_INITIAL_PASSWORD": t.Name(),
+	}
+	var stderr bytes.Buffer
+	code := runServer(t, func(k string) string { return env[k] }, &stderr)
+	require.Equal(t, 1, code)
+	assert.Contains(t, stderr.String(), "edge")
+	assert.Contains(t, stderr.String(), "remedy")
+	assert.NotContains(t, stderr.String(), "database")
+	assert.NotContains(t, stderr.String(), t.Name())
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	assert.NotContains(t, stderr.String(), exe)
 }

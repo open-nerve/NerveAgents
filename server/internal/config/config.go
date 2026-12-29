@@ -81,6 +81,9 @@ func Load(getenv func(string) string) (Config, error) {
 			"A host name may contain only letters, digits, -, . and _ (give a non-ASCII domain in its xn-- form), an IPv6 address goes in brackets without a zone, "+
 			"and path segments must not be empty, . or .. and may contain only letters, digits, -, ., _ and ~"))
 	}
+	if BasePath(cfg.PublicURL) == "/healthz" {
+		problems = append(problems, errors.New("NA_PUBLIC_URL cannot use /healthz as the deployment path; choose a different path or the site root"))
+	}
 	if password != "" && password != cfg.InitialPassword {
 		problems = append(problems, errors.New("NA_INITIAL_PASSWORD: surrounding whitespace is not allowed"))
 	}

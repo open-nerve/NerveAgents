@@ -32,6 +32,8 @@ export interface Spool {
   append(sessionId: string, record: NewRecord, lastSeq?: number): Promise<number>
   /** 只要编号比 `after` 大的，最多 `limit` 条。每次都重新解析，全要的话积压很多时不便宜 */
   pending(sessionId: string, after?: number, limit?: number): DurableRecord[]
+  /** 所有会话的待确认记录总数，不读正文 */
+  pendingCount(): number
   ack(sessionId: string, ackedSeq: number): Promise<void>
   drop(sessionId: string): Promise<void>
   /** 有未确认记录的会话 */
@@ -43,26 +45,30 @@ export interface Spool {
 interface Entry {
   seq: number
   line: string
-  /** `line` 的字节数。每次追加都要合计一遍，先算好 */
-  bytes: number
 }
 
 interface Session {
   next: number
   entries: Entry[]
+  /** 有效记录的字节数，包含每行末尾的换行，不含版本行和损坏的内容 */
+  pendingBytes: number
   /** 文件里写成了的字节数。`undefined`：文件的状况不清楚，下次写的时候整个重写 */
   size: number | undefined
 }
 
 const toLine = (value: unknown) => `${JSON.stringify(value)}\n`
-const toEntry = (seq: number, line: string): Entry => ({
-  seq,
-  line,
-  bytes: Buffer.byteLength(line),
-})
-const bytesOf = (entries: Entry[]) => entries.reduce((total, entry) => total + entry.bytes, 0)
-const contentOf = (next: number, entries: Entry[]) =>
-  toLine({ version: FORMAT_VERSION, next }) + entries.map((entry) => entry.line).join('')
+
+/** 编号严格递增但可能跳号。每次补一批，只定位到第一个还没发过的编号。 */
+function firstAfter(entries: Entry[], seq: number) {
+  let low = 0
+  let high = entries.length
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2)
+    if (entries[mid]!.seq <= seq) low = mid + 1
+    else high = mid
+  }
+  return low
+}
 
 const toNumber = (value: unknown) =>
   Number.isSafeInteger(value) && (value as number) > 0 ? (value as number) : 0
@@ -76,6 +82,7 @@ function read(buffer: Buffer): Session & { damaged: boolean } {
   const unknownVersion = typeof header.version === 'number' && header.version !== FORMAT_VERSION
   const headerNext = toNumber(header.next)
   const entries: Entry[] = []
+  let pendingBytes = 0
   let damaged = header.version !== FORMAT_VERSION || headerNext === 0
   // 读得出编号的最大那个，包括坏行和第一行位置上的记录
   let highest = toNumber((header as { seq?: unknown }).seq)
@@ -89,12 +96,13 @@ function read(buffer: Buffer): Session & { damaged: boolean } {
       continue
     }
     previous = record.seq
-    entries.push(toEntry(record.seq, `${line}\n`))
+    entries.push({ seq: record.seq, line: `${line}\n` })
+    pendingBytes += Buffer.byteLength(line) + 1
   }
   // 损坏之后编号绝不能重用：坏掉的行用过哪些号已经读不出来，按行数往上算，宁可跳号
   const base = headerNext || 1
   const next = Math.max(damaged ? base + lines.length : base, highest + 1)
-  return { next, entries, size, damaged }
+  return { next, entries, pendingBytes, size, damaged }
 }
 
 export async function openSpool(dir: string, opts: { limitBytes?: number } = {}): Promise<Spool> {
@@ -108,7 +116,7 @@ export async function openSpool(dir: string, opts: { limitBytes?: number } = {})
     for (const id of await openDir(dir, 'jsonl')) {
       const found = read(await readFile(pathOf(id)))
       const { next, entries } = found
-      const session: Session = { next, entries, size: found.size }
+      const session: Session = { next, entries, size: found.size, pendingBytes: found.pendingBytes }
       if (found.damaged) {
         damaged.push(id)
         await keepAside(pathOf(id))
@@ -130,11 +138,13 @@ export async function openSpool(dir: string, opts: { limitBytes?: number } = {})
 
   /** 整个重写成功后才改内存里的状态 */
   async function rewrite(id: string, session: Session, next: number, entries: Entry[]) {
-    const content = contentOf(next, entries)
+    const header = toLine({ version: FORMAT_VERSION, next })
+    const content = header + entries.map((entry) => entry.line).join('')
     // 改名之后同步目录失败时，文件里已经是新内容，内存里还是旧的
     session.size = undefined
     await writeWhole(pathOf(id), content)
-    Object.assign(session, { next, entries, size: Buffer.byteLength(content) })
+    const size = Buffer.byteLength(content)
+    Object.assign(session, { next, entries, size, pendingBytes: size - Buffer.byteLength(header) })
     sessions.set(id, session)
   }
 
@@ -145,17 +155,22 @@ export async function openSpool(dir: string, opts: { limitBytes?: number } = {})
       checkId(sessionId)
       const snapshot = toJson('record', record)
       return queue(sessionId, async () => {
-        const session = sessions.get(sessionId) ?? { next: 1, entries: [], size: undefined }
+        const session = sessions.get(sessionId) ?? {
+          next: 1,
+          entries: [],
+          pendingBytes: 0,
+          size: undefined,
+        }
         const copy = JSON.parse(snapshot) as NewRecord
         const limited = copy.kind === 'agent_message' || copy.kind === 'approval_requested'
-        if (limited && bytesOf(session.entries) >= limit) {
+        if (limited && session.pendingBytes >= limit) {
           throw new EdgeError('spool_full', 'the spool of this session is full')
         }
         const seq = Math.max(session.next, lastSeq + 1)
         const line = toLine({ ...copy, seq })
-        const entry = toEntry(seq, line)
+        const bytes = Buffer.byteLength(line)
         // 换行符不算
-        if (entry.bytes - 1 > MAX_RECORD_BYTES) throw new EdgeError('internal', 'record too long')
+        if (bytes - 1 > MAX_RECORD_BYTES) throw new EdgeError('internal', 'record too long')
         // 用读的时候那套规则：写得进却读不回来的记录，重启后会被当成损坏丢掉
         if (!isDurableRecord(JSON.parse(line))) throw invalidData('record')
         const { size } = session
@@ -163,10 +178,11 @@ export async function openSpool(dir: string, opts: { limitBytes?: number } = {})
           // 这次写不成的话，下一次整个重写
           session.size = undefined
           if (size !== undefined && (await appendAt(pathOf(sessionId), line, size))) {
-            session.entries.push(entry)
-            session.size = size + entry.bytes
+            session.entries.push({ seq, line })
+            session.pendingBytes += bytes
+            session.size = size + bytes
           } else {
-            await rewrite(sessionId, session, session.next, [...session.entries, entry])
+            await rewrite(sessionId, session, session.next, [...session.entries, { seq, line }])
           }
           session.next = seq + 1
         })
@@ -177,10 +193,16 @@ export async function openSpool(dir: string, opts: { limitBytes?: number } = {})
     pending(sessionId, after = 0, limit = Infinity) {
       checkId(sessionId)
       const entries = sessions.get(sessionId)?.entries ?? []
+      const start = firstAfter(entries, after)
       return entries
-        .filter((entry) => entry.seq > after)
-        .slice(0, limit)
+        .slice(start, start + limit)
         .map((entry) => JSON.parse(entry.line) as DurableRecord)
+    },
+
+    pendingCount() {
+      let count = 0
+      for (const session of sessions.values()) count += session.entries.length
+      return count
     },
 
     async ack(sessionId, ackedSeq) {
@@ -188,10 +210,10 @@ export async function openSpool(dir: string, opts: { limitBytes?: number } = {})
       return queue(sessionId, async () => {
         const session = sessions.get(sessionId)
         if (!session) return
-        const entries = session.entries.filter((entry) => entry.seq > ackedSeq)
+        const start = firstAfter(session.entries, ackedSeq)
         const next = ackedSeq >= session.next ? ackedSeq + 1 : session.next
-        if (entries.length === session.entries.length && next === session.next) return
-        await guard(WHAT, () => rewrite(sessionId, session, next, entries))
+        if (start === 0 && next === session.next) return
+        await guard(WHAT, () => rewrite(sessionId, session, next, session.entries.slice(start)))
       })
     },
 

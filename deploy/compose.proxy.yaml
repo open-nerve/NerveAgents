@@ -1,0 +1,38 @@
+services:
+  proxy:
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    environment:
+      NA_PUBLIC_URL: ${NA_PUBLIC_URL:?set NA_PUBLIC_URL}
+    # Give Caddy just the host. The server handles the full path.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        case "$$NA_PUBLIC_URL" in
+          [Hh][Tt][Tt][Pp][Ss]://*) ;;
+          *) echo 'NA_PUBLIC_URL must use HTTPS with this proxy.' >&2; exit 1 ;;
+        esac
+        host=$${NA_PUBLIC_URL#*://}
+        host=$${host%%/*}
+        case "$$host" in
+          "["*"]"*) server_name=$${host#?}; server_name=$${server_name%%]*}; site="[$$server_name]" ;;
+          *) server_name=$${host%%:*}; site=$$server_name ;;
+        esac
+        export NA_SITE_HOST=$$site NA_SERVER_NAME=$$server_name
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+
+volumes:
+  caddy-data:
+  caddy-config:

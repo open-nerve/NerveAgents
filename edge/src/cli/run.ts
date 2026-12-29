@@ -5,11 +5,15 @@ import pkg from '../../package.json' with { type: 'json' }
 import { ConfigError, homeDir, loadConfig } from '../config/config.js'
 import { runEdge } from '../edge.js'
 import { codeOf } from '../errors.js'
-import { createLogger, type Fields } from '../log.js'
+import type { Fields } from '../log.js'
+import { acquireLock, AlreadyRunningError } from '../service/lock.js'
+import { rememberFailure, serviceLog } from '../service/logging.js'
+import { serveStatus } from '../service/status.js'
 
 /** 返回退出码。这时可能还有卡住的目录检查，要用 `process.exit` 才退得出去 */
 export async function run(stderr: (text: string) => void): Promise<number> {
-  const log = createLogger(stderr)
+  const home = homeDir(process.env)
+  const { log, diagnostics } = serviceLog(home, stderr)
   /** 后台服务会再启动它，没做完的由恢复来收拾。日志写不出去也要退出 */
   function crash(error: unknown): never {
     try {
@@ -19,7 +23,9 @@ export async function run(stderr: (text: string) => void): Promise<number> {
     }
   }
   process.on('uncaughtException', crash)
+  let requestStop!: () => void
   const asked = new Promise<void>((resolve) => {
+    requestStop = resolve
     let signals = 0
     const stop = (signal: string) => {
       if (++signals > 1) process.exit(1)
@@ -29,23 +35,53 @@ export async function run(stderr: (text: string) => void): Promise<number> {
     process.on('SIGTERM', stop).on('SIGINT', stop)
   })
 
-  const home = homeDir(process.env)
-  let edge
+  let unlock
   try {
-    edge = await runEdge(await loadConfig(home), { log })
+    unlock = await acquireLock(home)
+  } catch (error) {
+    stderr(
+      error instanceof AlreadyRunningError
+        ? 'nerveagents-edge is already running. Use nerveagents-edge status to see it.\n'
+        : 'Cannot lock this installation. Check local socket support before starting it again.\n',
+    )
+    return 2
+  }
+  let edge: Awaited<ReturnType<typeof runEdge>> | undefined
+  let close
+  try {
+    const config = await loadConfig(home)
+    // 本机状态通道不可用时，不能接到一半才被迫停止。
+    try {
+      close = await serveStatus(
+        home,
+        () => edge && { ...edge.status(), ...diagnostics(), version: pkg.version },
+        () => {
+          // 与刚才的空闲检查在同一个事件回调内停止接活，不会再启动下一回合。
+          void edge!.stop()
+          requestStop()
+        },
+      )
+    } catch {
+      const problem = 'Cannot provide local status. Check the run directory and its permissions'
+      rememberFailure(home, problem)
+      stderr(problem + ', then start it again.\n')
+      return 2
+    }
+    edge = await runEdge(config, { log })
+    log.info('started', { version: pkg.version })
+    await asked
+    await edge.stop()
+    return 0
   } catch (error) {
     const reason = whyNotStarted(error, home)
     if (reason === undefined) crash(error)
+    rememberFailure(home, reason)
     stderr(`nerveagents-edge cannot start: ${reason}, then start it again.\n`)
     return 2
+  } finally {
+    await close?.()
+    await unlock()
   }
-  log.info('started', { version: pkg.version })
-  // 机器被移除以后没有别的事在做，光等信号的话 Node 会自己退出
-  const stay = setInterval(() => {}, 60 * 60_000)
-  await asked
-  clearInterval(stay)
-  await edge.stop()
-  return 0
 }
 
 /** 给人看的：哪个文件，出了什么事，怎么办。不是这两种就是我们自己的错 */
@@ -67,7 +103,7 @@ function whyNotStarted(error: unknown, home: string): string | undefined {
 
 const KIND = /^[A-Za-z_$][\w$]{0,63}$/
 /** 堆栈里的一行位置：哪个文件的第几行第几个字 */
-const POSITION = /^at (.* \()?(file:\/\/|node:|\/).*:\d+:\d+\)?$/
+const POSITION = /^at (?:.* \()?(?:file:\/\/|node:|\/)(?:.*\/)?([\w.-]+:\d+:\d+)\)?$/
 
 /** 只有错误的种类和出错的位置。说明里什么都可能有。抛出来的可能是任何东西，读它也可能出错 */
 export function describeCrash(error: unknown): Fields {
@@ -83,7 +119,10 @@ export function describeCrash(error: unknown): Fields {
     const start = stack.indexOf(message)
     if (start < 0) return { error: kind, stack: undefined }
     const [, ...lines] = stack.slice(start + message.length).split('\n')
-    const positions = lines.map((line) => line.trim()).filter((line) => POSITION.test(line))
+    const positions = lines.flatMap((line) => {
+      const position = POSITION.exec(line.trim())?.[1]
+      return position ? ['at ' + position] : []
+    })
     return { error: kind, stack: positions.join(' | ') }
   } catch {
     return { error: 'unknown', stack: undefined }

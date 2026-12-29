@@ -1,0 +1,48 @@
+name: nerveagents
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 45s
+    read_only: true
+    environment:
+      NA_PUBLIC_URL: ${NA_PUBLIC_URL:?set NA_PUBLIC_URL}
+      NA_INITIAL_PASSWORD: ${NA_INITIAL_PASSWORD:?set NA_INITIAL_PASSWORD}
+      NA_DATABASE_URL: postgres://na@postgres:5432/na?sslmode=disable
+      # The PostgreSQL driver reads this directly. It is not inserted into a URL.
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      NA_REDIS_URL: redis://redis:6379
+    ports:
+      - "127.0.0.1:${NA_HTTP_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  postgres:
+    image: postgres:18@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: na
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: na
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "na", "-d", "na"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:8@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    tmpfs:
+      - /data
+
+volumes:
+  postgres-data:

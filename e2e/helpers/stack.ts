@@ -6,11 +6,17 @@ import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import process from 'node:process'
+import { pipeline } from 'node:stream/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { expect, inject, test, vi } from 'vitest'
-import type { ChosenOptions, CommandState, Session } from '@nerveagents/protocol'
+import type {
+  ChosenOptions,
+  CommandState,
+  Session,
+  UserMessageTimelineRecord,
+} from '@nerveagents/protocol'
 import type { EdgeConfig } from '../../edge/src/config/config.js'
 import type { Fields } from '../../edge/src/log.js'
 import type { Fake } from '../../edge/test/driver/helpers.js'
@@ -73,6 +79,10 @@ export interface Stack {
   /** 地址和原来的一样，浏览器也连上了 */
   startServer(): Promise<void>
   restartServer(): Promise<void>
+  /** 在中心运行时做数据库快照。调用返回的函数会停中心、清空并恢复本场景的库，再启动中心。 */
+  backup(): Promise<() => Promise<void>>
+  /** 备份之后才创建，重启边缘时只补回结尾。核对原生历史时仍要找到原来的提问。 */
+  afterBackup?: { sessionId: string; prompt: UserMessageTimelineRecord }
   /** 不再启动，程序和浏览器都正常结束 */
   end(): Promise<void>
   /** 在假 agent 的目录里新建一个会话，浏览器看着它 */
@@ -284,6 +294,42 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
       async restartServer() {
         await stack.stopServer()
         await stack.startServer()
+      },
+      async backup() {
+        // 归档包含账号和机器信息，只在内存里交给同一测试容器中的 pg_restore。
+        const container = run.postgres.container
+        const dump = ['exec', container, 'pg_dump', '-U', 'postgres', '-Fc', '-d', database]
+        const { stdout } = await promisify(execFile)('docker', dump, {
+          encoding: 'buffer',
+          maxBuffer: 32 * 1024 * 1024,
+        }).catch(() => {
+          throw new Error('pg_dump could not back up the test database')
+        })
+        return async () => {
+          await stack.stopServer()
+          await psql(run, 'postgres', `DROP DATABASE ${database}`)
+          await psql(run, 'postgres', `CREATE DATABASE ${database}`)
+          expect(
+            await stack.sql("SELECT count(*) FROM pg_tables WHERE schemaname='public'"),
+          ).toEqual([0])
+          const args = [
+            'exec',
+            '-i',
+            container,
+            'pg_restore',
+            '-U',
+            'postgres',
+            '-e',
+            '-d',
+            database,
+          ]
+          const restore = promisify(execFile)('docker', args)
+          await Promise.all([restore, pipeline([stdout], restore.child.stdin!)]).catch(() => {
+            // pg_restore 的错误有时附有失败的那一行，不能送进测试报告。
+            throw new Error('pg_restore could not restore the test database')
+          })
+          await stack.startServer()
+        }
       },
       async end() {
         await stack.stopEdge()
