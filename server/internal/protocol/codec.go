@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"time"
 )
 
 // Version is the version of the protocol, the content of
@@ -90,28 +91,41 @@ func decode[T any](data []byte, union string, messages map[string]func() T) (T, 
 		return none, err
 	}
 
-	// The Go type is filled from the value that was checked, not from data:
-	// encoding/json ignores the case of names and merges repeated ones. The
-	// handshake accepts unknown names, which therefore are left out.
-	declared := maps.Clone(object)
-	maps.DeleteFunc(declared, func(key string, _ any) bool {
-		return !slices.Contains(set[name].properties, key)
-	})
-	checked, err := marshal(declared)
-	if err != nil {
-		return none, &Error{Reason: reasonInvalidJSON}
-	}
 	message := create()
-	if err := json.Unmarshal(checked, message); err != nil {
-		// A number such as 1.0 or 1e30 is an integer for the schema but does
-		// not fit a Go int. The error of encoding/json quotes it.
-		return none, invalidMessage("", "type")
+	if err := set.fill(message, name, value); err != nil {
+		return none, err
 	}
 	return message, nil
 }
 
+// fill sets target, a pointer, to a value that was checked against the
+// definition of that name, which must not be a union.
+func (s definitionSet) fill(target any, name string, value any) error {
+	// The Go type is filled from the value that was checked, not from the bytes
+	// of the message: encoding/json ignores the case of names and merges
+	// repeated ones. The handshake accepts unknown names, which therefore are
+	// left out.
+	if object, ok := value.(map[string]any); ok {
+		declared := maps.Clone(object)
+		maps.DeleteFunc(declared, func(key string, _ any) bool {
+			return !slices.Contains(s[name].properties, key)
+		})
+		value = declared
+	}
+	checked, err := Marshal(value)
+	if err != nil {
+		return &Error{Reason: reasonInvalidJSON}
+	}
+	if err := json.Unmarshal(checked, target); err != nil {
+		// A number such as 1.0 or 1e30 is an integer for the schema but does
+		// not fit a Go int. The error of encoding/json quotes it.
+		return invalidMessage("", "type")
+	}
+	return nil
+}
+
 func encode[T any](m T, decode func([]byte) (T, error)) ([]byte, error) {
-	data, err := marshal(m)
+	data, err := Marshal(m)
 	if err != nil {
 		// Only raw JSON that is not JSON can get here.
 		return nil, &Error{Reason: reasonInvalidJSON}
@@ -120,4 +134,10 @@ func encode[T any](m T, decode func([]byte) (T, error)) ([]byte, error) {
 		return nil, err
 	}
 	return data, nil
+}
+
+// FormatTime writes a time the way the definition of Timestamp asks for: in UTC,
+// with milliseconds.
+func FormatTime(t time.Time) string {
+	return t.UTC().Format("2006-01-02T15:04:05.000Z")
 }

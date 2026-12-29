@@ -1,12 +1,20 @@
 GOLANGCI_VERSION := v2.16.0
+SQLC := go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.32.0
 
 .PHONY: server-lint server-test server-test-integration dev-up dev-down
 server-lint:
 	cd server && go vet ./... && go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION) run --allow-parallel-runners ./...
 server-test:
-	cd server && go test ./...
+	cd server && go test -race ./...
 server-test-integration:
-	cd server && go test -tags integration ./...
+	cd server && go test -race -tags integration ./...
+# The random test of the whole server with many rounds: make test-random ROUNDS=2000
+# SEED repeats a run. Without it, the clock decides, and the output says what it was.
+.PHONY: test-random
+ROUNDS ?= 200
+test-random:
+	cd server && NA_RANDOM_ROUNDS=$(ROUNDS) NA_RANDOM_SEED=$(SEED) \
+		go test -race -tags integration -count=1 -v -timeout 6h -run '^TestRandom$$' ./internal/app
 dev-up:
 	docker compose -f deploy/dev/compose.yaml up -d --wait
 dev-down:
@@ -28,8 +36,12 @@ server-build:
 .PHONY: gen gen-check
 gen:
 	pnpm --filter @nerveagents/protocol gen
+	cd server && $(SQLC) generate
 gen-check:
 	pnpm --filter @nerveagents/protocol gen --check
+	@cd server/internal/db/dbgen && for f in *.sql.go; do test -f "../queries/$${f%.go}" || \
+		{ echo "server/internal/db/dbgen/$$f: its query file is gone, delete it too"; exit 1; }; done
+	cd server && $(SQLC) diff
 
 .PHONY: setup lint typecheck test test-integration build check
 setup:

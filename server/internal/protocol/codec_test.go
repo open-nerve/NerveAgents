@@ -474,6 +474,20 @@ func TestEncode_KeepsHTMLCharactersShort(t *testing.T) {
 	assert.Equal(t, `{"type":"command","commandId":"<c&1>","kind":"check_dir","params":{"path":"/a<b>&c"}}`, string(out))
 }
 
+// quoting is a value whose own error has the content in it.
+type quoting struct{}
+
+func (quoting) MarshalJSON() ([]byte, error) { return nil, errors.New("my secret") }
+
+func TestMarshal(t *testing.T) {
+	data, err := protocol.Marshal(map[string]string{"text": "<b>&"})
+	require.NoError(t, err)
+	assert.Equal(t, `{"text":"<b>&"}`, string(data), "neither escaped nor with a line break at the end")
+
+	_, err = protocol.Marshal([]any{quoting{}})
+	assert.EqualError(t, err, "encode a []interface {}: *json.MarshalerError", "it gets into the log")
+}
+
 func TestValidate_PositionsInWebDefinitions(t *testing.T) {
 	record := `{"id":1,"turnId":"t1","at":"2026-01-01T00:00:00.000Z","kind":"turn_end","body":{}}`
 	for _, tc := range []struct{ definition, data, at string }{
@@ -668,6 +682,7 @@ var goTypes = map[string]any{
 	"SetOptionRequest":           protocol.SetOptionRequest{},
 	"SetOptionResult":            protocol.SetOptionResult{},
 	"Subscribe":                  protocol.Subscribe{},
+	"SubscribedPush":             protocol.SubscribedPush{},
 	"Turn":                       protocol.Turn{},
 	"TurnEndBody":                protocol.TurnEndBody{},
 	"TurnEndRecord":              protocol.DurableRecord{},

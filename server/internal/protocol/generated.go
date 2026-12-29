@@ -960,7 +960,7 @@ type PromptParams struct {
 	// Cwd corresponds to the JSON schema field "cwd".
 	Cwd string `json:"cwd"`
 
-	// 中心已有的最大 seq，没有则为 0。边缘给新记录编的号，是本机记得的最大号和它两者中较大的那个加一
+	// 中心处理到的最大 seq，跳过的也算，没有则为 0。边缘给新记录编的号，是本机记得的最大号和它两者中较大的那个加一
 	LastSeq int `json:"lastSeq"`
 
 	// null 表示这是会话的第一条消息
@@ -1216,6 +1216,19 @@ type Subscribe struct {
 type SubscribeType string
 
 const SubscribeTypeSubscribe SubscribeType = "subscribe"
+
+// 对 subscribe 的答复：从这里开始，这个会话的事件都会推过来。网页每收到一次，就取一次记录
+type SubscribedPush struct {
+	// Session corresponds to the JSON schema field "session".
+	Session Session `json:"session"`
+
+	// Type corresponds to the JSON schema field "type".
+	Type SubscribedPushType `json:"type"`
+}
+
+type SubscribedPushType string
+
+const SubscribedPushTypeSubscribed SubscribedPushType = "subscribed"
 
 // UTC、带毫秒的 ISO 时间
 type Timestamp string

@@ -1,3 +1,4 @@
+// Package httpapi serves the health check.
 package httpapi
 
 import (
@@ -6,6 +7,9 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/open-nerve/nerveagents/server/internal/httpx"
+	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 )
 
 // checkTimeout is how long one dependency check may take.
@@ -21,33 +25,49 @@ type healthBody struct {
 	Components map[string]string `json:"components"`
 }
 
-func healthHandler(deps Deps) http.HandlerFunc {
+// Health reports whether the server and what it depends on work. The checks are
+// listed by the name of the dependency. Without a required one the status is 503. The
+// server does its work without the optional ones, so nobody should take it for broken:
+// then the status is 200, and only the body says what is missing.
+func Health(version string, required, optional map[string]Check) http.HandlerFunc {
+	limits := map[string]*logsafe.Limit{} // anybody can ask, as often as they like
+	for _, checks := range []map[string]Check{required, optional} {
+		for name := range checks {
+			limits[name] = new(logsafe.Limit)
+		}
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		body := healthBody{Status: "ok", Version: deps.Version, Components: map[string]string{}}
+		body := healthBody{Status: "ok", Version: version, Components: map[string]string{}}
 		status := http.StatusOK
 
 		var mu sync.Mutex
 		var wg sync.WaitGroup
-		for name, check := range deps.Checks {
-			wg.Go(func() {
-				err := runCheck(r.Context(), check)
+		run := func(checks map[string]Check, statusWithout int) {
+			for name, check := range checks {
+				wg.Go(func() {
+					err := runCheck(r.Context(), check)
 
-				mu.Lock()
-				defer mu.Unlock()
-				if err == nil {
-					body.Components[name] = "ok"
-					return
-				}
-				// The reason goes to the log only: it can name internal addresses.
-				slog.Warn("health check failed", "component", name, "error", err)
-				body.Components[name] = "down"
-				body.Status = "degraded"
-				status = http.StatusServiceUnavailable
-			})
+					mu.Lock()
+					defer mu.Unlock()
+					if err == nil {
+						body.Components[name] = "ok"
+						return
+					}
+					// The reason goes to the log only: it can name internal addresses.
+					if skipped, ok := limits[name].Allow(); ok {
+						slog.Warn("health check failed", "component", name, "error", logsafe.Error(err), "not_logged", skipped)
+					}
+					body.Components[name] = "down"
+					body.Status = "degraded"
+					status = max(status, statusWithout)
+				})
+			}
 		}
+		run(required, http.StatusServiceUnavailable)
+		run(optional, http.StatusOK)
 		wg.Wait()
 
-		writeJSON(w, status, body)
+		httpx.WriteJSON(w, status, body)
 	}
 }
 

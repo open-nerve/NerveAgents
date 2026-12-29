@@ -1,0 +1,9 @@
+{
+  "expect": {
+    "keyword": "required",
+    "path": ""
+  },
+  "value": {
+    "type": "subscribed"
+  }
+}

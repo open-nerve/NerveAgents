@@ -98,6 +98,7 @@ const UNIONS: Record<string, string[]> = {
   ],
   WebToCenter: ['Subscribe', 'Unsubscribe'],
   CenterToWeb: [
+    'SubscribedPush',
     'RecordPush',
     'TurnPush',
     'ApprovalPush',
