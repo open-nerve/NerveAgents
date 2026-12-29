@@ -444,7 +444,7 @@ function say(session, turn, messageId, text) {
     let message = turn.messages.get(messageId)
     if (!message) {
       const content = { type: 'text', text: '' }
-      message = { sessionUpdate: 'agent_message_chunk', messageId, content }
+      message = { sessionUpdate: 'agent_message_chunk', messageId, content, segments: [] }
       turn.messages.set(messageId, message)
       remember(session, message)
     }
@@ -457,6 +457,8 @@ function finishMessage(session, turn) {
   if (!turn.saying) return
   const { message, text } = turn.saying
   turn.saying = undefined
+  // 只供测试核对：合并前每段在本回合的先后和长度。重放时不发。
+  message.segments.push({ at: turn.segments++, length: text.length })
   message.content.text += text
   settle(session, turn, message)
 }
@@ -748,6 +750,7 @@ function startTurn() {
     asked: [],
     /** 正在说的那一条，和还没写进历史的文字 */
     saying: undefined,
+    segments: 0,
   }
 }
 
@@ -805,7 +808,9 @@ async function replay(session) {
   for (const [sent, update] of session.history.entries()) {
     if (sent === scenario.replayExitAfter) process.exit(1)
     if (scenario.replayGapMs) await sleep(scenario.replayGapMs)
-    await send(session, update)
+    const copy = { ...update }
+    if (copy.sessionUpdate === 'agent_message_chunk') delete copy.segments
+    await send(session, copy)
   }
 }
 

@@ -57,6 +57,7 @@ interface Said {
   text: string
   messageId?: string
   truncated?: true
+  interrupted?: boolean
 }
 
 /**
@@ -106,14 +107,15 @@ async function checkTimelines(s: Stack): Promise<string[]> {
     }
     const shown = records.flatMap((record): Said[] => {
       if (record.kind === 'agent_message') {
-        return [{ who: 'agent', messageId: record.messageId, ...record.body }]
+        const interrupted = reasons.get(record.turnId) === 'interrupted'
+        return [{ who: 'agent', messageId: record.messageId, interrupted, ...record.body }]
       }
       if (record.kind !== 'user_message') return []
       const { text } = record.body
       return isLost(record, text) ? [] : [{ who: 'user', text }]
     })
     const said = native === null ? [] : await historyOf(s, native)
-    expect(joined(shown, said).map(brief)).toEqual(said.map(brief))
+    checkSaid(shown, said)
     all.push(...shown.map(({ text }) => text))
   }
   return [...all, ...prompts]
@@ -125,7 +127,6 @@ function cut(text: string): string {
   return text.length > 200 ? `${text.slice(0, 50)}… ${text.length} ${hash}` : text
 }
 
-const brief = ({ who, text }: Said) => `${who}: ${cut(text)}`
 const short = (record: TimelineRecord) =>
   'text' in record.body
     ? { ...record, body: { ...record.body, text: cut(record.body.text) } }
@@ -239,54 +240,65 @@ async function historyOf(s: Stack, native: string): Promise<Said[]> {
   // 收到第一条消息才有这个文件
   const saved = existsSync(file) ? await readFile(file, 'utf8') : '{"history":[]}'
   const { history } = JSON.parse(saved) as {
-    history: { sessionUpdate: string; content: { text: string } }[]
+    history: {
+      sessionUpdate: string
+      messageId: string
+      content: { text: string }
+      segments: { at: number; length: number }[]
+    }[]
   }
-  return history.flatMap(({ sessionUpdate, content }): Said[] => {
-    if (sessionUpdate === 'user_message_chunk') return [{ who: 'user', text: content.text }]
-    return sessionUpdate === 'agent_message_chunk' ? [{ who: 'agent', text: content.text }] : []
-  })
+  const said: Said[] = []
+  let start = 0
+  for (const { sessionUpdate, messageId, content, segments } of history) {
+    if (sessionUpdate === 'user_message_chunk') {
+      start = said.push({ who: 'user', text: content.text })
+    }
+    if (sessionUpdate !== 'agent_message_chunk') continue
+    // 历史把同一编号合成一条。按假 agent 自己记下的次序和长度还原原话。
+    let offset = 0
+    for (const { at, length } of segments) {
+      const text = content.text.slice(offset, offset + length)
+      said[start + at] = { who: 'agent', messageId, text }
+      offset += length
+    }
+    expect(offset).toBe(content.text.length)
+  }
+  return said
 }
 
-/** 被工具调用隔开的一条，在中心的编号是 m、m#2、m#3，历史里只有一条 */
-function joined(shown: Said[], said: Said[]): Said[] {
-  const result: Said[] = []
-  for (let i = 0; i < shown.length;) {
-    const one = shown[i++]!
-    if (one.who === 'user') {
-      result.push(one)
-      continue
-    }
-    const parts = [one]
-    while (shown[i]?.messageId === `${one.messageId}#${parts.length + 1}`) {
-      parts.push(shown[i++]!)
-    }
-    const whole = said[result.length]?.text ?? ''
-    result.push({ who: 'agent', text: reassembled(parts, whole) })
-  }
-  return result
-}
-
-/** 每段只允许丢掉实在放不下的尾巴。按 JSON 编码后的字节数独立核对，连引号最多 1 MiB */
-export function reassembled(parts: Said[], whole: string): string {
+/** 一段一段核对。编号后缀在同一适配器里跨回合累加，不能拿它当分段的位置。 */
+export function checkSaid(shown: Said[], said: Said[]): void {
   const bytes = (text: string) => Buffer.byteLength(JSON.stringify(text))
   const limit = 1024 * 1024
-  let text = ''
-  for (const [i, part] of parts.entries()) {
+  let i = 0
+  for (const part of shown) {
+    const original = said[i++]
+    expect(original?.who, 'unexpected message').toBe(part.who)
+    const { messageId } = original!
+    let { text } = original!
+    if (messageId !== undefined) {
+      const id = part.messageId!
+      if (id !== messageId) {
+        expect(id.startsWith(messageId)).toBe(true)
+        expect(id.slice(messageId.length)).toMatch(/^#(?:[2-9]|[1-9]\d+)$/)
+      }
+      // 恢复时重放可能把还没记录的几段合成一条。这时也必须完整，截断不能吞掉下一段。
+      if (part.interrupted && !part.truncated && part.text.length > text.length) {
+        while (said[i]?.messageId === messageId) text += said[i++]!.text
+      }
+    }
     expect(bytes(part.text)).toBeLessThanOrEqual(limit)
-    text += part.text
-    if (!part.truncated) continue
-    const next = whole.codePointAt(text.length)
+    if (!part.truncated) {
+      expect(part.text === text, 'a message differs from the history').toBe(true)
+      continue
+    }
+    // 每段只允许丢掉实在放不下的尾巴。连引号最多 1 MiB。
+    expect(text.startsWith(part.text), 'a truncated message differs from the history').toBe(true)
+    const next = text.codePointAt(part.text.length)
     expect(next, 'a complete message was marked truncated').toBeDefined()
     expect(bytes(part.text + String.fromCodePoint(next!))).toBeGreaterThan(limit)
-    // 后面还有几段时，从末尾对齐。还有一次截断，就先找出到那次截断为止的原文。
-    const rest = parts.slice(i + 1)
-    const cut = rest.findIndex((p) => p.truncated)
-    const tail = (cut < 0 ? rest : rest.slice(0, cut + 1)).map((p) => p.text).join('')
-    const end = cut < 0 ? whole.length - tail.length : whole.indexOf(tail, text.length + 1)
-    expect(end, 'a truncated message has no missing text').toBeGreaterThan(text.length)
-    text += whole.slice(text.length, end)
   }
-  return text
+  expect(i, 'a message is missing').toBe(said.length)
 }
 
 /** 断线的次数由代理核对，见 `Proxy.ends` */

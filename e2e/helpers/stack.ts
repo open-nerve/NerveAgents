@@ -9,7 +9,7 @@ import process from 'node:process'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { inject, test, vi } from 'vitest'
+import { expect, inject, test, vi } from 'vitest'
 import type { ChosenOptions, CommandState, Session } from '@nerveagents/protocol'
 import type { EdgeConfig } from '../../edge/src/config/config.js'
 import type { Fields } from '../../edge/src/log.js'
@@ -232,6 +232,11 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
     })
     await startServer()
     const api = await browser(password)
+    const finished = () =>
+      stack.sql<CommandState>(`
+        SELECT jsonb_build_object('id', id, 'kind', kind, 'sessionId', session_id, 'status', status)
+               || CASE WHEN error IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('error', error) END
+        FROM command WHERE finished_at IS NOT NULL`)
     const { machineId, credential } = await api.enroll((await api.createCode()).code)
 
     const proxy = (link = await startProxy(url, fault))
@@ -270,6 +275,9 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
       },
       async stopServer() {
         await caughtUp(stack)
+        // 正常停止之前已经写入的结果，网页也应当收到了。不能留到重连时靠快照补齐。
+        const stored = await finished()
+        expect(await Promise.all(stored.map(({ id }) => api.settled(id)))).toEqual(stored)
         proxy.leaving('center')
         await terminate('the center', centers.at(-1))
       },
@@ -280,13 +288,7 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
       async startServer() {
         await startServer()
         proxy.back('center')
-        // 只在中心重启、网页重连时查一次。网页的时钟只到毫秒，算上接通的这一毫秒。
-        await api.connect((until) =>
-          stack.sql<CommandState>(`
-          SELECT jsonb_build_object('id', id, 'kind', kind, 'sessionId', session_id, 'status', status)
-                 || CASE WHEN error IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('error', error) END
-          FROM command WHERE finished_at < to_timestamp(${until + 1} / 1000.0)`),
-        )
+        await api.connect(finished)
       },
       async restartServer() {
         await stack.stopServer()

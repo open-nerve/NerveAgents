@@ -65,7 +65,8 @@ interface Pair {
   center: WebSocket
   /** 正要断开：后面的都不再传，对方答了我们的 ping 就叫它 */
   ending?: () => void
-  excused: boolean
+  /** 已经在停的旧连接，或停机期间才连上的 */
+  excused: 'old' | 'new' | false
 }
 
 const opposite = { edge: 'center', center: 'edge' } as const
@@ -129,7 +130,7 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
     center.on('open', () => {
       if (state === 'cut') return void socket.destroy()
       sockets.handleUpgrade(request, socket, head, (edge) =>
-        join({ edge, center, excused: away.size > 0 }),
+        join({ edge, center, excused: away.size > 0 ? 'new' : false }),
       )
     })
   }
@@ -259,14 +260,16 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
       messages[from].filter((m): m is Extract<MessageFrom<F>, { type: T }> => m.type === type),
     leaving(from) {
       away.add(from)
-      for (const pair of pairs) pair.excused = true
+      // 冻结的旧连接要等解冻后才读到关闭，那个时候另一头可能已经起来了。
+      for (const pair of pairs) pair.excused = 'old'
     },
     back(from) {
       away.delete(from)
       // 刚起来的中心可能已经接到了新连接，之后它再断开就要算了。
-      if (from === 'center' && away.size === 0) {
+      if (away.size === 0) {
         for (const pair of pairs) {
           if (
+            pair.excused === 'new' &&
             pair.edge.readyState === WebSocket.OPEN &&
             pair.center.readyState === WebSocket.OPEN
           ) {
