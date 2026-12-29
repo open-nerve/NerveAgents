@@ -298,7 +298,7 @@ class AcpSession implements DriverSession {
     const { kind, toolCallEnv } = this.profile
     if (!turn || toolCallEnv === undefined || turn.toolCalls.size === 0) return
     try {
-      const count = await endLeftovers(toolCallEnv, turn.toolCalls)
+      const count = await endLeftovers(this.connection.marker, toolCallEnv, turn.toolCalls)
       if (count > 0) this.log?.warn('commands left running', { agent: kind, count })
     } catch {
       this.log?.warn('cannot search for commands left running', { agent: kind })

@@ -1,8 +1,11 @@
 // 适配器没了以后，它起的命令可能还在跑：真实的构建和测试在自己的会话和进程组里，结束适配器够不着它们。
-// 靠环境变量里的编号找出来结束。这里只认识 /proc 和信号，不认识 ACP
+// 靠环境变量里的记号和编号找出来结束。这里只认识 /proc 和信号，不认识 ACP
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import process from 'node:process'
 import { setTimeout as sleep } from 'node:timers/promises'
+
+/** 每次启动适配器都有一个新的值，它启动的一切都会继承 */
+export const ADAPTER_ENV = 'NERVEAGENTS_ADAPTER'
 
 const SIGNALS = [
   ['SIGTERM', 3000],
@@ -12,6 +15,8 @@ const SIGNALS = [
 const FIRST_PAUSE_MS = 20
 const LAST_PAUSE_MS = 200
 
+/** 环境里要有的两条：我们的记号，和编号中的一个 */
+type Wanted = { marker: string; ids: ReadonlySet<string> }
 type Found = { pid: number; parent: number; start: string }
 
 /** 活着的进程。`start` 和进程号一起才认得出是同一个。已经结束、只是没人回收的不算 */
@@ -27,12 +32,12 @@ function look(pid: number): Found | undefined {
   }
 }
 
-/** 它的环境里有没有其中一条。环境里有用户的密钥：只比较，什么都不留 */
-function carries(pid: number, entries: ReadonlySet<string>): boolean {
+/** 它的环境里是不是两条都有。环境里有用户的密钥：只比较，什么都不留 */
+function carries(pid: number, { marker, ids }: Wanted): boolean {
   try {
     if (statSync(`/proc/${pid}`).uid !== process.geteuid?.()) return false
     const environment = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')
-    return environment.some((entry) => entries.has(entry))
+    return environment.includes(marker) && environment.some((entry) => ids.has(entry))
   } catch {
     // 刚好没了，或者不许我们看
     return false
@@ -40,12 +45,12 @@ function carries(pid: number, entries: ReadonlySet<string>): boolean {
 }
 
 /** 找一遍，父进程排在它的子进程前面 */
-function search(entries: ReadonlySet<string>): Found[] {
+function search(wanted: Wanted): Found[] {
   const found = new Map<number, Found>()
   for (const name of readdirSync('/proc')) {
     const pid = Number(name)
     if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue
-    const one = carries(pid, entries) && look(pid)
+    const one = carries(pid, wanted) && look(pid)
     if (one) found.set(pid, one)
   }
   const depth = ({ parent }: Found) => {
@@ -58,22 +63,30 @@ function search(entries: ReadonlySet<string>): Found[] {
 }
 
 /**
- * 结束环境里有 `variable`、值是 `values` 之一的进程，都没了才返回。先 SIGTERM，3 秒后 SIGKILL，
+ * 结束记号是 `marker` 的适配器启动的、环境里 `variable` 的值是 `ids` 之一的进程，都没了才返回。
+ * 编号是模型服务给的，别的会话里可能有一样的，所以两样都要对。先 SIGTERM，3 秒后 SIGKILL，
  * 再过 5 秒就不等了。返回还剩几个
  */
-export async function endLeftovers(variable: string, values: Iterable<string>): Promise<number> {
-  const entries = new Set(Array.from(values, (value) => `${variable}=${value}`))
+export async function endLeftovers(
+  marker: string,
+  variable: string,
+  ids: Iterable<string>,
+): Promise<number> {
+  const wanted: Wanted = {
+    marker: `${ADAPTER_ENV}=${marker}`,
+    ids: new Set(Array.from(ids, (id) => `${variable}=${id}`)),
+  }
   /** 发过信号的，真的没了才去掉：正在结束的进程先没了环境，找不到不等于没了 */
   const told = new Map<number, { start: string; signal: string }>()
 
   /** 找一遍，新找到的发信号，返回还剩几个 */
   const round = (signal: NodeJS.Signals): number => {
-    for (const { pid, start } of search(entries)) {
+    for (const { pid, start } of search(wanted)) {
       const last = told.get(pid)
       // 有的程序收到第二次就不收拾了，同一个信号只发一次
       if (last?.start === start && last.signal === signal) continue
       // 父进程先收到信号，这个可能已经没了，进程号归了别人
-      if (!carries(pid, entries)) continue
+      if (!carries(pid, wanted)) continue
       told.set(pid, { start, signal })
       try {
         process.kill(pid, signal)

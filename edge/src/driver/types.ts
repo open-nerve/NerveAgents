@@ -97,8 +97,8 @@ export type AgentProfile = {
   /** 用哪个环境变量把 cliPath 告诉适配器 */
   cliPathEnv: string
   /**
-   * CLI 起的每条命令，环境里的哪个变量是它的 `toolCallId`。适配器没了以后靠它找出留下来的命令；
-   * 没有的话就不找
+   * CLI 起的每条命令，环境里的哪个变量是它的 `toolCallId`。适配器没了以后靠它和我们自己的记号
+   * 找出留下来的命令；没有的话就不找
    */
   toolCallEnv?: string
   env: Record<string, string>

@@ -321,7 +321,8 @@ describe('commands outside the group of the adapter', { timeout: 40_000 }, () =>
       go,
       ...ending,
     ]
-    const other = await open({ turns: [[call('t9'), command('t9', 'other'), said('m1'), go]] })
+    // 编号是模型服务给的，别的会话里可能有一样的
+    const other = await open({ turns: [[call('t1'), command('t1', 'other'), said('m1'), go]] })
     other.session.prompt('go')
     await other.until('message_delta')
     const { f, session, until } = await open({ turns: [service, second] })

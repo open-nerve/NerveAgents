@@ -1,10 +1,12 @@
 // 适配器进程：单独一个进程组，经标准输入输出说话
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { readdirSync, readFileSync } from 'node:fs'
 import process from 'node:process'
 import { clearTimeout, setImmediate, setTimeout } from 'node:timers'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { ndJsonStream, type Stream } from '@agentclientprotocol/sdk'
+import { ADAPTER_ENV } from './leftovers.js'
 
 /** 关掉输入之后等适配器自己退出这么久，让它把会话存好 */
 export const EXIT_GRACE_MS = 2000
@@ -21,6 +23,8 @@ const REAP_GRACE_MS = 1000
 
 export interface AdapterProcess {
   readonly stream: Stream
+  /** 这一次启动的记号，它启动的一切环境里都有 */
+  readonly marker: string
   /** 进程没了（或没起来）时给出原因：退出码、信号或启动错误代码 */
   readonly exited: Promise<string>
   /** 返回时进程组里一个都不剩 */
@@ -79,9 +83,10 @@ export function startAdapter(input: {
   env: Record<string, string>
 }): AdapterProcess {
   const [file = '', ...args] = input.command
+  const marker = randomUUID()
   const child = spawn(file, args, {
     cwd: input.cwd,
-    env: { ...process.env, ...input.env },
+    env: { ...process.env, ...input.env, [ADAPTER_ENV]: marker },
     detached: true,
     // 标准错误里可能有对话内容，直接丢掉
     stdio: ['pipe', 'pipe', 'ignore'],
@@ -151,6 +156,7 @@ export function startAdapter(input: {
 
   return {
     stream: ndJsonStream(writable, readable),
+    marker,
     exited,
     killGroup,
     async stop() {

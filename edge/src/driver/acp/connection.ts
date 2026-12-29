@@ -109,6 +109,11 @@ export class AdapterConnection {
     return this.link.signal
   }
 
+  /** 适配器这一次启动的记号 */
+  get marker(): string {
+    return this.adapter.marker
+  }
+
   /** 适配器进程一退出就给出结果；这时管道里可能还有没读的消息 */
   get exited(): Promise<string> {
     return this.adapter.exited
