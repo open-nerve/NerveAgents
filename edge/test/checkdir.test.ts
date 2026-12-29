@@ -1,5 +1,5 @@
 import { ChildProcess } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import process from 'node:process'
@@ -8,8 +8,10 @@ import { checkDir } from '../src/checkdir.js'
 import {
   commandWithDeadDirs,
   deafCommand,
+  endProcess,
   isAlive,
   makeDeadDir,
+  pidIn,
   stuckOn,
 } from './dead-dir/helpers.js'
 
@@ -262,7 +264,7 @@ describe('the process that looks at the directory', { timeout: 20_000 }, () => {
   it('is killed after the limit, it need not listen', async () => {
     const options = { command: deafCommand(at('pid')), limitMs: 2000 }
     expect(await check('~', ['~'], options)).toBe('dir_not_responding')
-    const pid = Number(await readFile(at('pid'), 'utf8'))
+    const pid = await pidIn(at('pid'))
     await vi.waitFor(() => expect(isAlive(pid)).toBe(false))
   })
 
@@ -271,8 +273,8 @@ describe('the process that looks at the directory', { timeout: 20_000 }, () => {
     const options = { command: deafCommand(at('pid')), limitMs: 500 }
     expect(await check('~', ['~'], options)).toBe('dir_not_responding')
     kill.mockRestore()
-    const pid = await vi.waitFor(async () => Number(await readFile(at('pid'), 'utf8')))
+    const pid = await pidIn(at('pid'))
     expect(isAlive(pid)).toBe(true)
-    process.kill(pid, 'SIGKILL')
+    await endProcess(pid, top)
   })
 })
