@@ -1,3 +1,4 @@
+import { ProjectList } from '../components/ProjectList.js'
 import { usePageActive } from '../app/usePageActive.js'
 import { Link, useNavigate, useParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
@@ -69,6 +70,7 @@ function Detail({ id }: { id: string }) {
         <MachineFacts machine={machine} detail />
         <MachineAdvice machine={machine} detail />
       </section>
+      <ProjectList machine={machine} />
     </>
   )
 }

@@ -1,0 +1,19 @@
+{
+  "title": "Projects",
+  "add": "Add project",
+  "empty": "No projects yet",
+  "emptyHint": "Add a directory on this machine to start a session there.",
+  "offline": "This machine is offline. Wait for it to reconnect so it can check the directory before adding a project.",
+  "upgrade": "The edge program needs an upgrade. Upgrade it so it can check the directory before adding a project.",
+  "path": "Directory path",
+  "hint": "Enter an existing directory on “{{name}}”. Relative paths start in the home directory of the user running the edge program.",
+  "placeholder": "For example, ~/code/shop",
+  "invalidPath": "Use at most 4096 UTF-8 bytes and no null characters in the path.",
+  "verify": "Check the project list to see whether this directory was added.",
+  "viewList": "View projects",
+  "checking": "Checking directory…",
+  "rename": "Rename project",
+  "label": "Project name",
+  "confirm": "Remove project “{{name}}”?",
+  "impact": "The server will delete all sessions and records for this project. Related tasks will stop when the machine is connected. Project files and local Codex history will stay on the machine."
+}

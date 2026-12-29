@@ -1,3 +1,4 @@
+import { ProjectDetail } from '../pages/ProjectDetail.js'
 import { Machines } from '../pages/Machines.js'
 import { MachineDetail } from '../pages/MachineDetail.js'
 import { Link, Navigate, Route, Routes } from 'react-router'
@@ -10,6 +11,7 @@ export function AppRoutes() {
       <Route path="/" element={<Navigate to="/machines" replace />} />
       <Route path="/machines" element={<Machines />} />
       <Route path="/machines/:machineId" element={<MachineDetail />} />
+      <Route path="/projects/:projectId" element={<ProjectDetail />} />
       <Route
         path="*"
         element={

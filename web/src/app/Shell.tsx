@@ -4,6 +4,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { ShieldCheck, WifiOff } from 'lucide-react'
 import type { Me } from '@nerveagents/protocol'
+import { refreshProjects } from '../api/projects.js'
 import { createLiveSocket } from '../api/ws.js'
 import { Brand } from '../components/Brand.js'
 import { Language } from '../components/Language.js'
@@ -85,6 +86,7 @@ export function Shell({ me, signOut }: { me: Me; signOut: () => void }) {
       createLiveSocket({
         onUnauthorized: signOut,
         onReconnected: () => {
+          void client.cancelQueries({ queryKey: ['projects'] })
           void client.invalidateQueries()
         },
       }),
@@ -94,7 +96,7 @@ export function Shell({ me, signOut }: { me: Me; signOut: () => void }) {
   // 有些浏览器在标签之间切换时只发 focus，不发 visibilitychange。
   useEffect(() => {
     const refresh = () => {
-      void client.invalidateQueries({ queryKey: ['projects'] })
+      refreshProjects(client)
     }
     window.addEventListener('focus', refresh)
     return () => window.removeEventListener('focus', refresh)
