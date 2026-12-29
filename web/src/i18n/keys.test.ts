@@ -1,7 +1,11 @@
 import { expect, it } from 'vitest'
-import en from './en.json' with { type: 'json' }
-import zh from './zh.json' with { type: 'json' }
 import { flatKeys } from './keys.js'
+import { resources } from './resources.js'
+
+const {
+  zh: { translation: zh },
+  en: { translation: en },
+} = resources
 
 it('flattens nested keys in sorted order', () => {
   expect(flatKeys({ b: { y: '1', x: '2' }, a: '3' })).toEqual(['a', 'b.x', 'b.y'])
@@ -18,7 +22,7 @@ it('no translation is empty', () => {
       const value = key
         .split('.')
         .reduce<unknown>((o, k) => (o as Record<string, unknown>)[k], dict)
-      expect(value, key).not.toBe('')
+      expect(value, key).toMatch(/\S/)
     }
   }
 })

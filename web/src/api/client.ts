@@ -1,0 +1,149 @@
+import { ERROR_CODES, type ErrorCode, type OptionId } from '@nerveagents/protocol'
+import { apiUrl } from './base.js'
+
+export class ApiError extends Error {
+  constructor(
+    readonly code: ErrorCode,
+    readonly status = 0,
+    readonly option?: OptionId,
+    readonly retryAfter?: number,
+  ) {
+    // 服务端说明、解析失败的原文和网络异常都可能带用户内容。
+    super(code)
+    this.name = 'ApiError'
+  }
+}
+
+const unauthorized = new Set<() => void>()
+
+/** 每次注册的身份不同。前一个登录迟到的 401 不该影响下一个登录。 */
+export function onUnauthorized(fn: () => void): () => void {
+  const listener = () => fn()
+  unauthorized.add(listener)
+  return () => unauthorized.delete(listener)
+}
+
+interface Options {
+  idempotent?: boolean
+  signal?: AbortSignal
+}
+
+function key(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  return Array.from(bytes, (n) => n.toString(16).padStart(2, '0')).join('')
+}
+
+// 删除最久 10 分钟。取项目选项和修改操作可能等机器 75 秒，其余读取中心限制 10 秒。
+function timeoutMs(method: string, url: URL): number {
+  if (method === 'DELETE') return 660_000
+  // 一页记录可能有 8 MiB，网速 50 KiB/s 时要传近 3 分钟。
+  if (method === 'GET' && url.pathname.endsWith('/records')) return 200_000
+  if (method === 'GET' && !url.pathname.endsWith('/options')) return 30_000
+  return 100_000
+}
+
+async function send(url: URL, init: RequestInit, signal?: AbortSignal) {
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  signal?.addEventListener('abort', abort, { once: true })
+  const timer = setTimeout(abort, timeoutMs(init.method!, url))
+  try {
+    const response = await fetch(url, { ...init, signal: controller.signal })
+    // 正文也算在时限里。失败的状态码已经收到，读不到说明也不能当成未收到应答。
+    const text = response.ok ? await response.text() : await response.text().catch(() => '')
+    return { response, text }
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', abort)
+  }
+}
+
+function parse(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+
+function failure(response: Response, body: unknown, fallback: ErrorCode): ApiError {
+  const { status } = response
+  if (status === 401) return new ApiError('unauthorized', status)
+  const error = (body as { error?: { code?: unknown; option?: unknown } } | null)?.error
+  const unknown = status <= 500 ? 'internal' : fallback
+  const code = ERROR_CODES.find((c) => c === error?.code) ?? unknown
+  const id = error?.option
+  const option =
+    code === 'option_invalid' && (id === 'effort' || id === 'model' || id === 'mode')
+      ? id
+      : undefined
+  const seconds = response.headers.get('Retry-After')
+  const retryAfter =
+    seconds && /^\d+$/.test(seconds) && Number.isSafeInteger(Number(seconds))
+      ? Number(seconds)
+      : undefined
+  return new ApiError(code, status, option, retryAfter)
+}
+
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  { idempotent = false, signal }: Options = {},
+): Promise<T> {
+  signal?.throwIfAborted()
+  method = method.toUpperCase()
+  let url: URL
+  let bytes: string | undefined
+  try {
+    url = apiUrl(path)
+    bytes = JSON.stringify(body)
+  } catch {
+    throw new ApiError('invalid_request')
+  }
+
+  const endpoint = path.split('?', 1)[0]!
+  const listeners = endpoint === '/login' || endpoint === '/me' ? [] : [...unauthorized]
+  // 这些接口不支持按编号去重，误传 idempotent 也不能重做。
+  const retryable =
+    idempotent && !['/login', '/password', '/logout', '/enroll-codes'].includes(endpoint)
+  const fallback = method === 'GET' ? 'internal' : 'command_result_unknown'
+  const init: RequestInit = {
+    method,
+    credentials: 'same-origin',
+    redirect: 'error',
+    cache: 'no-store',
+    headers: {
+      ...(bytes !== undefined && { 'Content-Type': 'application/json' }),
+      ...(idempotent && { 'Idempotency-Key': key() }),
+    },
+    ...(bytes !== undefined && { body: bytes }),
+  }
+
+  // 有编号的操作，只有网络没有应答、中心答复 500 时才重试一次。
+  // 编号、路径和正文在循环外定格，避免期间的编辑改变请求。
+  for (let retry = retryable; ; retry = false) {
+    let answer
+    try {
+      answer = await send(url, init, signal)
+    } catch {
+      signal?.throwIfAborted()
+      if (retry) continue
+      throw new ApiError(fallback)
+    }
+    signal?.throwIfAborted()
+    const { response, text } = answer
+    if (retry && response.status === 500) continue
+    if (response.status === 401) {
+      for (const listener of listeners) if (unauthorized.has(listener)) listener()
+    }
+    if (response.status === 204) return undefined as T
+    const data = parse(text)
+    if (!response.ok) throw failure(response, data, fallback)
+    if (!data || typeof data !== 'object' || Array.isArray(data))
+      throw new ApiError(fallback, response.status)
+    return data as T
+  }
+}
+
+export const api = { request }

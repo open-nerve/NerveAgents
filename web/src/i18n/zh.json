@@ -1,5 +1,52 @@
 {
+  "brand": "NerveAgents",
+  "common": {
+    "loading": "正在加载…",
+    "retry": "重试",
+    "close": "关闭",
+    "cancel": "取消",
+    "save": "保存",
+    "saving": "保存中…",
+    "remove": "移除",
+    "rename": "改名",
+    "delete": "删除",
+    "back": "返回",
+    "copy": "复制",
+    "copied": "已复制",
+    "network": "暂时连不上中心",
+    "networkImpact": "还没有取得最新数据。",
+    "networkAction": "检查网络和中心运行状态后重试。",
+    "wait": "请在 {{seconds}} 秒后再试。"
+  },
+  "nav": {
+    "machines": "机器",
+    "settings": "设置",
+    "online": "已连接",
+    "connecting": "正在连接",
+    "reconnecting": "连接中断，正在重连",
+    "language": "切换为英文",
+    "switch": "English",
+    "skip": "跳到正文",
+    "notFound": "找不到这个页面",
+    "home": "返回机器列表"
+  },
   "login": {
-    "title": "登录"
+    "title": "登录",
+    "password": "密码",
+    "placeholder": "输入中心密码",
+    "show": "显示密码",
+    "hide": "隐藏密码",
+    "subheading": "输入中心的登录密码，进入你的开发工作台。",
+    "busy": "正在登录…",
+    "line1": "多台开发机，",
+    "line2": "一个工作台。",
+    "caption": "在自己的机器上运行 Codex，随时查看进展、回答审批。",
+    "eyebrow": "自托管工作台"
+  },
+  "scope": {
+    "title": "使用范围",
+    "text": "NerveAgents 用于管理你自己的多台开发机。请勿与公司或团队成员共用这个账号。",
+    "note": "登录中心的人可以给所有已接入的机器派发任务。请妥善保管密码。",
+    "accept": "我知道了"
   }
 }

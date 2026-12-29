@@ -1,0 +1,177 @@
+{
+  "machine_offline": {
+    "what": "The machine is offline or still confirming permissions after reconnecting.",
+    "impact": "You can read saved records, but you can't work on this machine yet.",
+    "action": "Try again shortly. If it stays offline, check the network and the edge service on the machine."
+  },
+  "dir_not_found": {
+    "what": "The machine couldn't find this directory.",
+    "impact": "Codex can't work at this location.",
+    "action": "Check the path. If the directory moved, add a project with its new path."
+  },
+  "dir_not_a_directory": {
+    "what": "This path points to a file or another type of item.",
+    "impact": "Codex needs a directory to work in.",
+    "action": "Choose the directory that contains your project."
+  },
+  "dir_not_allowed": {
+    "what": "The directory is outside the allowed paths or the edge service can't enter it.",
+    "impact": "The edge service can't access this location.",
+    "action": "Choose an allowed directory or check its permissions and the edge configuration on the machine."
+  },
+  "dir_not_responding": {
+    "what": "The directory didn't respond.",
+    "impact": "The edge service couldn't verify access in time.",
+    "action": "Check the network drive connection and make sure you can open the directory before trying again."
+  },
+  "dir_duplicate": {
+    "what": "A project on this machine already uses this directory.",
+    "impact": "Each directory can only be added once.",
+    "action": "Open the existing project or choose a different directory."
+  },
+  "agent_not_installed": {
+    "what": "Codex CLI couldn't be found on this machine.",
+    "impact": "Codex can't start here.",
+    "action": "Install Codex CLI on the machine and make sure the edge service can find it."
+  },
+  "agent_not_signed_in": {
+    "what": "Codex isn't signed in on this machine.",
+    "impact": "You can't start a session or send a message yet.",
+    "action": "Run codex login in a terminal on the machine as the user who runs the edge service."
+  },
+  "agent_version_too_old": {
+    "what": "The Codex CLI version on this machine is too old.",
+    "impact": "The adapter can't work with this version.",
+    "action": "Upgrade Codex CLI on the machine and try again."
+  },
+  "agent_command_not_allowed": {
+    "what": "This command would access or change the Codex account on the machine.",
+    "impact": "To protect the account, the edge service blocked the message before it reached Codex.",
+    "action": "Remove the account command from the start of the message. Manage the account directly on the machine."
+  },
+  "turn_in_progress": {
+    "what": "The previous turn is still running or the server is confirming its result.",
+    "impact": "This action hasn't started.",
+    "action": "Wait for the turn to finish and sync, or cancel it if it's still running."
+  },
+  "no_turn_in_progress": {
+    "what": "The requested turn isn't running.",
+    "impact": "There's no task to cancel.",
+    "action": "Check the latest records in the session."
+  },
+  "session_not_found": {
+    "what": "The server couldn't find this session.",
+    "impact": "It may have been deleted. You can't view it or continue it here.",
+    "action": "Return to the project to see its sessions."
+  },
+  "approval_not_pending": {
+    "what": "This approval expired or another page is handling it or has already answered.",
+    "impact": "Your response didn't take effect.",
+    "action": "Check the latest approval status in the session."
+  },
+  "option_invalid": {
+    "what": "Codex didn't accept the selected setting.",
+    "impact": "The available models, effort levels or permission modes may have changed.",
+    "action": "Review the current options and choose again before continuing."
+  },
+  "adapter_exited": {
+    "what": "Codex or its adapter failed to start, exited or stopped responding.",
+    "impact": "This operation can't continue. Some work may already be complete.",
+    "action": "Review the session and file changes, then check Codex and the edge logs on the machine."
+  },
+  "command_undelivered": {
+    "what": "The command didn't reach the machine.",
+    "impact": "The command did not run.",
+    "action": "Check that the machine is online and verify the permissions before trying again."
+  },
+  "spool_full": {
+    "what": "Pending records filled this session's local storage.",
+    "impact": "The edge service stops the current turn. Recent records may still be waiting to sync.",
+    "action": "Check the connection to the server and wait for the records to sync before continuing."
+  },
+  "storage_error": {
+    "what": "The edge service couldn't read or write local data.",
+    "impact": "The turn may be interrupted and recent changes may be missing.",
+    "action": "Check disk space and file permissions on the machine, then review the records after they sync."
+  },
+  "unauthorized": {
+    "what": "You're signed out or your login expired.",
+    "impact": "The server requires you to sign in.",
+    "action": "Sign in with the server password."
+  },
+  "rate_limited": {
+    "what": "The server received too many password checks at once.",
+    "impact": "It can't verify this request yet.",
+    "action": "Wait a moment and check your password before trying again."
+  },
+  "invalid_request": {
+    "what": "The request didn't meet the server's requirements.",
+    "impact": "The server rejected it.",
+    "action": "Check what you entered. If the problem persists, refresh the page and try again."
+  },
+  "internal": {
+    "what": "The request couldn't be completed.",
+    "impact": "This page may be out of date.",
+    "action": "Check the network and server status, then refresh the page to verify the result."
+  },
+  "command_result_unknown": {
+    "what": "The result is unknown.",
+    "impact": "The action may already have taken effect, but the server can't confirm it.",
+    "action": "Check the latest status and actual changes. Do not repeat the action until you know what happened."
+  },
+  "machine_not_found": {
+    "what": "The server couldn't find this machine.",
+    "impact": "It may have been removed. You can't access its projects here.",
+    "action": "Check the machine list and enroll the machine again if needed."
+  },
+  "project_not_found": {
+    "what": "The server couldn't find this project.",
+    "impact": "It may have been removed. You can't access its sessions here.",
+    "action": "Return to the machine details to see its projects."
+  },
+  "native_session_lost": {
+    "what": "Codex couldn't find the original session on the machine.",
+    "impact": "You can still read saved history, but this session can't continue.",
+    "action": "Start a new session in the project and include the context you need."
+  },
+  "enroll_code_invalid": {
+    "what": "The server didn't recognize this enrollment code.",
+    "impact": "You can't use it to enroll a machine.",
+    "action": "Check the server address or generate a new install command and copy it in full."
+  },
+  "enroll_code_expired": {
+    "what": "The enrollment code expired.",
+    "impact": "The original install command can no longer enroll a machine.",
+    "action": "Generate a new install command and run it within 10 minutes."
+  },
+  "enroll_code_used": {
+    "what": "This enrollment code has already been used.",
+    "impact": "The code can't be used a second time.",
+    "action": "Check the machine list first. To add another machine, generate a new command."
+  },
+  "enroll_code_revoked": {
+    "what": "This enrollment code was revoked.",
+    "impact": "The original install command can no longer enroll a machine.",
+    "action": "Generate a new install command if you still want to enroll the machine."
+  },
+  "password_incorrect": {
+    "what": "The password is incorrect.",
+    "impact": "The server couldn't verify your password.",
+    "action": "Check capitalization and enter the current server password."
+  },
+  "password_too_weak": {
+    "what": "The new password doesn't meet the requirements.",
+    "impact": "Your current password still works.",
+    "action": "Use at least 12 characters and at most 1024 bytes. Include more than one distinct character."
+  },
+  "origin_mismatch": {
+    "what": "The address in your browser doesn't match the server's public address.",
+    "impact": "The server rejected the request to protect your account.",
+    "action": "Open the public server address or check the NA_PUBLIC_URL deployment setting."
+  },
+  "session_in_use": {
+    "what": "Another program on the machine is using this session.",
+    "impact": "You can't continue the session here yet.",
+    "action": "Close the terminal using this session on the machine and try again."
+  }
+}

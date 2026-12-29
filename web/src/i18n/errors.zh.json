@@ -1,0 +1,177 @@
+{
+  "machine_offline": {
+    "what": "机器已离线，或刚重连还在核对权限。",
+    "impact": "暂时无法在这台机器上操作，仍可查看已保存的记录。",
+    "action": "请稍后再试。如果一直离线，请检查机器的网络和边缘程序。"
+  },
+  "dir_not_found": {
+    "what": "机器上找不到这个目录。",
+    "impact": "Codex 无法在这个位置工作。",
+    "action": "请核对路径。如果目录已移动，请用新路径添加项目。"
+  },
+  "dir_not_a_directory": {
+    "what": "这个路径指向文件或其他非目录项。",
+    "impact": "Codex 需要一个目录作为工作位置。",
+    "action": "请选择项目所在的目录。"
+  },
+  "dir_not_allowed": {
+    "what": "目录超出允许范围，或边缘程序没有权限进入。",
+    "impact": "边缘程序无法访问这个位置。",
+    "action": "请选择允许范围内的目录，或在机器上核对目录权限和边缘程序的配置。"
+  },
+  "dir_not_responding": {
+    "what": "目录没有响应。",
+    "impact": "边缘程序未能及时确认目录是否可用。",
+    "action": "请检查网络盘是否已连接，确认目录能打开后再试。"
+  },
+  "dir_duplicate": {
+    "what": "这台机器上已有项目使用这个目录。",
+    "impact": "同一目录只能添加一次。",
+    "action": "请打开已有项目，或选择其他目录。"
+  },
+  "agent_not_installed": {
+    "what": "这台机器上找不到 Codex CLI。",
+    "impact": "目前无法在这里启动 Codex。",
+    "action": "请在机器上安装 Codex CLI，并确认边缘程序能找到它。"
+  },
+  "agent_not_signed_in": {
+    "what": "这台机器上的 Codex 还没有登录。",
+    "impact": "暂时无法新建会话或发送消息。",
+    "action": "请在这台机器的终端里以运行边缘程序的用户执行 codex login。"
+  },
+  "agent_version_too_old": {
+    "what": "这台机器上的 Codex CLI 版本过低。",
+    "impact": "当前版本无法和适配器配合工作。",
+    "action": "请在机器上升级 Codex CLI，然后再试。"
+  },
+  "agent_command_not_allowed": {
+    "what": "这条命令会查看或更改机器上登录的 Codex 账号。",
+    "impact": "为保护账号，边缘程序没有把消息交给 Codex。",
+    "action": "请去掉消息开头的账号命令。需要管理账号时，请在机器本地操作。"
+  },
+  "turn_in_progress": {
+    "what": "上一回合还在进行，或中心还在确认结果。",
+    "impact": "这次操作尚未开始。",
+    "action": "请等上一回合结束并同步，或取消仍在进行的回合。"
+  },
+  "no_turn_in_progress": {
+    "what": "这次请求对应的回合没有在运行。",
+    "impact": "没有可取消的任务。",
+    "action": "请查看会话里的最新记录。"
+  },
+  "session_not_found": {
+    "what": "中心找不到这个会话。",
+    "impact": "会话可能已删除，无法再从这里查看或继续。",
+    "action": "请返回项目查看会话列表。"
+  },
+  "approval_not_pending": {
+    "what": "这项审批已失效，或其他页面正在处理或已回答。",
+    "impact": "这次回答没有生效。",
+    "action": "请查看会话里的最新审批状态。"
+  },
+  "option_invalid": {
+    "what": "Codex 不接受所选的配置。",
+    "impact": "当前可用的模型、强度或权限档位可能已变化。",
+    "action": "请核对最新选项，重新选择后再继续。"
+  },
+  "adapter_exited": {
+    "what": "Codex 或适配器未能启动、已退出或停止响应。",
+    "impact": "当前操作无法继续，部分工作可能已经完成。",
+    "action": "请先核对会话记录和文件改动，再检查机器上的 Codex 和边缘程序日志。"
+  },
+  "command_undelivered": {
+    "what": "指令未送达机器。",
+    "impact": "机器没有执行这条指令。",
+    "action": "请确认机器在线并核对权限后，重新操作。"
+  },
+  "spool_full": {
+    "what": "这个会话等待同步的记录已占满暂存空间。",
+    "impact": "边缘程序会停止当前回合，最近的记录可能还没传到中心。",
+    "action": "请检查机器与中心的连接，等记录同步后再继续。"
+  },
+  "storage_error": {
+    "what": "边缘程序无法读写本机数据。",
+    "impact": "回合可能中断，最新状态可能还没保存。",
+    "action": "请在机器上检查磁盘空间和文件权限，再核对同步后的记录。"
+  },
+  "unauthorized": {
+    "what": "尚未登录，或登录已过期。",
+    "impact": "需要登录才能访问中心。",
+    "action": "请使用中心的密码登录。"
+  },
+  "rate_limited": {
+    "what": "短时间内验证密码的请求过多。",
+    "impact": "中心暂时无法验证这次请求。",
+    "action": "请稍等片刻，核对密码后再试。"
+  },
+  "invalid_request": {
+    "what": "请求内容不符合中心的要求。",
+    "impact": "中心没有接受这次请求。",
+    "action": "请核对输入。如果问题仍在，请刷新页面后再试。"
+  },
+  "internal": {
+    "what": "暂时无法完成请求。",
+    "impact": "页面上的信息可能还没有更新。",
+    "action": "请检查网络和中心的运行状态，刷新页面核对结果。"
+  },
+  "command_result_unknown": {
+    "what": "操作结果未知。",
+    "impact": "操作可能已经执行，但中心无法确认结果。",
+    "action": "请先核对最新状态和实际改动。确认前不要重复操作。"
+  },
+  "machine_not_found": {
+    "what": "中心找不到这台机器。",
+    "impact": "机器可能已移除，无法从这里访问它的项目。",
+    "action": "请返回机器列表核对，需要时重新接入。"
+  },
+  "project_not_found": {
+    "what": "中心找不到这个项目。",
+    "impact": "项目可能已移除，无法从这里访问它的会话。",
+    "action": "请返回机器详情查看项目列表。"
+  },
+  "native_session_lost": {
+    "what": "机器上的 Codex 找不到原会话。",
+    "impact": "中心保存的历史仍可查看，但这个会话不能再继续。",
+    "action": "请在项目中新建会话，补充需要的上下文。"
+  },
+  "enroll_code_invalid": {
+    "what": "中心无法识别这个接入码。",
+    "impact": "无法用它接入机器。",
+    "action": "请核对中心地址，或重新生成并复制完整的安装命令。"
+  },
+  "enroll_code_expired": {
+    "what": "接入码已过期。",
+    "impact": "原安装命令不能再用来接入机器。",
+    "action": "请重新生成安装命令，并在 10 分钟内执行。"
+  },
+  "enroll_code_used": {
+    "what": "接入码已使用。",
+    "impact": "这个接入码不能再次使用。",
+    "action": "请先在机器列表核对接入结果。添加另一台机器时请生成新命令。"
+  },
+  "enroll_code_revoked": {
+    "what": "接入码已作废。",
+    "impact": "原安装命令无法接入机器。",
+    "action": "如果仍要接入，请重新生成安装命令。"
+  },
+  "password_incorrect": {
+    "what": "密码不正确。",
+    "impact": "这次密码验证未通过。",
+    "action": "请检查大小写，输入中心的当前密码。"
+  },
+  "password_too_weak": {
+    "what": "新密码不符合要求。",
+    "impact": "原密码仍然有效。",
+    "action": "请使用至少 12 个字符，不能全是同一个字符，总长度不超过 1024 字节。"
+  },
+  "origin_mismatch": {
+    "what": "浏览器访问的地址与中心配置的公开地址不符。",
+    "impact": "中心为保护账号拒绝了请求。",
+    "action": "请从中心的公开地址打开页面，或核对部署设置 NA_PUBLIC_URL。"
+  },
+  "session_in_use": {
+    "what": "这台机器上的另一个程序正在使用这个会话。",
+    "impact": "网页暂时无法接管这个会话。",
+    "action": "请在机器上关闭正在使用这个会话的终端，然后再试。"
+  }
+}

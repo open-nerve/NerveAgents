@@ -1,0 +1,111 @@
+import { useEffect, useMemo, useState } from 'react'
+import { Link } from 'react-router'
+import { useQueryClient } from '@tanstack/react-query'
+import { useTranslation } from 'react-i18next'
+import { ShieldCheck, WifiOff } from 'lucide-react'
+import type { Me } from '@nerveagents/protocol'
+import { createLiveSocket } from '../api/ws.js'
+import { Brand } from '../components/Brand.js'
+import { Language } from '../components/Language.js'
+import { Dialog } from '../components/Dialog.js'
+import { AccountContext, useConnectionStatus } from './live.js'
+import { preference, remember } from './preferences.js'
+import { AppRoutes } from './router.js'
+
+function Scope() {
+  const { t } = useTranslation()
+  const [accepted, setAccepted] = useState(() => preference('scope') === '1')
+  if (accepted) return null
+  return (
+    <Dialog title={t('scope.title')}>
+      <p>{t('scope.text')}</p>
+      <div className="hint">
+        <ShieldCheck size={20} />
+        {t('scope.note')}
+      </div>
+      <footer>
+        <button
+          className="btn primary"
+          onClick={() => {
+            remember('scope', '1')
+            setAccepted(true)
+          }}
+        >
+          {t('scope.accept')}
+        </button>
+      </footer>
+    </Dialog>
+  )
+}
+
+function Navigation() {
+  const { t } = useTranslation()
+  const status = useConnectionStatus()
+  return (
+    <>
+      <a
+        className="skip"
+        href="#main"
+        onClick={(event) => {
+          event.preventDefault()
+          document.getElementById('main')?.focus()
+        }}
+      >
+        {t('nav.skip')}
+      </a>
+      <header className="topbar">
+        <nav className="wrap">
+          <Link to="/machines">
+            <Brand />
+          </Link>
+          <span className="spacer" />
+          {status !== 'reconnecting' && (
+            <span className="connection">
+              <span className={'dot ' + status} />
+              {t(`nav.${status}`)}
+            </span>
+          )}
+          <Language />
+        </nav>
+      </header>
+      {status === 'reconnecting' && (
+        <div role="status" className="disconnected">
+          <WifiOff size={16} />
+          {t('nav.reconnecting')}
+        </div>
+      )}
+    </>
+  )
+}
+
+export function Shell({ me, signOut }: { me: Me; signOut: () => void }) {
+  const client = useQueryClient()
+  const live = useMemo(
+    () =>
+      createLiveSocket({
+        onUnauthorized: signOut,
+        onReconnected: () => {
+          void client.invalidateQueries()
+        },
+      }),
+    [client, signOut],
+  )
+  useEffect(() => live.start(), [live])
+  // 有些浏览器在标签之间切换时只发 focus，不发 visibilitychange。
+  useEffect(() => {
+    const refresh = () => {
+      void client.invalidateQueries({ queryKey: ['projects'] })
+    }
+    window.addEventListener('focus', refresh)
+    return () => window.removeEventListener('focus', refresh)
+  }, [client])
+  return (
+    <AccountContext.Provider value={{ me, signOut, live }}>
+      <Navigation />
+      <main className="wrap page" tabIndex={-1} id="main">
+        <AppRoutes />
+      </main>
+      <Scope />
+    </AccountContext.Provider>
+  )
+}
