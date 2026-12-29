@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import type { AgentKind, ChosenOptions, FileDiff, OptionChoice } from '@nerveagents/protocol'
 import type { AgentDriver, DriverEvent } from '../src/driver/types.js'
-import { EdgeError } from '../src/errors.js'
+import { codeOf, EdgeError } from '../src/errors.js'
 import { hashPrompt } from '../src/store/running-turns.js'
 import {
   expect,
@@ -25,6 +25,8 @@ const LONG_COMMAND = 'sleep 120'
 const EXACT_TEXT = '\n  Answer with the single word: ok\r\n\t（好的 🙂）  \n\n'
 /** 每次改动都要问的那一档，各家的编号不同 */
 const READ_ONLY: Record<AgentKind, string> = { codex: 'read-only' }
+/** 适配器起的 CLI 进程，命令行里有这个 */
+const CLI: Record<AgentKind, string> = { codex: 'app-server' }
 /** 会显示账号或者改登录状态的命令 */
 const ACCOUNT_COMMANDS: Record<AgentKind, string[]> = { codex: ['status', 'logout'] }
 
@@ -429,6 +431,48 @@ async function killedAdapter(bench: Bench): Promise<void> {
   await complete(chat, 'Do not run anything. Answer with the single word: ok')
 }
 
+async function killedCli(bench: Bench): Promise<void> {
+  const chat = await carefulChat(bench)
+  // 在沙箱外面，由一个 shell 带着，和真实的构建一样：CLI 没了它还在，结束适配器也够不着
+  const command = `touch running.txt && ${LONG_COMMAND} && echo done`
+  const { turnId, approval } = await askForCommand(chat, command)
+  await approval.allow()
+  const running = await bench.until('the command runs below a shell', SHORT_MS, () => {
+    const all = bench.processes()
+    const child = all.find((p) => p.command === LONG_COMMAND)
+    const shell = all.find((p) => p.pid === child?.parent && p.command.includes('echo done'))
+    return child && shell && [shell, child]
+  })
+  // 取选项的那个适配器也收拾完，剩下的才是这个会话的
+  await bench.driver.close()
+  const [adapter] = bench.processes().filter((p) => p.parent === process.pid)
+  const [cli, ...more] = bench
+    .processes()
+    .filter((p) => p.parent === adapter?.pid && p.command.includes(CLI[bench.agent]))
+  expect(cli && more.length === 0, 'one CLI is running below the adapter')
+  process.kill(cli.pid, 'SIGKILL')
+  await within('the turn ends soon after a kill', SHORT_MS, chat.end(turnId, 'interrupted'))
+  const left = [...stillRunning(running), ...(chat.leftAtEnd.get(turnId) ?? [])]
+  expect(noProcess(left), 'no process is left when the end is recorded')
+  const [notice] = chat.records(turnId, 'notice')
+  expect(
+    notice?.body.message === 'agent CLI exited (signal SIGKILL)',
+    'the notice tells why, in our own words',
+  )
+  await complete(chat, 'Do not run anything. Answer with the single word: ok')
+}
+
+async function inUse(bench: Bench): Promise<void> {
+  const chat = await carefulChat(bench)
+  await complete(chat, 'Answer with the single word: ok')
+  const input = { cwd: bench.dir, nativeSessionId: chat.nativeSessionId }
+  const refused = await bench.driver.open(input).then(() => 'opened', codeOf)
+  expect(refused === 'session_in_use', `a second client is refused as in use, not ${refused}`)
+  await chat.stop()
+  const session = await bench.driver.open(input)
+  await session.close()
+}
+
 export const checks: Check[] = [
   { name: 'detect', run: detect },
   { name: 'list-options', run: listOptions },
@@ -442,4 +486,6 @@ export const checks: Check[] = [
   { name: 'replay', run: replayedHistory },
   { name: 'idle-and-resume', run: idleAndResume },
   { name: 'killed-adapter', run: killedAdapter },
+  { name: 'killed-cli', run: killedCli },
+  { name: 'in-use', run: inUse },
 ]

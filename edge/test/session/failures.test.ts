@@ -8,7 +8,7 @@ import { EdgeError } from '../../src/errors.js'
 import type { RecordSink } from '../../src/session/session-manager.js'
 import { hashPrompt, openRunningTurns } from '../../src/store/running-turns.js'
 import type { NewRecord } from '../../src/store/spool.js'
-import { alive } from '../driver/helpers.js'
+import { alive, openOn } from '../driver/helpers.js'
 import type { Step } from '../fake-agent/scenario.js'
 import { breakDir, gate } from '../store/helpers.js'
 import {
@@ -29,6 +29,11 @@ afterEach(cleanup)
 
 const say = (id: string, ...parts: string[]): Step => ({ do: 'message', id, parts })
 const ls: Step = { do: 'tool', id: 'c1', kind: 'execute', titles: ['ls'], status: 'completed' }
+/** 一条还在跑的命令，适配器没了它也还在 */
+const make: Step[] = [
+  { do: 'tool', id: 'c2', kind: 'execute', titles: ['make'] },
+  { do: 'spawn_orphan', pidFile: 'orphan', toolId: 'c2' },
+]
 const ask: Step = { do: 'permission', title: 'May I?' }
 const wait: Step = { do: 'wait' }
 const exit: Step = { do: 'exit', code: 3 }
@@ -199,6 +204,60 @@ describe('the adapter exits', { timeout: 30_000 }, () => {
   })
 })
 
+describe('the CLI behind the adapter is gone', { timeout: 30_000 }, () => {
+  it.each([
+    [null, 'SIGKILL', 'signal SIGKILL'],
+    [1, null, 'code 1'],
+  ])('(exit code %s, signal %s): the turn is interrupted', async (exitCode, signal, how) => {
+    const gone: Step = { do: 'cli_gone', exitCode, signal }
+    const s = await start({ turns: [[say('m1', 'on it'), ...make, gone]] })
+    await s.prompt()
+    const records = await s.ended()
+    // 记下结束的时候，留下的命令已经没了
+    expect(await alive(await orphanPid(s))).toBe(false)
+    const message = `agent CLI exited (${how})`
+    expect(records).toEqual([
+      text('on it'),
+      { kind: 'notice', body: { code: 'adapter_exited', message } },
+      end('interrupted'),
+    ])
+    expect(s.logs.filter(({ level }) => level !== 'info')).toEqual([
+      {
+        level: 'warn',
+        message: 'adapter exited',
+        fields: { sessionId: 's1', code: 'adapter_exited', reason: message },
+      },
+    ])
+    await s.expectWorks()
+  })
+})
+
+describe('a session that is open in another program', { timeout: 30_000 }, () => {
+  it('takes no message and no change of an option until it is closed there', async () => {
+    const s = await start()
+    await s.prompt()
+    await s.ended()
+    await s.clock.untilArmed(IDLE_MS)
+    s.clock.advance(IDLE_MS)
+    await vi.waitFor(() => noAdapters(s.f), slow)
+    const other = await openOn(s.f, { nativeSessionId: s.known.native! })
+    const before = s.records()
+
+    const code = 'session_in_use'
+    await expect(s.prompt()).rejects.toMatchObject({ code })
+    await expect(s.setOption({})).rejects.toMatchObject({ code })
+    // 没有自动重试，什么都没记下
+    const resumed = (await s.f.log()).filter((e) => e.method === 'session/resume')
+    expect(resumed).toHaveLength(3)
+    expect(s.records()).toEqual(before)
+    expect(s.marks.all()).toEqual([])
+
+    await other.close()
+    expect((await s.setOption({})).options.model!.current).toBe('fake-small')
+    await s.expectWorks()
+  })
+})
+
 describe('a cancelled turn', { timeout: 30_000 }, () => {
   it('ends by force when the agent does not react', async () => {
     const s = await start({
@@ -214,6 +273,19 @@ describe('a cancelled turn', { timeout: 30_000 }, () => {
     expect(await s.ended('t1')).toEqual([text('busy'), requested, expired, end('cancelled')])
     // 记下结束的时候，适配器已经没了
     await noAdapters(s.f)
+    await s.expectWorks()
+  })
+
+  it('that is closed by force leaves none of its commands', async () => {
+    const s = await start({
+      turns: [[{ do: 'ignore_cancel' }, ...make, { ...ask, noWait: true }, wait]],
+    })
+    await s.prompt()
+    await s.recorded('approval_requested')
+    await s.manager.cancel('s1', 't1')
+    s.clock.advance(GRACE_MS)
+    expect((await s.ended()).at(-1)).toEqual(end('cancelled'))
+    expect(await alive(await orphanPid(s))).toBe(false)
     await s.expectWorks()
   })
 

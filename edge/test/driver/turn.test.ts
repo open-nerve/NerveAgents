@@ -439,6 +439,39 @@ describe('losing the adapter', { timeout: 30_000 }, () => {
     expect(await alive(await adapterPid(f))).toBe(false)
   })
 
+  it.each([
+    [{ exitCode: null, signal: 'SIGKILL' }, 'signal SIGKILL'],
+    [{ exitCode: 0, signal: null }, 'code 0'],
+    [{ exitCode: null, signal: null }, 'unknown'],
+    [{ exitCode: null, signal: 'a secret' }, 'unknown'],
+  ])('treats a CLI that is gone the same way: %j', async (how, shown) => {
+    const { f, session, until, ended } = await open({
+      turns: [[run, { ...ask, noWait: true }, { do: 'cli_gone', ...how }]],
+      linger: 'never',
+    })
+    session.prompt('go')
+    const events = await until('error')
+    expect(events.map((e) => e.type)).toEqual([
+      'activity',
+      'approval_requested',
+      'activity',
+      'approval_withdrawn',
+      'error',
+    ])
+    // 适配器的说明里带着 CLI 的错误输出，一个字都不要
+    expect(events.at(-1)).toEqual({
+      type: 'error',
+      code: 'adapter_exited',
+      message: `agent CLI exited (${shown})`,
+    })
+    // 适配器自己还想接着用，是我们结束的它
+    expect(await alive(await adapterPid(f))).toBe(false)
+    expect(await ended()).toBe(true)
+    expect(() => session.prompt('more')).toThrow(
+      expect.objectContaining({ code: 'adapter_exited' }),
+    )
+  })
+
   it('treats a message over 32 MiB as a lost adapter', async () => {
     const huge = [{ path: '/work/huge', oldText: null, newText: 'x'.repeat(33 * 1024 * 1024) }]
     const { f, session, until } = await open({
@@ -463,6 +496,7 @@ describe('codex profile', () => {
       cliPath: onPath,
       cliPathEnv: 'CODEX_PATH',
       env: {},
+      toolCallEnv: 'CODEX_TOOL_CALL_ID',
       minCliVersion: '0.166.0',
       verifiedCliVersion: '0.179.0',
     })

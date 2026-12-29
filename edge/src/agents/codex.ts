@@ -43,6 +43,7 @@ export function codexProfile(cfg: { cliPath?: string; adapterCommand?: string[] 
     cliPath: cfg.cliPath ?? findInPath('codex') ?? 'codex',
     adapterCommand: cfg.adapterCommand ?? [process.execPath, require.resolve(ADAPTER)],
     cliPathEnv: 'CODEX_PATH',
+    toolCallEnv: 'CODEX_TOOL_CALL_ID',
     env: {},
     minCliVersion: minimumCliVersion(),
     verifiedCliVersion: VERIFIED_CLI_VERSION,
