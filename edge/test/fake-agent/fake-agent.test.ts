@@ -45,6 +45,12 @@ function exited(child: ChildProcess): Promise<number | null> {
   return new Promise((done) => child.once('exit', (code) => done(code)))
 }
 
+/** 正常退出：关掉输入，等它自己走 */
+async function leave(child: ChildProcess) {
+  child.stdin!.end()
+  await exited(child)
+}
+
 /** 杀掉整个进程组，剧本留下的子进程也一起走 */
 async function kill(child: ChildProcess) {
   try {
@@ -67,8 +73,12 @@ function launch(f: Fake) {
 
 async function processStat(pid: number) {
   const text = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => undefined)
-  const [state, , group] = text?.slice(text.lastIndexOf(')') + 2).split(' ') ?? []
-  return { alive: state !== undefined && state !== 'Z', group: Number(group) }
+  const [state, parent, group] = text?.slice(text.lastIndexOf(')') + 2).split(' ') ?? []
+  return {
+    alive: state !== undefined && state !== 'Z',
+    group: Number(group),
+    parent: Number(parent),
+  }
 }
 
 /** 按到达顺序收下东西，并能等某一条出现 */
@@ -325,34 +335,13 @@ describe('fake agent', { timeout: 20_000 }, () => {
     const first = await initialized(f)
     const sessionId = await newSession(first.agent)
     await prompt(first.agent, sessionId)
+    await leave(first.child)
     await writeFile(f.env.FAKE_AGENT_SCENARIO!, JSON.stringify({ replayGapMs: 200 }))
     const second = await initialized(f)
     const started = Date.now()
     await second.agent.request(methods.agent.session.load, { sessionId, ...where })
     // 存下的是用户消息和回答两条
     expect(Date.now() - started).toBeGreaterThanOrEqual(400)
-  })
-
-  it('replays an interrupted tool call as failed', async () => {
-    const f = await fake({
-      turns: [
-        [
-          { do: 'message', id: 'm1', parts: ['Running.'] },
-          { do: 'tool', id: 't1', kind: 'execute', titles: ['sleep'], command },
-          { do: 'gate', file: 'never' },
-        ],
-      ],
-    })
-    const first = await initialized(f)
-    const sessionId = await newSession(first.agent)
-    void prompt(first.agent, sessionId).catch(() => {})
-    await first.updates.next((u) => u.sessionUpdate === 'tool_call')
-    await kill(first.child)
-
-    const second = await initialized(f)
-    await second.agent.request(methods.agent.session.load, { sessionId, ...where })
-    expect(chunks(second.updates.items)).toEqual([chunk('m1', 'Running.')])
-    expect(second.updates.items.at(-1)).toMatchObject({ toolCallId: 't1', status: 'failed' })
   })
 
   it('does not keep a session that never got a message', async () => {
@@ -525,6 +514,7 @@ describe('fake agent', { timeout: 20_000 }, () => {
     const first = await initialized(f)
     const sessionId = await newSession(first.agent)
     await prompt(first.agent, sessionId)
+    await leave(first.child)
     await writeFile(f.env.FAKE_AGENT_SCENARIO!, JSON.stringify({ replayExitAfter: 1 }))
     const second = await initialized(f)
     void second.agent.request(methods.agent.session.load, { sessionId, ...where }).catch(() => {})
@@ -544,7 +534,7 @@ describe('fake agent', { timeout: 20_000 }, () => {
     void prompt(c.agent, await newSession(c.agent)).catch(() => {})
     await exited(c.child)
     const pid = Number(await readFile(join(f.dir, 'orphan.pid'), 'utf8'))
-    expect(await processStat(pid)).toEqual({ alive: true, group: c.child.pid })
+    expect(await processStat(pid)).toMatchObject({ alive: true, group: c.child.pid })
     await writeFile(join(f.dir, 'speak'), '')
     await c.permissions.next()
     expect(c.updates.items).toEqual([chunk('late', 'from the pipe')])
@@ -572,7 +562,7 @@ describe('fake agent', { timeout: 20_000 }, () => {
     void prompt(c.agent, await newSession(c.agent)).catch(() => {})
     await exited(c.child)
     const pid = Number(await readFile(join(f.dir, 'orphan.pid'), 'utf8'))
-    expect(await processStat(pid)).toEqual({ alive: true, group: pid })
+    expect(await processStat(pid)).toMatchObject({ alive: true, group: pid })
     expect(closed).toBe(false)
     await f.cleanup()
     expect((await processStat(pid)).alive).toBe(false)
@@ -894,7 +884,7 @@ describe('fake agent', { timeout: 20_000 }, () => {
     await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), slow)
     const pid = Number(await readFile(pidFile, 'utf8'))
     const stat = () => processStat(pid)
-    expect(await stat()).toEqual({ alive: true, group: c.child.pid })
+    expect(await stat()).toMatchObject({ alive: true, group: c.child.pid })
 
     process.kill(-c.child.pid!, 'SIGTERM')
     await exited(c.child)
@@ -993,6 +983,11 @@ describe('fake agent', { timeout: 20_000 }, () => {
       'no tool call "t9" in this turn',
     ],
     [
+      'a child of a tool call that does not exist',
+      [{ do: 'spawn_orphan', pidFile: 'orphan.pid', toolId: 't9' }],
+      'no tool call "t9" in this turn',
+    ],
+    [
       'a new tool call without a title',
       [{ do: 'tool', id: 't1', kind: 'edit', titles: [] }],
       'tool "t1" needs a title',
@@ -1040,5 +1035,229 @@ describe('fake agent', { timeout: 20_000 }, () => {
     const f = await fake(scenario)
     const { stdout } = await promisify(execFile)(f.cliPath, ['--version'])
     expect(stdout).toBe(expected)
+  })
+})
+
+/** 用新的进程加载会话，返回它重放的；标题不算 */
+async function replayOf(f: Fake, sessionId: string): Promise<SessionUpdate[]> {
+  const { child, agent, updates } = await initialized(f)
+  await agent.request(methods.agent.session.load, { sessionId, ...where })
+  const replayed = updates.items.filter((u) => u.sessionUpdate !== 'session_info_update')
+  await leave(child)
+  return replayed
+}
+
+describe('what is left of a turn that was cut short', { timeout: 20_000 }, () => {
+  const run: Step = { do: 'tool', id: 't1', kind: 'execute', titles: ['sleep'], command }
+  const say = (id: string, text: string): Step => ({ do: 'message', id, parts: [text] })
+  // 标题到了，前面的就都演过了
+  const here: Step[] = [
+    { do: 'usage', used: 1, size: 2 },
+    { do: 'title', title: 'here' },
+    { do: 'gate', file: 'never' },
+  ]
+  const user = chunk('user-1', 'go', 'user')
+  const endings = { 'is killed': kill, 'ends in order': leave }
+
+  async function cutShort(steps: Step[], ending: keyof typeof endings) {
+    const f = await fake({ turns: [[...steps, ...here]] })
+    const c = await initialized(f)
+    const sessionId = await newSession(c.agent)
+    void prompt(c.agent, sessionId).catch(() => {})
+    await c.updates.next((u) => u.sessionUpdate === 'session_info_update')
+    await endings[ending](c.child)
+    return replayOf(f, sessionId)
+  }
+
+  it('has a running tool call as failed when it ends in order, but not when it is killed', async () => {
+    const steps = [say('m1', 'Running.'), run]
+    const before = [user, chunk('m1', 'Running.')]
+    expect(await cutShort(steps, 'is killed')).toEqual(before)
+    expect(await cutShort(steps, 'ends in order')).toEqual([
+      ...before,
+      expect.objectContaining({ toolCallId: 't1', status: 'failed', rawInput: command }),
+    ])
+  })
+
+  it.each(Object.keys(endings) as (keyof typeof endings)[])(
+    'has no part of a message that was not finished, when it %s',
+    async (ending) => {
+      const steps = [say('m1', 'Look.'), say('m2', 'half '), say('m2', 'a sentence')]
+      expect(await cutShort(steps, ending)).toEqual([user, chunk('m1', 'Look.')])
+    },
+  )
+
+  it.each<[string, Step[], boolean]>([
+    ['nothing has happened', [], false],
+    ['a message is being written', [say('m1', 'half')], false],
+    ['a tool call is running', [run], false],
+    ['a message is finished', [say('m1', 'Look.'), run], true],
+    ['a tool call has ended', [{ ...run, status: 'failed' }], true],
+  ])('has the message of the user late: killed when %s', async (_, steps, stored) => {
+    const replayed = await cutShort(steps, 'is killed')
+    expect(replayed.filter((u) => u.sessionUpdate === 'user_message_chunk')).toEqual(
+      stored ? [user] : [],
+    )
+  })
+
+  it('has the message of the user when it ends in order', async () => {
+    expect(await cutShort([], 'ends in order')).toEqual([user])
+  })
+
+  it('has a running tool call as failed when the agent exits by itself', async () => {
+    const f = await fake({ turns: [[run, { do: 'exit', code: 3 }]] })
+    const c = await initialized(f)
+    const sessionId = await newSession(c.agent)
+    void prompt(c.agent, sessionId).catch(() => {})
+    await exited(c.child)
+    expect(await replayOf(f, sessionId)).toEqual([
+      user,
+      expect.objectContaining({ toolCallId: 't1', status: 'failed' }),
+    ])
+  })
+
+  it('has a message that goes on after a tool call only as far as it was finished', async () => {
+    const steps: Step[] = [
+      say('m1', 'before'),
+      { ...run, status: 'completed' },
+      say('m1', ' after'),
+    ]
+    expect(await cutShort(steps, 'ends in order')).toEqual([
+      user,
+      chunk('m1', 'before'),
+      expect.objectContaining({ toolCallId: 't1', status: 'completed' }),
+    ])
+  })
+})
+
+describe('a session that is open', { timeout: 20_000 }, () => {
+  const inUse = (threadId: string) => ({
+    code: -32600,
+    message: expect.stringContaining('in use by another Codex client'),
+    data: { reason: 'thread_active_writer', threadId, details: expect.any(String) },
+  })
+  const load = (agent: ClientContext, sessionId: string) =>
+    agent.request(methods.agent.session.load, { sessionId, ...where })
+  const resume = (agent: ClientContext, sessionId: string) =>
+    agent.request(methods.agent.session.resume, { sessionId, ...where })
+
+  it('cannot be opened by another process until its own is gone', async () => {
+    const f = await fake({ turns: [[], [{ do: 'gate', file: 'go' }]] })
+    const first = await initialized(f)
+    const second = await initialized(f)
+    const sessionId = await newSession(first.agent)
+    await prompt(first.agent, sessionId)
+    // 没有回合的时候也占着
+    await expect(load(second.agent, sessionId)).rejects.toMatchObject(inUse(sessionId))
+    const turn = prompt(first.agent, sessionId)
+    await expect(resume(second.agent, sessionId)).rejects.toMatchObject(inUse(sessionId))
+    await writeFile(join(f.dir, 'go'), '')
+    expect((await turn).stopReason).toBe('end_turn')
+    await expect(load(second.agent, sessionId)).rejects.toMatchObject(inUse(sessionId))
+
+    await kill(first.child)
+    await load(second.agent, sessionId)
+    const third = await initialized(f)
+    await expect(resume(third.agent, sessionId)).rejects.toMatchObject(inUse(sessionId))
+    await leave(second.child)
+    await resume(third.agent, sessionId)
+    expect((await prompt(third.agent, sessionId)).stopReason).toBe('end_turn')
+  })
+
+  it('is given up as soon as the input closes, also by a process that stays', async () => {
+    const say = (id: string): Step => ({ do: 'message', id, parts: ['x'] })
+    const turn: Step[] = [say('m1'), { do: 'gate', file: 'go' }, say('m2')]
+    const f = await fake({ linger: 3000, turns: [turn] })
+    const [first, second] = [await initialized(f), await initialized(f)]
+    const sessionId = await newSession(first.agent)
+    void prompt(first.agent, sessionId).catch(() => {})
+    await first.updates.next((u) => u.sessionUpdate === 'agent_message_chunk')
+    first.child.stdin.end()
+    await vi.waitFor(() => load(second.agent, sessionId), slow)
+    expect(first.child.exitCode).toBeNull()
+    expect(second.updates.items).toEqual([chunk('user-1', 'go', 'user')])
+    // 不再占着的那个接着演，把 m1 说完了，也不能盖掉别人存的
+    await prompt(second.agent, sessionId, 'more')
+    await writeFile(join(f.dir, 'go'), '')
+    await exited(first.child)
+    const file = join(f.dir, 'state', 'sessions', `${sessionId}.json`)
+    expect(await readFile(file, 'utf8')).toContain('more')
+  })
+})
+
+describe('a CLI that is gone', { timeout: 20_000 }, () => {
+  it.each([
+    [null, 'SIGKILL', 'was killed by SIGKILL'],
+    [3, null, 'exited with code 3'],
+  ])(
+    'fails the turn (exit code %s, signal %s), the agent goes on',
+    async (exitCode, signal, how) => {
+      const f = await fake({
+        turns: [
+          [
+            { do: 'message', id: 'm1', parts: ['Running.'] },
+            { do: 'tool', id: 't1', kind: 'execute', titles: ['sleep'], command },
+            { do: 'cli_gone', exitCode, signal },
+          ],
+        ],
+      })
+      const c = await initialized(f)
+      const sessionId = await newSession(c.agent)
+      const failure = await prompt(c.agent, sessionId).catch((error: unknown) => error)
+      expect(failure).toMatchObject({ code: 1001, data: { exitCode, signal, restartable: true } })
+      // 和真实的一样，后面带着 CLI 的错误输出
+      expect((failure as Error).message).toMatch(new RegExp(`app-server ${how}.*\n.*secret`))
+      expect(c.updates.items.at(-1)).toEqual({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 't1',
+        status: 'failed',
+      })
+      // 锁跟着 CLI 走了；它没能存下在跑的工具调用
+      expect(await replayOf(f, sessionId)).toEqual([
+        chunk('user-1', 'go', 'user'),
+        chunk('m1', 'Running.'),
+      ])
+      expect((await prompt(c.agent, sessionId)).stopReason).toBe('end_turn')
+    },
+  )
+})
+
+describe('a command of a tool call that is left behind', { timeout: 20_000 }, () => {
+  const turn: Step[] = [
+    { do: 'tool', id: 't1', kind: 'execute', titles: ['sleep'], command },
+    { do: 'spawn_orphan', pidFile: 'orphan.pid', toolId: 't1' },
+    { do: 'exit', code: 0 },
+  ]
+
+  async function leftBehind() {
+    const f = await fake({ turns: [turn] })
+    const c = await initialized(f)
+    void prompt(c.agent, await newSession(c.agent)).catch(() => {})
+    await exited(c.child)
+    const pid = Number(await readFile(join(f.dir, 'orphan.pid'), 'utf8'))
+    return { f, adapter: c.child.pid, pid, shell: (await processStat(pid)).parent }
+  }
+
+  it('is a shell with its child, in a group of its own, marked with the id', async () => {
+    const { f, adapter, pid, shell } = await leftBehind()
+    for (const one of [shell, pid]) {
+      const environment = (await readFile(`/proc/${one}/environ`, 'utf8')).split('\0')
+      expect(environment).toContain('CODEX_TOOL_CALL_ID=t1')
+      expect(await processStat(one)).toMatchObject({ alive: true, group: shell })
+      process.kill(one, 'SIGTERM')
+    }
+    expect(shell).not.toBe(adapter)
+    // 两个都不理 SIGTERM；子进程没了，shell 接着跑下一条
+    const next = join(f.dir, 'orphan.pid.next')
+    expect([existsSync(next), (await processStat(pid)).alive]).toEqual([false, true])
+    process.kill(pid, 'SIGKILL')
+    await vi.waitFor(() => expect(existsSync(next)).toBe(true), slow)
+  })
+
+  it('is gone after cleanup', async () => {
+    const { f, pid, shell } = await leftBehind()
+    await f.cleanup()
+    expect((await processStat(pid)).alive).toBe(false)
+    expect((await processStat(shell)).alive).toBe(false)
   })
 })

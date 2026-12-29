@@ -1,5 +1,5 @@
 // 假 agent 的剧本类型和启动准备。真正演剧本的是同目录的 bin.mjs
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -48,6 +48,7 @@ export type Scenario = {
 
 // wire：照线路上的原样并进这一条的字段，盖住别的写法给出的同名字段。真实适配器各种审批的样子见 approvals.test.ts
 // 里面写 "$nest:20000" 的地方，发出去的是这么多层数组：JSON.stringify 写不出来
+// 说完的话才进历史：接着别的消息、工具调用、审批，或者回合结束，就算说完了；后面是 gate、wait、hang 就是说到一半
 // gate 的 file、permission 的 withdrawOn 和 spawn_orphan 的 pidFile 写相对路径时，相对于 fakeAgent() 返回的 dir
 export type Step =
   // 不写 id 是适配器自己说的话（警告、出错的原因），重放时没有
@@ -77,11 +78,16 @@ export type Step =
   | { do: 'ignore_cancel' }
   | { do: 'hang' }
   | { do: 'exit'; code: number }
+  // 只有 CLI 没了：回合以 1001 的错误结束，说明里带着 CLI 的错误输出
+  | { do: 'cli_gone'; exitCode: number | null; signal: string | null }
   // ownGroup：子进程另起进程组，并占着适配器的输出管道。holdOutput：留在组里，同样占着
+  // toolId：是这个工具调用的命令，环境里有它的编号。由一个 shell 带着，在自己的进程组里，两个都不理 SIGTERM；
+  // pidFile 里是子进程，它没了以后 shell 会写下 <pidFile>.next
   // speakOn：这个文件出现后，子进程往管道里写一段文字和一个审批请求（要同时占着管道）
   | {
       do: 'spawn_orphan'
       pidFile: string
+      toolId?: string
       ownGroup?: boolean
       holdOutput?: boolean
       speakOn?: string
@@ -136,8 +142,8 @@ export async function fakeAgent(scenario: Scenario): Promise<{
     async cleanup() {
       // 剧本留下的子进程不能活过临时目录；都收拾完了才报剧本的错
       try {
-        for (const orphan of await readLines<Orphan>(join(stateDir, 'orphans.jsonl'))) {
-          await killOrphan(orphan)
+        for (const { token } of await readLines<Orphan>(join(stateDir, 'orphans.jsonl'))) {
+          await killOrphans(token)
         }
         await throwMistakes(stateDir)
       } finally {
@@ -147,7 +153,7 @@ export async function fakeAgent(scenario: Scenario): Promise<{
   }
 }
 
-type Orphan = { pid: number; token: string }
+type Orphan = { token: string }
 
 function ignoreMissing(error: NodeJS.ErrnoException): string {
   if (error.code === 'ENOENT') return ''
@@ -168,16 +174,24 @@ async function throwMistakes(stateDir: string): Promise<void> {
   if (mistakes) throw new Error(`fake-agent: ${mistakes.trim()}`)
 }
 
-async function killOrphan({ pid, token }: Orphan): Promise<void> {
-  // 核对命令行里带着这个 token，避免杀到复用了同一进程号的别人
-  const isOurs = async () =>
-    (await readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '')).split('\0').includes(token)
-  if (!(await isOurs())) return
-  process.kill(pid, 'SIGKILL')
+/** 命令行里带着这个 token 的都结束，由 shell 带着的有两个。只看进程号的话，可能杀到后来用了同一个号的 */
+async function killOrphans(token: string): Promise<void> {
+  const ours: string[] = []
+  for (const pid of (await readdir('/proc')).filter((name) => /^\d+$/.test(name))) {
+    const command = await readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '')
+    if (command.split('\0').includes(token)) ours.push(pid)
+  }
+  for (const pid of ours) {
+    try {
+      process.kill(Number(pid), 'SIGKILL')
+    } catch {
+      // 刚好自己没了
+    }
+  }
   // 正在死的进程先没了命令行，过一会儿才算结束，所以这里看状态
-  const running = async () => {
+  const running = async (pid: string) => {
     const stat = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => undefined)
     return stat !== undefined && stat[stat.lastIndexOf(')') + 2] !== 'Z'
   }
-  while (await running()) await sleep(5)
+  for (const pid of ours) while (await running(pid)) await sleep(5)
 }

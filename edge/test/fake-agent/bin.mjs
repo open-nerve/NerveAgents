@@ -4,13 +4,13 @@
 // 所以测试要查 log()，不能只看回合结果：
 // - 待回答的审批一直没人回答，取消时回合照样结束
 // - 审批回答什么 optionId 都接受
-// - 消息片段先存盘再发，客户端没收到的部分，重放时也有
+// - 话说到哪里算说完：接着别的消息、工具调用、审批，或者回合结束。真实的不等后面有东西
 // - session/load 和 session/resume 不看 cwd
-// - 两个进程同时用一个会话，会互相覆盖会话文件；真实的不让第二个打开，报 -32600
 // - 发过消息的会话就存盘；真实的只算交给了模型的，只发过 /status 这类命令的，进程一关就找不到
 // - 用户消息原样重放；真实的有几种会变样：适配器自己执行的命令（/compact、/review 这些）没有，或者是别的话，
 //   照 Codex 桌面版附件格式写的（# Files mentioned by the user:）拆成链接和文字
 // - 输入一关就退出，除非剧本写了 linger；真实的总要再过 2 秒，它起的 CLI 早就没了
+// - 没有单独的 CLI 进程，历史和锁都是适配器自己的。被 SIGTERM 结束和被 SIGKILL 一样，什么都来不及存
 // - 真实的还会推送命令列表、额度、只有 _meta 的会话信息，这里不推
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -24,6 +24,7 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs'
+import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { Readable } from 'node:stream'
@@ -70,6 +71,7 @@ function die(message) {
 
 const isString = (v) => typeof v === 'string'
 const isInteger = (v) => Number.isInteger(v)
+const orNull = (check) => (v) => v === null || check(v)
 const isStrings = (v) => Array.isArray(v) && v.every(isString)
 const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v)
 const optional = (check) => Object.assign((v) => v === undefined || check(v), { optional: true })
@@ -120,8 +122,10 @@ const STEP_FIELDS = {
   ignore_cancel: {},
   hang: {},
   exit: { code: isInteger },
+  cli_gone: { exitCode: orNull(isInteger), signal: orNull(isString) },
   spawn_orphan: {
     pidFile: isString,
+    toolId: optional(isString),
     ownGroup: optional((v) => v === !!v),
     holdOutput: optional((v) => v === !!v),
     speakOn: optional(isString),
@@ -198,17 +202,51 @@ mkdirSync(sessionsDir, { recursive: true })
 
 const sessions = new Map()
 const sessionFile = (id) => join(sessionsDir, `${id}.json`)
+/** 历史里还不能存的：刚收到的用户消息、没说完的话、在跑的工具调用 */
+const unsettled = new Set()
 
-function createSession(cwd) {
+/** 打开着的会话：编号 -> 占着它的套接字。名字不在磁盘上，进程一没系统就收回，被 SIGKILL 也一样 */
+const locks = new Map()
+
+async function lock(id) {
+  if (locks.has(id)) return
+  const server = createServer().unref()
+  const taken = await new Promise((done) => {
+    server.on('error', done)
+    server.listen(`\0fake-agent-${id}`, () => done(undefined))
+  })
+  if (taken && taken.code !== 'EADDRINUSE') die(`cannot lock a session: ${taken.message}`)
+  if (taken) {
+    throw RequestError.invalidRequest(
+      {
+        reason: 'thread_active_writer',
+        threadId: id,
+        details: `thread ${id} already has an active writer`,
+      },
+      'This Codex session is in use by another Codex client. Close the session there, then try again.',
+    )
+  }
+  locks.set(id, server)
+}
+
+function unlock(id) {
+  locks.get(id)?.close()
+  locks.delete(id)
+}
+
+async function createSession(cwd) {
   const session = { id: randomUUID(), cwd, turns: 0, values: {}, history: [] }
+  await lock(session.id)
   sessions.set(session.id, session)
   return session
 }
 
 function save(session) {
-  if (session.turns === 0) return
+  // 不占着它了，别人可能已经打开
+  if (session.turns === 0 || !locks.has(session.id)) return
+  const history = session.history.filter((update) => !unsettled.has(update))
   const temporary = `${sessionFile(session.id)}.tmp`
-  writeFileSync(temporary, JSON.stringify(session))
+  writeFileSync(temporary, JSON.stringify({ ...session, history }))
   renameSync(temporary, sessionFile(session.id))
 }
 
@@ -219,10 +257,11 @@ function findSession(id) {
 }
 
 /** 只认磁盘上的会话：没发过消息的会话找不到 */
-function reopenSession(id) {
+async function reopenSession(id) {
   if (!/^[0-9a-f-]+$/.test(id) || !existsSync(sessionFile(id))) {
     throw RequestError.sessionNotFound(id)
   }
+  await lock(id)
   const session = JSON.parse(readFileSync(sessionFile(id), 'utf8'))
   sessions.set(id, session)
   return session
@@ -385,9 +424,60 @@ function send(session, update) {
 const titleUpdate = ({ title }) => ({ sessionUpdate: 'session_info_update', title })
 const usageUpdate = ({ usage }) => ({ sessionUpdate: 'usage_update', ...usage })
 
-async function updateTool(session, tool, changes) {
-  Object.assign(tool, changes)
+const isOver = ({ status }) => status === 'completed' || status === 'failed'
+
+/** 有一条定下来了。用户的消息到这时才跟着存，和真实的一样 */
+function settle(session, turn, ...updates) {
+  for (const update of [...turn.asked, ...updates]) unsettled.delete(update)
   save(session)
+}
+
+function remember(session, update) {
+  session.history.push(update)
+  unsettled.add(update)
+}
+
+/** 说了一段，整条说完才写进历史。编号出现过的话接在原来那条后面 */
+function say(session, turn, messageId, text) {
+  if (turn.saying?.message.messageId !== messageId) {
+    finishMessage(session, turn)
+    let message = turn.messages.get(messageId)
+    if (!message) {
+      const content = { type: 'text', text: '' }
+      message = { sessionUpdate: 'agent_message_chunk', messageId, content }
+      turn.messages.set(messageId, message)
+      remember(session, message)
+    }
+    turn.saying = { message, text: '' }
+  }
+  turn.saying.text += text
+}
+
+function finishMessage(session, turn) {
+  if (!turn.saying) return
+  const { message, text } = turn.saying
+  turn.saying = undefined
+  message.content.text += text
+  settle(session, turn, message)
+}
+
+/** 回合或者 CLI 正常结束了：还在跑的工具调用存成失败。没说完的话不存 */
+function settleTurn(session, turn) {
+  const tools = [...turn.tools.values()]
+  for (const tool of tools) if (!isOver(tool)) tool.status = 'failed'
+  settle(session, turn, ...tools)
+}
+
+/** CLI 正常退出。再叫一次什么也不做 */
+function cliExits() {
+  for (const [id, turn] of running) settleTurn(sessions.get(id), turn)
+  running.clear()
+  for (const id of [...locks.keys()]) unlock(id)
+}
+
+async function updateTool(session, turn, tool, changes) {
+  Object.assign(tool, changes)
+  if (isOver(tool)) settle(session, turn, tool)
   await send(session, {
     sessionUpdate: 'tool_call_update',
     toolCallId: tool.toolCallId,
@@ -407,6 +497,7 @@ async function playTool(session, turn, step) {
     }),
     ...step.wire,
   }
+  finishMessage(session, turn)
   let tool = turn.tools.get(step.id)
   let titles = step.titles
   if (!tool) {
@@ -421,18 +512,18 @@ async function playTool(session, turn, step) {
     }
     titles = titles.slice(1)
     turn.tools.set(step.id, tool)
-    session.history.push(tool)
-    save(session)
+    remember(session, tool)
+    if (isOver(tool)) settle(session, turn, tool)
     await send(session, { ...tool })
   } else if (Object.keys(detail).length > 0) {
-    await updateTool(session, tool, detail)
+    await updateTool(session, turn, tool, detail)
   }
   for (const title of titles) {
     if (turn.abort.signal.aborted) return
-    await updateTool(session, tool, { title })
+    await updateTool(session, turn, tool, { title })
   }
   if (step.status && !turn.abort.signal.aborted) {
-    await updateTool(session, tool, { status: step.status })
+    await updateTool(session, turn, tool, { status: step.status })
   }
 }
 
@@ -443,9 +534,16 @@ async function untilExists(file, signal) {
   }
 }
 
+/** 剧本里写了 toolId 的话，就得是本回合里的 */
+function toolOf(turn, { toolId }) {
+  const tool = turn.tools.get(toolId)
+  if (toolId !== undefined && !tool) die(`no tool call "${toolId}" in this turn`)
+  return tool
+}
+
 async function askPermission(session, turn, step) {
-  const tool = turn.tools.get(step.toolId)
-  if (step.toolId !== undefined && !tool) die(`no tool call "${step.toolId}" in this turn`)
+  finishMessage(session, turn)
+  const tool = toolOf(turn, step)
   if (step.withCommand && !tool?.rawInput) die(`no command for tool "${step.toolId}"`)
   const toolCall = {
     toolCallId: step.toolId ?? `fake-permission-${randomUUID()}`,
@@ -490,7 +588,6 @@ async function askPermission(session, turn, step) {
   })
 }
 
-/** 子进程默认留在我们的进程组里，不理 SIGTERM；装好处理之后才写 pidFile */
 /** 子进程要往管道里写的两行：一段文字和一个审批请求 */
 function lateLines(session) {
   const update = {
@@ -513,7 +610,9 @@ function lateLines(session) {
   return messages.map((m) => `${JSON.stringify({ jsonrpc: '2.0', ...m })}\n`).join('')
 }
 
+/** 子进程默认留在我们的进程组里，不理 SIGTERM；装好处理之后才写 pidFile */
 async function spawnOrphan(session, turn, step) {
+  const tool = toolOf(turn, step)
   const pidFile = resolve(baseDir, step.pidFile)
   const speakOn = step.speakOn === undefined ? '' : resolve(baseDir, step.speakOn)
   const holds = step.ownGroup || step.holdOutput
@@ -536,38 +635,48 @@ async function spawnOrphan(session, turn, step) {
   } catch (error) {
     failed(error.message)
   }
-  // token 只出现在这个子进程的命令行里，cleanup() 靠它认人
+  // token 只出现在这些子进程的命令行里，cleanup() 靠它认人
   const token = randomUUID()
+  appendFileSync(join(stateDir, 'orphans.jsonl'), `${JSON.stringify({ token })}\n`)
   const argv = ['-e', code, pidFile, token, speakOn, lateLines(session)]
-  const child = spawn(process.execPath, argv, {
-    detached: step.ownGroup === true,
-    stdio: holds ? ['ignore', 'inherit', 'ignore'] : 'ignore',
-  })
+  // 命令和真实的一样由一个 shell 带着：子进程没了，它接着跑下一条
+  const shell = ['-c', `trap '' TERM; "$@"; : > "$0.next"`, pidFile, process.execPath, ...argv]
+  const child = tool
+    ? spawn('sh', shell, {
+        detached: true,
+        stdio: 'ignore',
+        env: { ...process.env, CODEX_TOOL_CALL_ID: tool.toolCallId },
+      })
+    : spawn(process.execPath, argv, {
+        detached: step.ownGroup === true,
+        stdio: holds ? ['ignore', 'inherit', 'ignore'] : 'ignore',
+      })
   let failure
   child.on('error', (error) => (failure = error.message))
   child.on('exit', (status, signal) => (failure = `it exited with ${signal ?? status}`))
   child.unref()
-  if (child.pid) {
-    const line = JSON.stringify({ pid: child.pid, token })
-    appendFileSync(join(stateDir, 'orphans.jsonl'), `${line}\n`)
-  }
   while (!existsSync(pidFile) && !turn.abort.signal.aborted) {
     if (failure) failed(failure)
     await sleep(GATE_POLL_MS)
   }
 }
 
-/** 实时一段一段发，存下来的是每条消息的整段文字，和真实适配器重放的一样 */
-function storeChunk(session, turn, update) {
-  const stored = turn.messages.get(update.messageId)
-  if (stored) {
-    stored.content.text += update.content.text
-  } else {
-    const copy = { ...update, content: { ...update.content } }
-    turn.messages.set(update.messageId, copy)
-    session.history.push(copy)
+/** CLI 没了，适配器还在。没存的都丢了，锁也跟着没了；下一条消息会再起一个 CLI */
+async function loseCli(session, turn, { exitCode, signal }) {
+  session.history = session.history.filter((update) => !unsettled.has(update))
+  unlock(session.id)
+  for (const { toolCallId, ...tool } of turn.tools.values()) {
+    if (isOver(tool)) continue
+    await send(session, { sessionUpdate: 'tool_call_update', toolCallId, status: 'failed' })
   }
-  save(session)
+  const how =
+    signal === null ? `exited with code ${exitCode ?? 'unknown'}` : `was killed by ${signal}`
+  throw new RequestError(
+    1001,
+    `The Codex app-server ${how}. The agent starts it again on the next request.\n` +
+      'last words on stderr: a secret path',
+    { exitCode, signal, restartable: true },
+  )
 }
 
 async function playStep(session, turn, step) {
@@ -581,7 +690,8 @@ async function playStep(session, turn, step) {
           content: { type: 'text', text },
         }
         // 没有编号的是适配器自己说的，重放时没有
-        if (step.id !== undefined) storeChunk(session, turn, update)
+        if (step.id === undefined) finishMessage(session, turn)
+        else say(session, turn, step.id, text)
         await send(session, update)
       }
       return
@@ -602,6 +712,8 @@ async function playStep(session, turn, step) {
     case 'exit':
       process.exit(step.code)
       return
+    case 'cli_gone':
+      return loseCli(session, turn, step)
     case 'spawn_orphan':
       return spawnOrphan(session, turn, step)
     case 'title':
@@ -630,7 +742,13 @@ async function playStep(session, turn, step) {
 function startTurn() {
   const abort = new globalThis.AbortController()
   const cancelled = new Promise((done) => abort.signal.addEventListener('abort', () => done()))
-  return { abort, cancelled, ignoresCancel: false, tools: new Map(), messages: new Map() }
+  return {
+    ...{ abort, cancelled, ignoresCancel: false, tools: new Map(), messages: new Map() },
+    /** 用户的消息 */
+    asked: [],
+    /** 正在说的那一条，和还没写进历史的文字 */
+    saying: undefined,
+  }
 }
 
 function followUp(session, turn) {
@@ -647,20 +765,21 @@ async function playTurn({ sessionId, prompt }, requestId) {
     await sleep(0)
   }
   if (running.has(sessionId)) throw RequestError.invalidRequest(undefined, 'a turn is running')
+  // 上一个 CLI 没了才要再占一次。占着的时候不能等：紧跟着来的取消会找不到回合
+  if (!locks.has(sessionId)) await lock(sessionId)
   const turn = startTurn()
   running.set(sessionId, turn)
   try {
-    const number = ++session.turns
-    for (const content of prompt) {
-      session.history.push({
-        sessionUpdate: 'user_message_chunk',
-        messageId: `user-${number}`,
-        content,
-      })
-    }
+    const messageId = `user-${++session.turns}`
+    turn.asked = prompt.map((content) => ({
+      sessionUpdate: 'user_message_chunk',
+      messageId,
+      content,
+    }))
+    for (const update of turn.asked) remember(session, update)
     save(session)
-    const steps = scenario.turns?.[number - 1] ?? [
-      { do: 'message', id: `fake-reply-${number}`, parts: ['Done.'] },
+    const steps = scenario.turns?.[session.turns - 1] ?? [
+      { do: 'message', id: `fake-reply-${session.turns}`, parts: ['Done.'] },
     ]
     for (const step of steps) {
       if (turn.abort.signal.aborted) break
@@ -669,11 +788,15 @@ async function playTurn({ sessionId, prompt }, requestId) {
     if (turn.after) followUps.set(requestId, followUp(session, turn))
     if (!turn.abort.signal.aborted) return { stopReason: 'end_turn', usage: USAGE }
     for (const tool of turn.tools.values()) {
-      if (tool.status === 'in_progress') await updateTool(session, tool, { status: 'failed' })
+      if (tool.status === 'in_progress') await updateTool(session, turn, tool, { status: 'failed' })
     }
     return { stopReason: 'cancelled', usage: USAGE }
   } finally {
-    running.delete(sessionId)
+    // 应答之前都存好
+    if (running.delete(sessionId)) {
+      finishMessage(session, turn)
+      settleTurn(session, turn)
+    }
   }
 }
 
@@ -681,10 +804,8 @@ async function replay(session) {
   if (session.title !== undefined) await send(session, titleUpdate(session))
   for (const [sent, update] of session.history.entries()) {
     if (sent === scenario.replayExitAfter) process.exit(1)
-    // 被打断的工具调用在重放里是失败
-    const interrupted = update.sessionUpdate === 'tool_call' && update.status === 'in_progress'
     if (scenario.replayGapMs) await sleep(scenario.replayGapMs)
-    await send(session, interrupted ? { ...update, status: 'failed' } : update)
+    await send(session, update)
   }
 }
 
@@ -718,21 +839,22 @@ const connection = agent()
     failIfAsked('options')
     return { configOptions: configOptions() }
   })
-  .onRequest(methods.agent.session.new, ({ params }) => {
+  .onRequest(methods.agent.session.new, async ({ params }) => {
     requireSignedIn()
     failIfAsked('newSession')
-    return { sessionId: createSession(params.cwd).id, configOptions: configOptions() }
+    const { id } = await createSession(params.cwd)
+    return { sessionId: id, configOptions: configOptions() }
   })
   .onRequest(methods.agent.session.load, async ({ params, requestId }) => {
     requireSignedIn()
-    const session = reopenSession(params.sessionId)
+    const session = await reopenSession(params.sessionId)
     await replay(session)
     reopened.set(requestId, session)
     return { configOptions: configOptions(session.values) }
   })
-  .onRequest(methods.agent.session.resume, ({ params, requestId }) => {
+  .onRequest(methods.agent.session.resume, async ({ params, requestId }) => {
     requireSignedIn()
-    const session = reopenSession(params.sessionId)
+    const session = await reopenSession(params.sessionId)
     reopened.set(requestId, session)
     return { configOptions: configOptions(session.values) }
   })
@@ -744,8 +866,10 @@ const connection = agent()
   })
   .connect({ readable: incoming, writable: outgoing })
 
-// 和真实适配器一样，输入关掉就退出
+process.on('exit', cliExits)
+// 和真实适配器一样，输入关掉就退出。就算它自己还留着，CLI 已经没了
 void connection.closed.then(async () => {
+  cliExits()
   const { linger } = scenario
   if (linger === 'never') {
     // 驱动没有收掉它，测试也已经清理了：不能一直留在机器上

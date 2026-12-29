@@ -108,7 +108,7 @@ describe('reopening with the history', { timeout: 30_000 }, () => {
     expect(await methodsSeen(f)).toContain('session/load')
   })
 
-  it('gives an interrupted tool call and an unfinished message', async () => {
+  it('gives an interrupted tool call, and nothing of an unfinished message', async () => {
     const run: Step = { do: 'tool', id: 't1', kind: 'execute', titles: ['ls'] }
     const talk = chunkOf('m2', 'half a ')
     const { f, session, until } = await open({
@@ -123,8 +123,6 @@ describe('reopening with the history', { timeout: 30_000 }, () => {
       expect.objectContaining({ messageId: 'm1' }),
       expect.objectContaining({ type: 'message_done', messageId: 'm1' }),
       { ...activity, title: 'ls', status: 'failed', replayed: true },
-      { type: 'message_delta', messageId: 'm2', text: 'half a ', replayed: true },
-      { type: 'message_done', messageId: 'm2', replayed: true },
     ])
   })
 
