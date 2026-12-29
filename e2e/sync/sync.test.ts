@@ -40,9 +40,11 @@ const ALL = ['断线之前说的', '后来说的', '最后说的']
 
 scene('断线期间 agent 产生了若干条记录', { scenario: talkative }, async (s) => {
   const { id } = await s.newSession()
+  const cut = s.link.cutAfter('center', 'records_ack')
   const { turnId } = await s.api.prompt(id, '开始干活')
-  await s.api.shows(id, ALL.slice(0, 1))
-  s.link.cut()
+  await cut
+  // 确认过的，中心就已经存好了
+  expect(await s.api.texts(id)).toEqual(ALL.slice(0, 1))
   await s.open('go')
   await s.logged('turn ended')
   expect((await s.api.session(id)).currentTurn).toMatchObject({ id: turnId, status: 'running' })
@@ -167,17 +169,21 @@ scene('指令还没到边缘，连接就断开，过了期限才恢复', {}, asy
 
 scene('指令已被边缘执行，结果没送回，连接断开后恢复', {}, async (s) => {
   const { id } = await s.newSession()
-  for (const text of ['第一件事', '第二件事']) {
-    const cut = s.link.cutBefore('edge', 'command_result')
+  for (const text of ['第一件事', '第二件事', '第三件事']) {
+    // 一次是刚收到就断开，两次是结果要送回来的时候
+    const cut =
+      text === '第一件事'
+        ? s.link.cutAfter('center', 'command')
+        : s.link.cutBefore('edge', 'command_result')
     const { turnId, commandId } = await s.api.prompt(id, text)
     await cut
     await vi.waitFor(
       () => expect(s.api.statuses(commandId).at(-1)?.status).toBe('unknown'),
       patient,
     )
-    if (text === '第二件事') {
+    await spooled(s, id)
+    if (text === '第三件事') {
       // 做过了什么，重启之后也记得
-      await spooled(s, id)
       await s.killEdge()
       await s.startEdge()
     }
@@ -188,7 +194,7 @@ scene('指令已被边缘执行，结果没送回，连接断开后恢复', {}, 
     const answers = s.link.passed('edge', 'commands_state').flatMap((m) => m.seen)
     expect(answers).toContainEqual(expect.objectContaining({ commandId, ok: true }))
   }
-  expect(await s.api.texts(id)).toEqual(['Done.', 'Done.'])
+  expect(await s.api.texts(id)).toEqual(['Done.', 'Done.', 'Done.'])
 })
 
 scene('中心重启', { scenario: talkative }, async (s) => {
@@ -202,6 +208,11 @@ scene('中心重启', { scenario: talkative }, async (s) => {
   await s.startServer()
   expect((await s.api.ended(id, turnId)).reason).toBe('completed')
   expect(await s.api.texts(id)).toEqual(ALL)
+  // 没有事在做的时候重启也一样
+  await s.restartServer()
+  await s.api.until(s.machineId, 'online')
+  const next = await s.api.prompt(id, '继续')
+  expect((await s.api.ended(id, next.turnId)).reason).toBe('completed')
 })
 
 // ---- 表里没有的 ----

@@ -94,13 +94,8 @@ async function claimPort(run: Run): Promise<{ port: number; release(): Promise<v
     // 比系统自动分配的那一段小
     const port = randomInt(20_000, 32_000)
     const claim = join(run.dir, `port-${port}`)
-    if (
-      !(await mkdir(claim).then(
-        () => true,
-        () => false,
-      ))
-    )
-      continue
+    // 已经有了的话返回 undefined
+    if (!(await mkdir(claim, { recursive: true }))) continue
     const probe = createServer()
     const free = await new Promise<boolean>((resolve) => {
       probe.on('error', () => resolve(false)).listen(port, '127.0.0.1', () => resolve(true))
@@ -190,13 +185,7 @@ export async function startStack(options: Options = {}): Promise<Stack> {
     ].join('\n')
   let link: Proxy | undefined
 
-  const stop = () =>
-    doAll(
-      ...undo
-        .splice(0)
-        .reverse()
-        .map((step) => () => step()),
-    )
+  const stop = () => doAll(...undo.splice(0).reverse())
 
   try {
     await psql(run, 'postgres', `CREATE DATABASE ${database}`)
@@ -225,19 +214,8 @@ export async function startStack(options: Options = {}): Promise<Stack> {
 
     let projectId: string | undefined
     const stack: Stack = {
-      ...{
-        api,
-        password,
-        browser,
-        machineId,
-        link: proxy,
-        agent,
-        config,
-        warnings,
-        broken,
-        report,
-        stop,
-      },
+      ...{ api, password, browser, machineId, agent, config, warnings, broken, report, stop },
+      link: proxy,
       secrets: [password, credential, run.postgres.password],
       get edge() {
         return edges.at(-1)!
