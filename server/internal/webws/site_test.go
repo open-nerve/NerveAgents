@@ -147,6 +147,9 @@ func (s *site) session(ctx context.Context, id string, answer func(protocol.Sess
 		return ctx.Err()
 	}
 	defer func() { <-found.lock }()
+	if ctx.Err() != nil { // both were possible, but the database would not have begun
+		return ctx.Err()
+	}
 	if found.gone {
 		return apierr.SessionNotFound()
 	}
