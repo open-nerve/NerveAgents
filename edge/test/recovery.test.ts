@@ -100,9 +100,10 @@ describe('a program that was killed', { timeout: 120_000 }, () => {
       expect(desk.raw().slice(before).at(-1)).toMatchObject({ kind: 'turn_end', turnId: 't1' })
     }, patient)
     const kept = desk.kept()
-    const result = desk.results(commandId).at(-1)
+    // 回合的结尾和指令结果分开发，结尾可能先到。
+    const result = await vi.waitUntil(() => desk.results(commandId).at(-1), patient)
     expect(result).toMatchObject({ ok: true })
-    const nativeSessionId = result!.result!.nativeSessionId as string
+    const nativeSessionId = result.result!.nativeSessionId as string
     desk.prompt(peer, f, { turnId: 't2', text: 'next', nativeSessionId })
     await desk.recorded('turn_end', 't2')
     expect(desk.kept().slice(kept.length)).toEqual([

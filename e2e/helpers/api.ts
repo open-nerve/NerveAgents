@@ -236,6 +236,7 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
       if (recover) {
         for (const command of await recover()) {
           check('CommandState', command, 'a stored command')
+          if (!ended(command)) throw new Error('a stored command is not final')
           const received = api.statuses(command.id)
           if (!missed.has(command.id) && !received.some(ended)) {
             missed.set(command.id, { command, after: received.length })

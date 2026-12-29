@@ -324,7 +324,9 @@ export function complaints(written: string, warnings: string[]): string[] {
       stopping &&
       log['level'] === 'WARN' &&
       log['msg'] === 'a machine cannot connect' &&
-      interruptedHello.has(log['reason'] ?? '')
+      // 连接已接收但还没读到 hello 时，中心不知道机器编号。
+      (interruptedHello.has(log['reason'] ?? '') ||
+        (log['machine'] === 'unknown' && log['reason'] === 'the server is stopping'))
     )
       return false
     const what = `${log['msg'] ?? log['message']}: ${log['reason'] ?? log['state']}`

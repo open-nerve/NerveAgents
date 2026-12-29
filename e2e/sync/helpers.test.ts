@@ -1,4 +1,5 @@
 // 跨进程测试自己也要经得住这些故障
+import { randomUUID } from 'node:crypto'
 import { expect, test, vi } from 'vitest'
 import { say } from '../../edge/test/edge-helpers.js'
 import { patient } from '../helpers/api.js'
@@ -87,8 +88,10 @@ scene('核对：重订已经成功，取记录时会话被删除', {}, async (s)
   } finally {
     requests.mockRestore()
   }
+  await s.api.until(s.machineId, 'online')
   expect(s.api.pushes.some((p) => p.type === 'session_removed' && p.sessionId === id)).toBe(true)
   await s.restartServer()
+  await s.api.until(s.machineId, 'online')
   const after = s.api.pushes.slice(s.api.connections.at(-1)!.from)
   expect(after.some((p) => p.type === 'session_removed')).toBe(false)
 })
@@ -109,6 +112,27 @@ test('核对：只允许中心停止时因握手中断而发出的警告', () =>
   const error = hello('the server is stopping', 'ERROR')
   const lines = [canceled, stop, closing, canceled, broken, late, error, start, closing]
   expect(complaints(lines.join('\n'), [])).toEqual([canceled, broken, late, error, closing])
+})
+
+test('核对：收到 hello 前的停机警告只允许机器未知且原因完全相符', () => {
+  const stop = JSON.stringify({ level: 'INFO', msg: 'the server ends its work' })
+  const start = JSON.stringify({ level: 'INFO', msg: 'server listening' })
+  const warning = {
+    level: 'WARN',
+    msg: 'a machine cannot connect',
+    reason: 'the server is stopping',
+  }
+  const beforeHello = { ...warning, machine: 'unknown' }
+  const expected = JSON.stringify(beforeHello)
+  const others = [
+    warning,
+    { ...warning, machine: randomUUID() },
+    { ...beforeHello, level: 'ERROR' },
+    { ...beforeHello, msg: 'a machine has disconnected' },
+    { ...beforeHello, reason: 'the server is stopping: EOF' },
+  ].map((line) => JSON.stringify(line))
+  const lines = [expected, stop, expected, ...others, start, expected]
+  expect(complaints(lines.join('\n'), [])).toEqual([expected, ...others, expected])
 })
 
 scene('核对：中心被杀，已落库的指令结果没有推到网页', {}, async (s) => {
@@ -158,6 +182,19 @@ scene('核对：中心被杀，已落库的指令结果没有推到网页', {}, 
   pushes.splice(final, 0, removed!)
 })
 
+scene('核对：重连快照中的非终态指令不能算作结果', {}, async (s) => {
+  const closed = s.api.closed()
+  s.api.close()
+  await closed
+  const id = randomUUID()
+  const recover = () =>
+    Promise.resolve([{ id, kind: 'check_dir', sessionId: null, status: 'sent' } as const])
+  await expect(s.api.connect(recover)).rejects.toThrow('a stored command is not final')
+  await expect(s.api.settled(id, { timeout: 50, interval: 10 })).rejects.toThrow(
+    'no final command status was pushed',
+  )
+})
+
 scene('核对：正常重启不能用快照替代已收到的指令终态，也不接受终态倒退', {}, async (s) => {
   const { id } = await s.newSession()
   const sent = await s.api.prompt(id, '正常停止前发的')
@@ -181,6 +218,28 @@ scene('核对：正常重启不能用快照替代已收到的指令终态，也�
 const fits = '字'.repeat(349_524) + '"'
 const agent = (text: string, messageId = 'm') => ({ who: 'agent' as const, messageId, text })
 const truncated = { ...agent(fits), truncated: true as const }
+
+scene(
+  '核对：已有工具的进度更新不打断同一条消息',
+  {
+    scenario: {
+      turns: [
+        [
+          { do: 'tool', id: 't', kind: 'execute', titles: ['准备查看'] },
+          say('m', '甲'),
+          { do: 'tool', id: 't', kind: 'execute', titles: ['正在查看'] },
+          say('m', '乙'),
+          work('t'),
+        ],
+      ],
+    },
+  },
+  async (s) => {
+    const { id } = await s.newSession()
+    await s.api.finished(id, await s.api.prompt(id, '报告进度'))
+    expect(await s.api.texts(id)).toEqual(['甲乙'])
+  },
+)
 
 scene(
   '核对：同一编号跨回合继续分段',

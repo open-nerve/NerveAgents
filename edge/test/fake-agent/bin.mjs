@@ -499,10 +499,10 @@ async function playTool(session, turn, step) {
     }),
     ...step.wire,
   }
-  finishMessage(session, turn)
   let tool = turn.tools.get(step.id)
   let titles = step.titles
   if (!tool) {
+    finishMessage(session, turn)
     if (titles.length === 0) die(`tool "${step.id}" needs a title when it first appears`)
     tool = {
       sessionUpdate: 'tool_call',
