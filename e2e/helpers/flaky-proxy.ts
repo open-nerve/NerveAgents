@@ -26,6 +26,12 @@ export interface Proxy {
   /** 下一条这种消息送两遍，紧接着；写了 `before` 就等到对方的这种消息要交出去之前 */
   repeatNext(from: 'center', type: TypeFrom<'center'>, before?: TypeFrom<'edge'>): void
   repeatNext(from: 'edge', type: TypeFrom<'edge'>, before?: TypeFrom<'center'>): void
+  /** 下一条这种消息改过再送 */
+  changeNext<F extends From, T extends TypeFrom<F>>(
+    from: F,
+    type: T,
+    change: (message: Extract<MessageFrom<F>, { type: T }>) => object,
+  ): void
   /** 交出去了的这种消息，按先后 */
   passed<F extends From, T extends TypeFrom<F>>(
     from: F,
@@ -42,6 +48,8 @@ interface Rule {
   type: string
   before?(to: WebSocket): boolean | void
   after?(pair: Pair, to: WebSocket, text: string): void
+  /** 真正送出去的 */
+  change?(message: object): object
 }
 
 /** 一条连接的两头 */
@@ -133,7 +141,7 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
     if (rule?.before?.(to) === false) return note(`${arrow(from)}  ${type}, not delivered`)
     note(`${arrow(from)}  ${type}`)
     messages[from].push(message)
-    to.send(text)
+    to.send(rule?.change ? JSON.stringify(rule.change(message)) : text)
     rule?.after?.(pair, to, text)
   }
 
@@ -206,6 +214,8 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
         },
       })
     },
+    changeNext: (from, type, change) =>
+      void rules.push({ from, type, change: change as (message: object) => object }),
     passed: <F extends From, T extends TypeFrom<F>>(from: F, type: T) =>
       messages[from].filter((m): m is Extract<MessageFrom<F>, { type: T }> => m.type === type),
     trace: () => lines.join('\n'),

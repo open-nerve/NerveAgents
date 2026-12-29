@@ -41,10 +41,15 @@ export interface Options {
   scenario?: Scenario
   /** 边缘程序的配置里和平时不同的几项 */
   config?: Partial<EdgeConfig>
+  /** 这个测试里两边本来就该有的警告 */
+  warnings?: string[]
 }
 
 export interface Stack {
   api: Api
+  password: string
+  /** 又一个用这个密码登录的浏览器 */
+  browser(password: string): Promise<Api>
   machineId: string
   /** 夹在边缘程序和中心之间 */
   link: Proxy
@@ -52,10 +57,10 @@ export interface Stack {
   config: EdgeConfig
   /** 最近一次启动的边缘程序 */
   readonly edge: Program
-  /** 正常退出时返回 */
-  stopEdge(): Promise<void>
+  /** 正常退出时返回。不写就是最近启动的那个 */
+  stopEdge(edge?: Program): Promise<void>
   killEdge(): Promise<void>
-  startEdge(): Promise<void>
+  startEdge(home?: string): Promise<void>
   stopServer(): Promise<void>
   /** 地址和原来的一样，浏览器也连上了 */
   startServer(): Promise<void>
@@ -74,6 +79,7 @@ export interface Stack {
   logs(): { center: string; edge: string }
   /** 不能出现在日志里的 */
   secrets: string[]
+  warnings: string[]
   /** 线上经过的和两边的日志，没通过时看 */
   report(): string
   /** 有一边自己退出，或者哪条消息不合定义，就在这里报错 */
@@ -117,7 +123,8 @@ async function psql(run: Run, database: string, query: string): Promise<unknown[
   return lines.map((line) => JSON.parse(line) as unknown)
 }
 
-export async function startStack({ scenario = {}, config: over }: Options = {}): Promise<Stack> {
+export async function startStack(options: Options = {}): Promise<Stack> {
+  const { scenario = {}, config: over, warnings = [] } = options
   const run = inject('run')
   const { port, release } = await claimPort(run)
   const url = `http://127.0.0.1:${port}`
@@ -145,7 +152,13 @@ export async function startStack({ scenario = {}, config: over }: Options = {}):
     if (code !== 0) throw new Error(`${name} has ended with ${signal ?? code}`)
   }
 
-  const api = createApi(url, fault)
+  async function browser(withPassword: string): Promise<Api> {
+    const one = createApi(url, fault)
+    await one.signIn(withPassword)
+    undo.push(() => one.close())
+    await one.connect()
+    return one
+  }
 
   async function startServer(): Promise<void> {
     const { host, password: databasePassword } = run.postgres
@@ -196,9 +209,7 @@ export async function startStack({ scenario = {}, config: over }: Options = {}):
       }
     })
     await startServer()
-    await api.signIn(password)
-    undo.push(() => api.close())
-    await api.connect()
+    const api = await browser(password)
     const { machineId, credential } = await api.enroll((await api.createCode()).code)
 
     const proxy = (link = await startProxy(url, fault))
@@ -214,17 +225,29 @@ export async function startStack({ scenario = {}, config: over }: Options = {}):
 
     let projectId: string | undefined
     const stack: Stack = {
-      ...{ api, machineId, link: proxy, agent, config, broken, report, stop },
+      ...{
+        api,
+        password,
+        browser,
+        machineId,
+        link: proxy,
+        agent,
+        config,
+        warnings,
+        broken,
+        report,
+        stop,
+      },
       secrets: [password, credential, run.postgres.password],
       get edge() {
         return edges.at(-1)!
       },
-      async startEdge() {
-        const edge = startProgram(CLI, config.home)
+      async startEdge(home = config.home) {
+        const edge = startProgram(CLI, home)
         edges.push(edge)
         guard('the edge program', edge)
       },
-      stopEdge: () => terminate('the edge program', edges.at(-1)),
+      stopEdge: (edge = edges.at(-1)) => terminate('the edge program', edge),
       async killEdge() {
         const { child, exited } = stack.edge
         expected.add(stack.edge)

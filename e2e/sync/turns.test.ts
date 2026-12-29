@@ -32,7 +32,16 @@ const promptsSeen = async (s: Stack) =>
 
 scene(
   '正常完成一个带工具调用的回合',
-  { scenario: { turns: [[say('m1', '先看', '一下目录'), work('t1'), say('m2', '看完了')]] } },
+  {
+    scenario: {
+      turns: [
+        [
+          { do: 'title', title: '目录里有什么' },
+          ...[say('m1', '先看', '一下目录'), work('t1'), say('m2', '看完了')],
+        ],
+      ],
+    },
+  },
   async (s) => {
     const { id } = await s.newSession()
     const { turnId } = await s.api.prompt(id, '看看这个目录')
@@ -41,9 +50,18 @@ scene(
     const kinds = (await s.api.records(id)).map((record) => record.kind)
     expect(kinds).toEqual(['user_message', 'agent_message', 'agent_message', 'turn_end'])
     expect(await s.api.texts(id)).toEqual(['先看一下目录', '看完了'])
-    // 工具调用只在进行的时候看得到
-    const { event } = await s.api.pushed('live', ({ event }) => event.kind === 'activity')
-    expect(event).toMatchObject({ toolCallId: 't1', title: '查看文件' })
+    // 实时看到的：一段一段的话，和只在这时看得到的工具调用
+    await vi.waitFor(() => {
+      const live = s.api.pushes.flatMap((push) => (push.type === 'live' ? [push.event] : []))
+      expect(live).toMatchObject([
+        { kind: 'message_delta', messageId: 'm1', offset: 0, text: '先看' },
+        { kind: 'message_delta', messageId: 'm1', offset: 2, text: '一下目录' },
+        { kind: 'activity', toolCallId: 't1', title: '查看文件', status: 'in_progress' },
+        { kind: 'activity', toolCallId: 't1', title: '查看文件', status: 'completed' },
+        { kind: 'message_delta', messageId: 'm2', offset: 0, text: '看完了' },
+      ])
+    }, patient)
+    expect((await s.api.session(id)).title).toBe('目录里有什么')
   },
 )
 
@@ -128,6 +146,7 @@ scene(
 scene(
   '回合进行中适配器进程退出',
   {
+    warnings: ['adapter exited'],
     scenario: {
       turns: [
         [
@@ -232,6 +251,7 @@ scene('第一条消息附带了一个无效的选项', {}, async (s) => {
 scene(
   '适配器退出时留下了还在运行的子进程',
   {
+    warnings: ['adapter exited'],
     scenario: {
       turns: [
         [

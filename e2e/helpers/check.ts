@@ -4,6 +4,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, vi } from 'vitest'
 import type { TimelineRecord } from '@nerveagents/protocol'
+import { adaptersOf } from '../../edge/test/driver/helpers.js'
 import { startedBy, stateDir } from '../../edge/test/edge-helpers.js'
 import { patient } from './api.js'
 import type { Stack } from './stack.js'
@@ -11,6 +12,11 @@ import type { Stack } from './stack.js'
 export async function checkAll(s: Stack): Promise<void> {
   await vi.waitFor(async () => expect(await unfinished(s)).toEqual([]), patient)
   const texts = await checkTimelines(s)
+  // 开着的适配器一个会话最多一个，检测和取选项的都用完就关
+  const [sessions = 0] = await s.sql<number>('SELECT count(*) FROM session')
+  await vi.waitFor(async () => {
+    expect((await adaptersOf(s.agent)).length).toBeLessThanOrEqual(sessions)
+  }, patient)
   await s.end()
   // 停下来的时候也没有留下什么
   expect(await unfinished(s)).toEqual([])
@@ -120,17 +126,17 @@ function joined(shown: Said[], said: Said[]): Said[] {
   return result
 }
 
-/** 故障带来的，不说明哪里做错了 */
-const USUAL = ['not connected to the center', 'adapter exited', 'a record is skipped']
+/** 断线和重发带来的，每个测试都可能有 */
+const USUAL = ['not connected to the center', 'a record is skipped']
 
-/** 两边都没有报过错，日志里没有凭证，也没有对话的内容 */
+/** 两边都没有不该有的警告和错误，日志里没有凭证，也没有对话的内容 */
 function checkLogs(s: Stack, texts: string[]): void {
   const { center, edge } = s.logs()
   expect(center).not.toContain('DATA RACE')
   const complaints = `${center}\n${edge}`
     .split('\n')
     .filter((line) => /"level":"(warn|error)"/i.test(line))
-    .filter((line) => !USUAL.some((message) => line.includes(`"${message}"`)))
+    .filter((line) => ![...USUAL, ...s.warnings].some((message) => line.includes(`"${message}"`)))
   expect(complaints).toEqual([])
   for (const secret of [...s.secrets, ...texts]) {
     // 不能把它打出来
