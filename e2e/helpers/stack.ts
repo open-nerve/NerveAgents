@@ -67,6 +67,7 @@ export interface Stack {
   /** 启动过的边缘程序用过的目录 */
   homes: Set<string>
   stopServer(): Promise<void>
+  killServer(): Promise<void>
   /** 地址和原来的一样，浏览器也连上了 */
   startServer(): Promise<void>
   restartServer(): Promise<void>
@@ -263,6 +264,10 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
       async stopServer() {
         proxy.excuse()
         await terminate('the center', centers.at(-1))
+      },
+      async killServer() {
+        proxy.excuse()
+        await kill(centers.at(-1)!)
       },
       async startServer() {
         await startServer()

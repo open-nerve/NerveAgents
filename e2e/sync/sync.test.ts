@@ -260,6 +260,22 @@ scene('连接没断但不再有动静', { scenario: talkative, ends: [eitherEnd]
   expect(await s.api.texts(id)).toEqual(ALL)
 })
 
+scene('中心在回合进行中被杀', { scenario: talkative }, async (s) => {
+  const { id } = await s.newSession()
+  const { turnId, commandId } = await s.api.prompt(id, '开始干活')
+  await s.api.shows(id, ALL.slice(0, 1))
+  await s.api.settled(commandId)
+  await s.killServer()
+  await s.open('go')
+  await s.logged('turn ended')
+
+  await s.startServer()
+  expect((await s.api.ended(id, turnId)).reason).toBe('completed')
+  expect(await s.api.texts(id)).toEqual(ALL)
+  const next = await s.api.prompt(id, '继续')
+  expect((await s.api.finished(id, next)).reason).toBe('completed')
+})
+
 scene('指令还在做的时候，连接断开又恢复', {}, async (s) => {
   const { id } = await s.newSession()
   await s.api.finished(id, await s.api.prompt(id, '开始干活'))

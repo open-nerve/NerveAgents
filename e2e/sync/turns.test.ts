@@ -289,3 +289,24 @@ scene(
     expect((await s.api.ended(id, next.turnId)).reason).toBe('cancelled')
   },
 )
+
+// ---- 表里没有的 ----
+
+scene(
+  '等待审批时边缘被杀',
+  { scenario: { turns: [[tool('t1'), ask('t1'), say('m1', '说不到这一句')]] } },
+  async (s) => {
+    const { id } = await s.newSession()
+    const prompted = await s.api.prompt(id, '清理目录')
+    await approval(s, id)
+    await s.killEdge()
+    await s.api.until(s.machineId, 'offline')
+
+    await s.startEdge()
+    expect((await s.api.finished(id, prompted)).reason).toBe('interrupted')
+    expect((await approval(s, id)).state).toEqual({ status: 'expired' })
+    const next = await s.api.prompt(id, '继续')
+    expect((await s.api.finished(id, next)).reason).toBe('completed')
+    expect(await s.api.texts(id)).toEqual(['Done.'])
+  },
+)
