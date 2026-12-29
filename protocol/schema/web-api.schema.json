@@ -616,6 +616,10 @@
       "additionalProperties": false,
       "required": ["text"],
       "properties": {
+        "expectedOptions": {
+          "description": "网页发送时确认的会话选项。中心将其与实际准备下发的选项逐项核对。旧客户端可省略。",
+          "$ref": "options.schema.json#/$defs/ChosenOptions"
+        },
         "text": {
           "type": "string",
           "minLength": 1
@@ -632,6 +636,18 @@
           "minLength": 1
         },
         "commandId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "CancelRequest": {
+      "type": "object",
+      "description": "只取消用户看到的这一回合。旧客户端可以省略整个请求正文，仍按当前回合处理。",
+      "additionalProperties": false,
+      "required": ["expectedTurnId"],
+      "properties": {
+        "expectedTurnId": {
           "type": "string",
           "minLength": 1
         }

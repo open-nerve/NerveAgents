@@ -1,0 +1,23 @@
+{
+  "you": "You",
+  "agent": "Codex",
+  "live": "Live text",
+  "result": "Final response",
+  "progress": "Progress",
+  "empty": "No messages yet",
+  "emptyHint": "Send the first message to start this session.",
+  "history": "Session history",
+  "truncated": "Content exceeded the limit and was cut short",
+  "expand": "Expand text",
+  "collapse": "Collapse text",
+  "plain": "Long messages are shown as plain text",
+  "completed": "Turn completed",
+  "failed": "Turn failed",
+  "cancelled": "Cancelled",
+  "rejected": "Rejected, the agent stopped",
+  "interrupted": "Turn interrupted",
+  "notice": "Notice",
+  "minutes": "Time taken {{minutes}} min {{seconds}} s",
+  "seconds": "Time taken {{seconds}} s",
+  "image": "Image not loaded"
+}

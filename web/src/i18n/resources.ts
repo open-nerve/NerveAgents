@@ -1,3 +1,9 @@
+import enChat from './chat.en.json'
+import enTimeline from './timeline.en.json'
+import enApproval from './approval.en.json'
+import zhChat from './chat.zh.json'
+import zhTimeline from './timeline.zh.json'
+import zhApproval from './approval.zh.json'
 import enCreate from './create.en.json'
 import enLists from './lists.en.json'
 import zhCreate from './create.zh.json'
@@ -17,6 +23,9 @@ export const resources = {
   zh: {
     translation: {
       ...zh,
+      chat: zhChat,
+      timeline: zhTimeline,
+      approval: zhApproval,
       create: zhCreate,
       lists: zhLists,
       projects: zhProjects,
@@ -28,6 +37,9 @@ export const resources = {
   en: {
     translation: {
       ...en,
+      chat: enChat,
+      timeline: enTimeline,
+      approval: enApproval,
       create: enCreate,
       lists: enLists,
       projects: enProjects,

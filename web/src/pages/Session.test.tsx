@@ -1,0 +1,360 @@
+import { screen, fireEvent, act, waitFor } from '@testing-library/react'
+import { it, expect } from 'vitest'
+import { http, HttpResponse } from 'msw'
+import type { Session, Machine, Turn, TimelineRecord } from '@nerveagents/protocol'
+import { signedIn, openPage } from '../../test/browser.js'
+import { server } from '../../test/server.js'
+import { remember } from '../app/preferences.js'
+
+const at = new Date().toISOString()
+const turn: Turn = { id: 't', index: 1, status: 'running', startedAt: at, endedAt: null }
+const session: Session = {
+  id: 's',
+  agent: 'codex',
+  projectId: 'p',
+  title: 'Shop',
+  currentTurn: null,
+  createdAt: at,
+  updatedAt: at,
+  options: null,
+  chosenOptions: { model: 'big' },
+}
+const machine: Machine = {
+  id: 'm',
+  name: 'Studio',
+  status: 'online',
+  os: null,
+  edgeVersion: null,
+  agents: [],
+  lastSeenAt: null,
+}
+const options = {
+  model: {
+    current: 'small',
+    choices: [
+      { value: 'big', label: 'Large' },
+      { value: 'small', label: 'Small' },
+    ],
+  },
+  effort: { current: 'high', choices: [{ value: 'high', label: 'High' }] },
+  mode: null,
+}
+const first: TimelineRecord = {
+  id: 10,
+  at,
+  turnId: 't',
+  kind: 'user_message',
+  body: { text: 'Message' },
+}
+async function mount(current = session, records: TimelineRecord[] = [], more = false) {
+  const sockets = signedIn()
+  remember('scope', '1')
+  server.use(
+    http.get('*/api/projects/p', () =>
+      HttpResponse.json({ id: 'p', machineId: 'm', path: '/shop', name: 'Web' }),
+    ),
+    http.get('*/api/machines/m', () => HttpResponse.json(machine)),
+    http.get('*/api/projects/p/options', () => HttpResponse.json(options)),
+    http.get('*/api/sessions/s', () => HttpResponse.json(current)),
+    http.get('*/api/sessions/s/records', ({ request }) => {
+      const url = new URL(request.url)
+      if (url.searchParams.get('before') === '10')
+        return HttpResponse.json({
+          records: [{ ...first, id: 3, body: { text: 'Previous' } }],
+          hasMore: false,
+        })
+      return HttpResponse.json({ records, hasMore: more })
+    }),
+  )
+  await openPage('/sessions/s')
+  await waitFor(() =>
+    expect(sockets.at(-1)?.sent.some((row) => JSON.parse(row).type === 'subscribe')).toBe(true),
+  )
+  const socket = sockets.at(-1)!
+  act(() => socket.push({ type: 'subscribed', session: current }))
+  await screen.findByRole('heading', { name: 'Shop' })
+  return socket
+}
+const input = () => screen.getByRole('textbox', { name: '消息' })
+const btn = (name: string) => screen.getByRole('button', { name })
+it('loads the project options for a blank session, applies chosen values, posts on Enter and respects composition', async () => {
+  let count = 0
+  server.use(
+    http.post('*/api/sessions/s/prompt', () => {
+      count++
+      return HttpResponse.json({ turnId: 't', commandId: 'c' })
+    }),
+  )
+  const socket = await mount()
+  await screen.findByText('还没有消息')
+  expect(await screen.findByRole('combobox', { name: '模型' })).toHaveValue('big')
+  fireEvent.change(input(), { target: { value: 'Hello' } })
+  expect(fireEvent.keyDown(input(), { key: 'Enter', isComposing: true })).toBe(true)
+  expect(fireEvent.keyDown(input(), { key: 'Enter', shiftKey: true })).toBe(true)
+  expect(count).toBe(0)
+  fireEvent.keyDown(input(), { key: 'Enter' })
+  await waitFor(() => expect(count).toBe(1))
+  act(() => socket.push({ type: 'turn', turn, sessionId: 's' }))
+  expect(await screen.findByRole('button', { name: '取消回合' })).toBeEnabled()
+  act(() =>
+    socket.push({
+      type: 'live',
+      sessionId: 's',
+      turnId: 't',
+      event: {
+        kind: 'activity',
+        toolCallId: 'call',
+        toolKind: 'read',
+        status: 'in_progress',
+        title: 'Inspect',
+      },
+    }),
+  )
+  await screen.findByText('Inspect')
+})
+it('keeps history readable offline and loads earlier messages in order', async () => {
+  const socket = await mount({ ...session, currentTurn: turn, options }, [first], true)
+  await screen.findByText('Message')
+  act(() => socket.push({ type: 'machine', machine: { ...machine, status: 'offline' } }))
+  await screen.findByText('机器离线，状态未知')
+  expect(input()).toBeDisabled()
+  expect(btn('取消回合')).toBeDisabled()
+  fireEvent.click(btn('加载更早的记录'))
+  await screen.findByText('Previous')
+  expect(
+    [...document.querySelectorAll('[data-record-id]')].map((e) => e.getAttribute('data-record-id')),
+  ).toEqual(['3', '10'])
+  act(() => socket.push({ type: 'machine', machine }))
+  await waitFor(() => expect(btn('取消回合')).toBeEnabled())
+})
+it('replaces all option groups on success and explains blocked commands', async () => {
+  server.use(
+    http.post('*/api/sessions/s/options', () =>
+      HttpResponse.json({
+        ...session,
+        options: { model: null, mode: options.effort, effort: null },
+        chosenOptions: { mode: 'high' },
+      }),
+    ),
+    http.post('*/api/sessions/s/prompt', () =>
+      HttpResponse.json({ error: { code: 'agent_command_not_allowed' } }, { status: 409 }),
+    ),
+  )
+  await mount({ ...session, options })
+  fireEvent.change(await screen.findByRole('combobox', { name: '模型' }), {
+    target: { value: 'small' },
+  })
+  await screen.findByRole('combobox', { name: '档位' })
+  expect(screen.queryByRole('combobox', { name: '强度' })).toBeNull()
+  expect(screen.queryByRole('combobox', { name: '模型' })).toBeNull()
+  fireEvent.change(input(), { target: { value: '/sample' } })
+  fireEvent.click(btn('发送'))
+  await screen.findByRole('alert')
+  expect(input()).toHaveValue('/sample')
+})
+it('blocks oversize messages by encoded body length and shows a removed session', async () => {
+  const socket = await mount({ ...session, options })
+  await screen.findByText('还没有消息')
+  fireEvent.change(input(), { target: { value: '界'.repeat(350000) } })
+  expect(btn('发送')).toBeDisabled()
+  expect(screen.getByText(/1 MiB/)).toBeVisible()
+  act(() => socket.push({ type: 'session_removed', sessionId: 's' }))
+  await waitFor(() => expect(screen.queryByRole('textbox')).toBeNull())
+  expect(screen.getByRole('link', { name: '全部机器' })).toBeVisible()
+})
+it('keeps an approval visible and disables its choices offline, then permits one answer', async () => {
+  let answers = 0
+  const pending: TimelineRecord = {
+    id: 11,
+    turnId: 't',
+    at,
+    kind: 'approval',
+    body: {
+      approvalId: 'a',
+      title: 'Inspect',
+      toolKind: 'read',
+      detail: { command: 'read' },
+      state: { status: 'pending' },
+      options: [{ kind: 'allow_once', optionId: 'once', label: 'Allow once' }],
+    },
+  }
+  server.use(
+    http.post('*/api/sessions/s/approvals/a/answer', () => {
+      answers++
+      return HttpResponse.json({ commandId: 'accepted' })
+    }),
+  )
+  const socket = await mount(
+    { ...session, currentTurn: { ...turn, status: 'awaiting_approval' }, options },
+    [first, pending],
+  )
+  const allow = await screen.findByRole('button', { name: /允许一次/ })
+  act(() => socket.push({ type: 'machine', machine: { ...machine, status: 'offline' } }))
+  await waitFor(() => expect(allow).toBeDisabled())
+  act(() => socket.push({ type: 'machine', machine }))
+  await waitFor(() => expect(allow).toBeEnabled())
+  fireEvent.click(allow)
+  fireEvent.click(allow)
+  await waitFor(() => expect(answers).toBe(1))
+  act(() =>
+    socket.push({
+      type: 'approval',
+      sessionId: 's',
+      recordId: 11,
+      state: { status: 'answered', optionId: 'once' },
+    }),
+  )
+  await screen.findByText(/已回答/)
+  expect(screen.queryByRole('button', { name: /允许一次/ })).toBeNull()
+})
+it('exposes retry only after a locally submitted prompt is known undelivered', async () => {
+  let prompts = 0
+  server.use(
+    http.post('*/api/sessions/s/prompt', () =>
+      HttpResponse.json({ turnId: 't', commandId: 'c' + ++prompts }),
+    ),
+  )
+  const socket = await mount({ ...session, options })
+  await screen.findByText('还没有消息')
+  const update = (id: string, status: 'undelivered' | 'unknown') =>
+    act(() =>
+      socket.push({ type: 'command', command: { id, sessionId: 's', kind: 'prompt', status } }),
+    )
+  update('other', 'undelivered')
+  expect(screen.queryByRole('button', { name: '重新发送' })).toBeNull()
+  fireEvent.change(input(), { target: { value: 'Hello' } })
+  fireEvent.click(btn('发送'))
+  await waitFor(() => expect(input()).toHaveValue(''))
+  update('c1', 'unknown')
+  await screen.findByText('操作结果未知。')
+  expect(screen.queryByRole('button', { name: '重新发送' })).toBeNull()
+  update('c1', 'undelivered')
+  await screen.findByText('指令未送达机器。')
+  await waitFor(() => expect(btn('重新发送')).toBeEnabled())
+  fireEvent.click(btn('重新发送'))
+  await waitFor(() => expect(prompts).toBe(2))
+})
+it('keeps a queued message unsent if a change fails and shows the rejected option', async () => {
+  let sent = 0
+  server.use(
+    http.post('*/api/sessions/s/options', () =>
+      HttpResponse.json({ error: { code: 'option_invalid', option: 'model' } }, { status: 409 }),
+    ),
+    http.post('*/api/sessions/s/prompt', () => {
+      sent++
+      return HttpResponse.error()
+    }),
+  )
+  await mount({ ...session, options })
+  await screen.findByText('还没有消息')
+  fireEvent.change(input(), { target: { value: 'keep' } })
+  fireEvent.change(screen.getByRole('combobox', { name: '模型' }), { target: { value: 'small' } })
+  fireEvent.click(btn('发送'))
+  await screen.findByText(/请核对模型/)
+  expect(input()).toHaveValue('keep')
+  expect(sent).toBe(0)
+})
+it('cannot answer a stale approval or send while a resubscription is catching up', async () => {
+  const pending: TimelineRecord = {
+    id: 11,
+    turnId: 't',
+    at,
+    kind: 'approval',
+    body: {
+      approvalId: 'a',
+      title: 'Inspect',
+      toolKind: 'read',
+      detail: { command: 'read' },
+      state: { status: 'pending' },
+      options: [{ kind: 'allow_once', optionId: 'once', label: 'Allow once' }],
+    },
+  }
+  const socket = await mount({ ...session, currentTurn: turn, options }, [first, pending], true)
+  const allow = await screen.findByRole('button', { name: /允许一次/ })
+  await waitFor(() => expect(allow).toBeEnabled())
+  let release!: () => void
+  const slow = new Promise<void>((r) => {
+    release = r
+  })
+  server.use(
+    http.get('*/api/sessions/s/records', async () => {
+      await slow
+      return HttpResponse.json({ records: [pending], hasMore: false })
+    }),
+  )
+  act(() => socket.push({ type: 'subscribed', session: { ...session, options } }))
+  try {
+    expect(allow).toBeDisabled()
+    expect(input()).toBeDisabled()
+    expect(btn('加载更早的记录')).toBeDisabled()
+  } finally {
+    release()
+  }
+  await waitFor(() => expect(input()).toBeEnabled())
+  expect(allow).toBeDisabled()
+})
+it('does not claim an old online status after machine refresh fails and offers retry', async () => {
+  await mount({ ...session, options }, [first])
+  await screen.findByText('Message')
+  let failed = true
+  server.use(
+    http.get('*/api/machines/m', () =>
+      failed ? HttpResponse.error() : HttpResponse.json(machine),
+    ),
+  )
+  fireEvent(window, new Event('visibilitychange'))
+  const retry = await screen.findByRole('button', { name: '重试' })
+  expect(screen.queryByText('在线')).toBeNull()
+  expect(input()).toBeDisabled()
+  failed = false
+  fireEvent.click(retry)
+  await waitFor(() => expect(input()).toBeEnabled())
+  expect(screen.getByText('在线')).toBeVisible()
+})
+
+it('returns to the right approval for review without repeating the last choice', async () => {
+  let calls = 0
+  const approvals: TimelineRecord[] = ['Read files', 'Change config'].map((title, i) => ({
+    kind: 'approval',
+    id: 11 + i,
+    turnId: 't',
+    at,
+    body: {
+      approvalId: 'a' + i,
+      title,
+      toolKind: 'edit',
+      detail: { command: 'check ' + i, truncated: true },
+      options: [
+        { kind: 'allow_once', optionId: 'yes', label: 'Yes' },
+        { kind: 'reject_once', optionId: 'no', label: 'No' },
+      ],
+      state: { status: 'pending' },
+    },
+  }))
+  const socket = await mount({ ...session, currentTurn: turn, options }, [first, ...approvals])
+  server.use(
+    http.post('*/api/sessions/s/approvals/:id/answer', () =>
+      HttpResponse.json({ commandId: 'a' + calls++ }),
+    ),
+  )
+  await screen.findByText('Change config')
+  for (const [i, label] of ['允许一次', '拒绝'].entries()) {
+    const button = screen.getAllByRole('button', { name: label })[i]!
+    await waitFor(() => expect(button).toBeEnabled())
+    fireEvent.click(button)
+    await waitFor(() => expect(calls).toBe(i + 1))
+    act(() =>
+      socket.push({
+        type: 'command',
+        command: { id: 'a' + i, sessionId: 's', kind: 'answer_approval', status: 'undelivered' },
+      }),
+    )
+    await screen.findByRole('button', {
+      name: i === 0 ? /重新核对.*Read files/ : /重新核对.*Change config/,
+    })
+  }
+  expect(screen.queryByRole('button', { name: '重新发送' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: /重新核对.*Change config/ }))
+  expect(document.activeElement?.getAttribute('data-record-id')).toBe('12')
+  expect(calls).toBe(2)
+})

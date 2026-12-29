@@ -46,9 +46,36 @@ func optionsForCommand(ctx context.Context, tx *store.Tx, sessionID string, rese
 	return chosenOptions(stored.Options)
 }
 
+// A second page can change the permission mode after the user clicks Send.
+// Check the options of the actual command, including changes still on their
+// way to the machine, inside the transaction that starts the turn.
+func checkExpectedOptions(expected *protocol.ChosenOptions, actual protocol.ChosenOptions) error {
+	if expected == nil { // Older clients send just the text.
+		return nil
+	}
+	for _, field := range []struct {
+		option    protocol.OptionID
+		want, got *string
+	}{
+		{protocol.OptionIDMode, expected.Mode, actual.Mode},
+		{protocol.OptionIDModel, expected.Model, actual.Model},
+		{protocol.OptionIDEffort, expected.Effort, actual.Effort},
+	} {
+		if sameValue(field.want, field.got) {
+			continue
+		}
+		return &apierr.Error{
+			Code: protocol.ErrorCodeOptionInvalid, Option: &field.option,
+			Message: "the session options have changed",
+		}
+	}
+	return nil
+}
+
 // prompt starts a turn with a message of the user. The errors for the user are
 // those of checkNativeID, startTurn and commands.Create.
-func (s *Service) prompt(ctx context.Context, sessionID, text string) (protocol.PromptResponse, error) {
+func (s *Service) prompt(ctx context.Context, sessionID string, req protocol.PromptRequest) (protocol.PromptResponse, error) {
+	text := req.Text
 	if strings.TrimSpace(text) == "" {
 		return protocol.PromptResponse{}, apierr.New(protocol.ErrorCodeInvalidRequest, "the message is empty")
 	}
@@ -67,6 +94,9 @@ func (s *Service) prompt(ctx context.Context, sessionID, text string) (protocol.
 		}
 		options, err := optionsForCommand(ctx, c.tx, sessionID, false)
 		if err != nil {
+			return err
+		}
+		if err := checkExpectedOptions(req.ExpectedOptions, options); err != nil {
 			return err
 		}
 		response.TurnID = started.ID
@@ -97,16 +127,16 @@ func (c *change) checkNativeID(ctx context.Context, session dbgen.Session) error
 	return nil
 }
 
-// cancel asks the machine to end the turn in progress. If there is none, the error
-// is no_turn_in_progress. Doing it again before the turn has ended is no error.
-func (s *Service) cancel(ctx context.Context, sessionID string) (accepted protocol.CommandAccepted, err error) {
+// Cancel only the turn the page saw. A delayed request for a turn that has
+// ended must not cancel a newer one. Only old clients omit the turn id.
+func (s *Service) cancel(ctx context.Context, sessionID string, expectedTurnID *string) (accepted protocol.CommandAccepted, err error) {
 	err = s.writeForUser(ctx, sessionID, func(ctx context.Context, c *change, _ dbgen.Session) error {
 		active, err := c.activeTurn(ctx)
 		if err != nil {
 			return err
 		}
-		if active == nil {
-			return apierr.New(protocol.ErrorCodeNoTurnInProgress, "no turn is in progress")
+		if active == nil || (expectedTurnID != nil && active.ID != *expectedTurnID) {
+			return apierr.New(protocol.ErrorCodeNoTurnInProgress, "the requested turn is not in progress")
 		}
 		place, err := c.place(ctx)
 		if err != nil {
