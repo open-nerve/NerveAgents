@@ -261,7 +261,20 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
       away.add(from)
       for (const pair of pairs) pair.excused = true
     },
-    back: (from) => void away.delete(from),
+    back(from) {
+      away.delete(from)
+      // 刚起来的中心可能已经接到了新连接，之后它再断开就要算了。
+      if (from === 'center' && away.size === 0) {
+        for (const pair of pairs) {
+          if (
+            pair.edge.readyState === WebSocket.OPEN &&
+            pair.center.readyState === WebSocket.OPEN
+          ) {
+            pair.excused = false
+          }
+        }
+      }
+    },
     ends,
     waiting: () => rules.map(({ from, type }) => `${type} from the ${from}`),
     trace: () => lines.join('\n'),

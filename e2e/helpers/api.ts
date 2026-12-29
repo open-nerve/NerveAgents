@@ -4,6 +4,7 @@ import { once } from 'node:events'
 import { expect, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import type * as P from '@nerveagents/protocol'
+import { systemClock } from '../../edge/src/clock.js'
 // 网页接口的定义不在 `@nerveagents/protocol/validate` 里：产品的 TypeScript 代码都用不着校验它
 import { validatorFor } from '../../protocol/ts/test/schemas.js'
 
@@ -50,6 +51,7 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
   const fetched = new Map<P.CenterToWeb, P.TimelineRecord[]>()
   const connections: { from: number; machines: P.Machine[] }[] = []
   const watched = new Set<string>()
+  const missed = new Map<string, P.CommandState>()
   let socket: WebSocket | undefined
 
   const headers = () => ({
@@ -100,6 +102,24 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
       more = page.hasMore
     }
     return all
+  }
+
+  /** 断线期间删除了会话或机器，重订时中心答的是 session_removed */
+  async function subscribe(id: string): Promise<P.Session | undefined> {
+    watched.add(id)
+    const before = pushes.length
+    socket!.send(JSON.stringify({ type: 'subscribe', sessionId: id }))
+    const push = await vi.waitFor(() => {
+      if (!watched.has(id)) return undefined
+      const found = pushes
+        .slice(before)
+        .find((p): p is Push<'subscribed'> => p.type === 'subscribed' && p.session.id === id)
+      if (!found) throw new Error('no subscribed was pushed')
+      return found
+    }, patient)
+    if (!push) return undefined
+    fetched.set(push, await records(id))
+    return push.session
   }
 
   const api = {
@@ -186,7 +206,7 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
       }, patient),
 
     /** 连上 WebSocket。和网页一样，取一遍机器，看着的会话接着看 */
-    async connect(): Promise<void> {
+    async connect(recover?: (until: number) => Promise<P.CommandState[]>): Promise<void> {
       const from = pushes.length
       const mine = new WebSocket(`${url}/api/ws`, { headers: headers() })
       socket = mine
@@ -197,21 +217,26 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
         } catch (error) {
           fault(error as Error)
         }
+        if (push.type === 'session_removed') watched.delete(push.sessionId)
         pushes.push(push)
       })
       await once(mine, 'open', { signal: AbortSignal.timeout(patient.timeout) })
+      // 中心可能先重连了边缘，再连上网页。只有接通前已收尾的才有可能漏推。
+      if (recover) {
+        for (const command of await recover(systemClock.now())) {
+          check('CommandState', command, 'a stored command')
+          missed.set(command.id, command)
+        }
+      }
       const { items: machines } = await ask<P.MachineList>('GET', '/machines', 'MachineList')
       connections.push({ from, machines })
-      for (const id of watched) await api.watch(id)
+      for (const id of watched) await subscribe(id)
     },
     /** 推送里看着这个会话。和网页一样，每次订阅之后取一遍记录 */
     async watch(id: string): Promise<P.Session> {
-      watched.add(id)
-      const before = pushes.length
-      socket!.send(JSON.stringify({ type: 'subscribe', sessionId: id }))
-      const push = await api.pushed('subscribed', (push) => push.session.id === id, before)
-      fetched.set(push, await records(id))
-      return push.session
+      const session = await subscribe(id)
+      if (!session) throw new Error('the session to watch is gone')
+      return session
     },
     /** 收到过的推送，按先后 */
     pushes,
@@ -237,8 +262,13 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
     settled: (commandId: string, limit = patient): Promise<P.CommandState> =>
       vi.waitFor(() => {
         const last = api.statuses(commandId).at(-1)
-        expect(last?.status).toMatch(/^(done|failed|undelivered)$/)
-        return last!
+        const ended = /^(done|failed|undelivered)$/
+        if (last && ended.test(last.status)) return last
+        // 中心被杀前已落库，可能没来得及推送。不要把查到的混进推送里。
+        const saved = missed.get(commandId)
+        if (!saved) throw new Error('no final command status was pushed')
+        expect(saved.status).toMatch(ended)
+        return saved
       }, limit),
     /** WebSocket 关了没有，代号是什么 */
     closed: async () => {

@@ -55,6 +55,8 @@ async function unfinished(s: Stack): Promise<unknown[]> {
 interface Said {
   who: 'user' | 'agent'
   text: string
+  messageId?: string
+  truncated?: true
 }
 
 /**
@@ -103,7 +105,9 @@ async function checkTimelines(s: Stack): Promise<string[]> {
       return /^(failed|cancelled)$/.test(reason) || (reason === 'interrupted' && !hasAnswer)
     }
     const shown = records.flatMap((record): Said[] => {
-      if (record.kind === 'agent_message') return [{ who: 'agent', text: record.body.text }]
+      if (record.kind === 'agent_message') {
+        return [{ who: 'agent', messageId: record.messageId, ...record.body }]
+      }
       if (record.kind !== 'user_message') return []
       const { text } = record.body
       return isLost(record, text) ? [] : [{ who: 'user', text }]
@@ -123,11 +127,13 @@ function cut(text: string): string {
 
 const brief = ({ who, text }: Said) => `${who}: ${cut(text)}`
 const short = (record: TimelineRecord) =>
-  'text' in record.body ? { ...record, body: { text: cut(record.body.text) } } : record
+  'text' in record.body
+    ? { ...record, body: { ...record.body, text: cut(record.body.text) } }
+    : record
 
-/** 在线的时候，中心每分钟记一次最后在线的时间，不推送 */
+/** 在线时的心跳和上线前就断开的握手，都可能只更新最后在线时间，不推送 */
 const seen = ({ lastSeenAt, ...machine }: Machine) =>
-  machine.status === 'online' ? machine : { ...machine, lastSeenAt }
+  machine.status === 'needs_upgrade' ? { ...machine, lastSeenAt } : machine
 const byId = (a: { id: string }, b: { id: string }) => (a.id < b.id ? -1 : 1)
 
 /** 每个结束了的回合是怎么结束的 */
@@ -241,39 +247,83 @@ async function historyOf(s: Stack, native: string): Promise<Said[]> {
   })
 }
 
-/** 被工具调用隔开的一条，在中心是几段，在 agent 的历史里是一条。照着 `said` 接起来 */
+/** 被工具调用隔开的一条，在中心的编号是 m、m#2、m#3，历史里只有一条 */
 function joined(shown: Said[], said: Said[]): Said[] {
   const result: Said[] = []
-  for (const one of shown) {
-    const last = result.at(-1)
-    const whole = said[result.length - 1]
-    if (
-      last?.who === 'agent' &&
-      one.who === 'agent' &&
-      whole?.text.startsWith(last.text + one.text)
-    ) {
-      last.text += one.text
-    } else {
-      result.push({ ...one })
+  for (let i = 0; i < shown.length;) {
+    const one = shown[i++]!
+    if (one.who === 'user') {
+      result.push(one)
+      continue
     }
+    const parts = [one]
+    while (shown[i]?.messageId === `${one.messageId}#${parts.length + 1}`) {
+      parts.push(shown[i++]!)
+    }
+    const whole = said[result.length]?.text ?? ''
+    result.push({ who: 'agent', text: reassembled(parts, whole) })
   }
   return result
+}
+
+/** 每段只允许丢掉实在放不下的尾巴。按 JSON 编码后的字节数独立核对，连引号最多 1 MiB */
+export function reassembled(parts: Said[], whole: string): string {
+  const bytes = (text: string) => Buffer.byteLength(JSON.stringify(text))
+  const limit = 1024 * 1024
+  let text = ''
+  for (const [i, part] of parts.entries()) {
+    expect(bytes(part.text)).toBeLessThanOrEqual(limit)
+    text += part.text
+    if (!part.truncated) continue
+    const next = whole.codePointAt(text.length)
+    expect(next, 'a complete message was marked truncated').toBeDefined()
+    expect(bytes(part.text + String.fromCodePoint(next!))).toBeGreaterThan(limit)
+    // 后面还有几段时，从末尾对齐。还有一次截断，就先找出到那次截断为止的原文。
+    const rest = parts.slice(i + 1)
+    const cut = rest.findIndex((p) => p.truncated)
+    const tail = (cut < 0 ? rest : rest.slice(0, cut + 1)).map((p) => p.text).join('')
+    const end = cut < 0 ? whole.length - tail.length : whole.indexOf(tail, text.length + 1)
+    expect(end, 'a truncated message has no missing text').toBeGreaterThan(text.length)
+    text += whole.slice(text.length, end)
+  }
+  return text
 }
 
 /** 断线的次数由代理核对，见 `Proxy.ends` */
 const USUAL = 'not connected to the center: connecting'
 
+/** 中心先接受 hello，再查机器。正好在这时停中心，可能还在读或尚未开始写。 */
+const interruptedHello = new Set([
+  'the hello cannot be checked: the server is stopping',
+  'the hello cannot be checked: context canceled',
+  'the hello cannot be checked: read the machine: context canceled',
+])
+
+/** 除了声明过的，还写了哪些警告、错误和日志之外的内容 */
+export function complaints(written: string, warnings: string[]): string[] {
+  let stopping = false
+  return written.split('\n').filter((line) => {
+    if (!line.startsWith('{')) return line !== ''
+    const log = JSON.parse(line) as Partial<Record<string, string>>
+    if (log['msg'] === 'server listening') stopping = false
+    if (log['msg'] === 'the server ends its work') stopping = true
+    if (/^(debug|info)$/i.test(log['level'] ?? '')) return false
+    if (
+      stopping &&
+      log['level'] === 'WARN' &&
+      log['msg'] === 'a machine cannot connect' &&
+      interruptedHello.has(log['reason'] ?? '')
+    )
+      return false
+    const what = `${log['msg'] ?? log['message']}: ${log['reason'] ?? log['state']}`
+    return ![USUAL, ...warnings].includes(what)
+  })
+}
+
 /** 两边只写日志，没有不该有的警告和错误，里面没有凭证、目录，也没有对话的内容 */
 function checkLogs(s: Stack, texts: string[]): void {
   const written = s.written()
-  const complaints = written.split('\n').filter((line) => {
-    if (!line.startsWith('{')) return line !== ''
-    const log = JSON.parse(line) as Partial<Record<string, string>>
-    if (/^(debug|info)$/i.test(log['level'] ?? '')) return false
-    const what = `${log['msg'] ?? log['message']}: ${log['reason'] ?? log['state']}`
-    return ![USUAL, ...s.warnings].includes(what)
-  })
-  expect(complaints).toEqual([])
+  expect(complaints(written, s.warnings)).toEqual([])
   const titles = s.api.pushes.flatMap((push) => {
     if ('session' in push) return push.session.title ?? []
     if (push.type === 'live') return 'title' in push.event ? push.event.title : []

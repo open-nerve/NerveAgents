@@ -10,7 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { inject, test, vi } from 'vitest'
-import type { ChosenOptions, Session } from '@nerveagents/protocol'
+import type { ChosenOptions, CommandState, Session } from '@nerveagents/protocol'
 import type { EdgeConfig } from '../../edge/src/config/config.js'
 import type { Fields } from '../../edge/src/log.js'
 import type { Fake } from '../../edge/test/driver/helpers.js'
@@ -280,7 +280,13 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
       async startServer() {
         await startServer()
         proxy.back('center')
-        await api.connect()
+        // 只在中心重启、网页重连时查一次。网页的时钟只到毫秒，算上接通的这一毫秒。
+        await api.connect((until) =>
+          stack.sql<CommandState>(`
+          SELECT jsonb_build_object('id', id, 'kind', kind, 'sessionId', session_id, 'status', status)
+                 || CASE WHEN error IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('error', error) END
+          FROM command WHERE finished_at < to_timestamp(${until + 1} / 1000.0)`),
+        )
       },
       async restartServer() {
         await stack.stopServer()
