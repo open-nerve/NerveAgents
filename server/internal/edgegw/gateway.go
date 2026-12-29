@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
@@ -25,6 +27,13 @@ const (
 	maxDiscarded  = 64 << 20 // up to here a message that is too long costs only itself
 	queueCapacity = 1024     // messages that wait to be sent on a connection
 )
+
+// StatusReplaced tells an edge program that another one has connected as the same
+// machine. It then stays away for a while: otherwise two programs with one credential
+// would replace each other without end.
+const StatusReplaced websocket.StatusCode = 4001
+
+const farewellTimeout = time.Second // for telling it
 
 // ErrOffline means that the machine has no connection that takes a message.
 var ErrOffline = errors.New("the machine is not connected")
@@ -68,7 +77,7 @@ type Handler interface {
 	// Handle is called for each message, in the order of arrival. If it returns
 	// an error, the connection is closed. ctx ends with the connection.
 	Handle(ctx context.Context, machineID string, m protocol.EdgeToCenter) error
-	// Disconnected is called once the connection is closed. If a new one waits,
+	// Disconnected is called once the connection has ended. If a new one waits,
 	// the machine stays online meanwhile, though Send returns ErrOffline.
 	Disconnected(machineID string)
 	// PresenceChanged is called after what Online answers has changed.

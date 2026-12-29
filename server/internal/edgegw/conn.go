@@ -2,6 +2,7 @@ package edgegw
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +40,7 @@ type conn struct {
 	queue    chan []byte                // encoded, and not written yet; made once the machine is accepted
 	pongs    chan []byte                // the answer to the latest ping of the machine
 	turn     chan struct{}              // closed when it is the turn of this connection
+	readOver chan struct{}              // closed when nothing more can be read
 
 	began   time.Time
 	heard   atomic.Int64 // the latest sign of life, as the time since began
@@ -50,7 +52,7 @@ func newConn(g *Gateway) *conn {
 	return &conn{
 		gateway: g, options: g.options, id: ids.New(), ctx: ctx, cancel: cancel,
 		incoming: make(chan protocol.EdgeToCenter), pongs: make(chan []byte, 1), turn: make(chan struct{}),
-		began: time.Now(),
+		readOver: make(chan struct{}), began: time.Now(),
 	}
 }
 
@@ -109,7 +111,12 @@ func (c *conn) accept(w http.ResponseWriter, r *http.Request) error {
 	c.ws = ws
 	// The library could close the connection too, but would wait for the other
 	// end, or for a Close of its own that is still waiting.
-	context.AfterFunc(c.ctx, func() { _ = c.raw.Close() })
+	context.AfterFunc(c.ctx, func() {
+		if errors.Is(context.Cause(c.ctx), errReplaced) {
+			c.awaitFarewell()
+		}
+		_ = c.raw.Close()
+	})
 	return nil
 }
 
@@ -235,6 +242,7 @@ func (c *conn) fail(what string, err error, about ...any) {
 
 // read hands over one message after the other, until the connection ends.
 func (c *conn) read() {
+	defer close(c.readOver)
 	c.ws.SetReadLimit(maxDiscarded)
 	for {
 		var m protocol.EdgeToCenter
@@ -251,8 +259,7 @@ func (c *conn) read() {
 		}
 		select {
 		case c.incoming <- m:
-		case <-c.ctx.Done():
-			return
+		case <-c.ctx.Done(): // but reads on until it is closed, see awaitFarewell
 		}
 	}
 }
@@ -315,14 +322,15 @@ func (c *conn) ignore(data []byte, size int64, reason string) {
 // long one is through. So the time that a message takes does not count as
 // silence; it has a limit of its own. The silence before it still counts:
 // otherwise a dead machine would stay online as long as something is sent to it.
+//
+// At the end it tells a machine that has been replaced.
 func (c *conn) write() {
 	ping := time.NewTicker(c.options.PingInterval)
 	defer ping.Stop()
-	for {
+	for !c.ended() {
 		var err error
 		select {
 		case <-c.ctx.Done():
-			return
 		case data := <-c.queue:
 			c.writing.Lock()
 			start := time.Now()
@@ -338,6 +346,21 @@ func (c *conn) write() {
 			c.end(fmt.Errorf("cannot write to the machine: %w", err))
 			return
 		}
+	}
+	// Not after a failed write: the machine would take it for the rest of that message.
+	if errors.Is(context.Cause(c.ctx), errReplaced) {
+		_ = c.writeControl(opClose, binary.BigEndian.AppendUint16(nil, uint16(StatusReplaced)))
+	}
+}
+
+// awaitFarewell returns once the machine knows that it is replaced, which it shows by
+// closing its side, but no later than after farewellTimeout. The new connection does
+// not wait for that. Until then the old one is read: closing it with something unread
+// would reset it, and a machine that is sending would not find out why.
+func (c *conn) awaitFarewell() {
+	select {
+	case <-c.readOver:
+	case <-time.After(farewellTimeout):
 	}
 }
 

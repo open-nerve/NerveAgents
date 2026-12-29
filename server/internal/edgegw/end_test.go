@@ -2,6 +2,7 @@ package edgegw_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -56,6 +57,29 @@ func TestLog_SaysWhyAConnectionHasEnded_WithoutTheWordsOfTheMachine(t *testing.T
 	assert.Equal(t, "replaced by a new connection of the machine", s.disconnections(2)[1])
 	s.gateway.Disconnect("m1")
 	assert.Equal(t, "disconnected by the server", s.disconnections(3)[2])
+}
+
+// The status is only for a machine that has been replaced: with it, it stays away for
+// minutes.
+func TestStatus_AnyOtherEnd_HasNone(t *testing.T) {
+	for name, end := range map[string]func(s *site, c *testutil.EdgeClient){
+		"the machine is disconnected": func(s *site, _ *testutil.EdgeClient) { s.gateway.Disconnect("m1") },
+		"all are disconnected":        func(s *site, _ *testutil.EdgeClient) { s.gateway.DisconnectAll() },
+		"the server stops":            func(s *site, _ *testutil.EdgeClient) { s.gateway.End() },
+		"a message cannot be handled": func(s *site, c *testutil.EdgeClient) {
+			s.set(func() {
+				s.handle = func(context.Context, string, protocol.EdgeToCenter) error { return errors.New("broken") }
+			})
+			c.Send(report(1))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSite(t, quiet)
+			c := s.connect("m1")
+			end(s, c)
+			assert.EqualValues(t, -1, c.ExpectClosed())
+		})
+	}
 }
 
 // The callbacks use the gateway, also for the machine that they are about.
