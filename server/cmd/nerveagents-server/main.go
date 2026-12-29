@@ -4,7 +4,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -31,7 +30,8 @@ import (
 var version = "dev"
 
 const (
-	connectTimeout    = 10 * time.Second
+	connectTimeout    = 10 * time.Second // for the database
+	redisTimeout      = 3 * time.Second  // which the server can do without
 	readHeaderTimeout = 10 * time.Second
 	readTimeout       = 60 * time.Second // for a whole request with its body
 
@@ -150,7 +150,7 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 
 	redisClient, err := openRedis(ctx, cfg.RedisURL)
 	if err != nil {
-		return &startupError{"cannot connect to redis", "check that Redis is running and reachable and that NA_REDIS_URL is correct", err.Error()}, nil
+		return &startupError{"cannot connect to redis", fixRedis, err.Error()}, nil
 	}
 	defer func() {
 		if err := redisClient.Close(); err != nil {
@@ -187,8 +187,11 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 
 func init() { redis.SetLogger(logsafe.RedisLogger{}) }
 
-// openRedis returns a client for the server at rawURL, after checking that it
-// answers.
+const fixRedis = "check that Redis is running and reachable and that NA_REDIS_URL is correct"
+
+// openRedis returns a client for the server at rawURL. That it does not answer is no
+// error, and only logged: the client finds it as soon as it is there, and until then
+// just the live content is missing.
 func openRedis(ctx context.Context, rawURL string) (*redis.Client, error) {
 	opts, err := redis.ParseURL(rawURL)
 	if err != nil || misreadURL(rawURL) {
@@ -199,11 +202,11 @@ func openRedis(ctx context.Context, rawURL string) (*redis.Client, error) {
 	opts.ContextTimeoutEnabled = true
 	client := redis.NewClient(opts)
 
-	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
+	ctx, cancel := context.WithTimeout(ctx, redisTimeout)
 	defer cancel()
-	if err := client.Ping(ctx).Err(); err != nil {
-		_ = client.Close() // the ping failure is what matters
-		return nil, fmt.Errorf("connect to redis: %w", err)
+	if err := client.Ping(ctx).Err(); err != nil && !errors.Is(ctx.Err(), context.Canceled) { // the server is told to stop
+		slog.Warn("cannot connect to redis", "impact", "the server starts without it, and pages show text only once it is complete",
+			"remedy", fixRedis, "error", logsafe.Redis(err))
 	}
 	return client, nil
 }

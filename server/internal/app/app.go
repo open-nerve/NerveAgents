@@ -36,7 +36,7 @@ import (
 type Deps struct {
 	Config  config.Config
 	Pool    *pgxpool.Pool // of a database with the latest schema
-	Redis   *redis.Client // with ContextTimeoutEnabled
+	Redis   *redis.Client // with ContextTimeoutEnabled; it need not be there
 	Version string
 	Now     func() time.Time
 }
@@ -153,10 +153,9 @@ func start(ctx context.Context, d Deps, l limits) (*App, error) {
 	a.handler = newRouter(routing{
 		base:   config.BasePath(d.Config.PublicURL),
 		around: a.track,
-		health: httpapi.Health(d.Version, map[string]httpapi.Check{
-			"database": d.Pool.Ping,
-			"redis":    func(ctx context.Context) error { return d.Redis.Ping(ctx).Err() },
-		}),
+		health: httpapi.Health(d.Version,
+			map[string]httpapi.Check{"database": d.Pool.Ping},
+			map[string]httpapi.Check{"redis": func(ctx context.Context) error { return d.Redis.Ping(ctx).Err() }}),
 		account: a.auth,
 		pages:   untracked(a.pages),
 		webRoutes: func(r chi.Router) {

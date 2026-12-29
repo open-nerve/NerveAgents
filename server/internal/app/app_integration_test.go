@@ -31,7 +31,7 @@ const password = "initial-secret"
 
 func newApp(t *testing.T, publicURL string) *App {
 	t.Helper()
-	// Nothing answers there, and only the health check notices.
+	// Nothing answers there, and only the health check says so.
 	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
 	t.Cleanup(func() { _ = client.Close() })
 	a, err := New(t.Context(), Deps{
@@ -83,7 +83,7 @@ func TestApp_EverythingIsBelowThePathOfThePublicURL(t *testing.T) {
 
 	for _, path := range []string{"/healthz", "/nerve/healthz"} {
 		res := send(h, "GET", path, "")
-		assert.Equal(t, http.StatusServiceUnavailable, res.Code)
+		assert.Equal(t, http.StatusOK, res.Code, "it does its work without redis")
 		assert.JSONEq(t, `{"status":"degraded","version":"1.2.3","components":{"database":"ok","redis":"down"}}`, res.Body.String())
 	}
 }
@@ -93,7 +93,7 @@ func TestApp_WithoutAPath(t *testing.T) {
 	h := newApp(t, "https://na.example").Handler()
 	requireError(t, send(h, "GET", "/api/me", ""), 401, protocol.ErrorCodeUnauthorized)
 	requireError(t, send(h, "GET", "/nerve/api/me", ""), 404, protocol.ErrorCodeInvalidRequest)
-	assert.Equal(t, http.StatusServiceUnavailable, send(h, "GET", "/healthz", "").Code)
+	assert.Equal(t, http.StatusOK, send(h, "GET", "/healthz", "").Code)
 
 	body := `{"password":"` + password + `"}`
 	requireError(t, send(h, "POST", "/api/login", body), 403, protocol.ErrorCodeOriginMismatch)

@@ -19,27 +19,45 @@ func get(h http.Handler, path string) *httptest.ResponseRecorder {
 	return rec
 }
 
+type checks = map[string]httpapi.Check
+
+func ok(context.Context) error { return nil }
+
+func down(context.Context) error {
+	return errors.New("dial tcp 10.0.0.5:6379: connection refused")
+}
+
 func TestHealthz_AllUp(t *testing.T) {
-	ok := func(context.Context) error { return nil }
-	h := httpapi.Health("0.1.0-test", map[string]httpapi.Check{"database": ok, "redis": ok})
+	h := httpapi.Health("0.1.0-test", checks{"database": ok}, checks{"redis": ok})
 	rec := get(h, "/healthz")
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.JSONEq(t, `{"status":"ok","version":"0.1.0-test","components":{"database":"ok","redis":"ok"}}`, rec.Body.String())
 }
 
-func TestHealthz_OneDown_Returns503AndNamesItWithoutDetails(t *testing.T) {
-	ok := func(context.Context) error { return nil }
-	down := func(context.Context) error { return errors.New("dial tcp 10.0.0.5:6379: connection refused") }
-	h := httpapi.Health("0.1.0-test", map[string]httpapi.Check{"database": ok, "redis": down})
-	rec := get(h, "/healthz")
-	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
-	assert.JSONEq(t, `{"status":"degraded","version":"0.1.0-test","components":{"database":"ok","redis":"down"}}`, rec.Body.String())
-	assert.NotContains(t, rec.Body.String(), "10.0.0.5")
+// Whoever probes takes a server that answers with 503 for broken, and may restart it or
+// send nobody there.
+func TestHealthz_OneDown_IsNamedWithoutDetails_AndOnlyARequiredOneIsAFailure(t *testing.T) {
+	for name, tc := range map[string]struct {
+		database, redis httpapi.Check
+		status          int
+		components      string
+	}{
+		"redis":    {ok, down, http.StatusOK, `{"database":"ok","redis":"down"}`},
+		"database": {down, ok, http.StatusServiceUnavailable, `{"database":"down","redis":"ok"}`},
+		"both":     {down, down, http.StatusServiceUnavailable, `{"database":"down","redis":"down"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := get(httpapi.Health("0.1.0-test", checks{"database": tc.database}, checks{"redis": tc.redis}), "/healthz")
+			assert.Equal(t, tc.status, rec.Code)
+			assert.JSONEq(t, `{"status":"degraded","version":"0.1.0-test","components":`+tc.components+`}`, rec.Body.String())
+			assert.NotContains(t, rec.Body.String(), "10.0.0.5")
+		})
+	}
 }
 
 func TestHealthz_HangingCheck_TimesOutWithin2Seconds(t *testing.T) { // 重点检查 3
 	hang := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
-	h := httpapi.Health("0.1.0-test", map[string]httpapi.Check{"database": hang})
+	h := httpapi.Health("0.1.0-test", checks{"database": hang}, nil)
 	start := time.Now()
 	rec := get(h, "/healthz")
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
@@ -51,7 +69,7 @@ func TestHealthz_CheckIgnoringDeadline_StillAnswers(t *testing.T) { // 重点检
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 	stuck := func(context.Context) error { <-release; return nil }
-	h := httpapi.Health("0.1.0-test", map[string]httpapi.Check{"database": stuck})
+	h := httpapi.Health("0.1.0-test", checks{"database": stuck}, nil)
 
 	answered := make(chan *httptest.ResponseRecorder, 1)
 	go func() { answered <- get(h, "/healthz") }()

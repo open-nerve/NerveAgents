@@ -12,12 +12,15 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -181,14 +184,100 @@ func TestRun_TwoServersThatStartTogether_BothRun(t *testing.T) {
 	}
 }
 
-func TestRun_RedisUnreachable_SaysWhatHappenedAndWhatToDo(t *testing.T) {
-	env := serverEnv(testutil.EmptyDB(t), "redis://127.0.0.1:1/0", "127.0.0.1:0")
-
+func TestRun_TheRedisURLCannotBeRead_DoesNotStart(t *testing.T) {
 	var stderr bytes.Buffer
-	code := runServer(t, env, &stderr)
-
+	code := runServer(t, serverEnv(testutil.EmptyDB(t), "redis://na:super-secret/pw@127.0.0.1:1/0", "127.0.0.1:0"), &stderr)
 	assert.Equal(t, 1, code)
 	assertStartupFailure(t, stderr.String(), "cannot connect to redis", "NA_REDIS_URL")
+	assert.Contains(t, stderr.String(), "invalid redis URL")
+	assert.NotContains(t, stderr.String(), "super-secret")
+}
+
+// comesLater returns the URL of the same Redis at another address, where nobody can be
+// reached until come is called.
+func comesLater(t *testing.T, redisURL string) (url string, come func()) {
+	t.Helper()
+	options, err := redis.ParseURL(redisURL)
+	require.NoError(t, err)
+	var there atomic.Bool
+	listener := listen(t)
+	t.Cleanup(func() { _ = listener.Close() })
+	pass := func(conn net.Conn) {
+		defer func() { _ = conn.Close() }()
+		if !there.Load() {
+			return
+		}
+		if behind, err := net.Dial("tcp", options.Addr); assert.NoError(t, err) {
+			go func() { _, _ = io.Copy(behind, conn); _ = behind.Close() }()
+			_, _ = io.Copy(conn, behind)
+		}
+	}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go pass(conn)
+		}
+	}()
+	return "redis://" + listener.Addr().String() + "/0", func() { there.Store(true) }
+}
+
+func TestRun_RedisComesLater_OnlyLiveContentIsMissingUntilThen(t *testing.T) {
+	testutil.RestoreLog(t)
+	redisURL, come := comesLater(t, testutil.StartRedis(t))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var log testutil.Log
+	exited := make(chan int, 1)
+	go func() { exited <- run(ctx, serverEnv(testutil.EmptyDB(t), redisURL, "127.0.0.1:0"), &log, defaults()) }()
+	address := waitUntilListening(t, &log)
+	assert.Contains(t, log.String(), `"msg":"cannot connect to redis"`)
+	health := func() (status int, body string) {
+		res, err := http.Get("http://" + address + "/healthz")
+		require.NoError(t, err)
+		defer func() { _ = res.Body.Close() }()
+		data, err := io.ReadAll(res.Body)
+		require.NoError(t, err)
+		return res.StatusCode, string(data)
+	}
+	status, body := health()
+	assert.Equal(t, http.StatusOK, status)
+	assert.JSONEq(t, `{"status":"degraded","version":"dev","components":{"database":"ok","redis":"down"}}`, body)
+
+	browser := testutil.NewBrowser(t, "http://localhost:8080", func() string { return "http://" + address + "/api" })
+	browser.SignIn("initial-secret")
+	id, credential := browser.Enroll("build-box")
+	machine := testutil.DialEdge(t, "http://"+address+"/api/edge/ws")
+	machine.Hello(id, credential)
+	testutil.Expect[*protocol.CommandsPending](machine)
+	adding := browser.Sending("POST", "/machines/"+id+"/projects", `{"path":"/a"}`)
+	found := json.RawMessage(`{"resolvedPath":"/a"}`)
+	machine.Send(&protocol.CommandResult{
+		Type: protocol.CommandResultTypeCommandResult, CommandID: testutil.Expect[*protocol.Command](machine).CommandID, OK: true, Result: &found,
+	})
+	project := testutil.Decode[protocol.Project](t, testutil.Receive(t, "the project", adding)).ID
+	session := testutil.Decode[protocol.Session](t, browser.Send("POST", "/projects/"+project+"/sessions", `{"agent":"codex","options":{}}`)).ID
+	page := browser.Connect()
+	page.Subscribe(session)
+	testutil.Pushed[protocol.SubscribedPush](page)
+	turn := testutil.Decode[protocol.PromptResponse](t, browser.Send("POST", "/sessions/"+session+"/prompt", `{"text":"hello"}`)).TurnID
+	assert.Equal(t, "user_message", testutil.Pushed[protocol.RecordPush](page).Record.Kind, "all else works")
+
+	come()
+	typing, err := json.Marshal(protocol.MessageDeltaEvent{Kind: protocol.MessageDeltaEventKindMessageDelta, MessageID: "m", Text: "typing"})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		machine.Send(&protocol.Live{Type: protocol.LiveTypeLive, SessionID: session, TurnID: turn, Event: typing})
+		return slices.ContainsFunc(page.Left(), func(got any) bool { _, live := got.(protocol.LivePush); return live })
+	}, 30*time.Second, 20*time.Millisecond, "no live content")
+	status, body = health()
+	assert.Equal(t, http.StatusOK, status)
+	assert.JSONEq(t, `{"status":"ok","version":"dev","components":{"database":"ok","redis":"ok"}}`, body)
+
+	cancel()
+	assert.Equal(t, 0, testutil.Receive(t, "the end of the program", exited), log.String())
 }
 
 func TestRun_DatabaseNewerThanProgram_TellsToUpgrade(t *testing.T) {

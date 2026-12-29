@@ -71,10 +71,52 @@ func TestRun_UnreachableDatabase_Exits1WithoutLeakingSecrets(t *testing.T) { // 
 func TestOpenRedis_ClientLibraryMessagesGoToTheStructuredLog(t *testing.T) {
 	logged := testutil.CaptureLog(t)
 
-	_, err := openRedis(context.Background(), "redis://127.0.0.1:1/0")
+	client, err := openRedis(context.Background(), "redis://127.0.0.1:1/0")
+	require.NoError(t, err)
+	defer func() { _ = client.Close() }()
 
-	require.ErrorContains(t, err, "connection refused")
 	assert.Contains(t, logged.String(), `"msg":"redis client"`)
+}
+
+// The server goes on without it, but nobody should have to guess what is missing.
+func TestOpenRedis_NobodyAnswers_SaysSoSoonAndWithoutTheURL(t *testing.T) {
+	silent := listen(t) // takes connections, and that is all
+	defer func() { _ = silent.Close() }()
+	for name, tc := range map[string]struct{ address, reason string }{
+		"refused": {"127.0.0.1:1", "connection refused"},
+		"silent":  {silent.Addr().String(), "timeout"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logged := testutil.CaptureLog(t)
+			begun := time.Now()
+			client, err := openRedis(context.Background(), "redis://leaked-user:super-secret@"+tc.address+"/7")
+			require.NoError(t, err)
+			defer func() { _ = client.Close() }()
+			assert.Less(t, time.Since(begun), 5*time.Second)
+
+			lines := strings.Split(strings.TrimSpace(logged.String()), "\n")
+			var entry struct{ Level, Msg, Impact, Remedy, Error string }
+			require.NoError(t, json.Unmarshal([]byte(lines[len(lines)-1]), &entry))
+			assert.Equal(t, "WARN", entry.Level)
+			assert.Equal(t, "cannot connect to redis", entry.Msg)
+			assert.Contains(t, entry.Impact, "the server starts without it")
+			assert.Contains(t, entry.Remedy, "NA_REDIS_URL")
+			assert.Contains(t, entry.Error, tc.reason)
+			for _, secret := range []string{"leaked-user", "super-secret", "redis://"} {
+				assert.NotContains(t, logged.String(), secret)
+			}
+		})
+	}
+}
+
+func TestOpenRedis_ToldToStop_IsNoReasonForAWarning(t *testing.T) {
+	logged := testutil.CaptureLog(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	client, err := openRedis(ctx, "redis://127.0.0.1:1/0")
+	require.NoError(t, err)
+	defer func() { _ = client.Close() }()
+	assert.NotContains(t, logged.String(), "cannot connect to redis")
 }
 
 // redisThatStops is a Redis that sends a message in two parts, the second one once

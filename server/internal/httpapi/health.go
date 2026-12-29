@@ -25,31 +25,37 @@ type healthBody struct {
 }
 
 // Health reports whether the server and what it depends on work. The checks are
-// listed by the name of the dependency.
-func Health(version string, checks map[string]Check) http.HandlerFunc {
+// listed by the name of the dependency. Without a required one the status is 503. The
+// server does its work without the optional ones, so nobody should take it for broken:
+// then the status is 200, and only the body says what is missing.
+func Health(version string, required, optional map[string]Check) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		body := healthBody{Status: "ok", Version: version, Components: map[string]string{}}
 		status := http.StatusOK
 
 		var mu sync.Mutex
 		var wg sync.WaitGroup
-		for name, check := range checks {
-			wg.Go(func() {
-				err := runCheck(r.Context(), check)
+		run := func(checks map[string]Check, statusWithout int) {
+			for name, check := range checks {
+				wg.Go(func() {
+					err := runCheck(r.Context(), check)
 
-				mu.Lock()
-				defer mu.Unlock()
-				if err == nil {
-					body.Components[name] = "ok"
-					return
-				}
-				// The reason goes to the log only: it can name internal addresses.
-				slog.Warn("health check failed", "component", name, "error", err)
-				body.Components[name] = "down"
-				body.Status = "degraded"
-				status = http.StatusServiceUnavailable
-			})
+					mu.Lock()
+					defer mu.Unlock()
+					if err == nil {
+						body.Components[name] = "ok"
+						return
+					}
+					// The reason goes to the log only: it can name internal addresses.
+					slog.Warn("health check failed", "component", name, "error", err)
+					body.Components[name] = "down"
+					body.Status = "degraded"
+					status = max(status, statusWithout)
+				})
+			}
 		}
+		run(required, http.StatusServiceUnavailable)
+		run(optional, http.StatusOK)
 		wg.Wait()
 
 		httpx.WriteJSON(w, status, body)
