@@ -610,6 +610,7 @@ var goTypes = map[string]any{
 	"ApprovalTimelineRecord":     protocol.TimelineRecord{},
 	"CancelCommand":              protocol.Command{},
 	"CancelParams":               protocol.CancelParams{},
+	"CancelRequest":              protocol.CancelRequest{},
 	"ChangePasswordRequest":      protocol.ChangePasswordRequest{},
 	"CheckDirCommand":            protocol.Command{},
 	"CheckDirParams":             protocol.CheckDirParams{},

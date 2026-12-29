@@ -1,0 +1,23 @@
+{
+  "you": "你",
+  "agent": "Codex",
+  "live": "实时文字",
+  "result": "最终结论",
+  "progress": "过程",
+  "empty": "还没有消息",
+  "emptyHint": "发送第一条消息，开始这个会话。",
+  "history": "会话记录",
+  "truncated": "内容过长，已截断",
+  "expand": "展开全文",
+  "collapse": "收起全文",
+  "plain": "长内容按原文显示",
+  "completed": "回合完成",
+  "failed": "回合失败",
+  "cancelled": "已取消",
+  "rejected": "已拒绝，agent 停下了",
+  "interrupted": "回合中断",
+  "notice": "提示",
+  "minutes": "用时 {{minutes}} 分 {{seconds}} 秒",
+  "seconds": "用时 {{seconds}} 秒",
+  "image": "未加载图片"
+}

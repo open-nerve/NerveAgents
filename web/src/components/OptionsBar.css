@@ -1,0 +1,42 @@
+.options-bar {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(min(146px, 100%), 1fr));
+}
+.dialog .options-bar {
+  margin-top: 18px;
+  grid-template-columns: 1fr;
+}
+.option-field {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.option-field label {
+  display: block;
+  font-weight: 550;
+  font-size: 0.92rem;
+}
+.option-field select {
+  display: block;
+  width: 100%;
+  height: 40px;
+  padding: 0 10px;
+  background-color: white;
+  color: inherit;
+  border: 1px solid #bcccca;
+  border-radius: 8px;
+  margin-top: 5px;
+  font: inherit;
+  font-weight: 400;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+.option-field select:disabled {
+  opacity: 0.68;
+  cursor: not-allowed;
+}
+.option-field small {
+  display: block;
+  margin-top: 5px;
+  line-height: 1.45;
+}

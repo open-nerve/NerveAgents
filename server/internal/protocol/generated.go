@@ -328,6 +328,12 @@ type CancelParams struct {
 	TurnID string `json:"turnId"`
 }
 
+// 只取消用户看到的这一回合。旧客户端可以省略整个请求正文，仍按当前回合处理。
+type CancelRequest struct {
+	// ExpectedTurnID corresponds to the JSON schema field "expectedTurnId".
+	ExpectedTurnID string `json:"expectedTurnId"`
+}
+
 type ChangePasswordRequest struct {
 	// CurrentPassword corresponds to the JSON schema field "currentPassword".
 	CurrentPassword string `json:"currentPassword"`
@@ -982,6 +988,9 @@ type PromptParams struct {
 }
 
 type PromptRequest struct {
+	// 网页发送时确认的会话选项。中心将其与实际准备下发的选项逐项核对。旧客户端可省略。
+	ExpectedOptions *ChosenOptions `json:"expectedOptions,omitempty,omitzero"`
+
 	// Text corresponds to the JSON schema field "text".
 	Text string `json:"text"`
 }

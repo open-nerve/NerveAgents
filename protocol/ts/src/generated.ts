@@ -826,11 +826,21 @@ export interface RecordPage {
   hasMore: boolean
 }
 export interface PromptRequest {
+  /**
+   * 网页发送时确认的会话选项。中心将其与实际准备下发的选项逐项核对。旧客户端可省略。
+   */
+  expectedOptions?: ChosenOptions
   text: string
 }
 export interface PromptResponse {
   turnId: string
   commandId: string
+}
+/**
+ * 只取消用户看到的这一回合。旧客户端可以省略整个请求正文，仍按当前回合处理。
+ */
+export interface CancelRequest {
+  expectedTurnId: string
 }
 /**
  * 取消和回答审批的响应，不等边缘执行完；之后的进展看 command 事件

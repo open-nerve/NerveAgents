@@ -1,0 +1,12 @@
+{
+  "expect": {
+    "keyword": "minLength",
+    "path": "/expectedOptions/mode"
+  },
+  "value": {
+    "text": "修一下测试",
+    "expectedOptions": {
+      "mode": ""
+    }
+  }
+}

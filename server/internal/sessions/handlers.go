@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -100,11 +101,30 @@ func (s *Service) handlePrompt(w http.ResponseWriter, r *http.Request, id string
 	if err != nil {
 		return nil, err
 	}
-	return s.prompt(r.Context(), id, req.Text)
+	return s.prompt(r.Context(), id, req)
 }
 
-func (s *Service) handleCancel(_ http.ResponseWriter, r *http.Request, id string) (any, error) {
-	return s.cancel(r.Context(), id)
+func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request, id string) (any, error) {
+	data, err := httpx.ReadBytes(w, r)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 { // Older clients sent no body at all.
+		return s.cancel(r.Context(), id, nil)
+	}
+	req, err := httpx.DecodeBody[protocol.CancelRequest]("CancelRequest", data)
+	if err != nil {
+		return nil, err
+	}
+	// The protocol strips U+0000. Never let that turn a different id into a match.
+	var original protocol.CancelRequest
+	if err := json.Unmarshal(data, &original); err != nil {
+		return nil, err
+	}
+	if req.ExpectedTurnID != original.ExpectedTurnID {
+		return nil, apierr.New(protocol.ErrorCodeInvalidRequest, "a turn id cannot contain U+0000")
+	}
+	return s.cancel(r.Context(), id, &req.ExpectedTurnID)
 }
 
 func (s *Service) handleAnswer(w http.ResponseWriter, r *http.Request, id string) (any, error) {

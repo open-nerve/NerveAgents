@@ -1,0 +1,243 @@
+.page-heading,
+.box-title,
+.back,
+.actions,
+.status-badge {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.page-heading {
+  justify-content: space-between;
+  gap: 18px;
+  margin-bottom: 26px;
+  flex-wrap: wrap;
+}
+.page-heading .muted {
+  margin-top: 7px;
+}
+.page-heading .box-title {
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.page-heading h1 {
+  min-width: 0;
+}
+.page-heading .btn {
+  flex-shrink: 0;
+}
+.back {
+  display: inline-flex;
+  font-size: 0.93rem;
+  color: var(--muted);
+  gap: 7px;
+  margin-bottom: 22px;
+}
+.back:hover {
+  color: var(--accent);
+}
+.actions {
+  gap: 8px;
+}
+.btn.destructive,
+.field-error {
+  color: var(--danger);
+}
+.field-error {
+  display: block;
+  font-size: 0.85rem;
+  font-weight: 400;
+  margin-top: 6px;
+}
+.dialog label input {
+  margin-top: 7px;
+}
+.machine-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(440px, 100%), 1fr));
+  gap: 18px;
+}
+.machine-list li {
+  position: relative;
+  transition:
+    box-shadow 0.18s,
+    border-color 0.18s;
+}
+.machine-list li:has(a:hover),
+.machine-list li:focus-within {
+  border-color: #72aa9e;
+  box-shadow: 0 4px 16px #0d40390d;
+}
+.machine-list h2 {
+  flex: 1;
+  min-width: 0;
+}
+.machine-list h2 a::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius);
+}
+.machine-list h2 a:focus-visible {
+  outline: none;
+}
+.machine-list h2 a:focus-visible::after {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+.box {
+  padding: 23px 24px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.machine-icon,
+.empty-art {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--weak);
+  color: var(--accent);
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  flex-shrink: 0;
+}
+.empty-art {
+  width: 72px;
+  height: 72px;
+  border-radius: 22px;
+  margin-bottom: 8px;
+}
+.machine-empty {
+  min-height: 360px;
+  background: radial-gradient(ellipse at top, #edfaf669, transparent 60%), white;
+}
+.machine-empty p {
+  max-width: 28em;
+  line-height: 1.75;
+  text-wrap: balance;
+}
+.machine-empty .btn {
+  margin-top: 10px;
+}
+.machine-empty .prerequisite {
+  font-size: 0.84rem;
+}
+.status-badge {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 7px;
+  font-size: 0.81rem;
+  font-weight: 550;
+  padding: 4px 10px;
+  color: var(--muted);
+  background: #f1f4f4;
+  border-radius: 20px;
+}
+.status-badge.online {
+  color: #046248;
+  background: #e2f7ef;
+}
+.status-badge.needs_upgrade {
+  color: var(--warning);
+  background: #fff3d9;
+}
+.status-badge .dot.needs_upgrade {
+  background: #ce830a;
+}
+.facts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+.facts:not(.detailed) {
+  margin-top: 21px;
+  padding-top: 18px;
+  border-top: 1px solid #e7eeed;
+}
+.facts:not(.detailed) > div:nth-child(4) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  grid-column: 1 / -1;
+  gap: 4px 12px;
+  font-size: 0.88rem;
+}
+.facts:not(.detailed) > div:nth-child(4) dt {
+  margin: 0;
+}
+.facts.detailed {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+.facts dt {
+  font-size: 0.85rem;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.facts dd {
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+.facts small {
+  display: block;
+  font-weight: 400;
+  color: var(--warning);
+  margin-top: 4px;
+}
+.caution,
+.upgrade {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 12px 14px;
+  border-radius: 9px;
+  color: var(--warning);
+  background: #fff5de;
+  font-size: 0.92rem;
+  overflow-wrap: anywhere;
+}
+.caution svg,
+.upgrade svg {
+  margin-top: 2px;
+}
+.box .caution,
+.upgrade {
+  margin-top: 20px;
+}
+.upgrade code {
+  position: relative;
+  user-select: all;
+  display: inline-block;
+  padding: 2px 6px;
+  margin-top: 4px;
+  border-radius: 4px;
+  color: #51300c;
+  background: #fae8be;
+}
+@media (max-width: 960px) {
+  .facts.detailed {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 580px) {
+  .facts,
+  .facts.detailed {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .box {
+    padding: 18px;
+  }
+  .machine-list .box-title {
+    gap: 9px;
+  }
+  .machine-list .box-title > svg {
+    display: none;
+  }
+  .machine-list h2 {
+    font-size: 1.1rem;
+  }
+  .page-heading {
+    gap: 14px;
+    margin-bottom: 20px;
+  }
+}

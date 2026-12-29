@@ -1,0 +1,19 @@
+{
+  "title": "Sessions",
+  "empty": "No sessions yet",
+  "hint": "Start a session and choose a model to give Codex a task.",
+  "offlineHint": "You can start a session in this project when the machine is ready.",
+  "untitled": "Untitled session",
+  "rename": "Edit session title",
+  "label": "Session title",
+  "confirm": "Delete “{{title}}”?",
+  "impact": "This permanently deletes the session and all its records from the center. Project files and native Codex history stay on the machine.",
+  "createdAt": "Created {{time}}",
+  "running": "Running",
+  "approval": "Awaiting approval",
+  "unknown": "Status unknown",
+  "pages": "Session pages",
+  "range": "{{start}}–{{end}} of {{total}}",
+  "previous": "Previous",
+  "next": "Next"
+}

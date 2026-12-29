@@ -1,5 +1,53 @@
 {
+  "brand": "NerveAgents",
+  "common": {
+    "loading": "Loading…",
+    "retry": "Retry",
+    "close": "Close",
+    "cancel": "Cancel",
+    "save": "Save",
+    "saving": "Saving…",
+    "remove": "Remove",
+    "rename": "Rename",
+    "delete": "Delete",
+    "back": "Back",
+    "copy": "Copy",
+    "copied": "Copied",
+    "network": "Cannot reach the server",
+    "networkImpact": "The latest data is unavailable.",
+    "networkAction": "Check your network and server, then try again.",
+    "wait": "Try again in {{seconds}} seconds.",
+    "nameHint": "Use 1 to 200 characters without control characters."
+  },
+  "nav": {
+    "machines": "Machines",
+    "settings": "Settings",
+    "online": "Connected",
+    "connecting": "Connecting",
+    "reconnecting": "Connection lost. Reconnecting…",
+    "language": "Switch to Chinese",
+    "switch": "中文",
+    "skip": "Skip to content",
+    "notFound": "Page not found",
+    "home": "Back to machines"
+  },
   "login": {
-    "title": "Sign in"
+    "title": "Sign in",
+    "password": "Password",
+    "placeholder": "Enter your password",
+    "show": "Show password",
+    "hide": "Hide password",
+    "subheading": "Enter your server password to open your workspace.",
+    "busy": "Signing in…",
+    "line1": "Your machines.",
+    "line2": "One workspace.",
+    "caption": "Run Codex on your machines, follow its progress and review requests from anywhere.",
+    "eyebrow": "Self-hosted workspace"
+  },
+  "scope": {
+    "title": "Personal use",
+    "text": "Use NerveAgents to manage your own development machines. Do not share this account with a company or team.",
+    "note": "Anyone signed in can send tasks to all connected machines. Keep your password private.",
+    "accept": "Got it"
   }
 }

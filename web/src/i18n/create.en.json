@@ -1,0 +1,15 @@
+{
+  "viewList": "View sessions",
+  "open": "New session",
+  "hint": "Codex · {{project}}",
+  "submit": "Create",
+  "saving": "Creating…",
+  "check": "Check the session list before trying to create another session.",
+  "model": "Model",
+  "effort": "Effort",
+  "mode": "Mode",
+  "unavailable": "{{value}} (unavailable)",
+  "missing": "An option is no longer available. Choose a replacement.",
+  "defaults": "No options are available on this machine. Codex will use its defaults.",
+  "disclaimer": "The mode controls what Codex can do. Review it before creating the session."
+}

@@ -1,0 +1,73 @@
+.project-list {
+  margin-top: 36px;
+}
+.project-list header,
+.project-list li a,
+.project-directory {
+  display: flex;
+  gap: 15px;
+  align-items: center;
+}
+.project-list header {
+  justify-content: space-between;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+.project-reason {
+  margin-bottom: 12px;
+}
+.project-list .empty {
+  gap: 8px;
+  padding-block: 44px;
+}
+.project-list li + li {
+  border-top: 1px solid var(--border);
+}
+.project-list li a {
+  padding: 18px 22px;
+  border-radius: var(--radius);
+  color: var(--accent);
+}
+.project-list li a > div {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+}
+.project-list li a:hover {
+  background: #eff9f7;
+}
+.project-path {
+  display: block;
+  margin-top: 4px;
+  font-size: 0.92rem;
+  color: var(--muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+}
+.project-back {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.project-directory {
+  padding: 17px 22px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+.project-directory span {
+  color: var(--muted);
+}
+.project-directory .project-path {
+  margin-top: 0;
+  color: var(--text);
+  user-select: all;
+}
+.caution .project-path {
+  margin-top: 10px;
+  color: var(--warning);
+}
+.dialog textarea[name='path'] {
+  margin-top: 7px;
+  font-weight: 400;
+  resize: vertical;
+}
