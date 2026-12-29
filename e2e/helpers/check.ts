@@ -96,7 +96,14 @@ async function checkTimelines(s: Stack): Promise<string[]> {
   const all: string[] = []
   for (const { id, native } of sessions) {
     const records = await s.api.records(id)
-    checkTurns(records)
+    const lost = s.afterBackup?.sessionId === id ? s.afterBackup.prompt : undefined
+    if (lost) {
+      // 只有恢复到旧备份时才会出现一个没有开头的回合。逐项核对它，其余回合照常检查。
+      expect(records.filter((r) => r.turnId === lost.turnId)).toMatchObject([
+        { kind: 'turn_end', body: { reason: 'interrupted' } },
+      ])
+      checkTurns(records.filter((r) => r.turnId !== lost.turnId))
+    } else checkTurns(records)
     checkPushed(s.api, id, records)
     const reasons = reasonsOf(records)
     /** 没有交到 agent 手里，它的历史里也就没有：没做成，或者正要交的时候边缘程序被杀 */
@@ -107,6 +114,7 @@ async function checkTimelines(s: Stack): Promise<string[]> {
       return /^(failed|cancelled)$/.test(reason) || (reason === 'interrupted' && !hasAnswer)
     }
     const shown = records.flatMap((record): Said[] => {
+      if (lost && record.turnId === lost.turnId) return [{ who: 'user', text: lost.body.text }]
       if (record.kind === 'agent_message') {
         const interrupted = reasons.get(record.turnId) === 'interrupted'
         return [{ who: 'agent', messageId: record.messageId, interrupted, ...record.body }]
