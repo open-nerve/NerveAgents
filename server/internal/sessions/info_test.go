@@ -4,6 +4,7 @@ package sessions_test
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -59,6 +60,7 @@ func TestInfo_Title_IsStoredAsANameIs(t *testing.T) {
 
 func TestInfo_TitleOfTheUser_IsKept(t *testing.T) {
 	s := newSite(t, sessions.Options{})
+	s.begun()
 	s.Execute(`UPDATE session SET title = 'mine', title_by_user = true`)
 	both := titled(s.session, "a secret title")
 	chosen := options("m1", "", "")
@@ -70,6 +72,7 @@ func TestInfo_TitleOfTheUser_IsKept(t *testing.T) {
 
 func TestInfo_Options_ReplaceWhatIsChosen(t *testing.T) {
 	s := newSite(t, sessions.Options{})
+	s.begun()
 	s.Execute(`UPDATE session SET chosen_options = '{"model":"m0","effort":"high"}'`)
 	report := func(o protocol.SessionOptions) []string {
 		return s.pushes(func() { require.NoError(t, s.info(protocol.SessionInfo{SessionID: s.session, Options: &o})) })
@@ -92,6 +95,49 @@ func TestInfo_Options_ReplaceWhatIsChosen(t *testing.T) {
 
 	assert.Equal(t, []string{"session idle"}, report(options("", "", "")))
 	assert.JSONEq(t, `{}`, string(s.row().ChosenOptions))
+}
+
+// Such a choice is only stored, so the machine cannot know it. What it reports is older: the
+// first message was cancelled while the agent was being started. That one stays open, and
+// after each reconnect the machine reports its options again.
+func TestInfo_Options_TheAgentDoesNotHaveTheSession_TheUserHasChosen(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	first, _ := s.said("a secret question")
+	require.Equal(t, http.StatusAccepted, s.Send("POST", s.path("/cancel"), "").Code)
+	s.fail(first.CommandID, because(protocol.ErrorCodeNoTurnInProgress))
+	require.Equal(t, http.StatusOK, s.choose("mode", "ask").Code)
+	s.reconnect()
+
+	offered := options("m1", "low", "auto")
+	report := func() { require.NoError(t, s.info(protocol.SessionInfo{SessionID: s.session, Options: &offered})) }
+	mine := protocol.ChosenOptions{Mode: ptr("ask")}
+	assert.Equal(t, []string{"session idle"}, s.pushes(report))
+	pushed := last[protocol.SessionPush](s).Session
+	assert.Equal(t, &offered, pushed.Options, "the pages can offer that now")
+	assert.Equal(t, mine, pushed.ChosenOptions)
+	assert.Empty(t, s.pushes(report), "nothing new")
+
+	_, params := s.said("another secret question")
+	assert.Nil(t, params.NativeSessionID)
+	assert.Equal(t, mine, params.Options)
+}
+
+// Here the report is newer than the choice, which is on its way to the agent.
+func TestInfo_Options_DuringTheFirstTurn_ReplaceWhatIsChosen(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	require.Equal(t, http.StatusOK, s.choose("mode", "gone").Code)
+	first, _ := s.said("a secret question")
+	offered := options("m1", "low", "auto")
+	assert.Equal(t, []string{"session running"}, s.pushes(func() {
+		require.NoError(t, s.info(protocol.SessionInfo{SessionID: s.session, Options: &offered}))
+	}))
+	selected := protocol.ChosenOptions{Model: ptr("m1"), Effort: ptr("low"), Mode: ptr("auto")}
+	assert.Equal(t, selected, last[protocol.SessionPush](s).Session.ChosenOptions)
+
+	s.fail(first.CommandID, because(protocol.ErrorCodeOptionInvalid))
+	_, params := s.said("another secret question")
+	assert.Nil(t, params.NativeSessionID)
+	assert.Equal(t, selected, params.Options, "or it would be refused again")
 }
 
 func TestInfo_NothingNew_ChangesAndPushesNothing(t *testing.T) {

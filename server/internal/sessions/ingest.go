@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -173,14 +174,14 @@ func (c *change) reportedTime(text string) time.Time {
 // far as they are new. It is never confirmed, so whatever cannot be stored is only
 // logged. An error means that the database does not work.
 func (s *Service) Info(ctx context.Context, machineID string, m *protocol.SessionInfo) error {
-	err := s.write(ctx, machineID, m.SessionID, func(ctx context.Context, c *change, _ dbgen.Session) error {
+	err := s.write(ctx, machineID, m.SessionID, func(ctx context.Context, c *change, before dbgen.Session) error {
 		if m.Title != nil {
 			if err := c.reportTitle(ctx, *m.Title); err != nil {
 				return err
 			}
 		}
 		if m.Options != nil {
-			return c.setOptions(ctx, *m.Options)
+			return c.reportOptions(ctx, before, *m.Options)
 		}
 		return nil
 	})
@@ -209,6 +210,26 @@ func (c *change) reportTitle(ctx context.Context, title string) error {
 	return nil
 }
 
+// reportOptions takes the options from the agent.
+//
+// While the agent does not have the session, and no turn is starting, a choice of the user
+// is only stored, see changeOption. The machine cannot know it, so what it reports is
+// older, and must not replace the choice: a mode that allows more could come back without
+// anybody noticing. During the first turn the report is the newer one, such as that of the
+// options that there are in place of one that the agent has refused.
+func (c *change) reportOptions(ctx context.Context, before dbgen.Session, offered protocol.SessionOptions) error {
+	if before.NativeSessionID == nil {
+		active, err := c.activeTurn(ctx)
+		if err != nil {
+			return err
+		}
+		if active == nil {
+			return c.storeOptions(ctx, offered, before.ChosenOptions)
+		}
+	}
+	return c.setOptions(ctx, offered)
+}
+
 // setOptions stores what the agent offers now. What it has selected becomes the
 // choice of the user, as changing one option can change others; an option that it
 // does not have any more is not chosen either.
@@ -219,13 +240,17 @@ func (c *change) setOptions(ctx context.Context, offered protocol.SessionOptions
 		}
 		return &option.Current
 	}
-	options, err := protocol.Marshal(offered)
-	if err != nil {
-		return err
-	}
 	chosen, err := protocol.Marshal(protocol.ChosenOptions{
 		Model: selected(offered.Model), Effort: selected(offered.Effort), Mode: selected(offered.Mode),
 	})
+	if err != nil {
+		return err
+	}
+	return c.storeOptions(ctx, offered, chosen)
+}
+
+func (c *change) storeOptions(ctx context.Context, offered protocol.SessionOptions, chosen json.RawMessage) error {
+	options, err := protocol.Marshal(offered)
 	if err != nil {
 		return err
 	}
