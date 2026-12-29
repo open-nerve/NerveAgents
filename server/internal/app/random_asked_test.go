@@ -219,7 +219,8 @@ func (r *round) checkFirstChoices(journal testutil.SimJournal, living []string) 
 			for _, o := range r.of(session, doPrompt, doAsk) {
 				if result := journal.Results[id]; o.what == params.Text {
 					reports := slices.ContainsFunc(journal.Done, func(d testutil.SimDone) bool { return d.CommandID == id }) ||
-						result != nil && result.Error != nil && result.Error.Code == protocol.ErrorCodeOptionInvalid
+						result != nil && result.Error != nil &&
+							(result.Error.Code == protocol.ErrorCodeOptionInvalid || result.Error.Code == protocol.ErrorCodeNoTurnInProgress)
 					prompts[session] = append(prompts[session], first{o, params.Options, reports})
 				}
 			}

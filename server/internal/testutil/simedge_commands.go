@@ -147,7 +147,13 @@ func (p *simProgram) prompt(s *simSession, waiting *simPrompt, c *protocol.Comma
 		delete(s.waiting, params.TurnID)
 		options, refused := offered(params.Options)
 		switch {
-		case s.gone, waiting.cancelled:
+		case s.gone:
+			p.refuse(c.CommandID, protocol.ErrorCodeNoTurnInProgress)
+		case waiting.cancelled:
+			if !s.open && refused == "" { // the agent was being started for it, and stays
+				s.open = true
+				p.inform(s, options)
+			}
 			p.refuse(c.CommandID, protocol.ErrorCodeNoTurnInProgress)
 		case s.turn != nil:
 			p.refuse(c.CommandID, protocol.ErrorCodeTurnInProgress)

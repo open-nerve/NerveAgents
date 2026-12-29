@@ -402,6 +402,14 @@ func TestSimEdge_ACancelOvertakesItsPrompt(t *testing.T) {
 	assert.Equal(t, "no_turn_in_progress", resultCode(s.result(prompt)))
 	assert.Empty(t, e.Journal().Records)
 	assert.Len(t, e.Journal().Done, 1, "the cancel, but no turn")
+
+	// The agent was being started by then. It stays, so its options are reported again.
+	assert.Len(t, passed[*protocol.SessionInfo](s), 1)
+	for range 2 {
+		s.hangUp()
+		s.accept()
+		assert.Equal(t, "s1", until[*protocol.SessionInfo](s).SessionID)
+	}
 }
 
 func TestSimEdge_OneTurnAtATime(t *testing.T) {
