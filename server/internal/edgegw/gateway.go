@@ -92,8 +92,8 @@ type Options struct {
 type Gateway struct {
 	handler   Handler
 	options   Options
-	refused   logLimit // for connections that are not accepted, which anybody can cause
-	unchecked logLimit // for those that the server failed to check, which must not get lost among them
+	refused   logsafe.Limit // for connections that are not accepted, which anybody can cause
+	unchecked logsafe.Limit // for those that the server failed to check, which must not get lost among them
 
 	mu       sync.Mutex // never held during a callback
 	machines map[string]*machine
@@ -107,7 +107,7 @@ type Gateway struct {
 // ends, which costs little: there are only as many as have ever been accepted.
 type machine struct {
 	id      string
-	ignored logLimit
+	ignored logsafe.Limit
 
 	// Guarded by Gateway.mu.
 	online bool

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/open-nerve/nerveagents/server/internal/httpx"
+	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 )
 
 // checkTimeout is how long one dependency check may take.
@@ -29,6 +30,12 @@ type healthBody struct {
 // server does its work without the optional ones, so nobody should take it for broken:
 // then the status is 200, and only the body says what is missing.
 func Health(version string, required, optional map[string]Check) http.HandlerFunc {
+	limits := map[string]*logsafe.Limit{} // anybody can ask, as often as they like
+	for _, checks := range []map[string]Check{required, optional} {
+		for name := range checks {
+			limits[name] = new(logsafe.Limit)
+		}
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		body := healthBody{Status: "ok", Version: version, Components: map[string]string{}}
 		status := http.StatusOK
@@ -47,7 +54,9 @@ func Health(version string, required, optional map[string]Check) http.HandlerFun
 						return
 					}
 					// The reason goes to the log only: it can name internal addresses.
-					slog.Warn("health check failed", "component", name, "error", err)
+					if skipped, ok := limits[name].Allow(); ok {
+						slog.Warn("health check failed", "component", name, "error", logsafe.Error(err), "not_logged", skipped)
+					}
 					body.Components[name] = "down"
 					body.Status = "degraded"
 					status = max(status, statusWithout)

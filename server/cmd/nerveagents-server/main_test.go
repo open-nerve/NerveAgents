@@ -75,7 +75,10 @@ func TestOpenRedis_ClientLibraryMessagesGoToTheStructuredLog(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = client.Close() }()
 
-	assert.Contains(t, logged.String(), `"msg":"redis client"`)
+	assert.Eventually(t, func() bool { // another test may have used up this second
+		_ = client.Ping(t.Context()).Err()
+		return len(logged.Lines(t, "redis client")) > 0
+	}, 20*time.Second, time.Millisecond)
 }
 
 // The server goes on without it, but nobody should have to guess what is missing.
@@ -171,6 +174,17 @@ func redisThatStops(t *testing.T, first, second string, proceed <-chan struct{})
 // something else, and logs what it cannot understand by itself.
 func TestOpenRedis_AMessageIsCutInHalf_TheLibraryDoesNotLogIt(t *testing.T) {
 	logged := testutil.CaptureLog(t)
+	begun := time.Now()
+	// Again if another test has used up this second of the log.
+	for !strings.Contains(logged.String(), "push: error reading push notification") {
+		require.Less(t, time.Since(begun), 20*time.Second, "the library has nothing to say")
+		receiveCutInHalf(t)
+	}
+	assert.NotContains(t, logged.String(), "secret")
+}
+
+func receiveCutInHalf(t *testing.T) {
+	t.Helper()
 	proceed := make(chan struct{})
 	client, err := openRedis(t.Context(), "redis://"+redisThatStops(t, "secret-1", ">secret-2", proceed))
 	require.NoError(t, err)
@@ -186,8 +200,6 @@ func TestOpenRedis_AMessageIsCutInHalf_TheLibraryDoesNotLogIt(t *testing.T) {
 	message, err := channel.ReceiveTimeout(t.Context(), 10*time.Second)
 	require.NoError(t, err)
 	assert.Equal(t, "whole", message.(*redis.Message).Payload, "the library has only logged that something is wrong")
-	assert.Contains(t, logged.String(), "push: error reading push notification")
-	assert.NotContains(t, logged.String(), "secret")
 }
 
 func TestOpenRedis_InvalidURL_ErrorHidesPassword(t *testing.T) { // 重点检查 2

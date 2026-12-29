@@ -185,7 +185,7 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 	})
 }
 
-func init() { redis.SetLogger(logsafe.RedisLogger{}) }
+func init() { redis.SetLogger(&logsafe.RedisLogger{}) }
 
 const fixRedis = "check that Redis is running and reachable and that NA_REDIS_URL is correct"
 

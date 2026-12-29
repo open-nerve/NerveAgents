@@ -137,11 +137,11 @@ func (c *conn) receiveHello() *protocol.Hello {
 
 // refuse logs why a connection is not accepted. As anybody can connect, all of
 // them share the limit.
-func (c *conn) refuse(limit *logLimit, machineID string, reason error) {
+func (c *conn) refuse(limit *logsafe.Limit, machineID string, reason error) {
 	if !ids.Valid(machineID) {
 		machineID = "unknown" // it could be any text
 	}
-	if skipped, ok := limit.allow(); ok {
+	if skipped, ok := limit.Allow(); ok {
 		slog.Warn("a machine cannot connect", "machine", machineID, "connection", c.id,
 			"reason", logsafe.Error(reason), "not_logged", skipped)
 	}
@@ -303,7 +303,7 @@ func (c *conn) receive() (protocol.EdgeToCenter, error) {
 }
 
 func (c *conn) ignore(data []byte, size int64, reason string) {
-	if skipped, ok := c.machine.ignored.allow(); ok {
+	if skipped, ok := c.machine.ignored.Allow(); ok {
 		slog.Warn("a message of a machine is ignored", "machine", c.machine.id, "connection", c.id,
 			"kind", kindOf(data), "size", size, "reason", reason, "not_logged", skipped)
 	}

@@ -1,5 +1,6 @@
-// Package logsafe turns errors into texts for the log. The log must not contain
-// what people write, but the texts of database errors quote it.
+// Package logsafe keeps the log harmless. It turns errors into texts for it: the log
+// must not contain what people write, but the texts of database errors quote it. And
+// it limits the lines that anybody can cause.
 package logsafe
 
 import (

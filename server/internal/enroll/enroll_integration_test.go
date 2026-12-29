@@ -451,9 +451,25 @@ func TestSecrets_AreNeitherStoredNorLoggedNorPushed(t *testing.T) {
 		assert.NotContains(t, everything, secret)
 		assert.NotContains(t, everything, hex.EncodeToString([]byte(secret)), "as bytes")
 	}
-	// What has failed is logged, by its code.
-	assert.Contains(t, s.log.String(), string(protocol.ErrorCodeEnrollCodeUsed))
-	assert.Contains(t, s.log.String(), string(protocol.ErrorCodeEnrollCodeInvalid))
+}
+
+// Anybody can try codes, as often as they like.
+func TestLog_RefusedCodes_AreLimitedAndCounted(t *testing.T) {
+	s := newSite(t, publicURL)
+	const message = "a machine could not enrol"
+	begun, refused := time.Now(), 0
+	for ; len(s.log.Lines(t, message)) < 3; refused++ {
+		require.Less(t, time.Since(begun), 20*time.Second, "no third line")
+		requireError(t, s.redeem("x"), 409, protocol.ErrorCodeEnrollCodeInvalid)
+	}
+	assert.GreaterOrEqual(t, time.Since(begun), 2*time.Second, "one line a second")
+	counted := 0
+	for _, line := range s.log.Lines(t, message) {
+		counted += 1 + int(line["not_logged"].(float64))
+		delete(line, "not_logged")
+		assert.Equal(t, map[string]any{"level": "INFO", "msg": message, "error": "enroll_code_invalid"}, line)
+	}
+	assert.Equal(t, refused, counted, "none is missing")
 }
 
 // What the machine says about itself is cut, not refused.

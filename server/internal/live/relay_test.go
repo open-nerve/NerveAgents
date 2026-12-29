@@ -30,7 +30,7 @@ const (
 )
 
 // The messages of the library count too, as in the real server.
-func init() { redis.SetLogger(logsafe.RedisLogger{}) }
+func init() { redis.SetLogger(&logsafe.RedisLogger{}) }
 
 // eager tries again very soon.
 func eager() limits {

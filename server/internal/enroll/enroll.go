@@ -16,6 +16,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/ids"
+	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/machines"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/store"
@@ -32,6 +33,8 @@ type Service struct {
 	publicURL string
 	now       func() time.Time
 	machines  *machines.Service
+
+	refused logsafe.Limit // for the codes that do not work, which anybody can try
 }
 
 // New returns a Service for the server that machines reach at publicURL, a valid
@@ -117,8 +120,10 @@ func (s *Service) Redeem(ctx context.Context, req protocol.EnrollRequest) (proto
 	response, err := s.redeem(ctx, req)
 	var refused *apierr.Error
 	if errors.As(err, &refused) {
-		// The code of the error only: all else is secret, or text from outside.
-		slog.Info("a machine could not enrol", "error", refused.Code)
+		if skipped, ok := s.refused.Allow(); ok {
+			// The code of the error only: all else is secret, or text from outside.
+			slog.Info("a machine could not enrol", "error", refused.Code, "not_logged", skipped)
+		}
 	}
 	return response, err
 }

@@ -5,18 +5,41 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 
 	"github.com/open-nerve/nerveagents/server/internal/httpapi"
+	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
 
 func get(h http.Handler, path string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 	return rec
+}
+
+// Anybody can ask, as often as they like.
+func TestHealthz_ManyFailures_AreOneLineASecondForEachComponent(t *testing.T) {
+	log := testutil.CaptureLog(t)
+	synctest.Test(t, func(*testing.T) {
+		h := httpapi.Health("0.1.0-test", checks{"database": down}, checks{"redis": down})
+		for range 300 {
+			get(h, "/healthz")
+		}
+		time.Sleep(time.Second)
+		get(h, "/healthz")
+	})
+	for _, component := range []string{"database", "redis"} {
+		lines := slices.DeleteFunc(log.Lines(t, "health check failed"), func(line map[string]any) bool { return line["component"] != component })
+		assert.Equal(t, []map[string]any{
+			{"level": "WARN", "msg": "health check failed", "component": component, "error": "dial tcp 10.0.0.5:6379: connection refused", "not_logged": 0.0},
+			{"level": "WARN", "msg": "health check failed", "component": component, "error": "dial tcp 10.0.0.5:6379: connection refused", "not_logged": 299.0},
+		}, lines)
+	}
 }
 
 type checks = map[string]httpapi.Check

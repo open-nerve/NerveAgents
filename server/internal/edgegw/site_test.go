@@ -232,16 +232,9 @@ func (s *site) received() []protocol.EdgeToCenter {
 }
 
 // logged returns the lines of the log with this message.
-func (s *site) logged(message string) (lines []map[string]any) {
+func (s *site) logged(message string) []map[string]any {
 	s.t.Helper()
-	for text := range strings.Lines(s.log.String()) {
-		var line map[string]any
-		require.NoError(s.t, json.Unmarshal([]byte(text), &line))
-		if line["msg"] == message {
-			lines = append(lines, line)
-		}
-	}
-	return lines
+	return s.log.Lines(s.t, message)
 }
 
 // disconnections waits until n connections of machines have ended, and returns

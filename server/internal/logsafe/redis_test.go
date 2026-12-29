@@ -56,12 +56,15 @@ func TestRedis_KeepsWhatHappened_NotTheContent(t *testing.T) {
 
 func TestRedisLogger_LeavesOutWhatCouldBeContent(t *testing.T) {
 	log := testutil.CaptureLog(t)
-	logger := logsafe.RedisLogger{}
-	logger.Printf(t.Context(), "conn[%d] after %s, %d attempts, %v: %v",
+	printf := func(format string, args ...any) {
+		var logger logsafe.RedisLogger // a new one, as each is limited
+		logger.Printf(t.Context(), format, args...)
+	}
+	printf("conn[%d] after %s, %d attempts, %v: %v",
 		uint64(7), 2*time.Second, 5, true, errors.New("can't parse \"secret\""))
-	logger.Printf(t.Context(), "%s and %q and %+v", "secret", []byte("secret"), struct{ Text string }{"secret"})
-	logger.Printf(t.Context(), "failed: %v", fmt.Errorf("a secret: %w", io.EOF))
-	logger.Printf(t.Context(), "nothing: %v", nil)
+	printf("%s and %q and %+v", "secret", []byte("secret"), struct{ Text string }{"secret"})
+	printf("failed: %v", fmt.Errorf("a secret: %w", io.EOF))
+	printf("nothing: %v", nil)
 	assert.NotContains(t, log.String(), "secret")
 	for _, expected := range []string{
 		`conn[7] after 2s, 5 attempts, true: an error of type *errors.errorString, whose text could be content`,

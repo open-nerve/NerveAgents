@@ -57,17 +57,21 @@ func Redis(err error) string {
 }
 
 // RedisLogger is for redis.SetLogger. Without it the client prints its messages as
-// plain text, with errors in them, see Redis.
-type RedisLogger struct{}
+// plain text, with errors in them, see Redis. The zero value is ready to use.
+type RedisLogger struct{ limit Limit }
 
 // Printf logs the message. Of its arguments only numbers and errors are known, and what
 // they can contain; for the others there is just the type.
-func (RedisLogger) Printf(ctx context.Context, format string, args ...any) {
+func (l *RedisLogger) Printf(ctx context.Context, format string, args ...any) {
+	skipped, ok := l.limit.Allow()
+	if !ok {
+		return
+	}
 	safe := make([]any, len(args))
 	for i, arg := range args {
 		safe[i] = harmless(arg)
 	}
-	slog.WarnContext(ctx, "redis client", "detail", fmt.Sprintf(format, safe...))
+	slog.WarnContext(ctx, "redis client", "detail", fmt.Sprintf(format, safe...), "not_logged", skipped)
 }
 
 func harmless(arg any) any {

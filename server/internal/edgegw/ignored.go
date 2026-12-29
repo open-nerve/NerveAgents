@@ -4,33 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"slices"
-	"sync"
-	"time"
 
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
-
-// logLimit lets one line a second into the log. The zero value is ready to use.
-type logLimit struct {
-	mu      sync.Mutex
-	next    time.Time
-	skipped int
-}
-
-// allow reports whether a line may be logged now, and how many have been left out
-// since the last one.
-func (l *logLimit) allow() (skipped int, ok bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := time.Now()
-	if now.Before(l.next) {
-		l.skipped++
-		return 0, false
-	}
-	skipped = l.skipped
-	l.next, l.skipped = now.Add(time.Second), 0
-	return skipped, true
-}
 
 // The kinds of messages that may be named in the log. Any other text in their
 // place is content.

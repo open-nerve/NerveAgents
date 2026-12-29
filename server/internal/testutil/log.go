@@ -2,8 +2,10 @@ package testutil
 
 import (
 	"bytes"
+	"encoding/json"
 	"log"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -26,6 +28,23 @@ func (l *Log) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.text.String()
+}
+
+// Lines returns the lines so far that have this message, without their times. The log
+// has to be JSON.
+func (l *Log) Lines(t testing.TB, message string) (lines []map[string]any) {
+	t.Helper()
+	for text := range strings.Lines(l.String()) {
+		var line map[string]any
+		if err := json.Unmarshal([]byte(text), &line); err != nil {
+			t.Fatalf("a line of the log is not JSON: %v", err)
+		}
+		if line["msg"] == message {
+			delete(line, "time")
+			lines = append(lines, line)
+		}
+	}
+	return lines
 }
 
 // CaptureLog returns what goes to the default logger from now on until the test
