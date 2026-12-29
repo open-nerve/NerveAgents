@@ -615,3 +615,105 @@ it('keeps the original turn and key when a delayed cancel is retried after anoth
   expect(h.refresh).toHaveBeenCalled()
   expect(h.result.current.cancelling).toBe(false)
 })
+
+it('uses the choices visible at each manual resend even after a conflict', async () => {
+  const h = start({ ...session, chosenOptions: { mode: 'full' } })
+  const bodies: unknown[] = []
+  server.use(
+    http.post(prompt, async ({ request }) => {
+      bodies.push(await request.json())
+      if (bodies.length === 2)
+        return HttpResponse.json(
+          { error: { code: 'option_invalid', option: 'mode' } },
+          { status: 422 },
+        )
+      return HttpResponse.json({ commandId: 'c' + bodies.length, turnId: 't' })
+    }),
+  )
+  h.draft('original')
+  h.send()
+  await waitFor(() => expect(h.result.current.draft).toBe(''))
+  h.command('undelivered', 'c1')
+  h.rerender({ current: session, online: true })
+  act(() => h.result.current.failures[0]!.retry!())
+  await waitFor(() => expect(h.result.current.error?.option).toBe('mode'))
+  expect(bodies[1]).toEqual({ text: 'original', expectedOptions: session.chosenOptions })
+  const chosenOptions = { mode: 'read', model: 'small' }
+  h.rerender({ current: { ...session, chosenOptions }, online: true })
+  act(() => h.result.current.failures[0]!.retry!())
+  await waitFor(() => expect(h.result.current.failures).toEqual([]))
+  expect(bodies[2]).toEqual({ text: 'original', expectedOptions: chosenOptions })
+})
+
+it.each(['model', 'effort'] as const)(
+  'keeps a queued draft if permission at send differs from the %s reply',
+  async (field) => {
+    const h = start()
+    const gate = delay()
+    let posts = 0
+    server.use(
+      http.post(option, async () => {
+        await gate.promise
+        return HttpResponse.json({
+          ...session,
+          chosenOptions: { ...session.chosenOptions, [field]: 'chosen' },
+        })
+      }),
+      http.post(prompt, () => {
+        posts++
+        return HttpResponse.json({ turnId: 't', commandId: 'c' })
+      }),
+    )
+    h.draft('still here')
+    act(() => h.result.current.choose(field, 'chosen'))
+    h.rerender({ current: { ...session, chosenOptions: { mode: 'read' } }, online: true })
+    h.send()
+    h.rerender({ current: session, online: true })
+    gate.resume()
+    await waitFor(() => expect(h.result.current.sending).toBe(false))
+    expect(posts).toBe(0)
+    expect(h.result.current.draft).toBe('still here')
+    expect(h.result.current.error?.option).toBe('mode')
+  },
+)
+
+it('retires uncertain cancellation and approval after history catches up on reconnect', async () => {
+  const current = { ...session, currentTurn: turn }
+  const row: TimelineRecord = {
+    kind: 'approval',
+    id: 1,
+    turnId: turn.id,
+    at: turn.startedAt,
+    body: {
+      approvalId: 'a',
+      title: 'approval',
+      toolKind: 'run',
+      detail: {},
+      options: [{ kind: 'reject_once', optionId: 'no', label: 'No' }],
+      state: { status: 'pending' },
+    },
+  }
+  const h = start(current)
+  h.rerender({ current, online: true, records: [row] })
+  server.use(
+    http.post(answer, () => HttpResponse.json({ commandId: 'a' })),
+    http.post('*/api/sessions/s/cancel', () => HttpResponse.json({ commandId: 'c' })),
+  )
+  act(() => h.result.current.answer('a', 'no'))
+  act(() => h.result.current.cancel())
+  h.command('unknown', 'a', 'answer_approval')
+  h.command('unknown', 'c', 'cancel')
+  await waitFor(() => expect(h.result.current.failures).toHaveLength(2))
+  h.status('reconnecting')
+  h.status('online')
+  h.rerender({
+    current,
+    online: true,
+    records: [{ ...row, body: { ...row.body, state: { status: 'answered', optionId: 'no' } } }],
+  })
+  expect(h.result.current.failures.map((row) => row.id)).toEqual(['c'])
+  h.rerender({ current: session, online: true })
+  expect(h.result.current.failures).toEqual([])
+  h.command('unknown', 'c', 'cancel')
+  expect(h.result.current.failures).toEqual([])
+})

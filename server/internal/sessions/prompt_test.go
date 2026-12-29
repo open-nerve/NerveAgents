@@ -3,6 +3,7 @@
 package sessions_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -261,6 +262,40 @@ func TestAnswer_Refused(t *testing.T) {
 	// If the answer is not given after all, the user can try again.
 	s.fail(accepted.CommandID, because(protocol.ErrorCodeInternal))
 	assert.Equal(t, http.StatusAccepted, s.reply("a1", "no").Code)
+}
+
+func TestAnswer_DuplicateOptionIDsBlockTheWholeApproval(t *testing.T) {
+	allow := protocol.ApprovalOption{OptionID: "choice", Kind: "allow_once", Label: "Allow"}
+	reject := protocol.ApprovalOption{OptionID: "choice", Kind: "reject_once", Label: "Reject"}
+	other := protocol.ApprovalOption{OptionID: "other", Kind: "reject_once", Label: "No"}
+	for _, tt := range []struct {
+		name    string
+		options []protocol.ApprovalOption
+	}{
+		{"different meanings", []protocol.ApprovalOption{allow, other, reject}},
+		{"a repeated choice after another option", []protocol.ApprovalOption{other, reject, reject}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newSite(t, sessions.Options{})
+			turn := s.startTurn()
+			s.report(record(1, turn, "approval_requested", protocol.ApprovalRequestedBody{
+				ApprovalID: "ambiguous", ToolKind: "execute", Title: "Run", Options: tt.options,
+			}), requested(2, turn, "normal"))
+			s.changesNothing(func() {
+				for _, choice := range []string{"choice", "other"} {
+					testutil.RequireError(t, s.reply("ambiguous", choice), http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
+				}
+			})
+			// The original approval is still readable and a separate one is not blocked.
+			page := s.page("")
+			require.Len(t, page.Records, 2)
+			var body protocol.ApprovalBody
+			require.NoError(t, json.Unmarshal(page.Records[0].Body, &body))
+			assert.Equal(t, tt.options, body.Options)
+			assert.Equal(t, "pending", s.approval("ambiguous").Status)
+			assert.Equal(t, http.StatusAccepted, s.reply("normal", "no").Code)
+		})
+	}
 }
 
 func TestAnswer_ManyAtOnce_OnlyOneIsGiven(t *testing.T) {

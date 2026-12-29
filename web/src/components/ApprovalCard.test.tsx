@@ -214,3 +214,46 @@ it('marks hidden details when the command exceeds the preview length', async () 
   fireEvent.click(screen.getByRole('button', { name: /展开全文/ }))
   expect(container.textContent!.includes('verify-this-last-part')).toBe(true)
 })
+
+it.each([
+  ['zh', 'allow_always', 'Always', /选项编号重复.*只能取消回合/],
+  ['en', 'reject_once', 'No', /duplicate option IDs.*only cancel the turn/i],
+] as const)(
+  'blocks the whole approval with duplicate option IDs (%s)',
+  async (lang, kind, label, warning) => {
+    const { onAnswer } = await show(
+      {
+        options: [
+          { kind: 'reject_once', optionId: 'same', label: 'No' },
+          { kind: 'allow_once', optionId: 'different', label: 'Once' },
+          { kind, optionId: 'same', label },
+        ],
+      },
+      lang,
+    )
+    for (const button of screen.queryAllByRole('button')) fireEvent.click(button)
+    expect(onAnswer).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button')).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent(warning)
+    expect(screen.getByText('check')).toBeVisible()
+  },
+)
+
+it('shows an approval choice only for one exact match on an answered record', async () => {
+  const options: ApprovalBody['options'] = [
+    { kind: 'allow_always', optionId: 'dup', label: 'Always' },
+    { kind: 'reject_once', optionId: 'dup', label: 'No' },
+    { kind: 'allow_once', optionId: 'unique', label: 'Once' },
+  ]
+  const { tree, rerender } = await show({ options, state: { status: 'answered', optionId: 'dup' } })
+  expect(screen.getByText('已回答')).toBeVisible()
+  expect(screen.queryByText(/始终允许|拒绝|Always|No/)).toBeNull()
+  expect(screen.queryByText(/只能取消回合/)).toBeNull()
+  rerender(tree({ ...approval, options, state: { status: 'answered', optionId: 'missing' } }))
+  expect(screen.queryByText(/允许|拒绝/)).toBeNull()
+  rerender(tree({ ...approval, options, state: { status: 'answered', optionId: 'unique' } }))
+  expect(screen.getByText('允许一次')).toBeVisible()
+  rerender(tree({ ...approval, options, state: { status: 'expired', optionId: 'unique' } }))
+  expect(screen.getByText('已失效')).toBeVisible()
+  expect(screen.queryByText('允许一次')).toBeNull()
+})

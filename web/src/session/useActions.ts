@@ -59,7 +59,7 @@ class Actions {
   private stopping: Action | undefined
   private early = new Map<string, CommandState>()
   private tracked = new Map<string, Action>()
-  private agreed: Session['chosenOptions'] | undefined
+  private agreed: Session | undefined
   private changing: Promise<boolean> | undefined
   private previous:
     { id: string; ready: Promise<boolean>; finish: (ok: boolean) => void } | undefined
@@ -74,7 +74,11 @@ class Actions {
     if (this.stopping?.kind === 'cancel' && this.stopping.turnId !== ctx.session.currentTurn?.id)
       this.release(this.stopping)
     // 另一页已经回答了审批，或者这个回合已经结束，就不能再操作它。
-    const failures = this.view.failures.filter((row) => !row.valid || row.valid())
+    const failures = this.view.failures.filter((row) => {
+      if (!row.valid || row.valid()) return true
+      this.tracked.delete(row.id)
+      return false
+    })
     if (failures.length !== this.view.failures.length) this.patch({ failures })
   }
 
@@ -154,8 +158,17 @@ class Actions {
     const failures = this.view.failures.filter((item) => item.id !== state.id)
     // 机器重连时 unknown 可以回到 sent。两者都不是最终结果。
     if (state.status === 'unknown' || state.status === 'sent') {
-      if (state.status === 'unknown')
-        failures.push({ id: state.id, status: 'unknown', action: action.kind })
+      if (state.status === 'unknown') {
+        // 断线期间可能收不到最终结果。审批已回答或回合已结束，就不再警告。
+        if (this.stillRelevant(action))
+          failures.push({
+            id: state.id,
+            status: 'unknown',
+            action: action.kind,
+            valid: () => this.stillRelevant(action),
+          })
+        else this.tracked.delete(state.id)
+      }
       this.patch({ failures })
       if (state.status === 'unknown') void this.ctx.refresh()
       return
@@ -199,7 +212,13 @@ class Actions {
     )
       return
     if (action.kind === 'prompt' && (this.ctx.session.currentTurn || this.changing)) return
-    this.begin(action, id)
+    // 手动重发只沿用原文，选项以这次点击时为准。
+    this.begin(
+      action.kind === 'prompt'
+        ? { ...action, expectedOptions: this.ctx.session.chosenOptions }
+        : action,
+      id,
+    )
   }
   private forgetRetry(id: string | undefined) {
     if (id) this.patch({ failures: this.view.failures.filter((row) => row.id !== id) })
@@ -245,7 +264,7 @@ class Actions {
           return this.rejectChange()
         const actual = reply.chosenOptions[action.option] ?? reply.options?.[action.option]?.current
         if (!confirmed || actual !== action.value) return this.rejectChange(action.option)
-        this.agreed = reply.chosenOptions
+        this.agreed = reply
       }
       return true
     } catch (error) {
@@ -268,6 +287,7 @@ class Actions {
   private async afterChanges(action: Action, retryId?: string) {
     const revision = this.revision
     const expected = mode(this.ctx.session)
+    const changingMode = this.view.changing === 'mode'
     const pending = this.changing
     if (pending && !(await pending)) return false
     if (this.previous && !(await this.previous.ready)) return false
@@ -281,8 +301,9 @@ class Actions {
     // 等待中的发送必须带上这次刚确认的选择。不能等 React 重新渲染，
     // 也不能用中途收到的另一页的选项代替本次确认。
     if (action.kind === 'prompt' && pending) {
-      if (!this.agreed) return this.rejectChange()
-      return this.post({ ...action, expectedOptions: this.agreed }, retryId)
+      if (!this.agreed || (!changingMode && expected !== mode(this.agreed)))
+        return this.rejectChange()
+      return this.post({ ...action, expectedOptions: this.agreed.chosenOptions }, retryId)
     }
     return this.post(action, retryId)
   }

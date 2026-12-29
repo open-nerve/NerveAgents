@@ -16,6 +16,7 @@
   "input": "Additional parameters",
   "incomplete": "Some content was cut short. Check for additional permissions before allowing this action.",
   "noDetail": "The agent did not explain what it will do. Check the action and its scope first.",
+  "duplicateOptions": "This request has duplicate option IDs. You cannot answer safely. You can only cancel the turn.",
   "noOptions": "No choices are available. You can only cancel the turn.",
   "review": "Expand and review all content before deciding.",
   "previous": "Previous files",

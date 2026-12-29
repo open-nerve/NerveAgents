@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import type { TimelineRecord, TurnEndBody } from '@nerveagents/protocol'
 import { Bot, CircleAlert, CircleCheck, CircleStop, MessageSquareText } from 'lucide-react'
 import { errorText } from '../api/errors.js'
+import { answeredOption } from './approvalChoice.js'
 import { ApprovalCard } from './ApprovalCard.js'
 import { TimelineText } from './TimelineText.js'
 import './Timeline.css'
@@ -25,9 +26,8 @@ function outcomes(records: TimelineRecord[]) {
   for (const row of records) {
     if (row.kind === 'agent_message') lastMessage.set(row.turnId, row.id)
     if (row.kind === 'approval') {
-      const { options, state } = row.body
-      const choice = options.find((option) => option.optionId === state.optionId)
-      if (state.status === 'answered' && choice?.kind.startsWith('reject_')) refused.add(row.turnId)
+      const choice = answeredOption(row.body)
+      if (choice?.kind.startsWith('reject_')) refused.add(row.turnId)
       else refused.delete(row.turnId)
     }
     if (row.kind === 'turn_end') {

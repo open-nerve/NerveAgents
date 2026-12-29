@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { ShieldQuestion, ShieldCheck, ShieldAlert, TriangleAlert } from 'lucide-react'
 import type { ApprovalBody, ApprovalOption, FileDiff } from '@nerveagents/protocol'
 import { TimelineText, visibleText, previewLength } from './TimelineText.js'
+import { answeredOption } from './approvalChoice.js'
 import './ApprovalCard.css'
 
 const groupSize = 12
@@ -171,7 +172,7 @@ function Option({
   )
 }
 
-function useWarnings({ body, notes, paths }: DetailsProps) {
+function useWarnings({ body, notes, paths }: DetailsProps, duplicate: boolean) {
   const { t } = useTranslation()
   const { command, cwd, diffs = [], otherInput, truncated } = body.detail
   const missing =
@@ -192,6 +193,7 @@ function useWarnings({ body, notes, paths }: DetailsProps) {
     notes.length > previewLength ||
     paths.length > previewLength
   return [
+    duplicate && t('approval.duplicateOptions'),
     missing && t('approval.noDetail'),
     truncated && t('approval.incomplete'),
     long && t('approval.review'),
@@ -218,9 +220,11 @@ export const ApprovalCard = memo(function ApprovalCard({
     () => ({ body, notes: lines(body.detail.notes ?? []), paths: lines(body.detail.paths ?? []) }),
     [body],
   )
-  const warnings = useWarnings(details)
   const pending = state.status === 'pending'
-  const chosen = options.find((option) => option.optionId === state.optionId)
+  const duplicate =
+    pending && new Set(options.map((option) => option.optionId)).size !== options.length
+  const warnings = useWarnings(details, duplicate)
+  const chosen = answeredOption(body)
   const Icon = pending ? ShieldQuestion : state.status === 'answered' ? ShieldCheck : ShieldAlert
   const id = useId()
   return (
@@ -233,7 +237,7 @@ export const ApprovalCard = memo(function ApprovalCard({
       <Details {...details} />
       <footer>
         {warnings.length > 0 && (
-          <div className="approval-warning" id={id}>
+          <div className="approval-warning" id={id} role={duplicate ? 'alert' : undefined}>
             <TriangleAlert size={18} />
             <div>
               {warnings.map((message, i) => (
@@ -242,7 +246,7 @@ export const ApprovalCard = memo(function ApprovalCard({
             </div>
           </div>
         )}
-        {pending && (
+        {pending && !duplicate && (
           <div className="approval-options">
             {options.map((option, index) => (
               <Option
@@ -255,8 +259,8 @@ export const ApprovalCard = memo(function ApprovalCard({
             ))}
           </div>
         )}
-        {pending && waiting && <div role="status">{t('approval.waiting')}</div>}
-        {chosen && !pending && <Option option={chosen} disabled description={undefined} />}
+        {pending && !duplicate && waiting && <div role="status">{t('approval.waiting')}</div>}
+        {chosen && <Option option={chosen} disabled description={undefined} />}
       </footer>
     </article>
   )

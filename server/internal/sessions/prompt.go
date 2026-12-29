@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -193,7 +192,16 @@ func (c *change) checkAnswer(ctx context.Context, approvalID, optionID string) e
 		if err := json.Unmarshal(record.Body, &body); err != nil {
 			return fmt.Errorf("decode the body of an approval: %T", err)
 		}
-		if slices.ContainsFunc(body.Options, func(option protocol.ApprovalOption) bool { return option.OptionID == optionID }) {
+		// Check the entire approval before accepting even a unique option.
+		// A repeated id can stand for both permission and refusal.
+		seen := make(map[string]struct{}, len(body.Options))
+		for _, option := range body.Options {
+			if _, duplicate := seen[option.OptionID]; duplicate {
+				return apierr.New(protocol.ErrorCodeInvalidRequest, "the approval contains duplicate option ids")
+			}
+			seen[option.OptionID] = struct{}{}
+		}
+		if _, ok := seen[optionID]; ok {
 			return nil
 		}
 	}

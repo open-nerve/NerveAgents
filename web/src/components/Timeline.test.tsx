@@ -202,3 +202,12 @@ it('shows the whole HTTP page even if nested approval lists total over ten thous
   expect(last.getByText(/Review 999/)).toBeVisible()
   expect(last.getByText(/path-999/)).toBeVisible()
 })
+
+it('does not infer rejection from duplicate option IDs, even after an earlier refusal', async () => {
+  const ambiguous = decision(2, 'reject_always')
+  ambiguous.body.options.push({ kind: 'allow_once', optionId: 'decide', label: 'Yes' })
+  const { byId } = await show([decision(1, 'reject_once'), ambiguous, end(3, 'cancelled')])
+  expect(byId(3).getByText('已取消')).toBeVisible()
+  expect(byId(3).queryByText(/已拒绝/)).toBeNull()
+  expect(byId(2).queryByText(/拒绝|允许/)).toBeNull()
+})
