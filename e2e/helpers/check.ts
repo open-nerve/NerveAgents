@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, vi } from 'vitest'
-import type { Session, TimelineRecord } from '@nerveagents/protocol'
+import type { Machine, Session, TimelineRecord } from '@nerveagents/protocol'
 import { adaptersOf } from '../../edge/test/driver/helpers.js'
 import { startedBy, stateDir } from '../../edge/test/edge-helpers.js'
 import { patient, type Api } from './api.js'
@@ -12,6 +12,7 @@ import type { Stack } from './stack.js'
 
 export async function checkAll(s: Stack): Promise<void> {
   await vi.waitFor(async () => expect(await unfinished(s)).toEqual([]), patient)
+  await caughtUp(s)
   const texts = await checkTimelines(s)
   // 开着的适配器一个会话最多一个，检测和取选项的都用完就关
   const [sessions = 0] = await s.sql<number>('SELECT count(*) FROM session')
@@ -56,7 +57,29 @@ interface Said {
   text: string
 }
 
-/** 每个会话的时间线和 agent 自己的历史一致，和网页手里的也一致。返回出现过的每段话 */
+/**
+ * 等到网页手里的和重新取的一样。中心停下来之前也要核对：没有推送的，下次连上时会重新取到，
+ * 那以后就看不出来了
+ */
+export async function caughtUp({ api, sql }: Stack): Promise<void> {
+  const machines = await sql<string>('SELECT to_json(id) FROM machine')
+  await vi.waitFor(async () => {
+    const now = await Promise.all(machines.map((id) => api.machine(id)))
+    expect(machinesOf(api).map(seen)).toEqual(now.map(seen).sort(byId))
+  }, patient)
+  const sessions = await sql<string>('SELECT to_json(id) FROM session WHERE removed_at IS NULL')
+  for (const id of sessions) {
+    await vi.waitFor(async () => {
+      const page = pageOf(api, id)
+      const records = await api.records(id)
+      expect(page.records.map(short)).toEqual(records.map(short))
+      expect(page.reasons).toEqual(reasonsOf(records))
+      expect(page.session).toEqual(await api.session(id))
+    }, patient)
+  }
+}
+
+/** 每个会话的时间线和 agent 自己的历史一致，和推送过的也对得上。返回出现过的每段话 */
 async function checkTimelines(s: Stack): Promise<string[]> {
   const prompts = (await s.agent.log())
     .filter(({ kind, method }) => kind === 'request' && method === 'session/prompt')
@@ -69,20 +92,21 @@ async function checkTimelines(s: Stack): Promise<string[]> {
   const all: string[] = []
   for (const { id, native } of sessions) {
     const records = await s.api.records(id)
-    const reasons = checkTurns(records)
-    await vi.waitFor(async () => {
-      const page = pageOf(s.api, id)
-      expect(page.records.map(short)).toEqual(records.map(short))
-      expect(Object.fromEntries(page.turns)).toEqual(Object.fromEntries(reasons))
-      expect(page.session).toEqual(await s.api.session(id))
-    }, patient)
+    checkTurns(records)
+    checkPushed(s.api, id, records)
+    const reasons = reasonsOf(records)
+    /** 没有交到 agent 手里，它的历史里也就没有：没做成，或者正要交的时候边缘程序被杀 */
+    const isLost = ({ turnId }: TimelineRecord, text: string) => {
+      if (prompts.includes(text)) return false
+      const hasAnswer = records.some((r) => r.turnId === turnId && r.kind === 'agent_message')
+      const reason = reasons.get(turnId)!
+      return /^(failed|cancelled)$/.test(reason) || (reason === 'interrupted' && !hasAnswer)
+    }
     const shown = records.flatMap((record): Said[] => {
       if (record.kind === 'agent_message') return [{ who: 'agent', text: record.body.text }]
       if (record.kind !== 'user_message') return []
       const { text } = record.body
-      // 没做成的，可能没有交到 agent 手里，它的历史里也就没有
-      const isLost = /^(failed|cancelled)$/.test(reasons.get(record.turnId)!)
-      return isLost && !prompts.includes(text) ? [] : [{ who: 'user', text }]
+      return isLost(record, text) ? [] : [{ who: 'user', text }]
     })
     const said = native === null ? [] : await historyOf(s, native)
     expect(joined(shown, said).map(brief)).toEqual(said.map(brief))
@@ -101,12 +125,18 @@ const brief = ({ who, text }: Said) => `${who}: ${cut(text)}`
 const short = (record: TimelineRecord) =>
   'text' in record.body ? { ...record, body: { text: cut(record.body.text) } } : record
 
-/**
- * 每个回合的记录连在一起：开头是用户的消息，最后是结尾，都只有一条，没有还在等的审批。
- * 返回每个回合是怎么结束的
- */
-function checkTurns(records: TimelineRecord[]): Map<string, string> {
-  const reasons = new Map<string, string>()
+/** 在线的时候，中心每分钟记一次最后在线的时间，不推送 */
+const seen = ({ lastSeenAt, ...machine }: Machine) =>
+  machine.status === 'online' ? machine : { ...machine, lastSeenAt }
+const byId = (a: { id: string }, b: { id: string }) => (a.id < b.id ? -1 : 1)
+
+/** 每个结束了的回合是怎么结束的 */
+const reasonsOf = (records: TimelineRecord[]): Map<string, string> =>
+  new Map(records.flatMap((r) => (r.kind === 'turn_end' ? [[r.turnId, r.body.reason]] : [])))
+
+/** 每个回合的记录连在一起：开头是用户的消息，最后是结尾，都只有一条，没有还在等的审批 */
+function checkTurns(records: TimelineRecord[]): void {
+  const ended = new Set<string>()
   let turnId: string | undefined
   for (const record of records) {
     const isFirst = turnId === undefined
@@ -115,30 +145,47 @@ function checkTurns(records: TimelineRecord[]): Map<string, string> {
     expect(record.kind === 'user_message', 'a turn begins with a message of the user').toBe(isFirst)
     if (record.kind === 'approval') expect(record.body.state.status).not.toBe('pending')
     if (record.kind !== 'turn_end') continue
-    expect(reasons.has(turnId), 'a turn has two ends').toBe(false)
-    reasons.set(turnId, record.body.reason)
+    expect(ended.has(turnId), 'a turn has two ends').toBe(false)
+    ended.add(turnId)
     turnId = undefined
   }
   expect(turnId, 'a turn has no end').toBeUndefined()
-  return reasons
 }
 
-/** 网页手里的会话：每次订阅之后取一遍记录，别的都只靠推送 */
-function pageOf({ pushes, fetched }: Api, id: string) {
-  const records = new Map<number, TimelineRecord>()
-  const turns = new Map<string, string>()
+/** 网页手里的机器：最近一次连上时取了一遍，之后只靠推送 */
+function machinesOf({ pushes, connections }: Api): Machine[] {
+  const last = connections.at(-1)!
+  const machines = new Map(last.machines.map((machine) => [machine.id, machine]))
+  for (const push of pushes.slice(last.from)) {
+    if (push.type === 'machine') machines.set(push.machine.id, push.machine)
+    if (push.type === 'machine_removed') machines.delete(push.machineId)
+  }
+  return [...machines.values()].sort(byId)
+}
+
+/** 每次订阅这个会话：取到的记录，和到下一次订阅为止的推送。没来得及取的不算 */
+const watchesOf = ({ pushes, fetched }: Api, id: string) => {
+  const starts = pushes.flatMap((push, i) =>
+    push.type === 'subscribed' && push.session.id === id ? [i] : [],
+  )
+  return starts.flatMap((start, i) => {
+    const records = fetched.get(pushes[start]!)
+    return records ? [{ records, pushes: pushes.slice(start, starts[i + 1]) }] : []
+  })
+}
+
+/** 网页手里的会话：最近一次订阅之后取了一遍记录，别的都只靠推送 */
+function pageOf(api: Api, id: string) {
+  const last = watchesOf(api, id).at(-1)
+  if (!last) throw new Error('nobody has watched this session')
+  const records = new Map(last.records.map((record) => [record.id, record]))
+  const reasons = reasonsOf(last.records)
   let session: Session | undefined
-  for (const push of pushes) {
-    if ('session' in push && push.session.id === id) {
-      session = push.session
-      for (const record of fetched.get(push) ?? []) {
-        records.set(record.id, record)
-        if (record.kind === 'turn_end') turns.set(record.turnId, record.body.reason)
-      }
-    }
+  for (const push of last.pushes) {
+    if ('session' in push && push.session.id === id) session = push.session
     if (!('sessionId' in push) || push.sessionId !== id) continue
     if (push.type === 'record') records.set(push.record.id, push.record)
-    if (push.type === 'turn') turns.set(push.turn.id, push.turn.status)
+    if (push.type === 'turn' && push.turn.endedAt) reasons.set(push.turn.id, push.turn.status)
     if (push.type === 'approval') {
       const record = records.get(push.recordId)
       if (record?.kind !== 'approval') throw new Error('the page does not know this approval')
@@ -146,7 +193,38 @@ function pageOf({ pushes, fetched }: Api, id: string) {
       records.set(record.id, { ...record, body })
     }
   }
-  return { records: [...records.values()].sort((a, b) => a.id - b.id), turns, session }
+  return { records: [...records.values()].sort((a, b) => a.id - b.id), reasons, session }
+}
+
+/** 推送过的和最后的时间线对得上，中心被杀之前的也是 */
+function checkPushed(api: Api, id: string, records: TimelineRecord[]): void {
+  for (const watch of watchesOf(api, id)) {
+    // 被杀的时候，最后几条可能还没推送，但是中间不能缺
+    const pushed = watch.pushes.flatMap((p) =>
+      p.type === 'record' && p.sessionId === id ? p.record.id : [],
+    )
+    const known = new Set([...watch.records.map((record) => record.id), ...pushed])
+    const missing = records.filter((r) => r.id <= Math.max(0, ...pushed) && !known.has(r.id))
+    expect(missing.map(short), 'a record was not pushed').toEqual([])
+  }
+  const texts = new Map(
+    records.flatMap((r) =>
+      r.kind === 'agent_message' ? [[`${r.turnId} ${r.messageId}`, r.body.text]] : [],
+    ),
+  )
+  const reasons = reasonsOf(records)
+  for (const push of api.pushes) {
+    if (push.type !== 'live' || push.sessionId !== id) continue
+    if (push.event.kind !== 'message_delta') continue
+    const { messageId, offset, text } = push.event
+    const whole = texts.get(`${push.turnId} ${messageId}`)
+    // 缺了几段不要紧。边缘程序被杀的时候，没说完的话没有记录
+    if (whole === undefined) {
+      expect(reasons.get(push.turnId), 'live text has no record').toBe('interrupted')
+    } else {
+      expect(whole.startsWith(text, offset), 'live text differs from its record').toBe(true)
+    }
+  }
 }
 
 /** agent 那边存下的：用户的消息，和它说完了的话 */
@@ -190,8 +268,8 @@ function checkLogs(s: Stack, texts: string[]): void {
   const written = s.written()
   const complaints = written.split('\n').filter((line) => {
     if (!line.startsWith('{')) return line !== ''
-    const log = JSON.parse(line) as Record<string, string>
-    if (!/^(warn|error)$/i.test(log['level']!)) return false
+    const log = JSON.parse(line) as Partial<Record<string, string>>
+    if (/^(debug|info)$/i.test(log['level'] ?? '')) return false
     const what = `${log['msg'] ?? log['message']}: ${log['reason'] ?? log['state']}`
     return ![USUAL, ...s.warnings].includes(what)
   })

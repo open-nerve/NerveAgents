@@ -37,9 +37,10 @@ export interface Proxy {
     from: F,
     type: T,
   ): Extract<MessageFrom<F>, { type: T }>[]
-  /** 有一边要停了：到下一次连上之前，断开和连不上都是应该的 */
-  excuse(): void
-  /** 既不是我们断的、也没有 `excuse` 过的断开，按先后 */
+  /** 这一边要停了：到 `back` 之前，断开是应该的。停的是中心的话，连不上也是 */
+  leaving(from: From): void
+  back(from: From): void
+  /** 既不是我们断的、也不是因为有一边停了的断开，按先后 */
   readonly ends: string[]
   /** 安排了、还没有等到那条消息的 */
   waiting(): string[]
@@ -64,7 +65,7 @@ interface Pair {
   center: WebSocket
   /** 正要断开：后面的都不再传，对方答了我们的 ping 就叫它 */
   ending?: () => void
-  excused?: boolean
+  excused: boolean
 }
 
 const opposite = { edge: 'center', center: 'edge' } as const
@@ -94,7 +95,7 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
   const rules: Rule[] = []
   const pairs = new Set<Pair>()
   const ends: string[] = []
-  let excused = false
+  const away = new Set<From>()
   let state: 'open' | 'cut' | 'frozen' = 'open'
   let thawed = Promise.resolve()
   let thaw = () => {}
@@ -112,25 +113,29 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
   async function accept(request: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
     socket.on('error', () => {}) // 接着就是 close
     await thawed
-    if (state === 'cut') return void socket.destroy()
+    // 等着的时候，边缘程序可能已经没了
+    if (state === 'cut' || !socket.readable) return void socket.destroy()
+    const wasAway = away.has('center')
     const center = new WebSocket(centerUrl + request.url, {
       autoPong: false,
       perMessageDeflate: false,
     })
     center.on('error', () => {
-      if (!excused && state !== 'cut') ends.push('refused by the center')
+      const isOurs = state === 'cut' || !socket.readable
+      if (!isOurs && !wasAway && !away.has('center')) ends.push('refused by the center')
       socket.destroy()
     })
     socket.on('close', () => center.terminate())
     center.on('open', () => {
       if (state === 'cut') return void socket.destroy()
-      sockets.handleUpgrade(request, socket, head, (edge) => join({ edge, center }))
+      sockets.handleUpgrade(request, socket, head, (edge) =>
+        join({ edge, center, excused: away.size > 0 }),
+      )
     })
   }
 
   function join(pair: Pair): void {
     pairs.add(pair)
-    excused = false
     note('connected')
     for (const from of ['edge', 'center'] as const) {
       const to = pair[opposite[from]]
@@ -252,10 +257,11 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
       void rules.push({ from, type, change: change as (message: object) => object }),
     passed: <F extends From, T extends TypeFrom<F>>(from: F, type: T) =>
       messages[from].filter((m): m is Extract<MessageFrom<F>, { type: T }> => m.type === type),
-    excuse() {
-      excused = true
+    leaving(from) {
+      away.add(from)
       for (const pair of pairs) pair.excused = true
     },
+    back: (from) => void away.delete(from),
     ends,
     waiting: () => rules.map(({ from, type }) => `${type} from the ${from}`),
     trace: () => lines.join('\n'),

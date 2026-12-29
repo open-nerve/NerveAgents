@@ -48,6 +48,7 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
   const cookies = new Map<string, string>()
   const pushes: P.CenterToWeb[] = []
   const fetched = new Map<P.CenterToWeb, P.TimelineRecord[]>()
+  const connections: { from: number; machines: P.Machine[] }[] = []
   const watched = new Set<string>()
   let socket: WebSocket | undefined
 
@@ -117,10 +118,13 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
     },
     codes: () => ask<P.EnrollCodeList>('GET', '/enroll-codes', 'EnrollCodeList'),
     revokeCode: (id: string) => ask<void>('DELETE', `/enroll-codes/${id}`),
-    enroll: (code: string) =>
-      ask<P.EnrollResponse>('POST', '/edge/enroll', 'EnrollResponse', {
+    async enroll(code: string) {
+      const made = await ask<P.EnrollResponse>('POST', '/edge/enroll', 'EnrollResponse', {
         ...{ code, hostname: 'e2e', platform: 'linux', arch: process.arch },
-      }),
+      })
+      secrets.add(made.credential)
+      return made
+    },
 
     machine: (id: string) => ask<P.Machine>('GET', `/machines/${id}`, 'Machine'),
     removeMachine: (id: string) => ask<void>('DELETE', `/machines/${id}`),
@@ -181,8 +185,9 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
         return machine
       }, patient),
 
-    /** 连上 WebSocket，看着的会话接着看 */
+    /** 连上 WebSocket。和网页一样，取一遍机器，看着的会话接着看 */
     async connect(): Promise<void> {
+      const from = pushes.length
       const mine = new WebSocket(`${url}/api/ws`, { headers: headers() })
       socket = mine
       mine.on('message', (data) => {
@@ -195,6 +200,8 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
         pushes.push(push)
       })
       await once(mine, 'open', { signal: AbortSignal.timeout(patient.timeout) })
+      const { items: machines } = await ask<P.MachineList>('GET', '/machines', 'MachineList')
+      connections.push({ from, machines })
       for (const id of watched) await api.watch(id)
     },
     /** 推送里看着这个会话。和网页一样，每次订阅之后取一遍记录 */
@@ -210,6 +217,8 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
     pushes,
     /** 每次订阅之后取到的记录 */
     fetched,
+    /** 每次连上之后取到的机器，和它的推送从第几条开始 */
+    connections,
     /** 等到有这样一条推送，从第 `after` 条看起 */
     pushed: <T extends P.CenterToWeb['type']>(
       type: T,

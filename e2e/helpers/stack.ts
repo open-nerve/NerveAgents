@@ -26,7 +26,7 @@ import {
 } from '../../edge/test/edge-helpers.js'
 import { fakeAgent, type Scenario, type Step } from '../../edge/test/fake-agent/scenario.js'
 import { createApi, patient, type Api } from './api.js'
-import { checkAll } from './check.js'
+import { caughtUp, checkAll } from './check.js'
 import { startProxy, type Proxy } from './flaky-proxy.js'
 import type { Run } from './run.js'
 
@@ -66,6 +66,7 @@ export interface Stack {
   startEdge(home?: string): Promise<void>
   /** 启动过的边缘程序用过的目录 */
   homes: Set<string>
+  /** 网页手里的都是最新的了，才停 */
   stopServer(): Promise<void>
   killServer(): Promise<void>
   /** 地址和原来的一样，浏览器也连上了 */
@@ -125,15 +126,21 @@ async function psql(run: Run, database: string, query: string): Promise<unknown[
   return lines.map((line) => JSON.parse(line) as unknown)
 }
 
-/** 写进一个文件，在错误里说是哪个。直接打出来的话，同时跑的测试会混在一起 */
-async function explain(error: unknown, name: string, report: string): Promise<unknown> {
-  if (!(error instanceof Error)) return error
+/**
+ * 写进一个文件，在错误里说是哪个。直接打出来的话，同时跑的测试会混在一起。
+ * 写不成的话，原来的错误也还在
+ */
+async function explain(error: unknown, name: string, report: string): Promise<Error> {
   const { reports } = inject('run')
-  const file = join(reports, `${name}.log`)
-  await mkdir(reports, { recursive: true })
-  await writeFile(file, `${name}\n${error.message}\n${report}\n`)
-  error.message += `\n经过见 ${file}`
-  return error
+  const file = join(reports, `${name.replace(/[^\p{L}\p{N}]+/gu, '-').slice(0, 80)}.log`)
+  const what = error instanceof Error ? error.message : String(error)
+  const where = await mkdir(reports, { recursive: true })
+    .then(() => writeFile(file, `${name}\n${what}\n${report}\n`))
+    .then(
+      () => `经过见 ${file}`,
+      (failure: Error) => `经过没有写成：${failure.message}`,
+    )
+  return new Error(`${what}\n${where}`, { cause: error })
 }
 
 /** `name` 是没起来的时候，写经过的文件的名字 */
@@ -226,7 +233,6 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
     await startServer()
     const api = await browser(password)
     const { machineId, credential } = await api.enroll((await api.createCode()).code)
-    secrets.add(credential)
 
     const proxy = (link = await startProxy(url, fault))
     undo.push(() => proxy.close())
@@ -248,29 +254,32 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
         return edges.at(-1)!
       },
       async startEdge(home = config.home) {
+        proxy.back('edge')
         const edge = startProgram(CLI, home)
         stack.homes.add(home)
         edges.push(edge)
         guard('the edge program', edge)
       },
       async stopEdge(edge = stack.edge) {
-        if (edge === stack.edge) proxy.excuse()
+        if (edge === stack.edge) proxy.leaving('edge')
         await terminate('the edge program', edge)
       },
       async killEdge() {
-        proxy.excuse()
+        proxy.leaving('edge')
         await kill(stack.edge)
       },
       async stopServer() {
-        proxy.excuse()
+        await caughtUp(stack)
+        proxy.leaving('center')
         await terminate('the center', centers.at(-1))
       },
       async killServer() {
-        proxy.excuse()
+        proxy.leaving('center')
         await kill(centers.at(-1)!)
       },
       async startServer() {
         await startServer()
+        proxy.back('center')
         await api.connect()
       },
       async restartServer() {
@@ -279,8 +288,8 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
       },
       async end() {
         await stack.stopEdge()
-        api.close()
         await stack.stopServer()
+        api.close()
       },
       async newSession(options) {
         projectId ??= (await api.createProject(machineId, agent.dir)).id
