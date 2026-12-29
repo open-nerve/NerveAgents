@@ -112,7 +112,7 @@ describe('the directory of a session', () => {
 
 describe('a directory that is somewhere else by now', () => {
   /** 每次检查得到 `s.place`。`did` 是适配器的打开和关掉、收到消息，按先后 */
-  async function moving(ends = true, closed = Promise.resolve()) {
+  async function moving(ends = true, closed?: Promise<void>) {
     const did: string[] = []
     const marked: string[] = []
     const place = { now: '/one' }
@@ -130,9 +130,11 @@ describe('a directory that is somewhere else by now', () => {
             const session = await stub.open(input)
             const { close } = session
             return Object.assign(session, {
-              close() {
+              async close() {
                 did.push(`close ${input.cwd}`)
-                return closed.then(close)
+                if (closed) await closed
+                await close()
+                if (closed) did.push(`closed ${input.cwd}`)
               },
             })
           },
@@ -171,12 +173,10 @@ describe('a directory that is somewhere else by now', () => {
     await s.ended()
     s.place.now = '/two'
     const prompted = s.prompt()
-    await vi.waitFor(() => expect(s.did.at(-1)).toBe('close /one'))
-    await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(s.did.at(-1)).toBe('close /one')
+    await vi.waitFor(() => expect(s.did).toContain('close /one'))
     closed.open()
     await prompted
-    expect(s.did.slice(-2)).toEqual(['open /two native-1', 'prompt'])
+    expect(s.did.slice(2)).toEqual(['close /one', 'closed /one', 'open /two native-1', 'prompt'])
   })
 
   it('gets a new agent before an option is changed', async () => {

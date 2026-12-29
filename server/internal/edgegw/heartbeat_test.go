@@ -39,7 +39,16 @@ func readAll(conn *websocket.Conn) (ended <-chan struct{}) {
 
 func TestHeartbeat_NoAnswer_DisconnectsOnce(t *testing.T) {
 	s := newSite(t, beating(10*time.Millisecond, 500*time.Millisecond))
-	s.deaf("m1")
+	conn := s.plain(&websocket.DialOptions{OnPingReceived: func(context.Context, []byte) bool { return false }})
+	require.NoError(t, conn.Write(t.Context(), websocket.MessageText, hello("m1")))
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	_, _, err := conn.Read(ctx) // hello_ok
+	require.NoError(t, err)
+	_, _, err = conn.Read(ctx)
+	require.Error(t, err)
+	require.NoError(t, ctx.Err())
+	assert.EqualValues(t, -1, websocket.CloseStatus(err))
 	s.wait("m1", "offline", 1)
 	assert.Equal(t, []string{"hello", "connected", "online", "disconnected", "offline"}, s.of("m1"))
 	assert.False(t, s.gateway.Online("m1"))

@@ -17,7 +17,12 @@ const LAST_PAUSE_MS = 200
 
 /** 环境里要有的两条：我们的记号，和编号中的一个 */
 type Wanted = { marker: string; ids: ReadonlySet<string> }
-type Found = { pid: number; parent: number; start: string }
+type Found = { pid: number; parent: number; group: number; start: string }
+
+/** 新回合开始前只看进程号，不读环境。已经在跑的不能算新回合起的。 */
+export function existingPids(): Set<number> {
+  return new Set(readdirSync('/proc').map(Number).filter(Number.isInteger))
+}
 
 /** 活着的进程。`start` 和进程号一起才认得出是同一个。已经结束、只是没人回收的不算 */
 function look(pid: number): Found | undefined {
@@ -26,7 +31,7 @@ function look(pid: number): Found | undefined {
     // 第二项是程序名，里面可能有空格和括号，从最后一个右括号往后数
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
     if (fields[0] === 'Z' || fields[0] === 'X') return undefined
-    return { pid, parent: Number(fields[1]), start: fields[19] ?? '' }
+    return { pid, parent: Number(fields[1]), group: Number(fields[2]), start: fields[19] ?? '' }
   } catch {
     return undefined
   }
@@ -71,6 +76,7 @@ export async function endLeftovers(
   marker: string,
   variable: string,
   ids: Iterable<string>,
+  before: ReadonlySet<number> = new Set(),
 ): Promise<number> {
   const wanted: Wanted = {
     marker: `${ADAPTER_ENV}=${marker}`,
@@ -78,10 +84,21 @@ export async function endLeftovers(
   }
   /** 发过信号的，真的没了才去掉：正在结束的进程先没了环境，找不到不等于没了 */
   const told = new Map<number, { start: string; signal: string }>()
+  // 同一个适配器的两个回合可能拿到相同的工具编号。旧服务还会启动新的子进程，
+  // 光比启动时间不够。每一轮都记住它们及其进程组，归属不明的宁可放过。
+  const services = new Set<number>()
+  const groups = new Set<number>()
 
   /** 找一遍，新找到的发信号，返回还剩几个 */
   const round = (signal: NodeJS.Signals): number => {
-    for (const { pid, start } of search(wanted)) {
+    const found = search(wanted)
+    for (const { pid, group } of found) if (before.has(pid)) groups.add(group)
+    for (const { pid, parent, group, start } of found) {
+      if (before.has(group) || groups.has(group) || services.has(pid) || services.has(parent)) {
+        services.add(pid)
+        groups.add(group)
+        continue
+      }
       const last = told.get(pid)
       // 有的程序收到第二次就不收拾了，同一个信号只发一次
       if (last?.start === start && last.signal === signal) continue

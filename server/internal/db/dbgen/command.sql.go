@@ -171,6 +171,28 @@ func (q *Queries) HasUserCancelled(ctx context.Context, arg HasUserCancelledPara
 	return exists, err
 }
 
+const isModeChosenLater = `-- name: IsModeChosenLater :one
+SELECT EXISTS (
+    SELECT 1 FROM command WHERE session_id = $1::text AND kind = 'set_option' AND id > $2::text
+      AND status IN ('sent', 'done') AND params->>'option' = 'mode' AND params->>'value' = $3::text
+)
+`
+
+type IsModeChosenLaterParams struct {
+	SessionID string
+	ID        string
+	Mode      string
+}
+
+// A prompt can take a different permission mode only by the user's later
+// choice. An older or failed choice cannot justify changing its permissions.
+func (q *Queries) IsModeChosenLater(ctx context.Context, arg IsModeChosenLaterParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isModeChosenLater, arg.SessionID, arg.ID, arg.Mode)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const isOptionChangedLater = `-- name: IsOptionChangedLater :one
 SELECT EXISTS (
     SELECT 1 FROM command WHERE session_id = $1::text AND kind = 'set_option' AND id > $2::text

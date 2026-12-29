@@ -4,16 +4,15 @@ import type { ErrorCode } from '@nerveagents/protocol'
 import type { Clock } from './clock.js'
 import type { DriverEvent, DriverSession } from './driver/types.js'
 import { codeOf, EdgeError } from './errors.js'
-import { UNKNOWN_RESULT } from './link/commands.js'
+import { UNKNOWN_RESULT, type CommandHandler } from './link/commands.js'
 import type { Logger } from './log.js'
 import { missingMessages } from './missing-messages.js'
 import type { Message } from './session/assembler.js'
 import { clean } from './session/limits.js'
 import { driverFor, unlessAborted, type SessionManagerDeps } from './session/session.js'
-import type { RecordSink } from './session/turn.js'
 import type { CommandStore, StoredResult } from './store/commands.js'
 import type { RunningTurn, RunningTurns } from './store/running-turns.js'
-import type { NewRecord } from './store/spool.js'
+import type { NewRecord, Spool } from './store/spool.js'
 
 const AT_ONCE = 4
 /** 全部回合加起来，这么久还没打开的就不打开了 */
@@ -24,8 +23,9 @@ const IN_USE_MS = 15_000
 
 type Deps = Pick<SessionManagerDeps, 'drivers' | 'checkDir'> & {
   runningTurns: RunningTurns
-  spool: RecordSink
+  spool: Pick<Spool, 'append' | 'pending'>
   commands: CommandStore
+  retryResult?: CommandHandler['retryResult']
   clock: Clock
   log: Logger
   limitMs?: number
@@ -38,10 +38,16 @@ interface Reason {
   message: string
 }
 
+interface Unsaved {
+  commandId: string
+  result: StoredResult
+  clearMark?(): Promise<void>
+}
+
 export async function recover(deps: Deps): Promise<void> {
   const { runningTurns, clock, limitMs = LIMIT_MS, signal } = deps
   // 指令要对着标记看，所以在清掉任何标记之前
-  await finishCommands(deps)
+  const unsaved = await finishCommands(deps)
   const limit = new AbortController()
   const stopLimit = clock.after(limitMs, () =>
     limit.abort(new EdgeError('adapter_exited', 'the session could not be opened in time')),
@@ -50,35 +56,42 @@ export async function recover(deps: Deps): Promise<void> {
   const waiting = runningTurns.all()
   const work = async () => {
     for (let turn = waiting.shift(); turn; turn = waiting.shift()) {
-      await recoverTurn(deps, turn, opening)
+      await recoverTurn(deps, turn, opening, unsaved.get(turn.turnId))
     }
   }
   await Promise.all(Array.from({ length: AT_ONCE }, work))
   stopLimit()
+  for (const { commandId, result, clearMark } of unsaved.values()) {
+    deps.retryResult?.(commandId, result, clearMark)
+  }
 }
 
 /** 不再执行。只有回合留下了标记的消息，才知道是交给了 agent 的 */
-async function finishCommands({ commands, runningTurns, log }: Deps): Promise<void> {
+async function finishCommands({ commands, runningTurns, log, retryResult }: Deps) {
   const turns = new Map(runningTurns.all().map((turn) => [turn.turnId, turn]))
-  const results = new Map<string, StoredResult>(commands.damaged.map((id) => [id, UNKNOWN_RESULT]))
-  for (const { commandId, turnId = '' } of commands.interrupted()) {
-    const nativeSessionId = turns.get(turnId)?.nativeSessionId
-    results.set(
-      commandId,
-      nativeSessionId ? { ok: true, result: { nativeSessionId } } : UNKNOWN_RESULT,
-    )
-  }
-  for (const [commandId, result] of results) {
+  const unsaved = new Map<string, Unsaved>()
+  const damaged = commands.damaged.map((commandId) => ({ commandId, turnId: undefined }))
+  for (const { commandId, turnId } of [...damaged, ...commands.interrupted()]) {
+    const nativeSessionId = turnId && turns.get(turnId)?.nativeSessionId
+    const result = nativeSessionId ? { ok: true, result: { nativeSessionId } } : UNKNOWN_RESULT
     try {
       await commands.finish(commandId, result)
     } catch (error) {
-      // 中心来问时一样答不知道
       log.warn('result not stored', { commandId, code: codeOf(error) })
+      // 原生编号只有标记里有。回合补完之后才能把清标记的事交给重试
+      if (turnId && nativeSessionId) unsaved.set(turnId, { commandId, result })
+      else retryResult?.(commandId, result)
     }
   }
+  return unsaved
 }
 
-async function recoverTurn(deps: Deps, turn: RunningTurn, opening: AbortSignal): Promise<void> {
+async function recoverTurn(
+  deps: Deps,
+  turn: RunningTurn,
+  opening: AbortSignal,
+  unsaved?: Unsaved,
+): Promise<void> {
   const { runningTurns, log, signal } = deps
   const { sessionId, turnId } = turn
   const at = { sessionId, turnId }
@@ -86,7 +99,8 @@ async function recoverTurn(deps: Deps, turn: RunningTurn, opening: AbortSignal):
     const { messages, missing } = await lastWords(deps, turn, opening)
     if (signal?.aborted) return
     const code = await write(deps, turn, messages, missing)
-    await runningTurns.clear(sessionId)
+    if (unsaved) unsaved.clearMark = () => runningTurns.clear(sessionId, turnId)
+    else await runningTurns.clear(sessionId)
     log.info('turn recovered', { ...at, messages: messages.length, code })
   } catch (error) {
     // 标记还在，下次启动再做。已经写下的会再写一遍，中心去掉重复的
@@ -174,7 +188,17 @@ async function write(
 
   let reason = missing
   try {
+    // 最后一个记下的编号、上次恢复到一半补的话，都可能已经写进暂存。再写会挤掉后面的
+    const pending = new Map<string, string>()
+    if (messages.length > 0) {
+      for (const record of spool.pending(sessionId)) {
+        if (record.turnId === turnId && record.kind === 'agent_message') {
+          pending.set(record.nativeId, record.body.text)
+        }
+      }
+    }
     for (const { messageId, ...body } of messages) {
+      if (pending.get(messageId) === body.text) continue
       await append({ kind: 'agent_message', nativeId: messageId, body })
     }
   } catch (error) {

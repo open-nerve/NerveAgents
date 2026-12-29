@@ -4,12 +4,17 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { homedir } from 'node:os'
 import { isAbsolute } from 'node:path'
+import { performance } from 'node:perf_hooks'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import type { Answer, Question } from './checkdir-child.js'
 import { EdgeError } from './errors.js'
 
 const LIMIT_MS = 10_000
+// 恢复时至多四路，同时给正常请求留位置。卡住的子进程真的退出才释放名额。
+const MAX_CHECKS = 8
+let checking = 0
+const waiting = new Set<() => void>()
 
 /** 测试直接运行源码；打包以后两个文件也在一起 */
 const CHILD = fileURLToPath(
@@ -27,6 +32,32 @@ const refused = (code: keyof typeof REASONS) => new EdgeError(code, REASONS[code
 
 const failed = () => new EdgeError('internal', 'the directory could not be checked')
 
+function enter(limitMs: number): Promise<void> {
+  if (checking < MAX_CHECKS) {
+    checking++
+    return Promise.resolve()
+  }
+  return new Promise((resolve, reject) => {
+    const ready = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      waiting.delete(ready)
+      reject(refused('dir_not_responding'))
+    }, limitMs)
+    waiting.add(ready)
+  })
+}
+
+function leave(): void {
+  const [next] = waiting
+  if (next) {
+    waiting.delete(next)
+    next()
+  } else checking--
+}
+
 /** 返回真实路径。检查之后目录还可能变，这里管不了 */
 export async function checkDir(
   path: string,
@@ -34,7 +65,15 @@ export async function checkDir(
   /** 测试用 */
   { limitMs = LIMIT_MS, command = [process.execPath, CHILD] } = {},
 ): Promise<{ resolvedPath: string }> {
-  const output = await ask({ path, allowedRoots, home: homedir() }, command, limitMs)
+  const question = { path, allowedRoots, home: homedir() }
+  const deadline = performance.now() + limitMs
+  await enter(limitMs)
+  const left = deadline - performance.now()
+  if (left <= 0) {
+    leave()
+    throw refused('dir_not_responding')
+  }
+  const output = await ask(question, command, left)
   const answer = parse(output)
   if ('code' in answer) throw refused(answer.code)
   return answer
@@ -67,9 +106,14 @@ function ask(question: Question, [file = '', ...args]: string[], limitMs: number
         stdio: ['pipe', 'pipe', 'ignore'],
       })
     } catch {
+      leave()
       return reject(failed())
     }
+    child.once('close', leave)
+    let finished = false
     const end = (settle: () => void) => {
+      if (finished) return
+      finished = true
       settle()
       clearTimeout(timer)
       child.kill('SIGKILL')

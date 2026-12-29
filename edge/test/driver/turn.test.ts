@@ -1,5 +1,7 @@
+import { execFile } from 'node:child_process'
 import { chmod, readFile, readlink, writeFile } from 'node:fs/promises'
-import { delimiter, join } from 'node:path'
+import { delimiter, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { codexProfile } from '../../src/agents/codex.js'
 import type { Step } from '../fake-agent/scenario.js'
@@ -484,6 +486,73 @@ describe('losing the adapter', { timeout: 30_000 }, () => {
 })
 
 describe('codex profile', () => {
+  it.each(['./fake-cli', 'fake-cli'])(
+    'keeps %s from the starting directory even when the project has one too',
+    async (file) => {
+      const start = await fake()
+      const project = await fake()
+      vi.stubEnv('PATH', '.')
+      const cwd = vi.spyOn(process, 'cwd').mockReturnValue(start.dir)
+      const args = ['--argument', './unchanged']
+      try {
+        const profile = codexProfile({ cliPath: file, adapterCommand: [file, ...args] })
+        const [adapter, ...given] = profile.adapterCommand
+        expect(resolve(project.dir, profile.cliPath)).toBe(start.cliPath)
+        expect(resolve(project.dir, adapter!)).toBe(start.cliPath)
+        expect(given).toEqual(args)
+      } finally {
+        cwd.mockRestore()
+      }
+    },
+  )
+
+  it('does not find a missing adapter in the project through a relative PATH', async () => {
+    const f = await fake()
+    vi.stubEnv('PATH', '.')
+    const profile = codexProfile({ cliPath: f.cliPath, adapterCommand: ['fake-cli'] })
+    await expect(driverOf(f, {}, profile).open({ cwd: f.dir })).rejects.toMatchObject({
+      code: 'adapter_exited',
+      message: expect.stringContaining('ENOENT'),
+    })
+  })
+
+  it('keeps the interpreter of a script on the original PATH as well', async () => {
+    const start = await fake()
+    const project = await fake()
+    for (const [dir, name] of [
+      [start.dir, 'start'],
+      [project.dir, 'project'],
+    ] as const) {
+      await writeFile(join(dir, 'interpreter'), `#!/bin/sh\necho ${name}\n`, { mode: 0o755 })
+    }
+    await writeFile(start.cliPath, '#!/usr/bin/env interpreter\n')
+    vi.stubEnv('PATH', '.')
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(start.dir)
+    try {
+      const profile = codexProfile({ cliPath: 'fake-cli', adapterCommand: [start.cliPath] })
+      const env = { PATH: process.env.PATH, ...profile.env }
+      const result = await promisify(execFile)(profile.cliPath, [], { cwd: project.dir, env })
+      expect(result.stdout.trim()).toBe('start')
+    } finally {
+      cwd.mockRestore()
+    }
+  })
+
+  it('never splits the starting directory into extra PATH entries', () => {
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue('/test/part:other')
+    const path = () => codexProfile({ cliPath: '/bin/cli' }).env.PATH
+    try {
+      vi.stubEnv('PATH', ':./bin:/usr/bin:.')
+      expect(path()).toBe('/usr/bin')
+      vi.stubEnv('PATH', '')
+      expect(path()).toBe('/dev/null')
+      vi.stubEnv('PATH', undefined)
+      expect(path()).toBe('/usr/bin:/bin')
+    } finally {
+      cwd.mockRestore()
+    }
+  })
+
   it('runs the bundled adapter with the current Node and finds codex in PATH', async () => {
     const f = await fake()
     const onPath = join(f.dir, 'codex')
@@ -495,7 +564,7 @@ describe('codex profile', () => {
       kind: 'codex',
       cliPath: onPath,
       cliPathEnv: 'CODEX_PATH',
-      env: {},
+      env: { PATH: process.env.PATH },
       toolCallEnv: 'CODEX_TOOL_CALL_ID',
       minCliVersion: '0.166.0',
       verifiedCliVersion: '0.179.0',

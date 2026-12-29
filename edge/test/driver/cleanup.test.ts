@@ -5,7 +5,7 @@ import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAcpDriver } from '../../src/driver/acp/acp-driver.js'
 import { startAdapter, type AdapterProcess } from '../../src/driver/acp/adapter-process.js'
-import { endLeftovers } from '../../src/driver/acp/leftovers.js'
+import { ADAPTER_ENV, endLeftovers, existingPids } from '../../src/driver/acp/leftovers.js'
 import type { DriverSession } from '../../src/driver/types.js'
 import { EdgeError } from '../../src/errors.js'
 import type { Step } from '../fake-agent/scenario.js'
@@ -253,6 +253,20 @@ describe('an adapter that does not answer', { timeout: 30_000 }, () => {
 })
 
 describe('the adapter process', { timeout: 30_000 }, () => {
+  it('always overrides a marker supplied in the settings', async () => {
+    const f = await fake()
+    const record = `require('node:fs').writeFileSync('marker', process.env.${ADAPTER_ENV})`
+    const adapter = startAdapter({
+      command: [process.execPath, '-e', record],
+      cwd: f.dir,
+      env: { [ADAPTER_ENV]: 'from-settings' },
+    })
+    adapters.push(adapter)
+    expect(await adapter.exited).toBe('code 0')
+    expect(adapter.marker).not.toBe('from-settings')
+    expect(await readFile(join(f.dir, 'marker'), 'utf8')).toBe(adapter.marker)
+  })
+
   // 写完再改名，测试不会读到写了一半的进程号
   const ready = 'echo $$ > ready.tmp\nmv ready.tmp ready'
 
@@ -312,8 +326,8 @@ describe('commands outside the group of the adapter', { timeout: 40_000 }, () =>
   const areAlive = (pids: number[]) => Promise.all(pids.map(alive))
 
   /** 第一个回合留下一个后台的服务，第二个回合有一条命令在跑，另外还有不归它管的 */
-  async function twoTurns(ending: Step[]) {
-    const service = [call('old', { status: 'completed' }), command('old', 'service')]
+  async function twoTurns(ending: Step[], serviceId = 'old') {
+    const service = [call(serviceId, { status: 'completed' }), command(serviceId, 'service')]
     // 之前的回合留下的，这个回合里也可能有它的更新
     const update = { sessionUpdate: 'tool_call_update', status: 'completed' }
     const second: Step[] = [
@@ -367,6 +381,24 @@ describe('commands outside the group of the adapter', { timeout: 40_000 }, () =>
     expect(await areAlive(s.mine)).toEqual([true, true])
     await s.session.close()
     await onlyMineAreGone(s)
+  })
+
+  it('spares the old service even if the new command has the same id', async () => {
+    const s = await twoTurns([{ do: 'cli_gone', exitCode: null, signal: 'SIGKILL' }], 't1')
+    await writeFile(join(s.f.dir, 'go'), '')
+    await s.until('error')
+    await onlyMineAreGone(s)
+  })
+
+  it('does not guess which command belongs to this turn when the earlier list is unavailable', async () => {
+    vi.mocked(existingPids).mockImplementationOnce(() => {
+      throw new Error('unavailable')
+    })
+    const s = await twoTurns([{ do: 'exit', code: 3 }], 't1')
+    await writeFile(join(s.f.dir, 'go'), '')
+    await s.until('error')
+    expect(await areAlive(s.mine)).toEqual([true, true])
+    expect(await areAlive(s.others)).toEqual(s.others.map(() => true))
   })
 
   it('are found by the id of an approval too', async () => {

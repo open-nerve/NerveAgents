@@ -51,13 +51,17 @@ func (s *Service) changeOption(ctx context.Context, sessionID string, option pro
 			if active != nil {
 				return apierr.New(protocol.ErrorCodeTurnInProgress, "the first turn is starting")
 			}
+			// The turn can have ended before the first prompt's result arrived.
+			if err := c.checkNativeID(ctx, before); err != nil {
+				return err
+			}
 			return c.chooseOption(ctx, option, value)
 		}
 		place, err := c.place(ctx)
 		if err != nil {
 			return err
 		}
-		chosen, err := chosenOptions(before.ChosenOptions)
+		chosen, err := optionsForCommand(ctx, c.tx, sessionID, false)
 		if err != nil {
 			return err
 		}

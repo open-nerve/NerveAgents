@@ -198,10 +198,11 @@ export function parseJson(text: string): unknown {
   }
 }
 
-/** 读一个目录里一条一个文件的记录。内容不对的改名留着，编号记进 `damaged` */
+/** 读一个目录里一条一个文件的记录。内容不对的默认另起一个名字留着，keep 保留原名。编号记进 `damaged` */
 export async function openJsonDir<T>(
   dir: string,
   parse: (id: string, value: unknown) => T | undefined,
+  original: 'remove' | 'keep' = 'remove',
 ): Promise<{ entries: Map<string, T>; damaged: string[] }> {
   const entries = new Map<string, T>()
   const damaged: string[] = []
@@ -213,7 +214,7 @@ export async function openJsonDir<T>(
       continue
     }
     await keepAside(path)
-    await removeFile(path)
+    if (original === 'remove') await removeFile(path)
     damaged.push(id)
   }
   return { entries, damaged }

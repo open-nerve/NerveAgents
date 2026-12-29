@@ -4,7 +4,7 @@
 import { Buffer } from 'node:buffer'
 import { constants } from 'node:fs'
 import { access, readlink, realpath, stat } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, sep } from 'node:path'
 import process from 'node:process'
 
 export interface Question {
@@ -23,7 +23,8 @@ const isWithin = (path: string, root: string) =>
   path === root || path.startsWith(root === sep ? sep : root + sep)
 
 /**
- * 真实的位置。不存在的，是它本来会在的位置：断掉的链接也可能指到范围之外。
+ * 真实的位置。不存在的，找到第一个缺失处的父目录：断掉的链接也可能指到范围之外。
+ * 缺失处后面的 `..` 走不到，不能靠它推算出一个范围内的位置。
  * 进不去的，比如没有权限、链接绕圈，没有位置
  */
 async function locate(path: string): Promise<{ place: string; exists: boolean } | undefined> {
@@ -35,33 +36,55 @@ async function locate(path: string): Promise<{ place: string; exists: boolean } 
     if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code!)) return undefined
   }
   const parent = await locate(dirname(path))
-  if (!parent) return undefined
-  const place = join(parent.place, basename(path))
-  const target = parent.exists ? await readlink(place).catch(() => undefined) : undefined
-  if (target === undefined) return { place, exists: false }
-  // 不用 `join`：它按字面去掉 `..`，而系统从链接指到的地方算起
+  if (!parent?.exists) return parent
+  const target = await readlink(`${parent.place}/${basename(path)}`).catch(() => undefined)
+  if (target === undefined) return { place: parent.place, exists: false }
   const end = await locate(isAbsolute(target) ? target : `${parent.place}/${target}`)
   return end && { place: end.place, exists: false }
 }
 
+/** 每个 `..` 从哪里往回走。开头从主目录往上走的几步不涉及用户指定的目录。 */
+function* beforeUp(path: string) {
+  const parts = path.split(sep)
+  let named = false
+  for (const [i, name] of parts.entries()) {
+    if (!name || name === '.' || (i === 0 && name === '~')) continue
+    if (name !== '..') named = true
+    else if (named) yield parts.slice(0, i).join(sep)
+  }
+}
+
 async function check({ path, allowedRoots, home }: Question): Promise<Answer> {
-  /** `~` 和相对路径都从主目录算起，结尾的斜杠去掉 */
-  const absolute = (typed: string) => resolve(home, typed.replace(/^~(?=\/|$)/, '.'))
+  // 不用 resolve 或 join：必须先由系统走过链接，才能知道 `..` 指向哪里。
+  const absolute = (typed: string) => {
+    const full = isAbsolute(typed) ? typed : `${home}/${typed.replace(/^~(?=\/|$)/, '.')}`
+    let end = full.length
+    while (end > 1 && full[end - 1] === sep) end--
+    return full.slice(0, end)
+  }
   const roots = allowedRoots.map((root) => realpath(absolute(root)).catch(() => undefined))
   const found = await locate(absolute(path))
   if (!found) return { code: 'dir_not_allowed' }
   const { place, exists } = found
-  const within = roots.map(async (root) => {
-    const real = await root
-    if (real === undefined || !isWithin(place, real)) throw new Error('outside')
-  })
-  // 先看范围：范围之外有什么、没有什么，都不能让人知道。有一项合适就行，不等别的；
-  // 都不合适、又有一项卡住的，就没有答复，由那边等到时限
-  const allowed = await Promise.any(within).then(
-    () => true,
-    () => false,
-  )
-  if (!allowed) return { code: 'dir_not_allowed' }
+  // 有一项合适就行，不等别的。都不合适、又有一项卡住的，由那边等到时限。
+  const allowed = (location: string, ancestor = false) => {
+    const within = roots.map(async (root) => {
+      const real = await root
+      if (real && (isWithin(location, real) || (ancestor && isWithin(real, location)))) return
+      throw new Error('outside')
+    })
+    return Promise.any(within).then(
+      () => true,
+      () => false,
+    )
+  }
+  if (!(await allowed(place))) return { code: 'dir_not_allowed' }
+  // 不能借「范围外的名字/../范围内」试探那个名字存不存在。允许从根的祖先折返。
+  for (const prefix of beforeUp(path)) {
+    const from = await locate(absolute(prefix))
+    if (!from || !(await allowed(from.place, true))) return { code: 'dir_not_allowed' }
+    if (!from.exists) break
+  }
   const entry = exists ? await stat(place).catch(() => undefined) : undefined
   if (!entry) return { code: 'dir_not_found' }
   if (!entry.isDirectory()) return { code: 'dir_not_a_directory' }

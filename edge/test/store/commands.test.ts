@@ -55,6 +55,27 @@ describe('the command store', () => {
     expect(store.get('c1')).toEqual({ state: 'done', result: done })
   })
 
+  it('keeps the order of option changes through failed writes, retries and restarts until ack', async () => {
+    const dir = await tempDir()
+    const first = await openCommandStore(dir)
+    const changed = { ok: true, result: { options: { model: null, effort: null, mode: null } } }
+    await first.begin('c2')
+    first.noteOptionChange('c2')
+    await fillDiskMidWrite()
+    await expect(first.finish('c2', changed)).rejects.toMatchObject({ code: 'storage_error' })
+    first.noteOptionChange('c1')
+    await first.finish('c1', changed)
+    await first.finish('c2', changed)
+    const again = await openCommandStore(dir)
+    expect(again.optionOrder.get('c2')).toBeLessThan(again.optionOrder.get('c1')!)
+    again.noteOptionChange('c3')
+    expect(again.optionOrder.get('c3')).toBeGreaterThan(again.optionOrder.get('c1')!)
+    await again.ack('c1')
+    await again.ack('c3', true)
+    expect([...again.optionOrder.keys()]).toEqual(['c2'])
+    expect(again.get('c2')).toEqual({ state: 'done', result: changed })
+  })
+
   it('says once that a command is new, also when asked twice at the same time', async () => {
     const dir = await tempDir()
     const store = await openCommandStore(dir)
@@ -120,7 +141,7 @@ describe('the command store', () => {
     expect(await readdir(dir)).toEqual([])
   })
 
-  it('puts damaged files aside without touching the others', async () => {
+  it('keeps damaged command ids across restarts until replaced, without touching the others', async () => {
     const dir = await tempDir()
     await (await openCommandStore(dir)).finish('good', done)
     await writeFile(join(dir, 'bad.json'), '{"version":1,"state":"done","result":{"ok":"yes"}}')
@@ -129,6 +150,19 @@ describe('the command store', () => {
     const store = await openCommandStore(dir)
     expect(store.damaged.sort()).toEqual(['bad', 'half'])
     expect(store.unacked()).toEqual([{ commandId: 'good', result: done }])
+    // 还没来得及写结果就重启，接着写到一半磁盘又满了。无论重启多少次都认识它们
+    const again = await openCommandStore(dir)
+    expect(again.damaged.sort()).toEqual(['bad', 'half'])
+    await fillDiskMidWrite()
+    await expect(again.finish('bad', failed)).rejects.toMatchObject({ code: 'storage_error' })
+    const last = await openCommandStore(dir)
+    expect(last.damaged.sort()).toEqual(['bad', 'half'])
+    for (const id of last.damaged) {
+      expect(await last.begin(id)).toBe(false)
+      await last.finish(id, failed)
+    }
+    expect((await openCommandStore(dir)).get('bad')).toEqual({ state: 'done', result: failed })
+    await Promise.all(last.damaged.map((id) => last.ack(id)))
     expect((await readdir(dir)).map((name) => name.replace(/\d+$/, 'N')).sort()).toEqual([
       'bad.json.damaged-N',
       'good.json',

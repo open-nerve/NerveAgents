@@ -53,7 +53,7 @@ export async function runEdge(
     turns: runningTurns.damaged.length,
   }
   if (Object.values(damaged).some((count) => count > 0)) {
-    log.warn('damaged files were set aside', damaged)
+    log.warn('damaged files found', damaged)
   }
 
   const drivers = { codex: createAcpDriver(agentProfiles.codex(config.codex), { log }) }
@@ -92,7 +92,17 @@ export async function runEdge(
   const { signal } = stopping
   let recovering = true
   const started = attempt('recovery', () =>
-    recover({ drivers, runningTurns, spool, commands, checkDir: checkOwnDir, clock, log, signal }),
+    recover({
+      drivers,
+      runningTurns,
+      spool,
+      commands,
+      checkDir: checkOwnDir,
+      clock,
+      log,
+      signal,
+      retryResult: handler.retryResult,
+    }),
   ).then(() => {
     recovering = false
     if (!signal.aborted) connect()

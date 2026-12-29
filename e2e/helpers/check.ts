@@ -279,9 +279,10 @@ export function checkSaid(shown: Said[], said: Said[]): void {
     let { text } = original!
     if (messageId !== undefined) {
       const id = part.messageId!
-      if (id !== messageId) {
-        expect(id.startsWith(messageId)).toBe(true)
-        expect(id.slice(messageId.length)).toMatch(/^#(?:[2-9]|[1-9]\d+)$/)
+      const originalId = messageId.replaceAll('%', '%25').replaceAll('#', '%23')
+      if (id !== originalId) {
+        expect(id.startsWith(originalId)).toBe(true)
+        expect(id.slice(originalId.length)).toMatch(/^#(?:[2-9]|[1-9]\d+)$/)
       }
       // 恢复时重放可能把还没记录的几段合成一条。这时也必须完整，截断不能吞掉下一段。
       if (part.interrupted && !part.truncated && part.text.length > text.length) {

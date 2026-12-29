@@ -189,7 +189,7 @@ func (s *Service) handleUnseen(ctx context.Context, machineID, id string) error 
 	// before the question, or Connected has made it unknown, see trySend.
 	looks := line.looks.Load()
 	err := s.writeOpen(ctx, machineID, id, func(ctx context.Context, tx *store.Tx, c dbgen.Command) error {
-		wanted, err := s.stillWanted(ctx, tx, c)
+		wanted, err := s.stillWanted(ctx, tx, &c)
 		if err != nil {
 			return err
 		}
@@ -211,7 +211,7 @@ func (s *Service) handleUnseen(ctx context.Context, machineID, id string) error 
 	return nil
 }
 
-func (s *Service) stillWanted(ctx context.Context, tx *store.Tx, c dbgen.Command) (bool, error) {
+func (s *Service) stillWanted(ctx context.Context, tx *store.Tx, c *dbgen.Command) (bool, error) {
 	if !s.now().Before(c.DeadlineAt) {
 		return false, nil
 	}

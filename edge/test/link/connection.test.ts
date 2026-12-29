@@ -1,6 +1,7 @@
 import { Socket } from 'node:net'
 import tls from 'node:tls'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import WebSocket from 'ws'
 import { PROTOCOL_VERSION, type CenterToEdge, type EdgeToCenter } from '@nerveagents/protocol'
 import type { EdgeConfig } from '../../src/config/config.js'
 import { CLOSE_REPLACED, createConnection, type LinkEvents } from '../../src/link/connection.js'
@@ -276,6 +277,8 @@ describe('the handshake', () => {
   it.each([
     ['DEPTH_ZERO_SELF_SIGNED_CERT', /not trusted.*NODE_EXTRA_CA_CERTS/],
     ['UNABLE_TO_VERIFY_LEAF_SIGNATURE', /not trusted.*NODE_EXTRA_CA_CERTS/],
+    ['ERR_SSL_CERTIFICATE_VERIFY_FAILED', /not trusted.*NODE_EXTRA_CA_CERTS/],
+    ['ERR_SSL_SSLV3_ALERT_BAD_CERTIFICATE', /center rejected.*certificate/],
     ['CERT_HAS_EXPIRED', /has expired.*clock/],
     ['CERT_NOT_YET_VALID', /not valid yet.*clock/],
     ['ERR_TLS_CERT_ALTNAME_INVALID', /another host name.*serverUrl/],
@@ -532,6 +535,27 @@ describe('events', () => {
 })
 
 describe('sending', () => {
+  it.each(['encoding', 'writing'])('reconnects if %s a message throws', async (when) => {
+    const { connection, clock, events, waiting, goOnline } = start()
+    const peer = await goOnline()
+    const fail = () => {
+      throw new Error(WORDS)
+    }
+    const message = title(WORDS)
+    if (when === 'encoding') Object.assign(message, { toJSON: fail })
+    else vi.spyOn(WebSocket.prototype, 'send').mockImplementationOnce(fail)
+    const accepted = connection.send(message)
+    await expect(connection.drained()).resolves.toBeUndefined()
+    expect(accepted).toBe(false)
+    expect(await peer.ended()).toBe(1006)
+    expect(events).toEqual(['state online', 'online', 'state connecting', 'offline'])
+    await waiting(500)
+    clock.advance(500)
+    const next = await goOnline()
+    expect(connection.send(title('again'))).toBe(true)
+    expect(await next.heard('session_info')).toEqual(title('again'))
+  })
+
   it('ends when the connection begins to close', async () => {
     const { connection, clock, events, until, goOnline } = start()
     const peer = await goOnline()

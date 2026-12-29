@@ -43,8 +43,9 @@ afterEach(async () => {
   expect(text).not.toContain('"level":"error"')
 })
 
+const choice = (value: string) => ({ current: value, choices: [{ value, label: value }] })
 const offered = (model: string): SessionOptions => ({
-  model: { current: model, choices: [{ value: model, label: model }] },
+  model: choice(model),
   effort: null,
   mode: null,
 })
@@ -105,7 +106,8 @@ function silentAgent(): Agent {
               const { options } = session
               return Promise.reject(new EdgeError('option_invalid', 'not available', id, options))
             }
-            return Promise.resolve(Object.assign(session, { options: offered(value) }).options)
+            const next = { ...session.options, [id]: choice(value) }
+            return Promise.resolve(Object.assign(session, { options: next }).options)
           },
         })
       },
@@ -556,6 +558,125 @@ describe('commands of one session', () => {
     })
   })
 
+  it.each([
+    ['online', false, false],
+    ['after reconnecting', true, false],
+    ['when saving the first result fails', true, true],
+  ] as const)('report option changes in order %s', async (_, reconnect, fail) => {
+    const release = gate()
+    const s = await online({
+      store: (real) => ({
+        async finish(id, result) {
+          if (id === first) {
+            await release.opened
+            if (fail) throw storageError()
+          }
+          await real.finish(id, result)
+        },
+      }),
+    })
+    const first = s.setOption('first')
+    const second = s.setOption('second')
+    await vi.waitFor(() => expect(s.agent.did).toContain('set second'), soon)
+    // 等另一条指令写完。第一条的结果仍在写，不能让第二条先到中心，哪怕是通过对账。
+    await s.result(s.listOptions())
+    const state = reconnect ? await s.again(first, second) : undefined
+    release.open()
+    expect(await s.result(first)).toEqual({ ok: true, result: { options: offered('first') } })
+    expect(await s.result(second)).toEqual({ ok: true, result: { options: offered('second') } })
+    if (reconnect) expect(state).toEqual({ seen: [], running: [first, second], unseen: [] })
+    const results = s.sent.flatMap((m) => (m.type === 'command_result' ? [m.commandId] : []))
+    expect(results.filter((id) => id === first || id === second)).toEqual([first, second])
+  })
+
+  it('can cancel and close while the result of a change is still being stored', async () => {
+    const release = gate()
+    const s = await busy({
+      store: (real) => ({
+        async finish(id, result) {
+          if (result.result?.options) await release.opened
+          await real.finish(id, result)
+        },
+      }),
+    })
+    const held = s.setOption('first')
+    const second = s.setOption('nope')
+    await vi.waitFor(() => expect(s.agent.did).toContain('set nope'), soon)
+    expect(await s.result(s.cancel())).toEqual(OK)
+    expect(await s.result(s.close())).toEqual(OK)
+    release.open()
+    expect(await s.result(held)).toMatchObject(OK)
+    expect(await s.result(second)).toMatchObject(refused('option_invalid'))
+  })
+
+  it.each(['online', 'reconnected', 'adapter closed'])(
+    'reports newer options again after a slow result when %s',
+    async (when) => {
+      const writing = gate()
+      const release = gate()
+      const s = await busy({
+        store: (real) => ({
+          async finish(id, result) {
+            if (result.result?.options) {
+              writing.open()
+              await release.opened
+            }
+            await real.finish(id, result)
+          },
+        }),
+      })
+      s.end()
+      await vi.waitFor(() => expect(s.spool.pending('s1')).toHaveLength(1), soon)
+      const commandId = s.setOption('small')
+      await writing.opened
+      // 驱动在指令结果写盘的这段时间又收到了 config_option_update
+      const session = s.agent.session!
+      const options = { ...offered('small'), mode: choice('ask') }
+      const latest = { type: 'session_info', sessionId: 's1', options }
+      Object.assign(session, { options })
+      session.push({ type: 'options_changed', options })
+      await vi.waitFor(() => expect(s.sent).toContainEqual(latest), soon)
+      if (when === 'adapter closed') {
+        session.end()
+        await vi.waitFor(() => expect(s.manager.isOpen('s1')).toBe(false), soon)
+      }
+      if (when !== 'online') {
+        expect((await s.again(commandId)).running).toEqual([commandId])
+        await vi.waitFor(() => expect(s.sent).toContainEqual(latest), soon)
+      }
+      s.uplink.info.emit('s2', { options: offered('other') })
+      s.uplink.info.emit('s1', { title: 'changed' })
+      await vi.waitFor(() => expect(s.sent.at(-1)).toMatchObject({ title: 'changed' }), soon)
+      s.sent.length = 0
+      release.open()
+      const result = { ok: true, result: { options: offered('small') } }
+      expect(await s.result(commandId)).toEqual(result)
+      expect(s.sent).toEqual([{ type: 'command_result', commandId, ...result }, latest])
+    },
+  )
+
+  it('does not repeat unchanged options after sending a result, even a duplicate', async () => {
+    const s = await online()
+    const commandId = s.setOption('small')
+    await s.result(commandId)
+    expect(s.sent.at(-1)?.type).toBe('command_result')
+    s.sent.length = 0
+    s.send(
+      'set_option',
+      {
+        sessionId: 's1',
+        agent: 'codex',
+        cwd: '/work',
+        nativeSessionId: 'native-1',
+        options: {},
+        option: 'model',
+        value: 'small',
+      },
+      commandId,
+    )
+    expect(s.sent).toMatchObject([{ type: 'command_result', commandId }])
+  })
+
   it('do not hold up those of another session, nor those of none', async () => {
     const ready = gate()
     const { begun, store } = slowBegin(ready.opened)
@@ -673,6 +794,87 @@ describe('directories that hang', () => {
 })
 
 describe('the question of the center after a connection', () => {
+  const params = {
+    sessionId: 's1',
+    agent: 'codex',
+    cwd: '/work',
+    nativeSessionId: 'native-1',
+    options: {},
+  } as const
+
+  it('replays changes in execution order across two disconnects and a restart', async () => {
+    const s = await online()
+    // c1 断线时没收到。再次上线，先收到新的 c2，中心读到对账答复才补发 c1
+    expect((await s.again('c1')).unseen).toEqual(['c1'])
+    const first = s.send('set_option', { ...params, option: 'model', value: 'small' }, 'c2')
+    const last = s.send('set_option', { ...params, option: 'mode', value: 'ask' }, 'c1')
+    await s.result(first)
+    await s.result(last)
+    expect(s.agent.did).toEqual(['open /work', 'set small', 'set ask'])
+    s.cut()
+    await s.handler.stop()
+    const next = await start({ dir: s.dir })
+    next.connect(last, first)
+    expect(next.sent).toMatchObject([
+      {
+        type: 'commands_state',
+        seen: [
+          { commandId: first, result: { options: offered('small') } },
+          { commandId: last, result: { options: { ...offered('small'), mode: choice('ask') } } },
+        ],
+      },
+    ])
+    const later = next.send('set_option', { ...params, option: 'model', value: 'big' }, 'c3')
+    await next.result(later)
+    const { seen } = await next.again(later, last, first)
+    expect(seen.map((item) => item.commandId)).toEqual([first, last, later])
+  })
+
+  it.each(['c2', 'c1'])('keeps the change order if saving %s has to be retried', async (failed) => {
+    let full = true
+    const s = await online({
+      store: (real) => ({
+        finish(id, result) {
+          if (id === failed && full) throw storageError()
+          return real.finish(id, result)
+        },
+      }),
+    })
+    const first = s.send('set_option', { ...params, option: 'model', value: 'small' }, 'c2')
+    const last = s.send('set_option', { ...params, option: 'mode', value: 'ask' }, 'c1')
+    await s.result(first)
+    await s.result(last)
+    expect(s.store.get(failed)?.state).toBe('running')
+    const listing = s.send('list_options', { agent: 'codex', cwd: '/work' }, 'c3')
+    await s.result(listing)
+    const order = async (sender: typeof s) =>
+      (await sender.again(last, listing, first)).seen.map((item) => item.commandId)
+    expect(await order(s)).toEqual([first, listing, last])
+    full = false
+    s.clock.advance(RETRY_MS)
+    await vi.waitFor(() => expect(s.store.get(failed)?.state).toBe('done'), soon)
+    await s.handler.stop()
+    expect(await order(await start({ dir: s.dir }))).toEqual([first, listing, last])
+  })
+
+  it('reports an unasked option result in memory before a later one on disk', async () => {
+    const s = await online({
+      store: (real) => ({
+        async finish(id, result) {
+          if (id === first) throw storageError()
+          await real.finish(id, result)
+        },
+      }),
+    })
+    const first = s.setOption('first')
+    const second = s.setOption('second')
+    await s.result(first)
+    await s.result(second)
+    await s.again()
+    const results = s.sent.flatMap((m) => (m.type === 'command_result' ? [m.commandId] : []))
+    expect(results).toEqual([first, second])
+  })
+
   it('is answered truly for every command, those with a result that was not asked for follow', async () => {
     const dir = await tempDir()
     const before = await openCommandStore(dir)
@@ -823,6 +1025,19 @@ describe('the question of the center after a connection', () => {
     expect(await s.result(other)).toMatchObject(OK)
   })
 
+  it('waits for the next question after sending the answer disconnects the line', async () => {
+    const s = await start()
+    const id = s.send('check_dir', { path: '/work' })
+    await vi.waitFor(() => expect(s.store.get(id)?.state).toBe('done'), soon)
+    vi.spyOn(s.uplink, 'send').mockImplementationOnce(() => s.cut())
+    s.connect(id)
+    s.dial()
+    s.send('check_dir', { path: '/work' }, id)
+    expect(s.sent).toEqual([])
+    s.handler.pending([id])
+    expect(s.sent).toMatchObject([{ type: 'commands_state', seen: [{ commandId: id }] }])
+  })
+
   it('is answered in several messages when one cannot hold it', async () => {
     const dir = await tempDir()
     const before = await openCommandStore(dir)
@@ -831,15 +1046,26 @@ describe('the question of the center after a connection', () => {
       error: { code: 'internal', message: 'x'.repeat(1.5 * 1024 * 1024) },
     }
     for (const commandId of ['l1', 'l2', 'l3']) await before.finish(commandId, long)
+    // 后创建的先执行了；即使两条结果分在不同的答复里，也要按执行次序排好再补报
+    for (const id of ['c2', 'c1']) {
+      before.noteOptionChange(id)
+      await before.finish(id, { ok: true, result: { options: offered(id) } })
+    }
     const ready = gate()
     const s = await online({ dir, ...slowBegin(ready.opened) })
-    const running = s.cancel()
+    const running = s.send('cancel', { sessionId: 's1', turnId: 't1' }, 'busy')
     await idle()
-    await s.again('l1', 'n1', 'l2', running, 'l3')
-    await vi.waitFor(() => expect(s.sent).toHaveLength(2), soon)
+    s.uplink.info.emit('s1', { options: offered('latest') })
+    await s.again('c1', 'l1', 'n1', 'l2', running, 'l3', 'c2')
+    await vi.waitFor(() => expect(s.sent).toHaveLength(3), soon)
     expect(s.sent).toMatchObject([
-      { seen: [{ commandId: 'l1' }, { commandId: 'l2' }], running: [running], unseen: [] },
-      { seen: [{ commandId: 'l3' }], running: [], unseen: ['n1'] },
+      {
+        seen: [{ commandId: 'c2' }, { commandId: 'l1' }, { commandId: 'l2' }],
+        running: [running],
+        unseen: [],
+      },
+      { seen: [{ commandId: 'l3' }, { commandId: 'c1' }], running: [], unseen: ['n1'] },
+      { type: 'session_info', sessionId: 's1', options: offered('latest') },
     ])
     ready.open()
     await s.result(running)

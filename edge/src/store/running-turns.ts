@@ -48,7 +48,7 @@ export interface RunningTurns {
   addNativeId(sessionId: string, nativeId: string, text: string): Promise<void>
   addApproval(sessionId: string, approvalId: string): Promise<void>
   resolveApproval(sessionId: string, approvalId: string): Promise<void>
-  clear(sessionId: string): Promise<void>
+  clear(sessionId: string, turnId?: string): Promise<void>
   all(): RunningTurn[]
   readonly damaged: string[]
 }
@@ -148,9 +148,11 @@ export async function openRunningTurns(dir: string): Promise<RunningTurns> {
         list.includes(approvalId) ? list.filter((id) => id !== approvalId) : list,
       ),
 
-    async clear(sessionId) {
+    async clear(sessionId, turnId) {
       checkId(sessionId)
       return queue(sessionId, async () => {
+        // 恢复时没写进磁盘的结果，现在才写好。下一回合可能已经开始
+        if (turnId !== undefined && entries.get(sessionId)?.turnId !== turnId) return
         await guard(WHAT, () => removeFile(pathOf(sessionId)))
         entries.delete(sessionId)
       })

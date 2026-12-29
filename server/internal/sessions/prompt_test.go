@@ -138,6 +138,14 @@ func TestPrompt_WhileOptionsAreChanged_CarriesTheNewValues(t *testing.T) {
 			},
 			protocol.ChosenOptions{Model: ptr("b"), Mode: ptr("m")},
 		},
+		"newer success supersedes an older change still awaiting reconciliation": {
+			func(s *site) {
+				s.setOption("model", "z")
+				s.setOption("effort", "high")
+				s.done(s.setOption("model", "b"), encoded(protocol.SetOptionResult{Options: options("c", "", "")}))
+			},
+			protocol.ChosenOptions{Model: ptr("c"), Effort: ptr("high")},
+		},
 		"a change that is done": {
 			func(s *site) {
 				s.done(s.setOption("model", "b"), encoded(protocol.SetOptionResult{Options: options("c", "", "")}))
@@ -304,6 +312,22 @@ func TestOptions_BeforeTheFirstPrompt_AreOnlyStored(t *testing.T) {
 	s.changesNothing(func() { testutil.RequireError(t, s.choose("model", "b"), 409, protocol.ErrorCodeTurnInProgress) })
 }
 
+// On a reconnect the first turn can end before the machine gives its native id.
+// A choice stored only on the server then would be lost with the next session_info.
+func TestOptions_TheNativeIDIsStillOnItsWay_IsRefused(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	first, _ := s.said("one")
+	s.report(ended(1, first.TurnID, "completed"))
+	require.Nil(t, s.get().CurrentTurn)
+	s.changesNothing(func() { testutil.RequireError(t, s.choose("mode", "ask"), 409, protocol.ErrorCodeTurnInProgress) })
+
+	s.done(first.CommandID, `{"nativeSessionId":"native"}`)
+	id, answered := s.choosing("b")
+	assert.Equal(t, "native", paramsOf[protocol.SetOptionParams](s, id).NativeSessionID)
+	s.done(id, encoded(protocol.SetOptionResult{Options: options("b", "", "")}))
+	assert.Equal(t, http.StatusOK, testutil.Receive(t, "the answer", answered).Code)
+}
+
 // Either the choice is there before the first prompt, which takes it along, or it is
 // refused.
 func TestOptions_WithTheFirstPromptAtOnce_NoChoiceGetsLost(t *testing.T) {
@@ -341,6 +365,96 @@ func (s *site) choosing(value string, options ...testutil.RequestOption) (comman
 	answered = s.Sending("POST", s.path("/options"), encoded(protocol.SetOptionRequest{Option: "model", Value: value}), options...)
 	require.Eventually(s.t, func() bool { return len(s.machine.commands(protocol.CommandKindSetOption)) > before }, timeout, time.Millisecond)
 	return s.machine.commands(protocol.CommandKindSetOption)[before].CommandID, answered
+}
+
+func TestOptions_ModeNotReconciled_WaitsForTheMachine(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.begun()
+	mode := s.setOption("mode", "wide")
+	s.reconnect()
+	s.pass(time.Minute)
+	s.changesNothing(func() { testutil.RequireError(t, s.say("one message"), 409, protocol.ErrorCodeMachineOffline) })
+	s.changesNothing(func() { testutil.RequireError(t, s.choose("model", "b"), 409, protocol.ErrorCodeMachineOffline) })
+	s.unseen(mode)
+	_, prompt := s.said("once it is known")
+	assert.Equal(t, ptr("m"), prompt.Options.Mode)
+}
+
+func TestPrompt_Resent_DoesNotChangeModeWhenTheEarlierChoiceDidNotArrive(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.begun()
+	change := s.setOption("mode", "ask")
+	s.pass(5 * time.Second)
+	resp, original := s.said("only under the requested mode")
+	require.Equal(t, ptr("ask"), original.Options.Mode)
+	s.reconnect()
+	s.pass(26 * time.Second)
+	s.unseen(change, resp.CommandID)
+	assert.Equal(t, "undelivered", s.commandStatus(change))
+	assert.Equal(t, "undelivered", s.commandStatus(resp.CommandID))
+	assert.Equal(t, 1, s.machine.times(resp.CommandID))
+	assert.Equal(t, "failed", s.turn(resp.TurnID).Status)
+}
+
+func TestOptions_ChangingAnotherOption_CarriesInFlightMode(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.begun()
+	s.setOption("mode", "ask")
+	id, answered := s.choosing("b")
+	got := paramsOf[protocol.SetOptionParams](s, id)
+	assert.Equal(t, ptr("ask"), got.Options.Mode)
+	s.done(id, encoded(protocol.SetOptionResult{Options: options("b", "", "ask")}))
+	testutil.Receive(t, "the answer", answered)
+}
+
+func TestPrompt_Resent_AppliesCurrentOptions(t *testing.T) {
+	for name, tt := range map[string]struct {
+		change func(*site)
+		want   string
+	}{
+		"confirmed while the prompt was missing": {func(s *site) {
+			s.reconnect()
+			s.done(s.setOption("mode", "ask"), encoded(protocol.SetOptionResult{Options: options("a", "", "ask")}))
+		}, "ask"},
+		"on its way before the prompt is sent again": {func(s *site) {
+			s.reconnect()
+			s.setOption("mode", "ask")
+		}, "ask"},
+		"the later change has not been sent again either": {func(s *site) {
+			s.setOption("mode", "wide")
+			s.reconnect()
+		}, "m"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSite(t, sessions.Options{})
+			s.begun()
+			resp, original := s.said("one message")
+			tt.change(s)
+			s.unseen(resp.CommandID)
+			sent := s.machine.commands(protocol.CommandKindPrompt)
+			require.Len(t, sent, 2)
+			assert.Equal(t, resp.CommandID, sent[1].CommandID)
+			original.Options.Mode = ptr(tt.want)
+			assert.JSONEq(t, encoded(original), string(sent[1].Params))
+		})
+	}
+}
+
+func TestOptions_Resent_AppliesCurrentOptionsWhenReopeningTheAgent(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.begun()
+	id, answered := s.choosing("b")
+	original := paramsOf[protocol.SetOptionParams](s, id)
+	s.reconnect()
+	s.done(s.setOption("mode", "ask"), encoded(protocol.SetOptionResult{Options: options("a", "", "ask")}))
+	s.unseen(id)
+	sent := s.machine.commands(protocol.CommandKindSetOption)
+	require.Len(t, sent, 3)
+	assert.Equal(t, id, sent[2].CommandID)
+	original.Options.Mode = ptr("ask")
+	assert.JSONEq(t, encoded(original), string(sent[2].Params))
+	s.done(id, encoded(protocol.SetOptionResult{Options: options("b", "", "ask")}))
+	testutil.Receive(t, "the answer", answered)
 }
 
 func TestOptions_OnceTheAgentHasTheSession_TheMachineChangesThem(t *testing.T) {

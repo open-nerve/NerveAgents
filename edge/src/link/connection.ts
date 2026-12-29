@@ -74,7 +74,6 @@ const lost = (problem: string): Ending => ({ state: 'connecting', problem })
 const HINTS: [RegExp, string][] = [
   [/^ECONNREFUSED$/, 'is the center running, and is serverUrl right?'],
   [/^(ENOTFOUND|EAI_AGAIN)$/, 'is the host name in serverUrl right?'],
-  [/^(EPROTO|ERR_SSL_.*)$/, 'does the center use https?'],
   [
     /^CERT_(HAS_EXPIRED|NOT_YET_VALID)$/,
     'its certificate has expired or is not valid yet; is the clock of this machine right?',
@@ -84,9 +83,14 @@ const HINTS: [RegExp, string][] = [
     'its certificate is for another host name; is the one in serverUrl right?',
   ],
   [
+    /^ERR_SSL_.*ALERT_.*CERTIFICATE/,
+    'the center rejected the client certificate; check its TLS settings',
+  ],
+  [
     /CERT|SIGNATURE/,
     'its certificate is not trusted; name your own authority in NODE_EXTRA_CA_CERTS',
   ],
+  [/^(EPROTO|ERR_SSL_.*)$/, 'does the center use https?'],
   [/^/, 'does the center run at the address in serverUrl?'],
 ]
 
@@ -204,9 +208,17 @@ class Line {
   send(m: EdgeToCenter): boolean {
     // 对方已经开始关闭时，`close` 事件可能还要等一会儿
     if (!this.accepted || this.socket.readyState !== WebSocket.OPEN) return false
-    // 写出去之后叫一声，写不出去、断了也叫
-    this.written = new Promise((resolve) => this.socket.send(JSON.stringify(m), () => resolve()))
-    return true
+    // 在 Promise 外面编码和发送，抛错时要当场告诉调用方这条没有交出去
+    try {
+      let done!: () => void
+      const written = new Promise<void>((resolve) => (done = resolve))
+      this.socket.send(JSON.stringify(m), () => done())
+      this.written = written
+      return true
+    } catch {
+      this.end(lost(`a message could not be sent to ${this.host}`))
+      return false
+    }
   }
 
   get buffered(): number {

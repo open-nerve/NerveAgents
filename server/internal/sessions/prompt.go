@@ -14,6 +14,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/store"
 )
 
 // This file is what the user does in a session: prompts, cancelling, and answers to
@@ -30,15 +31,19 @@ func (c *change) place(ctx context.Context) (dbgen.GetSessionPlaceRow, error) {
 	return place, nil
 }
 
-// optionsForPrompt returns the options that a prompt has to carry. The machine sets
-// all of them, after everything that it was told before. So where it is still
-// changing one, an old value would undo that.
-func (c *change) optionsForPrompt(ctx context.Context) (protocol.ChosenOptions, error) {
-	stored, err := c.tx.GetOptionsForPrompt(ctx, c.sessionID)
+// A prompt applies all its options. A set_option does too if it needs to reopen
+// the agent. Neither should undo a change already on its way to the machine.
+func optionsForCommand(ctx context.Context, tx *store.Tx, sessionID string, resending bool) (protocol.ChosenOptions, error) {
+	stored, err := tx.GetOptionsForCommand(ctx, dbgen.GetOptionsForCommandParams{ID: sessionID, Resending: resending})
 	if err != nil {
-		return protocol.ChosenOptions{}, fmt.Errorf("read the options for a prompt: %w", err)
+		return protocol.ChosenOptions{}, fmt.Errorf("read the options for a command: %w", err)
 	}
-	return chosenOptions(stored)
+	// The edge connection is online just before it reports which choices it
+	// applied. In that interval neither the old nor the requested mode is safe.
+	if !resending && stored.ReconcilingMode {
+		return protocol.ChosenOptions{}, apierr.New(protocol.ErrorCodeMachineOffline, "the machine is still confirming the permission mode")
+	}
+	return chosenOptions(stored.Options)
 }
 
 // prompt starts a turn with a message of the user. The errors for the user are
@@ -60,7 +65,7 @@ func (s *Service) prompt(ctx context.Context, sessionID, text string) (protocol.
 		if err != nil {
 			return err
 		}
-		options, err := c.optionsForPrompt(ctx)
+		options, err := optionsForCommand(ctx, c.tx, sessionID, false)
 		if err != nil {
 			return err
 		}

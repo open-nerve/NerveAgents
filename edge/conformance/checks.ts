@@ -7,7 +7,7 @@ import process from 'node:process'
 import type { AgentKind, ChosenOptions, FileDiff, OptionChoice } from '@nerveagents/protocol'
 import { systemClock } from '../src/clock.js'
 import type { AgentDriver, DriverEvent } from '../src/driver/types.js'
-import { parseSegmentId } from '../src/driver/segments.js'
+import { parseSegmentId, segmentId } from '../src/driver/segments.js'
 import { codeOf, EdgeError } from '../src/errors.js'
 import { recover } from '../src/recovery.js'
 import { openCommandStore } from '../src/store/commands.js'
@@ -499,27 +499,42 @@ async function killedEdge(bench: Bench): Promise<void> {
   const again = join(dirname(bench.dir), 'again')
   const promptHash = hashPrompt(text)
   const turn = { turnId, cwd: bench.dir, nativeSessionId: chat.nativeSessionId, promptHash }
-  expect(whole(await recovered(bench, join(again, 'none'), turn)) === whole(said()), SAME)
-  const [first] = said()
+  const original = whole(said())
+  const check = (messages: Said[]) =>
+    expect(JSON.stringify(whole(messages)) === JSON.stringify(original), SAME)
+  check(await recovered(bench, join(again, 'none'), turn))
+  const [first] = original
   if (!first) return bench.note('nothing was said, so no message was split')
-  const letters = [...first[1]]
-  const half: Said = [first[0], letters.slice(0, letters.length >> 1).join('')]
+  const [base, textOfFirst] = first
+  const letters = [...textOfFirst]
+  const at = letters.length >> 1
+  const half: Said = [segmentId(base, 1), letters.slice(0, at).join('')]
+  if (!half[1].trim() || !letters.slice(at).join('').trim())
+    return bench.note('the first message was too short to split')
   const rest = await recovered(bench, join(again, 'half'), turn, half)
-  expect(whole(rest) === whole(said()), SAME)
-  expect(rest.length === said().length + 1, 'the rest of a split message is one more message')
+  check(rest)
+  // CLI 重放时可以合并或拆开原文。第一段须原样补发，余文用新的编号。
+  const pieces = rest.filter(([id]) => parseSegmentId(id).base === base)
+  expect(
+    pieces.length > 1 &&
+      pieces[0]![0] === half[0] &&
+      pieces[0]![1] === half[1] &&
+      new Set(pieces.map(([id]) => id)).size === pieces.length,
+    'the rest of a split message has a separate id',
+  )
 }
 
 type Said = [nativeId: string, text: string]
 const SAME = 'the replay has the same messages of this turn, and only them'
 
 /** 各条消息的整条文字，不管分成了几段 */
-function whole(said: Said[]): string {
+function whole(said: Said[]): Said[] {
   const texts = new Map<string, string>()
   for (const [nativeId, text] of said) {
     const { base } = parseSegmentId(nativeId)
     texts.set(base, (texts.get(base) ?? '') + text)
   }
-  return JSON.stringify([...texts])
+  return [...texts]
 }
 
 /** 只凭标记恢复这个回合，返回补记的消息。`marked` 是标记里已经有的一条 */

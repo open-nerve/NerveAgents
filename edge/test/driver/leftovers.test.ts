@@ -172,6 +172,27 @@ describe('commands that were left behind', { timeout: 30_000 }, () => {
     expect(await alive(pid)).toBe(true)
   })
 
+  it('spares the new children of an earlier command even in a new group', async () => {
+    const fifo = file('fifo')
+    await promisify(execFile)('mkfifo', [fifo])
+    const script =
+      'sleep 600 & read line < fifo; setsid sleep 604 & echo $! > pid; sleep 601 & wait'
+    const previous = await command(script, marked('c1'))
+    writeFileSync(fifo, 'go\n')
+    await vi.waitFor(() => expect(readFileSync(file('pid'), 'utf8')).toMatch(/^\d+\n$/), slow)
+    detached = Number(readFileSync(file('pid'), 'utf8'))
+    await vi.waitFor(() => {
+      expect(commandLine(detached!)).toMatch(/^sleep 604/)
+      expect(groupMembers(previous[0])).toHaveLength(3)
+    }, slow)
+    const old = [...groupMembers(previous[0]), detached]
+    const current = await command('sleep 600', marked('c1'))
+    const sent = signals()
+    expect(await endLeftovers(marker, NAME, ['c1'], new Set(previous))).toBe(0)
+    expect(sent.map(([pid]) => pid)).toEqual(current)
+    expect(await areAlive(old)).toEqual(old.map(() => true))
+  })
+
   it('do not include our own process', async () => {
     const [pid] = await command('exec sleep 600', marked('c1'))
     const { href } = new URL('../../src/driver/acp/leftovers.ts', import.meta.url)

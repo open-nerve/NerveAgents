@@ -314,7 +314,7 @@ func TestSend_TheQueueHolds1024Messages(t *testing.T) {
 	}
 	s.network.Unlock()
 	assert.Contains(t, []int{queue, queue + 1}, sent) // one more if one is just being written
-	c.ExpectClosed()
+	assert.EqualValues(t, -1, c.ExpectClosed())
 	s.wait("m1", "offline", 1)
 }
 

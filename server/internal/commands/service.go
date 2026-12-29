@@ -42,7 +42,7 @@ type Options struct {
 
 type (
 	finishedFunc func(ctx context.Context, tx *store.Tx, c dbgen.Command, o Outcome) error
-	resendFunc   func(ctx context.Context, tx *store.Tx, c dbgen.Command) (send bool, err error)
+	resendFunc   func(ctx context.Context, tx *store.Tx, c *dbgen.Command) (send bool, err error)
 )
 
 // Service is the commands.
@@ -94,8 +94,9 @@ func (s *Service) OnFinished(kind protocol.CommandKind, fn func(ctx context.Cont
 // BeforeResend has fn asked whether a command of this kind that a machine has
 // not got is still to be sent. If not, it ends as undelivered. fn is called as
 // the one of OnFinished is, and the same rules apply; what it writes is kept,
-// whatever it answers.
-func (s *Service) BeforeResend(kind protocol.CommandKind, fn func(ctx context.Context, tx *store.Tx, c dbgen.Command) (send bool, err error)) {
+// whatever it answers. It may replace c.Params for this delivery only, for
+// example to use choices confirmed since the first attempt.
+func (s *Service) BeforeResend(kind protocol.CommandKind, fn func(ctx context.Context, tx *store.Tx, c *dbgen.Command) (send bool, err error)) {
 	s.beforeResend[kind] = fn
 }
 

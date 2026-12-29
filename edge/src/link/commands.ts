@@ -20,6 +20,8 @@ import type { Uplink } from './uplink.js'
 
 /** 连接直接调这些，都不能抛出错误 */
 export interface CommandHandler {
+  /** 启动时已知、但没写成的结果。写好或中心确认后才做收尾 */
+  retryResult(commandId: string, result: StoredResult, settled?: () => Promise<void>): void
   received(c: Command): void
   /** 连上之后中心问的第一句。答完之前，这条连接上不发结果 */
   pending(ids: string[]): void
@@ -36,14 +38,30 @@ export interface CommandHandler {
 /** 磁盘写不进去也要做：用户靠它们让事情停下来 */
 const ALWAYS: Command['kind'][] = ['cancel', 'answer_approval', 'close_session']
 
+/** 先创建的指令有时断线后才补发。按本机改好选项的次序对账，别的结果留在原位 */
+function orderOptions(results: SeenCommand[], order: ReadonlyMap<string, number>): SeenCommand[] {
+  const options = results.filter((one) => order.has(one.commandId))
+  if (options.length < 2) return results
+  options.sort((a, b) => order.get(a.commandId)! - order.get(b.commandId)!)
+  let next = 0
+  return results.map((one) => (order.has(one.commandId) ? options[next++]! : one))
+}
+
 /** 收到了、结果还没有写进本机的一条 */
-interface Active {
-  readonly command: Command
+interface Pending {
+  readonly commandId: string
+  /** 本次运行收到的才有，重启后补的结果没有指令原文 */
+  readonly command?: Command
   /** 开始记下了。在这之前断线就作废 */
   begun: boolean
   /** 写不进去的结果，已经可以发了。之后隔一会儿再写 */
   result?: StoredResult
   stopRetry(): void
+  settled?(): Promise<void>
+}
+
+interface Active extends Pending {
+  readonly command: Command
 }
 
 const failure = (code: ErrorCode, message: string, option?: OptionId): StoredResult => ({
@@ -64,7 +82,7 @@ export const UNKNOWN_RESULT = failure(
 )
 
 export function createCommandHandler(deps: {
-  uplink: Pick<Uplink, 'send' | 'gone' | 'drop' | 'reportInfo'>
+  uplink: Pick<Uplink, 'send' | 'gone' | 'drop' | 'reportInfo' | 'reportNewerOptions'>
   store: CommandStore
   sessions: SessionManager
   checkDir: SessionManagerDeps['checkDir']
@@ -73,8 +91,9 @@ export function createCommandHandler(deps: {
 }): CommandHandler {
   const { uplink, store, sessions, checkDir, clock, log } = deps
   const inOrder = keyedQueue()
+  const optionResults = keyedQueue()
   /** 写进本机的结果不在这里，在 `store` 里 */
-  const active = new Map<string, Active>()
+  const active = new Map<string, Pending>()
   /** 中心说已经删除、本机还没清干净的会话。值是取消下一次重试的办法 */
   const leaving = new Map<string, () => void>()
   const watched = new Set<string>()
@@ -104,8 +123,12 @@ export function createCommandHandler(deps: {
   }
 
   /** 现在发不出去就算了：不管写没写成，下次对账都会带上 */
-  function say(commandId: string, result: StoredResult): void {
-    if (answered) uplink.send({ type: 'command_result', commandId, ...result })
+  function say(commandId: string, result: StoredResult, command?: Command): void {
+    if (!answered) return
+    uplink.send({ type: 'command_result', commandId, ...result })
+    if (command?.kind === 'set_option' && result.result?.options) {
+      uplink.reportNewerOptions(command.params.sessionId, result.result.options)
+    }
   }
 
   // ---- 一条指令，从记下到有结果 ----
@@ -135,6 +158,10 @@ export function createCommandHandler(deps: {
     } catch (error) {
       result = failureOf(error)
     }
+    // 会话管理按顺序改完，中心按收到的顺序更新整套选项。写盘也要排队，否则旧结果会盖掉
+    // 新结果，甚至在重连时新结果已经报了 seen，旧的还在 running。取消和关闭不等它们。
+    const { kind, params } = mine.command
+    if (kind === 'set_option') return optionResults(params.sessionId, () => finish(mine, result))
     await finish(mine, result)
   }
 
@@ -168,16 +195,16 @@ export function createCommandHandler(deps: {
   async function finish(mine: Active, result: StoredResult): Promise<void> {
     const { commandId, kind } = mine.command
     log.info('command finished', { commandId, kind, code: result.error?.code })
+    if (kind === 'set_option' && result.ok) store.noteOptionChange(commandId)
     await keep(mine, result)
-    say(commandId, result)
+    say(commandId, result, mine.command)
   }
 
   /** 写进本机。写不成就留在内存里，隔一会儿再写，直到写成或者中心确认了 */
-  async function keep(mine: Active, result: StoredResult): Promise<void> {
-    const { commandId } = mine.command
+  async function keep(mine: Pending, result: StoredResult): Promise<void> {
+    const { commandId } = mine
     try {
       await store.finish(commandId, result)
-      active.delete(commandId)
     } catch (error) {
       // 写的时候中心确认了
       if (active.get(commandId) !== mine) return
@@ -185,7 +212,11 @@ export function createCommandHandler(deps: {
       if (!mine.result) log.warn('result not stored', { commandId, code: codeOf(error) })
       mine.result = result
       if (!stopped) mine.stopRetry = clock.after(RETRY_MS, () => track(keep(mine, result)))
+      return
     }
+    if (active.get(commandId) !== mine) return
+    active.delete(commandId)
+    if (mine.settled) await mine.settled()
   }
 
   // ---- 删除了的会话 ----
@@ -216,6 +247,18 @@ export function createCommandHandler(deps: {
   }
 
   return {
+    retryResult(commandId, result, settled) {
+      if (stopped) return
+      const mine: Pending = {
+        commandId,
+        begun: true,
+        result,
+        ...(settled && { settled }),
+        stopRetry: clock.after(RETRY_MS, () => track(keep(mine, result))),
+      }
+      active.set(commandId, mine)
+    },
+
     received(command) {
       if (stopped) return
       const { commandId, kind, params } = command
@@ -226,8 +269,8 @@ export function createCommandHandler(deps: {
       }
       const known = stateOf(commandId)
       if (known === 'running') return
-      if (known) return say(commandId, known)
-      const mine: Active = { command, begun: false, stopRetry() {} }
+      if (known) return say(commandId, known, command)
+      const mine: Active = { commandId, command, begun: false, stopRetry() {} }
       active.set(commandId, mine)
       const start = () => begin(mine)
       track('sessionId' in params ? inOrder(params.sessionId, start) : start())
@@ -246,16 +289,24 @@ export function createCommandHandler(deps: {
         else if (state) seen.push({ commandId, ...state })
         else unseen.push(commandId)
       }
-      for (const m of toStates(seen, running, unseen)) uplink.send(m)
+      const replies = toStates(orderOptions(seen, store.optionOrder), running, unseen)
+      // 发送时就可能断线，不能在 offline 之后又把它改回 true
       answered = true
+      for (const m of replies) uplink.send(m)
+      if (!answered) return
       // 没有问到的，中心可能早就有了，只是我们没收到确认。再发一次才等得到
+      const others: SeenCommand[] = []
       for (const { commandId, result } of store.unacked()) {
-        if (!asked.has(commandId)) say(commandId, result)
+        if (!asked.has(commandId)) others.push({ commandId, ...result })
       }
-      for (const [commandId, { result }] of active) {
-        if (result && !asked.has(commandId)) say(commandId, result)
+      const changing = new Set<string>()
+      for (const [commandId, { result, command }] of active) {
+        if (result && !asked.has(commandId)) others.push({ commandId, ...result })
+        if (!result && command?.kind === 'set_option') changing.add(command.params.sessionId)
       }
-      uplink.reportInfo()
+      for (const { commandId, ...result } of orderOptions(others, store.optionOrder))
+        say(commandId, result)
+      uplink.reportInfo(changing)
     },
 
     acked(commandId) {
@@ -264,7 +315,8 @@ export function createCommandHandler(deps: {
       if (mine && !mine.result) return
       mine?.stopRetry()
       active.delete(commandId)
-      const cleared = store.ack(commandId).catch((error: unknown) => {
+      if (mine?.settled) track(mine.settled())
+      const cleared = store.ack(commandId, !!mine?.result).catch((error: unknown) => {
         // 还在，下次连上会再发一次
         log.warn('confirmed result not cleared', { commandId, code: codeOf(error) })
       })

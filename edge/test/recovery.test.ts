@@ -134,6 +134,11 @@ describe('a program that was killed', { timeout: 120_000 }, () => {
     const found = say(id, 'Found it.')
     const s = await begin(say('m1', 'Looking.'), between, gate('more'), found, run, NEVER)
     await noted(s)
+    // 中心确认、本机清掉了 m1，才会在恢复时用新序号再报一次
+    await vi.waitFor(async () => {
+      const spool = await readFile(stateDir(s.config, 'spool', 's1.jsonl'), 'utf8')
+      expect(spool).not.toContain('"nativeId":"m1"')
+    }, patient)
     s.first.child.kill('SIGSTOP')
     await writeFile(join(s.f.dir, 'more'), '')
     await vi.waitFor(async () => {
@@ -438,7 +443,7 @@ describe('the messages of the interrupted turn', { timeout: 60_000 }, () => {
     const s = await machine()
     await s.mark({ nativeSessionId: await talk(f, ['go']) })
     await recover({ ...s.deps, drivers: { codex: driverOf(f) } })
-    expect(s.written()).toEqual([said('a#1', 'x'), said('b#2', 'y'), said('#', 'z'), END])
+    expect(s.written()).toEqual([said('a%231', 'x'), said('b%232', 'y'), said('%23', 'z'), END])
   })
 
   it('leave out blanks at the end of a message', async () => {
@@ -904,6 +909,34 @@ describe('a disk that is full', () => {
 })
 
 describe('a record that is refused', { timeout: 60_000 }, () => {
+  it.each([false, true])(
+    'leaves room for new words by skipping what is in the spool, more: %s',
+    async (more) => {
+      const text = 'a'.repeat(512)
+      const first = say('m1', text)
+      const f = await fake({ turns: [more ? [first, say('m2', 'new')] : [first]] })
+      const s = await machine()
+      await s.mark({ nativeSessionId: await talk(f, ['go']), nativeIds: [['m1', text]] })
+      const at = new Date(s.clock.now()).toISOString()
+      await s.spool.append('s1', {
+        kind: 'agent_message',
+        turnId: 't1',
+        at,
+        nativeId: 'm1',
+        body: { text },
+      })
+      // 刚满，或者只剩一个字节：再写一次 m1 就会挤掉 m2
+      const size = Buffer.byteLength(JSON.stringify(s.spool.pending('s1')[0])) + 1
+      const spool = await openSpool(s.spoolDir, { limitBytes: size + Number(more) })
+      await recover({ ...s.deps, drivers: { codex: driverOf(f) }, spool })
+      const all = spool.pending('s1')
+      expect(all.map((r) => (r.kind === 'agent_message' ? r.nativeId : r.kind))).toEqual(
+        more ? ['m1', 'm2', 'turn_end'] : ['m1', 'turn_end'],
+      )
+      expect(s.runningTurns.all()).toEqual([])
+    },
+  )
+
   /** 恢复一个说过三句话的回合，第二句写不进去的原因是 `code` */
   async function refusing(code: ErrorCode) {
     const f = await fake({ turns: [[say('m1', 'a'), say('m2', 'b'), say('m3', 'c')]] })
@@ -1009,6 +1042,7 @@ describe('commands that were not finished', () => {
     const finish = () => Promise.reject(refused('storage_error'))
     await recover({ ...s.deps, commands: { ...s.commands, finish } })
     expect(s.written()).toEqual([END])
+    expect(s.runningTurns.all()).toMatchObject([{ turnId: 't1', nativeSessionId: 'n1' }])
     expect(s.lines.filter(({ message }) => message === 'result not stored')).toHaveLength(8)
   })
 })

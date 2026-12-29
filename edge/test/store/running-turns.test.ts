@@ -80,6 +80,16 @@ describe('running turns', () => {
     expect(turns.all()).toEqual([marked])
   })
 
+  it('ignores a late clear for the previous turn, even while writing the new one', async () => {
+    const dir = await tempDir()
+    const turns = await openRunningTurns(dir)
+    await turns.mark('s1', turn)
+    const next = turns.mark('s1', { ...turn, turnId: 't2' })
+    await turns.clear('s1', 't1')
+    await next
+    expect((await openRunningTurns(dir)).all()).toEqual([{ ...marked, turnId: 't2' }])
+  })
+
   it('refuses ids that could leave the directory', async () => {
     const turns = await openRunningTurns(await tempDir())
     const invalid = { code: 'invalid_request' }

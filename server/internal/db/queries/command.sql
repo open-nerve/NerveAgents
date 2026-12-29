@@ -73,3 +73,11 @@ SELECT EXISTS (
     SELECT 1 FROM command WHERE session_id = @session_id::text AND kind = 'set_option' AND id > @id::text
       AND params->>'option' = @option::text
 );
+
+-- A prompt can take a different permission mode only by the user's later
+-- choice. An older or failed choice cannot justify changing its permissions.
+-- name: IsModeChosenLater :one
+SELECT EXISTS (
+    SELECT 1 FROM command WHERE session_id = @session_id::text AND kind = 'set_option' AND id > @id::text
+      AND status IN ('sent', 'done') AND params->>'option' = 'mode' AND params->>'value' = @mode::text
+);

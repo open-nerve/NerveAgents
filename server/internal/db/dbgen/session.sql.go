@@ -73,21 +73,47 @@ func (q *Queries) DeleteSession(ctx context.Context, id string) (int64, error) {
 	return result.RowsAffected(), nil
 }
 
-const getOptionsForPrompt = `-- name: GetOptionsForPrompt :one
+const getOptionsForCommand = `-- name: GetOptionsForCommand :one
+WITH changing AS (
+    SELECT c.id, c.params->>'option' AS name, c.params->>'value' AS value, c.status
+    FROM command c
+    WHERE c.session_id = $1::text AND c.kind = 'set_option' AND c.finished_at IS NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM command newer
+          WHERE newer.session_id = c.session_id AND newer.kind = 'set_option' AND newer.id > c.id
+            AND newer.params->>'option' = c.params->>'option' AND newer.status = 'done'
+      )
+)
 SELECT (s.chosen_options || COALESCE((
-    SELECT jsonb_object_agg(c.params->>'option', c.params->>'value' ORDER BY c.id) FROM command c
-    WHERE c.session_id = s.id AND c.kind = 'set_option' AND c.finished_at IS NULL
-), '{}'))::jsonb AS options FROM session s WHERE s.id = $1
+    SELECT jsonb_object_agg(name, value ORDER BY id) FROM changing
+    WHERE NOT $2::boolean OR status = 'sent'
+), '{}'))::jsonb AS options,
+EXISTS (SELECT 1 FROM changing WHERE name = 'mode' AND status <> 'sent') AS reconciling_mode
+FROM session s WHERE s.id = $1::text
 `
 
+type GetOptionsForCommandParams struct {
+	ID        string
+	Resending bool
+}
+
+type GetOptionsForCommandRow struct {
+	Options         json.RawMessage
+	ReconcilingMode bool
+}
+
 // The chosen options, with the new values of those that the machine is still
-// changing. Of two changes of the same option the later one counts, as in every jsonb
-// the last value of a key does.
-func (q *Queries) GetOptionsForPrompt(ctx context.Context, id string) (json.RawMessage, error) {
-	row := q.db.QueryRow(ctx, getOptionsForPrompt, id)
-	var options json.RawMessage
-	err := row.Scan(&options)
-	return options, err
+// changing. The last value of each key wins. Reconciliation may finish a
+// newer change before discarding an older one that never reached the machine.
+// A successful change already counts through chosen_options, even if the
+// agent chose a different value from the one requested.
+// On resend only include changes already sent on this connection. In
+// particular a later unseen choice might still expire without taking effect.
+func (q *Queries) GetOptionsForCommand(ctx context.Context, arg GetOptionsForCommandParams) (GetOptionsForCommandRow, error) {
+	row := q.db.QueryRow(ctx, getOptionsForCommand, arg.ID, arg.Resending)
+	var i GetOptionsForCommandRow
+	err := row.Scan(&i.Options, &i.ReconcilingMode)
+	return i, err
 }
 
 const getSession = `-- name: GetSession :one

@@ -37,7 +37,7 @@ import {
 } from './edge-helpers.js'
 import type { Scenario, Step } from './fake-agent/scenario.js'
 import { cleanup as closeCenters, memoryLog, watchSockets } from './link/helpers.js'
-import { manualClock, noAdapters } from './session/helpers.js'
+import { manualClock, noAdapters, RETRY_MS } from './session/helpers.js'
 import { cleanup as removeDirs, fileHandlePrototype, ioError } from './store/helpers.js'
 
 vi.mock('../src/checkdir.js', { spy: true })
@@ -183,7 +183,7 @@ describe('the start', { timeout: 60_000 }, () => {
     const damaged = { spool: 1, commands: 1, turns: 1 }
     expect(edge.status()).toMatchObject({ link: 'online', damaged })
     expect(edge.lines.filter(({ level }) => level === 'warn')).toEqual([
-      { level: 'warn', message: 'damaged files were set aside', fields: damaged },
+      { level: 'warn', message: 'damaged files found', fields: damaged },
     ])
   })
 
@@ -207,6 +207,77 @@ describe('the start', { timeout: 60_000 }, () => {
     expect(desk.kept().map(({ kind }) => kind)).toEqual(['notice', 'turn_end'])
     expect(await readdir(stateDir(config, 'turns'))).toEqual([])
   })
+
+  it.each(['retry', 'ack'] as const)(
+    'reports the known prompt result when only that write failed, keeping the mark until %s',
+    async (settle) => {
+      const { f, desk, config } = await setUp({ turns: [[say('m1', 'first')]] })
+      const nativeSessionId = await talk(f, ['go'])
+      const commandId = 'command1'
+      const turnId = 'turn1'
+      const commands = stateDir(config, 'commands')
+      const marks = stateDir(config, 'turns')
+      await (await openCommandStore(commands)).begin(commandId, turnId)
+      await leaveTurn(config, { turnId, nativeSessionId })
+      const clock = manualClock()
+      desk.confirming = false
+      vi.spyOn(await fileHandlePrototype(), 'write').mockRejectedValueOnce(ioError('ENOSPC'))
+      await launch(config, clock)
+      const peer = await desk.serve(commandId)
+      const result = { ok: true, result: { nativeSessionId } }
+      expect((await peer.heard('commands_state')).seen).toEqual([{ commandId, ...result }])
+      expect(await desk.recorded('turn_end', turnId)).toMatchObject({
+        body: { reason: 'interrupted' },
+      })
+      expect(await readdir(marks)).toEqual(['s1.json'])
+      expect(await readJson(join(commands, `${commandId}.json`))).toMatchObject({
+        state: 'running',
+        turnId,
+      })
+      if (settle === 'retry') clock.advance(RETRY_MS)
+      else peer.send({ type: 'command_result_ack', commandId })
+      await vi.waitFor(async () => expect(await readdir(marks)).toEqual([]), patient)
+      if (settle === 'retry') {
+        expect((await openCommandStore(commands)).get(commandId)).toEqual({ state: 'done', result })
+      } else {
+        expect(clock.armed(RETRY_MS)).toBe(0)
+        await vi.waitFor(async () => expect(await readdir(commands)).toEqual([]), patient)
+      }
+    },
+  )
+
+  it.each([false, true])(
+    'when no write worked the mark survives even if acknowledged (%s)',
+    async (ack) => {
+      const { f, desk, config } = await setUp({ turns: [[say('m1', 'first')]] })
+      const nativeSessionId = await talk(f, ['go'])
+      const commandId = 'c1'
+      await (await openCommandStore(stateDir(config, 'commands'))).begin(commandId, 't1')
+      await leaveTurn(config, { nativeSessionId })
+      desk.confirming = ack
+      const write = vi
+        .spyOn(await fileHandlePrototype(), 'write')
+        .mockRejectedValue(ioError('ENOSPC'))
+      const first = await launch(config)
+      const peer = await desk.serve(commandId)
+      const seen = [{ commandId, ok: true, result: { nativeSessionId } }]
+      expect((await peer.heard('commands_state')).seen).toEqual(seen)
+      if (ack) {
+        await vi.waitFor(
+          async () => expect(await readdir(stateDir(config, 'commands'))).toEqual([]),
+          patient,
+        )
+      }
+      await first.stop()
+      expect(await readdir(stateDir(config, 'turns'))).toEqual(['s1.json'])
+      write.mockRestore()
+      desk.confirming = true
+      await launch(config)
+      const next = ack ? await desk.serve() : await desk.serve(commandId)
+      expect((await next.heard('commands_state')).seen).toEqual(ack ? [] : seen)
+      expect(desk.kept().map(({ kind }) => kind)).toEqual(['agent_message', 'turn_end'])
+    },
+  )
 })
 
 describe('what the center sends', { timeout: 60_000 }, () => {
@@ -581,7 +652,8 @@ describe('nerveagents-edge run', { timeout: 90_000 }, () => {
     expect(await program.exited).toEqual([2, null])
     const text = program.stderr()
     expect(text).toMatch(reason)
-    expect(text).toContain(s.config.home)
+    expect(text).not.toContain(s.config.home)
+    expect(text).toContain('NERVEAGENTS_HOME')
     expect(text).toMatch(/start it again/)
     expect(text).not.toContain(CREDENTIAL)
     // 给人看的话，不是日志，也没有调用栈

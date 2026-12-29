@@ -53,7 +53,9 @@ function recordedIn(
     last = text.slice(end, end + length)
     if (hashPrompt(last) !== hash) return undefined
     const rest = text.slice(end)
-    const isCut = length < rest.length && fit(rest, MAX_TEXT_BYTES).length === length
+    // 只多看一个完整字符。反复扫到整条消息末尾会使分段很多的回合恢复很慢。
+    const isCut =
+      length < rest.length && fit(rest.slice(0, length + 2), MAX_TEXT_BYTES).length === length
     if (isCut) last = rest
     // 截断过的这条消息，后面的都不要了
     end = isCut ? Infinity : end + length
@@ -79,22 +81,32 @@ export function missingMessages(
   }
   const last = marks.nativeIds.at(-1)
   let differing = 0
-  /** 每条消息从这里起还有多少字是记下了的，后缀用到了几 */
-  const progress = new Map<string, { recorded: number; n: number }>()
-  for (const base of new Set(segments.map(({ messageId }) => baseOf(messageId)))) {
-    const own = marks.nativeIds.filter(({ nativeId }) => baseOf(nativeId) === base)
-    const text = segments
-      .filter(({ messageId }) => baseOf(messageId) === base)
-      .map((segment) => segment.text)
-      .join('')
+  // 原号相同的段收在一起算已记下的长度，输出时仍按重放顺序。
+  const progress = new Map<
+    string,
+    { parts: string[]; own: MarkedMessage[]; recorded: number; n: number }
+  >()
+  for (const { messageId, text } of segments) {
+    const base = baseOf(messageId)
+    const entry = progress.get(base)
+    if (entry) entry.parts.push(text)
+    else progress.set(base, { parts: [text], own: [], recorded: 0, n: 0 })
+  }
+  for (const mark of marks.nativeIds) {
+    const { base, n } = parseSegmentId(clean(mark.nativeId))
+    const entry = progress.get(base)
+    if (!entry) continue
+    entry.own.push(mark)
+    entry.n = Math.max(entry.n, n)
+  }
+  for (const entry of progress.values()) {
+    const { own, parts } = entry
+    const text = parts.join('')
     const recorded = recordedIn(text, own)
     if (!recorded) differing++
     // 标记写在记录之前，最后一条可能还没有记录。再记一次，中心去掉重复的
     if (last && own.includes(last)) add(last.nativeId, recorded?.last ?? '')
-    progress.set(base, {
-      recorded: recorded?.end ?? Infinity,
-      n: Math.max(0, ...own.map(({ nativeId }) => parseSegmentId(nativeId).n)),
-    })
+    entry.recorded = recorded?.end ?? Infinity
   }
   for (const { messageId, text } of segments) {
     const { base, n } = parseSegmentId(messageId)

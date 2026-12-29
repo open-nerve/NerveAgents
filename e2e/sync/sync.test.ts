@@ -141,6 +141,45 @@ scene('同一条指令被投递两次', {}, async (s) => {
   expect(await s.api.texts(id)).toEqual(['Done.', 'Done.'])
 })
 
+scene('重连后收紧了权限，补发消息不能把权限改回去', {}, async (s) => {
+  const { id } = await s.newSession({ mode: 'agent' })
+  await s.api.finished(id, await s.api.prompt(id, '开始干活'))
+  const cut = s.link.cutBefore('center', 'command')
+  const next = await s.api.prompt(id, '断线前发出的消息')
+  await cut
+  await vi.waitFor(
+    () => expect(s.api.statuses(next.commandId).at(-1)?.status).toBe('unknown'),
+    patient,
+  )
+
+  // 中心已经认为机器在线，但还不知道这条消息没到。另一个页面在这时收紧权限。
+  let paused = false
+  s.link.changeNext('center', 'commands_pending', (m) => {
+    s.link.freeze()
+    paused = true
+    return m
+  })
+  s.link.restore()
+  await vi.waitFor(() => expect(paused).toBe(true), patient)
+  await s.api.until(s.machineId, 'online')
+  const changed = s.api.setOption(id, 'mode', 'read-only')
+  changed.catch(() => {}) // 在放行前失败，也不能漏掉请求的错误
+  try {
+    await s.api.pushed(
+      'command',
+      ({ command }) => command.kind === 'set_option' && command.status === 'sent',
+    )
+  } finally {
+    s.link.restore()
+  }
+  expect((await changed).chosenOptions.mode).toBe('read-only')
+  expect((await s.api.finished(id, next)).reason).toBe('completed')
+  const sent = s.link.passed('center', 'command').filter((c) => c.commandId === next.commandId)
+  expect(sent).toHaveLength(1)
+  expect(sent[0]).toMatchObject({ params: { options: { mode: 'read-only' } } })
+  expect((await s.api.session(id)).chosenOptions.mode).toBe('read-only')
+})
+
 scene('指令还没到边缘，连接就断开，期限内恢复', {}, async (s) => {
   const { id } = await s.newSession()
   const cut = s.link.cutBefore('center', 'command')
@@ -226,6 +265,23 @@ scene('中心重启', { scenario: talkative }, async (s) => {
   s.link.restore()
   expect(await s.api.settled(next.commandId)).toMatchObject({ status: 'done' })
   expect((await s.api.ended(id, next.turnId)).reason).toBe('completed')
+})
+
+scene('中心启动时先把未完成的指令标为结果未知，不等机器连回来', {}, async (s) => {
+  const { id } = await s.newSession()
+  s.link.freeze()
+  const sent = await s.api.prompt(id, '重连之前的指令')
+  const status = () =>
+    s.sql<string>(`SELECT to_json(status) FROM command WHERE id = '${sent.commandId}'`)
+  await vi.waitFor(async () => expect(await status()).toEqual(['sent']), patient)
+  // 强制停止，中心没有机会处理断线。恢复网络前，重连时的对账帮不上忙。
+  await s.killServer()
+  s.link.cut()
+  expect(await status()).toEqual(['sent'])
+  await s.startServer()
+  expect(await status()).toEqual(['unknown'])
+  s.link.restore()
+  expect((await s.api.finished(id, sent)).reason).toBe('completed')
 })
 
 // ---- 表里没有的 ----

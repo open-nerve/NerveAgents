@@ -1,5 +1,5 @@
 import { ChildProcess } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import process from 'node:process'
@@ -83,6 +83,19 @@ describe('a directory in the allowed range', () => {
     await symlink(at('home/code'), at('outside/link'))
     expect(await check(at('outside/link'))).toBe(at('home/code'))
   })
+
+  it('takes .. from the directory reached through a link', async () => {
+    await symlink('code/app', at('home/link'))
+    for (const link of ['link', '~/link', at('home/link')]) {
+      expect(await check(`${link}/..//`)).toBe(at('home/code'))
+      expect(await check(`${link}/../app`)).toBe(at('home/code/app'))
+    }
+    await symlink(at('home/code/app'), at('outside/in'))
+    expect(await check('../outside/in/../app')).toBe(at('home/code/app'))
+    // 从主目录的上一级走回来，或经过允许的另一个根
+    expect(await check('../home/code')).toBe(at('home/code'))
+    expect(await check('../outside/../home/code', ['~', '../outside'])).toBe(at('home/code'))
+  })
 })
 
 describe('the allowed range', () => {
@@ -100,6 +113,25 @@ describe('the allowed range', () => {
     expect(await check(at('range/secret'), [at('range')])).toBe(at('outside/secret'))
     expect(await check(at('range'), [at('range')])).toBe(at('outside'))
     expect(await check('~', [at('range')])).toBe('dir_not_allowed')
+  })
+
+  it('takes .. in a root from the target of a link as well', async () => {
+    await symlink('code/app', at('home/link'))
+    for (const root of ['link/..', '~/link/..', `${at('home/link')}/..//`]) {
+      expect(await check('~', [root])).toBe('dir_not_allowed')
+      expect(await check('code', [root])).toBe(at('home/code'))
+    }
+    await symlink(at('outside/secret'), at('home/other'))
+    expect(await check('../outside', ['other/..'])).toBe(at('outside'))
+    expect(await check('~/../outside/secret', ['../outside'])).toBe(at('outside/secret'))
+    expect(await check(`${at('home')}/../home/code`, ['~/code'])).toBe(at('home/code'))
+  })
+
+  it('does not widen the range by skipping an unusable part of a root', async () => {
+    await symlink('missing', at('home/broken'))
+    for (const root of ['missing/..', '~/broken/..', 'file/..', `${at('missing')}/..`]) {
+      expect(await check('code', [root])).toBe('dir_not_allowed')
+    }
   })
 
   it('can be everything', async () => {
@@ -169,6 +201,25 @@ describe('a directory that cannot be used', () => {
     expect(await check(at('outside/broken'))).toBe('dir_not_found')
   })
 
+  it('does not step over a missing entry or a file with ..', async () => {
+    await symlink('code/nothing', at('home/broken'))
+    for (const path of ['missing/../code', '~/broken/..', 'file/../code', 'file/.']) {
+      expect(await check(path)).toBe('dir_not_found')
+    }
+  })
+
+  it('does not reveal whether a path outside exists by stepping back into the range', async () => {
+    await symlink(at('outside/secret'), at('home/out'))
+    await symlink(at('outside/nothing'), at('home/broken'))
+    for (const link of ['out', 'broken']) {
+      expect(await check(`~/${link}/..`)).toBe('dir_not_allowed')
+      expect(await check(`~/${link}/../../home`)).toBe('dir_not_allowed')
+    }
+    for (const name of ['secret', 'nothing', 'file']) {
+      expect(await check(`../outside/${name}/../../home`)).toBe('dir_not_allowed')
+    }
+  })
+
   it('cannot be entered when nobody knows where it is', async () => {
     await symlink('loop', at('home/loop'))
     expect(await check('~/loop')).toBe('dir_not_allowed')
@@ -230,6 +281,30 @@ describe('a directory that does not respond', { timeout: 20_000 }, () => {
 
 describe('the process that looks at the directory', { timeout: 20_000 }, () => {
   const script = (text: string) => [process.execPath, '-e', text]
+
+  it('limits stuck checks, counts queueing in the deadline and frees places on exit', async () => {
+    const ready = at('ready')
+    await mkdir(ready)
+    const command = script(`
+      const fs = require('node:fs')
+      const ready = ${JSON.stringify(ready)}
+      fs.writeFileSync(ready + '/' + process.pid, '')
+      const timer = setInterval(() => {
+        if (!fs.existsSync(ready + '/go')) return
+        clearInterval(timer)
+        console.log(JSON.stringify({ resolvedPath: '/' }))
+      }, 10)`)
+    const busy = Array.from({ length: 8 }, () => check('~', ['~'], { command }))
+    const next = script('console.log(JSON.stringify({ resolvedPath: "/next" }))')
+    try {
+      await vi.waitFor(async () => expect(await readdir(ready)).toHaveLength(8), { timeout: 5000 })
+      expect(await check('~', ['~'], { command: next, limitMs: 500 })).toBe('dir_not_responding')
+    } finally {
+      await writeFile(join(ready, 'go'), '')
+      expect(await Promise.all(busy)).toEqual(Array<string>(8).fill('/'))
+    }
+    expect(await check('~', ['~'], { command: next })).toBe('/next')
+  })
 
   it('gets nothing that others could read, or that is none of its business', async () => {
     vi.stubEnv('NERVEAGENTS_TOKEN', 'token')

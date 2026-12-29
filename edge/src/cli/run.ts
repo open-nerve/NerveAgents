@@ -1,5 +1,5 @@
 // `nerveagents-edge run`：一直运行，收到信号才停
-import { join } from 'node:path'
+import { relative } from 'node:path'
 import process from 'node:process'
 import pkg from '../../package.json' with { type: 'json' }
 import { ConfigError, homeDir, loadConfig } from '../config/config.js'
@@ -50,13 +50,17 @@ export async function run(stderr: (text: string) => void): Promise<number> {
 
 /** 给人看的：哪个文件，出了什么事，怎么办。不是这两种就是我们自己的错 */
 function whyNotStarted(error: unknown, home: string): string | undefined {
+  const directory = process.env.NERVEAGENTS_HOME ? '$NERVEAGENTS_HOME' : '~/.nerveagents'
   if (error instanceof ConfigError) {
-    return `${error.message}\nCorrect or create this file in ${home}`
+    return `${error.message}\nCorrect or create this file in ${directory}`
   }
   if (!(error instanceof Error) || codeOf(error) !== 'storage_error') return undefined
-  const { path = join(home, 'machines') } = (error.cause ?? {}) as NodeJS.ErrnoException
+  const { path } = (error.cause ?? {}) as NodeJS.ErrnoException
+  // 只给出本机存储里的相对位置，不把主目录、其他文件名写进服务日志。
+  const name = typeof path === 'string' ? relative(home, path) : ''
+  const file = /^machines(?:\/[\w.-]+){1,3}$/.test(name) ? name : 'machines'
   return (
-    `${error.message}\nMake sure that this user can read and write ${path} ` +
+    `${error.message}\nMake sure that this user can read and write ${directory}/${file} ` +
     'and that the disk is not full'
   )
 }

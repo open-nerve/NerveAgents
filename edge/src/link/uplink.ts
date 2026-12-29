@@ -1,5 +1,6 @@
 // 发给中心的都从这里出去。记录先进暂存再发，没确认的重连后重发；别的消息排在记录后面；
 // 实时内容跟不上就丢。平时直接交给连接，前面有东西在等才排队，排着的写出去一样再交下一样
+import { isDeepStrictEqual } from 'node:util'
 import type {
   CommandResult,
   CommandsState,
@@ -30,7 +31,9 @@ export interface Uplink extends RecordSink {
   send(m: CommandResult | CommandsState | MachineStatus): void
   online(): void
   /** 对账答完之后，把标题和选项补报一遍 */
-  reportInfo(): void
+  reportInfo(changing?: ReadonlySet<string>): void
+  /** 指令改完选项后，驱动又报过更新的选项，就把新的排在指令结果后面 */
+  reportNewerOptions(sessionId: string, sent: unknown): void
   offline(): void
   acked(m: RecordsAck): void
   /** 这个会话已经删除：不再发它的，等 `drop` */
@@ -190,7 +193,13 @@ export function createUplink(deps: {
   function stored(sessionId: string, record: DurableRecord): void {
     if (!line || deleted.has(sessionId) || record.seq <= (line.sent.get(sessionId) ?? 0)) return
     if (isFree(line) && !line.failed.has(sessionId)) {
-      return giveRecords(line, sessionId, [record])
+      const on = line
+      // 已经写好了，发送出错不能算成写失败。下一条要从暂存里连这条一起发
+      return attempt(() => {
+        on.failed.add(sessionId)
+        giveRecords(on, sessionId, [record])
+        on.failed.delete(sessionId)
+      })
     }
     line.backlog.add(sessionId)
     void work(line)
@@ -309,14 +318,23 @@ export function createUplink(deps: {
       void work(line)
     },
 
-    reportInfo() {
+    reportInfo(changing) {
       for (const [sessionId, info] of infos) {
         const sent = () => {
           // 排队的时候又变了的，新的那条也可能送不到，要留着
           const isLatest = infos.get(sessionId) === info
-          if (isLatest && !deps.isOpen(sessionId)) infos.delete(sessionId)
+          // 即使适配器已经关了，改选项的结果还在写盘，稍后也可能要用最新的选项纠正它
+          if (isLatest && !changing?.has(sessionId) && !deps.isOpen(sessionId))
+            infos.delete(sessionId)
         }
         enqueue({ m: { type: 'session_info', sessionId, ...info }, sent })
+      }
+    },
+
+    reportNewerOptions(sessionId, sent) {
+      const options = infos.get(sessionId)?.options
+      if (options && !isDeepStrictEqual(options, sent)) {
+        enqueue({ m: { type: 'session_info', sessionId, options } })
       }
     },
 

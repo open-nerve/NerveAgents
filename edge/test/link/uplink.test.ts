@@ -386,6 +386,21 @@ describe('a step that fails', () => {
     expect(s.lines).toEqual([failed])
   })
 
+  it('keeps a successful append and leaves no gap if sending it directly throws', async () => {
+    const s = await start()
+    s.uplink.online()
+    vi.spyOn(s.line, 'send').mockImplementationOnce(() => {
+      throw new Error(CONTENT)
+    })
+    await expect(s.uplink.append('s1', say())).resolves.toBe(1)
+    expect(s.seqs('s1')).toEqual([1])
+    expect(s.lines).toEqual([failed])
+    await s.add('s1')
+    await s.line.says('s1: 1 2')
+    s.again()
+    await s.line.says('s1: 1 2')
+  })
+
   it.each([
     ['reading', 'pending'],
     ['sending', 'send'],
