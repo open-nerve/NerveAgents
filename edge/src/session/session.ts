@@ -63,6 +63,8 @@ type OpenInput = {
 
 interface Adapter {
   readonly driver: DriverSession
+  /** 它在这个目录里干活，打开以后换不了 */
+  readonly cwd: string
   /** 进程没了，它的事件也都处理完了；或者关不掉，不再管它了 */
   readonly gone: Promise<void>
   leave(): void
@@ -275,7 +277,7 @@ export class Session {
 
   /** 换成真实路径。适配器已经开着也要查：目录可能已经不在了，或者现在指到了别处 */
   private async checkDir<T extends { cwd: string }>(p: T, signal: AbortSignal): Promise<T> {
-    // 被叫停就不等了：它什么也没改，可以留给它自己做完
+    // 被叫停就不等了：它什么也没改，过一会儿自己就结束
     const { resolvedPath } = await unlessAborted(this.deps.checkDir(p.cwd), signal)
     return { ...p, cwd: resolvedPath }
   }
@@ -298,8 +300,10 @@ export class Session {
   private async open(input: OpenInput): Promise<Adapter> {
     const { agent, cwd, nativeSessionId, options, skipRefusedOptions, limitMs, operation } = input
     const { signal } = operation
+    // 目录现在在别处了，要换一个。回合做到一半的不换：改选项和目录无关，下一条消息再换
+    const moved = this.adapter && this.adapter.cwd !== cwd && !this.turn
     // 旧的进程没了才能开新的
-    if (this.adapter?.closing) await this.adapter.gone
+    if (moved || this.adapter?.closing) await this.closeAdapter()
     signal.throwIfAborted()
     if (this.adapter) return this.adapter
     // 适配器一直有动静却不应答的话，驱动不会放弃
@@ -320,7 +324,7 @@ export class Session {
     }
     let leave = () => {}
     const gone = new Promise<void>((resolve) => (leave = resolve))
-    const adapter: Adapter = { driver, gone, leave }
+    const adapter: Adapter = { driver, cwd, gone, leave }
     this.adapter = adapter
     void this.listen(adapter)
     this.deps.log.info('session opened', { sessionId: this.id })

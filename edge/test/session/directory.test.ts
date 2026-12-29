@@ -110,6 +110,98 @@ describe('the directory of a session', () => {
   })
 })
 
+describe('a directory that is somewhere else by now', () => {
+  /** 每次检查得到 `s.place`。`did` 是适配器的打开和关掉、收到消息，按先后 */
+  async function moving(ends = true, closed = Promise.resolve()) {
+    const did: string[] = []
+    const marked: string[] = []
+    const place = { now: '/one' }
+    const stub = stubDriver((session) => {
+      did.push('prompt')
+      if (ends) session.push({ type: 'turn_end', reason: 'completed' })
+    })
+    const s = await start(
+      {},
+      {
+        driver: () => ({
+          ...stub,
+          async open(input) {
+            did.push(`open ${input.cwd} ${input.nativeSessionId ?? 'new'}`)
+            const session = await stub.open(input)
+            const { close } = session
+            return Object.assign(session, {
+              close() {
+                did.push(`close ${input.cwd}`)
+                return closed.then(close)
+              },
+            })
+          },
+        }),
+        checkDir: () => Promise.resolve({ resolvedPath: place.now }),
+        marks: (marks) => ({
+          ...marks,
+          mark(sessionId, turn) {
+            marked.push(turn.cwd)
+            return marks.mark(sessionId, turn)
+          },
+        }),
+      },
+    )
+    return { ...s, did, marked, place }
+  }
+
+  it('gets a new agent before the next message', async () => {
+    const s = await moving()
+    await s.prompt()
+    await s.ended('t1')
+    await s.prompt()
+    await s.ended('t2')
+    s.place.now = '/two'
+    await s.prompt()
+    await s.ended('t3')
+    const first = ['open /one new', 'prompt', 'prompt', 'close /one']
+    expect(s.did).toEqual([...first, 'open /two native-1', 'prompt'])
+    expect(s.marked).toEqual(['/one', '/one', '/two'])
+  })
+
+  it('gets no new agent as long as the old one is there', async () => {
+    const closed = gate()
+    const s = await moving(true, closed.opened)
+    await s.prompt()
+    await s.ended()
+    s.place.now = '/two'
+    const prompted = s.prompt()
+    await vi.waitFor(() => expect(s.did.at(-1)).toBe('close /one'))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(s.did.at(-1)).toBe('close /one')
+    closed.open()
+    await prompted
+    expect(s.did.slice(-2)).toEqual(['open /two native-1', 'prompt'])
+  })
+
+  it('gets a new agent before an option is changed', async () => {
+    const s = await moving()
+    await s.prompt()
+    await s.ended()
+    s.place.now = '/two'
+    await s.setOption({})
+    expect(s.did.slice(2)).toEqual(['close /one', 'open /two native-1'])
+  })
+
+  it('does not end a turn, an option is changed where the agent is', async () => {
+    const s = await moving(false)
+    await s.prompt()
+    s.place.now = '/two'
+    await s.setOption({})
+    expect(s.did).toEqual(['open /one new', 'prompt'])
+    expect(s.manager.runningTurns()).toHaveLength(1)
+    await s.manager.cancel('s1', 't1')
+    await s.ended('t1')
+    await s.prompt()
+    expect(s.did.slice(2)).toEqual(['close /one', 'open /two native-1', 'prompt'])
+  })
+})
+
 describe('a check that takes long', () => {
   const never = () => new Promise<never>(() => {})
 

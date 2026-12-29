@@ -217,7 +217,12 @@ export function createCommandHandler(deps: {
   return {
     received(command) {
       if (stopped) return
-      const { commandId, params } = command
+      const { commandId, kind, params } = command
+      // 不能当文件名，就记不下来，也不留着：再来一次再答一次。编号里什么都可能有，不写进日志
+      if (!isId(commandId)) {
+        log.warn('command with an invalid id refused', { kind })
+        return say(commandId, failure('invalid_request', 'the id of the command is invalid'))
+      }
       const known = stateOf(commandId)
       if (known === 'running') return
       if (known) return say(commandId, known)

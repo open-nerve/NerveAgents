@@ -458,6 +458,25 @@ describe('a command that comes twice', () => {
   })
 })
 
+describe('a command whose id cannot be the name of a file', () => {
+  it.each(['../x', 'a b', 'x'.repeat(65)])('is refused, and forgotten: %s', async (commandId) => {
+    const s = await busy()
+    const logged = s.lines.length
+    s.send('cancel', { sessionId: 's1', turnId: 't1' }, commandId)
+    expect(await s.result(commandId)).toEqual(refused('invalid_request'))
+    await idle()
+    expect(s.manager.runningTurns()).toHaveLength(1)
+    expect(s.clock.armed(RETRY_MS)).toBe(0)
+    expect(s.lines.slice(logged)).toMatchObject([{ level: 'warn', fields: { kind: 'cancel' } }])
+    expect(JSON.stringify(s.lines)).not.toContain(commandId)
+    s.handler.acked(commandId)
+    expect(await s.again(commandId)).toEqual({ seen: [], running: [], unseen: [commandId] })
+    // 再发来就再答一次
+    s.send('cancel', { sessionId: 's1', turnId: 't1' }, commandId)
+    expect(await s.result(commandId)).toEqual(refused('invalid_request'))
+  })
+})
+
 describe('commands of one session', () => {
   const slow = {
     'the check of the directory': () => {
@@ -743,6 +762,30 @@ describe('the question of the center after a connection', () => {
     expect(begun).toEqual([prompted, cancelled])
   })
 
+  it('does not bring back the old ones when the center sends them again', async () => {
+    const ready = gate()
+    const { begun, store } = slowBegin(ready.opened)
+    const s = await online({ store })
+    const held = s.setOption('zero')
+    const [first, second] = [s.setOption('first'), s.setOption('second')]
+    await idle()
+    expect((await s.again(held, first, second)).unseen).toEqual([first, second])
+    // 旧的那两步还排在队里
+    for (const [commandId, value] of [
+      [first, 'first'],
+      [second, 'second'],
+    ] as const) {
+      const rest = { agent: 'codex', nativeSessionId: 'native-1', options: {} } as const
+      const change = { sessionId: 's1', cwd: '/work', option: 'model', value } as const
+      s.send('set_option', { ...rest, ...change }, commandId)
+    }
+    ready.open()
+    expect(await s.result(second)).toMatchObject(OK)
+    await idle()
+    expect(begun).toEqual([held, first, second])
+    expect(s.agent.did).toEqual(['open /work', 'set zero', 'set first', 'set second'])
+  })
+
   it('is answered with running for what waits on this connection, as it will be carried out', async () => {
     const ready = gate()
     const s = await start(slowBegin(ready.opened))
@@ -864,6 +907,23 @@ describe('a full disk', () => {
     expect(s.sent).toEqual([])
     expect(s.clock.armed(RETRY_MS)).toBe(0)
     expect(await s.result(s.listOptions())).toMatchObject(OK)
+  })
+
+  it('does not hold up the next command, whatever becomes of the one that is refused', async () => {
+    let calls = 0
+    const s = await busy({
+      store: (real) => ({
+        // 第二条记不下，它的结果也一直写不完
+        begin: (...args) => (++calls === 2 ? Promise.reject(storageError()) : real.begin(...args)),
+        finish: (...args) => (calls === 2 ? never() : real.finish(...args)),
+      }),
+    })
+    const changed = s.setOption()
+    await vi.waitFor(() => expect(calls).toBe(2), soon)
+    await idle()
+    const cancelled = s.cancel()
+    expect(await s.result(cancelled)).toEqual(OK)
+    expect(s.said(changed)).toEqual([])
   })
 
   it('is tried again until the result is stored', async () => {
