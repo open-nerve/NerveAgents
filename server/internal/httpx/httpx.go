@@ -21,8 +21,11 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/store"
 )
 
-// maxBody is the size of the largest request body, in bytes.
-const maxBody = 1 << 20
+// The sizes of the largest request bodies, in bytes.
+const (
+	maxBody     = 1 << 20
+	maxOpenBody = 16 << 10 // of requests that anybody can make, as the server holds all of it
+)
 
 // WriteJSON answers with body as JSON.
 func WriteJSON(w http.ResponseWriter, status int, body any) {
@@ -131,11 +134,15 @@ func invalidRequest(status int, message string) error {
 
 // ReadBytes reads the body of the request. Its errors are for WriteError.
 func ReadBytes(w http.ResponseWriter, r *http.Request) ([]byte, error) {
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	return readUpTo(maxBody, w, r)
+}
+
+func readUpTo(limit int64, w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	var tooLarge *http.MaxBytesError
 	switch {
 	case errors.As(err, &tooLarge):
-		return nil, invalidRequest(http.StatusRequestEntityTooLarge, fmt.Sprintf("the request body is larger than %d bytes", maxBody))
+		return nil, invalidRequest(http.StatusRequestEntityTooLarge, fmt.Sprintf("the request body is larger than %d bytes", limit))
 	case err != nil:
 		return nil, invalidRequest(http.StatusBadRequest, "the request body ended early")
 	}
@@ -148,6 +155,16 @@ func ReadBytes(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 func ReadBody[T any](w http.ResponseWriter, r *http.Request, definition string) (T, error) {
 	var none T
 	data, err := ReadBytes(w, r)
+	if err != nil {
+		return none, err
+	}
+	return DecodeBody[T](definition, data)
+}
+
+// ReadOpenBody is ReadBody for the routes that need no login: it takes much less.
+func ReadOpenBody[T any](w http.ResponseWriter, r *http.Request, definition string) (T, error) {
+	var none T
+	data, err := readUpTo(maxOpenBody, w, r)
 	if err != nil {
 		return none, err
 	}

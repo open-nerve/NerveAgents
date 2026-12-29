@@ -34,7 +34,7 @@ func (s *Service) Routes(r chi.Router) {
 }
 
 func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
-	req, err := httpx.ReadBody[protocol.LoginRequest](w, r, "LoginRequest")
+	req, err := httpx.ReadOpenBody[protocol.LoginRequest](w, r, "LoginRequest")
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return

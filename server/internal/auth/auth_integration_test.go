@@ -316,8 +316,13 @@ func TestLogin_LongestPassword_IsAccepted(t *testing.T) {
 func TestLogin_InvalidBody_IsNotAFailure(t *testing.T) {
 	s := newSite(t, publicURL)
 	requireError(t, s.send("POST", "/login", `{"password":1}`), 400, protocol.ErrorCodeInvalidRequest)
-	requireError(t, s.send("POST", "/login", `{"password":"`+strings.Repeat("x", 1<<20)+`"}`), 413, protocol.ErrorCodeInvalidRequest)
+	// Nobody has signed in yet, so it takes little to be too much.
+	body := func(size int) string {
+		return `{"password":"` + strings.Repeat("x", size-len(`{"password":""}`)) + `"}`
+	}
+	requireError(t, s.send("POST", "/login", body(16<<10+1)), 413, protocol.ErrorCodeInvalidRequest)
 	assert.Zero(t, s.auth.CountedFailures())
+	requireError(t, s.send("POST", "/login", body(16<<10)), 403, protocol.ErrorCodePasswordIncorrect)
 	// The last one is the one that is checked and used.
 	assert.Equal(t, 200, s.send("POST", "/login", `{"password":"wrong","password":"`+password+`"}`).Code)
 }

@@ -54,7 +54,7 @@ func (s *Service) handleRevoke(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleEnroll(w http.ResponseWriter, r *http.Request) {
-	req, err := httpx.ReadBody[protocol.EnrollRequest](w, r, "EnrollRequest")
+	req, err := httpx.ReadOpenBody[protocol.EnrollRequest](w, r, "EnrollRequest")
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return
