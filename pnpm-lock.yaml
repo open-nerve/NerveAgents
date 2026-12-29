@@ -212,6 +212,12 @@ importers:
       '@nerveagents/protocol':
         specifier: workspace:*
         version: link:../protocol/ts
+      '@types/node':
+        specifier: 22.20.8
+        version: 22.20.8
+      '@types/ws':
+        specifier: 8.18.2
+        version: 8.18.2
       testcontainers:
         specifier: 12.2.4
         version: 12.2.4(bare-buffer@3.7.4)
