@@ -37,7 +37,8 @@
         "enroll_code_revoked",
         "password_incorrect",
         "password_too_weak",
-        "origin_mismatch"
+        "origin_mismatch",
+        "session_in_use"
       ]
     },
     "ErrorDetail": {

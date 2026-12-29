@@ -49,6 +49,7 @@ const ERROR_CODES_IN_PLAN = [
   'password_incorrect',
   'password_too_weak',
   'origin_mismatch',
+  'session_in_use',
 ]
 
 /** 每个联合类型应有的成员。成员少了，只按现存成员去查的测试是发现不了的 */

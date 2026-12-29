@@ -36,6 +36,7 @@ export const ERROR_CODES: readonly ErrorCode[] = [
   'password_incorrect',
   'password_too_weak',
   'origin_mismatch',
+  'session_in_use',
 ]
 
 export interface EnrollRequest {
@@ -311,6 +312,7 @@ export interface NoticeBody {
     | 'password_incorrect'
     | 'password_too_weak'
     | 'origin_mismatch'
+    | 'session_in_use'
   message: string
   /**
    * 只在 code 是 option_invalid 时有，指明是哪一项
@@ -565,6 +567,7 @@ export interface ErrorDetail {
     | 'password_incorrect'
     | 'password_too_weak'
     | 'origin_mismatch'
+    | 'session_in_use'
   message: string
   /**
    * 只在 code 是 option_invalid 时有，指明是哪一项
@@ -996,6 +999,7 @@ export type ErrorCode =
   | 'password_incorrect'
   | 'password_too_weak'
   | 'origin_mismatch'
+  | 'session_in_use'
 
 export type AgentKind = 'codex'
 

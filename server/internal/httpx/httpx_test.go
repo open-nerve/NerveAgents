@@ -81,6 +81,7 @@ func TestWriteError_EveryCodeHasItsStatus(t *testing.T) {
 		protocol.ErrorCodeNativeSessionLost:      422,
 		protocol.ErrorCodeOptionInvalid:          422,
 		protocol.ErrorCodePasswordTooWeak:        422,
+		protocol.ErrorCodeSessionInUse:           422,
 		protocol.ErrorCodeSpoolFull:              422,
 	}
 
