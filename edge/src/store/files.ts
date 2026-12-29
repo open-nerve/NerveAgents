@@ -16,9 +16,11 @@ import { EdgeError } from '../errors.js'
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/
 
+export const isId = (value: unknown): value is string => typeof value === 'string' && ID.test(value)
+
 /** 编号来自网络另一头，又要用来当文件名 */
 export function checkId(id: string): void {
-  if (!ID.test(id)) throw new EdgeError('invalid_request', 'invalid id')
+  if (!isId(id)) throw new EdgeError('invalid_request', 'invalid id')
 }
 
 /** 把文件系统的错误换成 `storage_error`。原来的说明里带完整路径，只留错误代号 */

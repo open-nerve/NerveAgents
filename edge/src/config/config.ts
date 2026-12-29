@@ -3,6 +3,7 @@ import { open, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createLogger, type Logger } from '../log.js'
+import { isId } from '../store/files.js'
 
 export interface EdgeConfig {
   home: string
@@ -14,13 +15,15 @@ export interface EdgeConfig {
   allowedRoots: string[]
   /** 默认 false */
   insecure: boolean
-  /** 默认 10，大于 0 */
+  /** 默认 10，大于 0，最多 10080 */
   idleMinutes: number
   codex: { cliPath?: string; adapterCommand?: string[] }
 }
 
 const CONFIG = 'config.json'
 const CREDENTIAL = 'credential'
+/** 一周 */
+const MAX_IDLE_MINUTES = 10_080
 
 export class ConfigError extends Error {
   override readonly name = 'ConfigError'
@@ -53,7 +56,8 @@ const isText = (value: unknown): value is string => typeof value === 'string' &&
 const isTexts = (value: unknown): value is string[] => Array.isArray(value) && value.every(isText)
 const isCommand = (value: unknown): value is string[] => isTexts(value) && value.length > 0
 const isSwitch = (value: unknown): value is boolean => typeof value === 'boolean'
-const isMinutes = (value: unknown): value is number => typeof value === 'number' && value > 0
+const isMinutes = (value: unknown): value is number =>
+  typeof value === 'number' && value > 0 && value <= MAX_IDLE_MINUTES
 
 function check<T>(name: string, value: unknown, ok: (value: unknown) => value is T, must: string) {
   if (value === undefined) throw new ConfigError(`${CONFIG}: ${name} is missing`)
@@ -127,10 +131,16 @@ export async function loadConfig(home: string): Promise<EdgeConfig> {
   const config = {
     home,
     serverUrl: address(top.serverUrl, allowsHttp),
-    machineId: check('machineId', top.machineId, isText, 'a text'),
+    // 本机状态的目录用它当名字
+    machineId: check('machineId', top.machineId, isId, '1 to 64 letters, digits, "-" and "_"'),
     allowedRoots: check('allowedRoots', allowedRoots, isTexts, 'a list of directories'),
     insecure: allowsHttp,
-    idleMinutes: check('idleMinutes', idleMinutes, isMinutes, 'a number greater than 0'),
+    idleMinutes: check(
+      'idleMinutes',
+      idleMinutes,
+      isMinutes,
+      `a number greater than 0 and at most ${MAX_IDLE_MINUTES}`,
+    ),
     codex: {
       ...(cliPath !== undefined && {
         cliPath: check('agents.codex.cliPath', cliPath, isText, 'a path'),

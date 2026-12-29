@@ -117,11 +117,14 @@ describe('loadConfig', () => {
     ['no machine', { machineId: undefined }, 'machineId'],
     ['an empty machine', { machineId: '' }, 'machineId'],
     ['a machine that is a number', { machineId: 7 }, 'machineId'],
+    ['a machine that is a path', { machineId: '../xyz' }, 'machineId'],
+    ['a machine with a long name', { machineId: 'xyz'.repeat(22) }, 'machineId'],
     ['roots that are a text', { allowedRoots: '/xyz' }, 'allowedRoots'],
     ['a root that is a number', { allowedRoots: ['/xyz', 7] }, 'allowedRoots'],
     ['an empty root', { allowedRoots: [''] }, 'allowedRoots'],
     ['insecure as a text', { insecure: 'xyz' }, 'insecure'],
     ['no minutes', { idleMinutes: 0 }, 'idleMinutes'],
+    ['more than a week', { idleMinutes: 10_081 }, 'idleMinutes'],
     ['minutes as a text', { idleMinutes: '10xyz' }, 'idleMinutes'],
     ['null', { idleMinutes: null }, 'idleMinutes'],
     ['agents as a list', { agents: ['xyz'] }, 'agents'],
@@ -142,6 +145,13 @@ describe('loadConfig', () => {
     const message = await refusal()
     expect(message).toMatch(new RegExp(`^config\\.json: ${setting} `))
     expect(message).not.toMatch(/xyz/)
+  })
+
+  it('takes up to a week, and names the limits', async () => {
+    expect((await load({ ...minimal, idleMinutes: 10_080 })).idleMinutes).toBe(10_080)
+    // JSON 里写得出无穷大
+    await write(JSON.stringify({ ...minimal, idleMinutes: 7 }).replace('7', '1e999'))
+    expect(await refusal()).toMatch(/greater than 0 and at most 10080$/)
   })
 
   it('says that an address without encryption needs the switch', async () => {
