@@ -1,0 +1,15 @@
+{
+  "viewList": "查看会话列表",
+  "open": "新建会话",
+  "hint": "Codex · {{project}}",
+  "submit": "创建",
+  "saving": "创建中…",
+  "check": "请先查看会话列表，核实这次创建是否成功。",
+  "model": "模型",
+  "effort": "强度",
+  "mode": "档位",
+  "unavailable": "{{value}}（当前不可用）",
+  "missing": "有选项已不可用，请重新选择。",
+  "defaults": "这台机器没有提供可调选项，将使用 Codex 的默认设置。",
+  "disclaimer": "档位会影响 Codex 能执行的操作。请核对后再创建。"
+}

@@ -13,6 +13,7 @@ export function ResourceActions({
   rename,
   remove,
   deleteLabel,
+  onDialogChange,
   compact = false,
 }: {
   name: string
@@ -23,6 +24,7 @@ export function ResourceActions({
   rename: (name: string) => Promise<void>
   remove: () => Promise<void>
   deleteLabel?: string
+  onDialogChange?: (open: boolean) => void
   compact?: boolean
 }) {
   const { t } = useTranslation()
@@ -34,6 +36,7 @@ export function ResourceActions({
   const invalid = !value || [...value].length > 200 || /\p{Cc}/u.test(value)
   const close = () => {
     setDialog(null)
+    onDialogChange?.(false)
     setError(undefined)
   }
   const submit = async () => {
@@ -59,6 +62,7 @@ export function ResourceActions({
         aria-label={compact ? t('common.rename') + ' ' + name : undefined}
         onClick={() => {
           setProposed(name)
+          onDialogChange?.(true)
           setDialog('rename')
         }}
       >
@@ -69,7 +73,10 @@ export function ResourceActions({
         className={compact ? 'icon-button destructive' : 'btn destructive'}
         title={drop}
         aria-label={compact ? drop + ' ' + name : undefined}
-        onClick={() => setDialog('remove')}
+        onClick={() => {
+          onDialogChange?.(true)
+          setDialog('remove')
+        }}
       >
         <Trash2 size={16} />
         {!compact && drop}

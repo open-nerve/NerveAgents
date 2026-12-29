@@ -1,3 +1,7 @@
+import enCreate from './create.en.json'
+import enLists from './lists.en.json'
+import zhCreate from './create.zh.json'
+import zhLists from './lists.zh.json'
 import zhProjects from './projects.zh.json'
 import zhMachines from './machines.zh.json'
 import zhCodes from './codes.zh.json'
@@ -13,6 +17,8 @@ export const resources = {
   zh: {
     translation: {
       ...zh,
+      create: zhCreate,
+      lists: zhLists,
       projects: zhProjects,
       machines: zhMachines,
       codes: zhCodes,
@@ -22,6 +28,8 @@ export const resources = {
   en: {
     translation: {
       ...en,
+      create: enCreate,
+      lists: enLists,
       projects: enProjects,
       machines: enMachines,
       codes: enCodes,

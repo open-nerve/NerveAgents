@@ -1,3 +1,4 @@
+import { SessionList } from '../components/SessionList.js'
 import { Link, useParams, useNavigate } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { useQueryClient } from '@tanstack/react-query'
@@ -98,6 +99,7 @@ function Detail({ project }: { project: Project }) {
           {project.path}
         </code>
       </div>
+      <SessionList project={project} machine={machine} />
     </>
   )
 }

@@ -1,0 +1,19 @@
+{
+  "title": "会话",
+  "empty": "还没有会话",
+  "hint": "新建会话，选择模型后就可以给 Codex 派发任务。",
+  "offlineHint": "机器可用后，可以在这个项目里新建会话。",
+  "untitled": "未命名会话",
+  "rename": "修改会话标题",
+  "label": "会话标题",
+  "confirm": "确认删除“{{title}}”？",
+  "impact": "将删除中心保存的这次会话和全部记录，无法撤销。机器上的项目文件和 Codex 原生历史会保留。",
+  "createdAt": "创建于 {{time}}",
+  "running": "运行中",
+  "approval": "等待审批",
+  "unknown": "状态未知",
+  "pages": "会话列表翻页",
+  "range": "第 {{start}}–{{end}} 条，共 {{total}} 条",
+  "previous": "上一页",
+  "next": "下一页"
+}

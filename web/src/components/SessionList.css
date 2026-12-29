@@ -1,0 +1,118 @@
+.session-list {
+  margin-top: 32px;
+}
+.session-list > header,
+.session-list > nav,
+.session-list > ul > li,
+.session-summary {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.session-list > header {
+  justify-content: space-between;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+.session-list > .feedback,
+.session-list > .caution {
+  margin-bottom: 16px;
+}
+.session-list > ul > li {
+  padding: 17px 21px;
+  position: relative;
+}
+.session-list > ul > li + li {
+  border-top: 1px solid var(--border);
+}
+.session-list li:has(a:hover) {
+  background-color: #f6fbfa;
+}
+.session-list li:first-child {
+  border-top-left-radius: inherit;
+  border-top-right-radius: inherit;
+}
+.session-list li:last-child {
+  border-bottom-left-radius: inherit;
+  border-bottom-right-radius: inherit;
+}
+.session-list .session-icon {
+  color: var(--accent);
+}
+.session-list .actions {
+  position: relative;
+  gap: 2px;
+}
+.session-item {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.session-item a {
+  font-weight: 600;
+  font-size: 1.06rem;
+}
+.session-item a:hover {
+  color: var(--accent);
+}
+.session-item a::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+.session-summary {
+  gap: 3px 14px;
+  flex-wrap: wrap;
+  font-size: 0.86rem;
+  color: var(--muted);
+  margin-top: 4px;
+}
+.session-state {
+  background: #f1f4f4;
+  color: var(--muted);
+  border-radius: 18px;
+  padding: 3px 10px;
+  font-size: 0.84rem;
+  font-weight: 550;
+}
+.session-state.running {
+  background: var(--weak);
+  color: var(--accent-strong);
+}
+.session-state.approval {
+  background: #fff3d9;
+  color: var(--warning);
+}
+.session-list > nav {
+  margin-top: 16px;
+  gap: 10px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.session-list > nav span {
+  margin-right: auto;
+  font-size: 0.9rem;
+}
+@media (max-width: 600px) {
+  .session-list > ul > li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+    padding: 14px 12px 14px 16px;
+    align-items: start;
+  }
+  .session-list .session-icon {
+    display: none;
+  }
+  .session-list .actions {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .session-list .session-state {
+    justify-self: start;
+    grid-column: 1 / -1;
+  }
+  .session-list > nav span {
+    width: 100%;
+  }
+}
