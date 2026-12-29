@@ -7,6 +7,7 @@ export const ERROR_CODES: readonly ErrorCode[] = [
   'dir_not_found',
   'dir_not_a_directory',
   'dir_not_allowed',
+  'dir_not_responding',
   'dir_duplicate',
   'agent_not_installed',
   'agent_not_signed_in',
@@ -283,6 +284,7 @@ export interface NoticeBody {
     | 'dir_not_found'
     | 'dir_not_a_directory'
     | 'dir_not_allowed'
+    | 'dir_not_responding'
     | 'dir_duplicate'
     | 'agent_not_installed'
     | 'agent_not_signed_in'
@@ -538,6 +540,7 @@ export interface ErrorDetail {
     | 'dir_not_found'
     | 'dir_not_a_directory'
     | 'dir_not_allowed'
+    | 'dir_not_responding'
     | 'dir_duplicate'
     | 'agent_not_installed'
     | 'agent_not_signed_in'
@@ -970,6 +973,7 @@ export type ErrorCode =
   | 'dir_not_found'
   | 'dir_not_a_directory'
   | 'dir_not_allowed'
+  | 'dir_not_responding'
   | 'dir_duplicate'
   | 'agent_not_installed'
   | 'agent_not_signed_in'

@@ -1,9 +1,17 @@
-import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { ChildProcess } from 'node:child_process'
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import process from 'node:process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { checkDir } from '../src/checkdir.js'
+import {
+  commandWithDeadDirs,
+  deafCommand,
+  isAlive,
+  makeDeadDir,
+  stuckOn,
+} from './dead-dir/helpers.js'
 
 /** 真实路径。里面的 `home` 是主目录，也是默认的允许范围 */
 let top: string
@@ -25,10 +33,12 @@ afterEach(async () => {
   await rm(top, { recursive: true })
 })
 
+type Options = Parameters<typeof checkDir>[2]
+
 /** 真实路径，或者错误代码。报错里不能有路径 */
-async function check(path: string, roots = ['~']): Promise<string> {
+async function check(path: string, roots = ['~'], options?: Options): Promise<string> {
   try {
-    return (await checkDir(path, roots)).resolvedPath
+    return (await checkDir(path, roots, options)).resolvedPath
   } catch (error) {
     const { code, message } = error as { code: string; message: string }
     expect(message).toMatch(/^[a-z ,]+$/)
@@ -183,4 +193,86 @@ describe('a directory that cannot be used', () => {
       expect(await check(join(locked, 'inner'))).toBe(join(locked, 'inner'))
     },
   )
+})
+
+describe('a directory that does not respond', { timeout: 20_000 }, () => {
+  const command = commandWithDeadDirs()
+  /** 够它起来、卡住 */
+  const soon = { command, limitMs: 2000 }
+
+  it('is given up after a while, and so is the process that looks at it', async () => {
+    const dead = await makeDeadDir(at('home'))
+    const checks = [dead, '~/dead/below'].map((path) => check(path, ['~'], soon))
+    expect(await Promise.all(checks)).toEqual(['dir_not_responding', 'dir_not_responding'])
+    const stuck = await stuckOn(dead)
+    expect(stuck).toHaveLength(2)
+    await vi.waitFor(() => expect(stuck.filter(isAlive)).toEqual([]))
+  })
+
+  it('keeps nothing from being used that is in another part of the range', async () => {
+    const dead = await makeDeadDir(at('outside'))
+    // 比 Node 平时的线程多
+    const roots = [...Array.from({ length: 6 }, (_, i) => join(dead, String(i))), '~']
+    expect(await check('~/code', roots, { command })).toBe(at('home/code'))
+    expect(await check('~/nothing', roots, { command })).toBe('dir_not_found')
+    expect(await check('~/file', roots, { command })).toBe('dir_not_a_directory')
+    // 说不准在不在它里面
+    expect(await check(at('outside'), roots, soon)).toBe('dir_not_responding')
+  })
+
+  it('is not needed to say no when all parts of the range have answered', async () => {
+    await makeDeadDir(at('home'))
+    expect(await check(at('outside'), ['~', '~/nothing'], { command })).toBe('dir_not_allowed')
+  })
+})
+
+describe('the process that looks at the directory', { timeout: 20_000 }, () => {
+  const script = (text: string) => [process.execPath, '-e', text]
+
+  it('gets nothing that others could read, or that is none of its business', async () => {
+    vi.stubEnv('NERVEAGENTS_TOKEN', 'token')
+    const tell = `const { argv, env, execArgv } = process
+      const about = JSON.stringify({ argv, env, execArgv, cwd: process.cwd() })
+      console.log(JSON.stringify({ resolvedPath: '/' + about }))`
+    const about = await check(at('home'), [at('home')], { command: script(tell) })
+    expect(about).toContain('"cwd":"/"')
+    expect(about).not.toContain(top)
+    expect(about).not.toContain('token')
+  })
+
+  it.each([
+    ['nothing', ''],
+    ['no JSON', 'console.log("x")'],
+    ['nothing that is known', 'console.log("{}")'],
+    ['null', 'console.log("null")'],
+    ['another code', 'console.log(`{"code":"internal"}`)'],
+    ['a code that every object has', 'console.log(`{"code":"toString"}`)'],
+    ['a relative path', 'console.log(`{"resolvedPath":"code"}`)'],
+    ['no path', 'console.log(`{"resolvedPath":["/"]}`)'],
+    ['half a line', 'process.stdout.write(`{"resolvedPath":`)'],
+    ['half a line, then it is killed', 'process.stdout.write("{"); process.kill(process.pid)'],
+  ])('is not believed when it says %s', async (_, text) => {
+    expect(await check('~', ['~'], { command: script(text) })).toBe('internal')
+  })
+
+  it.each([['/nothing/here'], [''], [tmpdir()]])('cannot be started: %j', async (file) => {
+    expect(await check('~', ['~'], { command: [file] })).toBe('internal')
+  })
+
+  it('is killed after the limit, it need not listen', async () => {
+    const options = { command: deafCommand(at('pid')), limitMs: 2000 }
+    expect(await check('~', ['~'], options)).toBe('dir_not_responding')
+    const pid = Number(await readFile(at('pid'), 'utf8'))
+    await vi.waitFor(() => expect(isAlive(pid)).toBe(false))
+  })
+
+  it('holds up nothing when it cannot even be killed', async () => {
+    const kill = vi.spyOn(ChildProcess.prototype, 'kill').mockReturnValue(true)
+    const options = { command: deafCommand(at('pid')), limitMs: 500 }
+    expect(await check('~', ['~'], options)).toBe('dir_not_responding')
+    kill.mockRestore()
+    const pid = await vi.waitFor(async () => Number(await readFile(at('pid'), 'utf8')))
+    expect(isAlive(pid)).toBe(true)
+    process.kill(pid, 'SIGKILL')
+  })
 })

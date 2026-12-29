@@ -20,6 +20,7 @@ import { createSessionManager, type SessionManager } from '../../src/session/ses
 import { openCommandStore, type CommandStore, type StoredResult } from '../../src/store/commands.js'
 import { openRunningTurns } from '../../src/store/running-turns.js'
 import { openSpool } from '../../src/store/spool.js'
+import { commandWithDeadDirs, isAlive, makeDeadDir, stuckOn } from '../dead-dir/helpers.js'
 import { IDLE_MS, manualClock, RETRY_MS, stubDriver } from '../session/helpers.js'
 import { breakDir, cleanup, fileHandlePrototype, gate, ioError, tempDir } from '../store/helpers.js'
 import { memoryLog, soon } from './helpers.js'
@@ -618,6 +619,37 @@ describe('the directory of a command', () => {
     await rm(work, { recursive: true })
     expect(await s.result(s.prompt('t3', 's1', work))).toEqual(refused('dir_not_found'))
     expect(s.agent.did).toEqual([`open ${work}`, `prompt ${TEXT}`])
+  })
+})
+
+describe('directories that hang', () => {
+  it('hold up nothing but their own commands', { timeout: 20_000 }, async () => {
+    const top = await realpath(await mkdtemp(join(tmpdir(), 'nerveagents-commands-')))
+    dirs.push(top)
+    const dead = await makeDeadDir(top)
+    const options = { command: commandWithDeadDirs(), limitMs: 5000 }
+    const s = await online({ checkDir: (path) => checkDir(path, [top], options) })
+    const sessions = ['d1', 'd2', 'd3', 'd4', 'd5', 'd6']
+    const prompted = sessions.map((sessionId) => s.prompt(`t-${sessionId}`, sessionId, dead))
+    const checked = s.send('check_dir', { path: dead })
+    await vi.waitFor(async () => expect(await stuckOn(dead)).toHaveLength(7), soon)
+
+    const cancelled = sessions.map((sessionId) =>
+      s.send('cancel', { sessionId, turnId: `t-${sessionId}` }),
+    )
+    for (const commandId of cancelled) expect(await s.result(commandId)).toEqual(OK)
+    for (const commandId of prompted) {
+      expect(await s.result(commandId)).toEqual(refused('no_turn_in_progress'))
+    }
+    expect(await s.result(s.prompt('t1', 's1', top))).toMatchObject(OK)
+    s.end()
+    await vi.waitFor(() => expect(s.spool.pending('s1')).toHaveLength(1), soon)
+    // 上面这些都没有等到时限
+    expect(s.said(checked)).toEqual([])
+    await Promise.all([s.handler.stop(), s.manager.stop()])
+    expect(s.said(checked)).toEqual([refused('dir_not_responding')])
+    const stuck = await stuckOn(dead)
+    await vi.waitFor(() => expect(stuck.filter(isAlive)).toEqual([]), soon)
   })
 })
 

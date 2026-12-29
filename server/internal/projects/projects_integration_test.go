@@ -262,6 +262,7 @@ func TestAdd_WhatTheMachineHasAgainstTheDirectory_IsPassedOn(t *testing.T) {
 	s := newSite(t)
 	for _, code := range []protocol.ErrorCode{
 		protocol.ErrorCodeDirNotFound, protocol.ErrorCodeDirNotADirectory, protocol.ErrorCodeDirNotAllowed,
+		protocol.ErrorCodeDirNotResponding,
 	} {
 		s.machine.set(func() {
 			s.machine.answer = func(*protocol.Command) (string, *protocol.ErrorDetail) {
