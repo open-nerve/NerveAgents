@@ -1,0 +1,879 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type {
+  CommandResult,
+  CommandsState,
+  EdgeToCenter,
+  MachineStatus,
+  SessionOptions,
+} from '@nerveagents/protocol'
+import { parseEdgeToCenter } from '@nerveagents/protocol/validate'
+import { EdgeError } from '../../src/errors.js'
+import { createConnection, type Connection } from '../../src/link/connection.js'
+import { createUplink } from '../../src/link/uplink.js'
+import { openSpool, type NewRecord, type Spool } from '../../src/store/spool.js'
+import { manualClock } from '../session/helpers.js'
+import * as store from '../store/helpers.js'
+import { gate, tempDir } from '../store/helpers.js'
+import * as link from './helpers.js'
+import { memoryLog, soon, startCenter } from './helpers.js'
+
+const MiB = 1024 * 1024
+/** 记录、标题、实时内容里都有它，日志里不能有 */
+const CONTENT = 'what-the-agent-says'
+
+const logs: unknown[] = []
+
+afterEach(async () => {
+  await store.cleanup()
+  await link.cleanup()
+  vi.restoreAllMocks()
+  expect(JSON.stringify(logs.splice(0))).not.toContain(CONTENT)
+})
+
+const say = (text: string = CONTENT): NewRecord => ({
+  ...{ kind: 'agent_message', turnId: 't1', at: '2026-12-28T00:00:00.000Z', nativeId: 'm1' },
+  body: { text },
+})
+const long = say(CONTENT + 'x'.repeat(MiB - 100))
+const result = (commandId: string): CommandResult => ({
+  type: 'command_result',
+  commandId,
+  ok: true,
+})
+const state: CommandsState = { type: 'commands_state', seen: [], running: [], unseen: [] }
+const status: MachineStatus = {
+  type: 'machine_status',
+  os: { platform: 'linux', arch: 'x64', hostname: 'box' },
+  agents: [],
+}
+const options = (current: string): SessionOptions => ({
+  model: { current, choices: [{ value: current, label: current }] },
+  effort: null,
+  mode: null,
+})
+const ack = (sessionId: string, ackedSeq: number) =>
+  ({ type: 'records_ack', sessionId, ackedSeq }) as const
+
+/** 一条消息缩成一行，好比较次序 */
+function brief(m: EdgeToCenter): string {
+  switch (m.type) {
+    case 'records':
+      return `${m.sessionId}: ${m.records.map(({ seq }) => seq).join(' ')}`
+    case 'live':
+      return `live ${m.sessionId} ${m.event.kind === 'message_delta' ? m.event.offset : m.event.kind}`
+    case 'session_info':
+      return `info ${m.sessionId} ${m.title ?? '-'} ${m.options?.model?.current ?? '-'}`
+    case 'command_result':
+      return `result ${m.commandId}`
+    default:
+      return m.type
+  }
+}
+
+/** 假的连接。堵住之后，交给它的都留在里面，放行一次才写出去 */
+function fakeLine() {
+  const sent: EdgeToCenter[] = []
+  let stuck = false
+  let written = gate()
+  const line = {
+    sent,
+    open: true,
+    buffered: 0,
+    send(m: EdgeToCenter) {
+      const text = JSON.stringify(m)
+      if (!line.open) return false
+      sent.push(parseEdgeToCenter(text))
+      if (stuck) line.buffered += Buffer.byteLength(text)
+      return true
+    },
+    drained: () => (line.buffered > 0 ? written.opened : Promise.resolve()),
+    block: () => void (stuck = true),
+    /** 堵着的都写出去。`free` 之后不再堵 */
+    async flush(free = false) {
+      stuck = !free
+      line.buffered = 0
+      written.open()
+      written = gate()
+      await idle()
+    },
+    /** 从上次问到现在发了什么 */
+    news: () => sent.splice(0).map(brief),
+  }
+  return line
+}
+
+/** 能接着做的都做完了 */
+const idle = () => new Promise((resolve) => setImmediate(resolve))
+
+/** 包一层真的暂存 */
+type Wrap = (real: Spool) => Partial<Spool>
+
+/** 写盘之前先等 `ready` */
+const storingAfter =
+  (ready: () => Promise<void>): Wrap =>
+  (real) => ({ append: (...args) => ready().then(() => real.append(...args)) })
+
+/** 写好了，还没有返回，等到 `ready` */
+const returningAfter =
+  (ready: Promise<void>): Wrap =>
+  (real) => ({ append: (...args) => real.append(...args).then((seq) => ready.then(() => seq)) })
+
+async function start(opts: { spool?: Wrap; rewatch?: (sessionId: string) => void } = {}) {
+  const real = await openSpool(await tempDir())
+  const spool = { ...real, ...opts.spool?.(real) }
+  const line = fakeLine()
+  const clock = manualClock()
+  const { log, lines } = memoryLog()
+  logs.push(lines)
+  const open = new Set<string>()
+  const rewatched: string[] = []
+  const uplink = createUplink({
+    connection: line,
+    spool,
+    rewatch(sessionId) {
+      rewatched.push(sessionId)
+      opts.rewatch?.(sessionId)
+    },
+    isOpen: (sessionId) => open.has(sessionId),
+    clock,
+    log,
+  })
+  return {
+    ...{ uplink, spool: real, line, clock, lines, open, rewatched },
+    /** 存进去几条 */
+    async add(sessionId: string, count = 1, record = say()) {
+      for (let i = 0; i < count; i++) await uplink.append(sessionId, record)
+    },
+    live: (sessionId: string, offset = 0, text = CONTENT) =>
+      uplink.live.emit(sessionId, 't1', { kind: 'message_delta', messageId: 'm2', offset, text }),
+    /** 断线再连上 */
+    async again() {
+      uplink.offline()
+      uplink.online()
+      await idle()
+    },
+    seqs: (sessionId: string) => real.pending(sessionId).map(({ seq }) => seq),
+  }
+}
+
+describe('records', () => {
+  it('are stored first, then sent, without waiting for the center', async () => {
+    const stored = gate()
+    const s = await start({ spool: returningAfter(stored.opened) })
+    s.uplink.online()
+    const appended = s.uplink.append('s1', say(), 40)
+    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([41]))
+    await idle()
+    expect(s.line.sent).toEqual([])
+    stored.open()
+    expect(await appended).toBe(41)
+    expect(s.line.sent).toEqual([
+      { type: 'records', sessionId: 's1', records: [{ ...say(), seq: 41 }] },
+    ])
+  })
+
+  it('are not sent when they cannot be stored, the error is passed on', async () => {
+    const error = new EdgeError('spool_full', 'full')
+    const s = await start({ spool: () => ({ append: () => Promise.reject(error) }) })
+    s.uplink.online()
+    await expect(s.uplink.append('s1', say())).rejects.toBe(error)
+    await idle()
+    expect(s.line.sent).toEqual([])
+  })
+
+  it('go out at once while nothing waits, without reading the spool', async () => {
+    let read = 0
+    const s = await start({
+      spool: (real) => ({ pending: (...args) => (read++, real.pending(...args)) }),
+    })
+    s.uplink.online()
+    await s.add('s1', 2)
+    await s.add('s2')
+    expect(s.line.news()).toEqual(['s1: 1', 's1: 2', 's2: 1'])
+    expect(read).toBe(0)
+  })
+
+  it('that were appended while offline go out in order after connecting', async () => {
+    const s = await start()
+    await s.add('s1', 2)
+    s.uplink.online()
+    await idle()
+    await s.add('s1', 2)
+    expect(s.line.news()).toEqual(['s1: 1 2', 's1: 3', 's1: 4'])
+  })
+
+  it('that are not confirmed, and only those, go out again on the next connection', async () => {
+    const s = await start()
+    s.uplink.online()
+    await s.add('s1', 4)
+    s.uplink.acked(ack('s1', 2))
+    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([3, 4]))
+    s.line.news()
+    await s.again()
+    await s.add('s1')
+    expect(s.line.news()).toEqual(['s1: 3 4', 's1: 5'])
+    await s.again()
+    expect(s.line.news()).toEqual(['s1: 3 4 5'])
+  })
+
+  it('are not sent twice when they are read from the spool before `append` returns', async () => {
+    const stored = gate()
+    const s = await start({ spool: returningAfter(stored.opened) })
+    const appended = s.uplink.append('s1', say())
+    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([1]))
+    s.uplink.online()
+    await idle()
+    stored.open()
+    await appended
+    await idle()
+    expect(s.line.news()).toEqual(['s1: 1'])
+  })
+
+  it('are kept when the connection does not take them any more', async () => {
+    const s = await start()
+    s.uplink.online()
+    s.line.open = false
+    await s.add('s1', 2)
+    s.line.open = true
+    // 这条连接已经断了，只是还没有人说
+    await s.add('s1')
+    expect(s.line.news()).toEqual([])
+    await s.again()
+    expect(s.line.news()).toEqual(['s1: 1 2 3'])
+  })
+})
+
+describe('a slow line', () => {
+  it('gets one batch at a time', async () => {
+    const s = await start()
+    await s.add('s1', 10, long)
+    s.line.block()
+    s.uplink.online()
+    await idle()
+    expect(s.line.news()).toEqual(['s1: 1 2 3'])
+    expect(s.line.buffered).toBeLessThan(4 * MiB)
+    await s.line.flush()
+    expect(s.line.news()).toEqual(['s1: 4 5 6'])
+    await s.line.flush(true)
+    expect(s.line.news()).toEqual(['s1: 7 8 9', 's1: 10'])
+  })
+
+  it('gets new records as long as at most 4 MiB wait, the rest later and in order', async () => {
+    const s = await start()
+    s.uplink.online()
+    s.line.block()
+    s.line.buffered = 4 * MiB
+    await s.add('s1')
+    expect(s.line.news()).toEqual(['s1: 1'])
+    await s.add('s1', 2)
+    await s.add('s2')
+    expect(s.line.news()).toEqual([])
+    await s.line.flush()
+    await s.add('s1')
+    expect(s.line.news()).toEqual(['s1: 2 3'])
+    await s.line.flush(true)
+    expect(s.line.news()).toEqual(['s2: 1', 's1: 4'])
+  })
+
+  it('is shared by the sessions, a batch of each in turn', async () => {
+    const s = await start()
+    await s.add('big', 7, long)
+    await s.add('small', 2)
+    await s.add('many', 501)
+    s.uplink.online()
+    await idle()
+    expect(s.line.news().map((text) => text.slice(0, 12))).toEqual([
+      ...['big: 1 2 3', 'small: 1 2', 'many: 1 2 3 '],
+      ...['big: 4 5 6', 'many: 501', 'big: 7'],
+    ])
+  })
+})
+
+describe('a confirmation', () => {
+  it('of more than was sent clears only what was sent', async () => {
+    const s = await start()
+    await s.add('s1', 4, long)
+    s.line.block()
+    s.uplink.online()
+    await idle()
+    expect(s.line.news()).toEqual(['s1: 1 2 3'])
+    s.uplink.acked(ack('s1', 1000))
+    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([4]))
+    await s.line.flush(true)
+    expect(s.line.news()).toEqual(['s1: 4'])
+    expect(await s.uplink.append('s1', say())).toBe(5)
+    expect(s.lines).toEqual([
+      {
+        level: 'warn',
+        message: 'the center has confirmed more than was sent',
+        fields: { sessionId: 's1', ackedSeq: 1000, sent: 3 },
+      },
+    ])
+  })
+
+  it('that comes twice, late, or for nothing that was sent changes nothing', async () => {
+    const s = await start()
+    await s.add('s1', 3)
+    s.uplink.acked(ack('s1', 3))
+    s.uplink.online()
+    s.uplink.acked(ack('s1', 3))
+    await idle()
+    s.uplink.acked(ack('s1', 2))
+    s.uplink.acked(ack('s1', 2))
+    s.uplink.acked(ack('s1', 1))
+    s.uplink.acked(ack('nobody', 7))
+    s.uplink.acked(ack('../x', 7))
+    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([3]))
+    await s.uplink.drop('s1')
+    s.uplink.acked(ack('s1', 3))
+    await idle()
+    expect(s.seqs('s1')).toEqual([])
+    expect(s.lines).toEqual([])
+  })
+
+  it('that cannot be written down is only logged, the next one clears both', async () => {
+    let broken = true
+    const s = await start({
+      spool: (real) => ({
+        ack: (...args) =>
+          broken ? Promise.reject(new EdgeError('storage_error', CONTENT)) : real.ack(...args),
+      }),
+    })
+    s.uplink.online()
+    await s.add('s1', 2)
+    s.uplink.acked(ack('s1', 1))
+    await idle()
+    expect(s.lines).toEqual([
+      {
+        level: 'warn',
+        message: 'confirmed records not cleared',
+        fields: { sessionId: 's1', code: 'storage_error' },
+      },
+    ])
+    broken = false
+    s.uplink.acked(ack('s1', 2))
+    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([]))
+  })
+})
+
+describe('other messages', () => {
+  it('go out at once while nothing waits, and are dropped while offline', async () => {
+    const s = await start()
+    s.uplink.send(result('c1'))
+    s.uplink.online()
+    s.uplink.send(state)
+    s.uplink.send(result('c2'))
+    s.uplink.send(status)
+    expect(s.line.news()).toEqual(['commands_state', 'result c2', 'machine_status'])
+  })
+
+  it('come after all records that wait, of every session, and in their own order', async () => {
+    const s = await start()
+    await s.add('s1', 7, long)
+    await s.add('s2')
+    s.line.block()
+    s.uplink.online()
+    s.uplink.send(state)
+    s.uplink.info.emit('s3', { title: 'three' })
+    await idle()
+    s.uplink.send(result('c1'))
+    expect(s.line.news()).toEqual(['s1: 1 2 3'])
+    await s.line.flush(true)
+    expect(s.line.news()).toEqual([
+      ...['s2: 1', 's1: 4 5 6', 's1: 7'],
+      ...['commands_state', 'info s3 three -', 'result c1'],
+    ])
+  })
+
+  it('come after a record that waits because of the slow line', async () => {
+    const s = await start()
+    s.uplink.online()
+    s.line.block()
+    s.line.buffered = 4 * MiB + 1
+    await s.add('s1')
+    s.uplink.send(result('c1'))
+    expect(s.line.news()).toEqual([])
+    await s.line.flush(true)
+    expect(s.line.news()).toEqual(['s1: 1', 'result c1'])
+  })
+
+  it('wait for a slow line even when no record does', async () => {
+    const s = await start()
+    s.uplink.online()
+    s.line.block()
+    s.line.buffered = 4 * MiB + 1
+    s.uplink.send(result('c1'))
+    await s.add('s1')
+    await idle()
+    expect(s.line.news()).toEqual([])
+    await s.line.flush(true)
+    expect(s.line.news()).toEqual(['s1: 1', 'result c1'])
+  })
+
+  it('that still wait when the connection is lost do not go out on the next one', async () => {
+    const s = await start()
+    s.uplink.online()
+    s.line.block()
+    s.line.buffered = 4 * MiB + 1
+    s.uplink.send(result('c1'))
+    s.uplink.offline()
+    s.uplink.online()
+    await s.line.flush(true)
+    expect(s.line.news()).toEqual([])
+  })
+})
+
+describe('live content', () => {
+  it('goes out at once, and nowhere while offline', async () => {
+    const s = await start()
+    s.live('s1')
+    s.uplink.online()
+    s.live('s1', 5)
+    expect(s.line.news()).toEqual(['live s1 5'])
+    await idle()
+    expect(s.rewatched).toEqual([])
+  })
+
+  it('is dropped while more than 1 MiB waits, and repeated once after that', async () => {
+    const s = await start({ rewatch: (sessionId) => s.live(sessionId, 0) })
+    s.uplink.online()
+    s.line.block()
+    s.line.buffered = MiB
+    s.live('s1', 1)
+    expect(s.line.news()).toEqual(['live s1 1'])
+    for (const offset of [2, 3, 4]) s.live('s1', offset)
+    s.live('s2', 2)
+    s.line.buffered = 1000
+    // 中间缺了一段，接着发也没有用
+    s.live('s1', 5)
+    await idle()
+    expect(s.line.news()).toEqual([])
+    expect(s.rewatched).toEqual([])
+    await s.line.flush(true)
+    expect(s.line.news()).toEqual(['live s1 0', 'live s2 0'])
+    s.live('s1', 6)
+    await idle()
+    expect(s.line.news()).toEqual(['live s1 6'])
+    expect(s.rewatched).toEqual(['s1', 's2'])
+  })
+
+  it('that is repeated is not dropped again because of its own length', async () => {
+    const s = await start({
+      rewatch(sessionId) {
+        s.live(sessionId, 0, 'x'.repeat(MiB))
+        s.uplink.live.emit(sessionId, 't1', { kind: 'usage', used: 1, size: 2 })
+      },
+    })
+    s.uplink.online()
+    s.line.block()
+    s.line.buffered = MiB + 1
+    s.live('s1', 1)
+    for (let i = 0; i < 5; i++) await s.line.flush()
+    expect(s.line.news()).toEqual(['live s1 0', 'live s1 usage'])
+    expect(s.rewatched).toEqual(['s1'])
+  })
+
+  it('does not overtake a record of its session that waits', async () => {
+    const s = await start({ rewatch: (sessionId) => s.live(sessionId, 0) })
+    await s.add('s1', 4, long)
+    s.line.block()
+    s.uplink.online()
+    await idle()
+    s.line.buffered = 1000
+    s.live('s1', 1)
+    s.live('s2', 1)
+    expect(s.line.news()).toEqual(['s1: 1 2 3', 'live s2 1'])
+    s.uplink.send(state)
+    await s.line.flush(true)
+    expect(s.line.news()).toEqual(['s1: 4', 'commands_state', 'live s1 0'])
+    expect(s.rewatched).toEqual(['s1'])
+  })
+
+  it('is held up by the title of its session too', async () => {
+    const s = await start()
+    await s.add('s2', 4, long)
+    s.line.block()
+    s.uplink.online()
+    s.uplink.info.emit('s1', { title: 'one' })
+    await idle()
+    s.line.buffered = 1000
+    s.live('s1', 1)
+    await s.line.flush(true)
+    expect(s.line.news()).toEqual(['s2: 1 2 3', 's2: 4', 'info s1 one -'])
+    expect(s.rewatched).toEqual(['s1'])
+  })
+
+  it.each([
+    ['is stored', undefined],
+    ['cannot be stored', new EdgeError('storage_error', 'full')],
+  ])('waits until an earlier record of its session %s, and is not lost', async (_, error) => {
+    const steps = [gate(), gate()]
+    let calls = 0
+    const s = await start({
+      spool: storingAfter(async () => {
+        await steps[calls++]!.opened
+        if (error) throw error
+      }),
+    })
+    s.uplink.online()
+    const appended = [s.uplink.append('s1', say()), s.uplink.append('s1', say())]
+    const done = Promise.allSettled(appended)
+    s.live('s1', 1)
+    s.live('s2', 1)
+    s.live('s1', 2)
+    expect(s.line.news()).toEqual(['live s2 1'])
+    steps[0]!.open()
+    await Promise.allSettled([appended[0]])
+    s.live('s1', 3)
+    const records = error ? [] : ['s1: 1', 's1: 2']
+    expect(s.line.news()).toEqual(records.slice(0, 1))
+    steps[1]!.open()
+    await done
+    expect(s.line.news()).toEqual([...records.slice(1), ...['live s1 1', 'live s1 2', 'live s1 3']])
+    s.live('s1', 4)
+    expect(s.line.news()).toEqual(['live s1 4'])
+    expect(s.rewatched).toEqual([])
+  })
+
+  it('from before the connection was lost does not go out on the next one', async () => {
+    const stored = gate()
+    const s = await start({ spool: storingAfter(() => stored.opened) })
+    s.uplink.online()
+    const appended = s.uplink.append('s1', say())
+    s.live('s1', 1)
+    await s.again()
+    stored.open()
+    await appended
+    expect(s.line.news()).toEqual(['s1: 1'])
+  })
+
+  it('is not repeated after the connection was lost', async () => {
+    const s = await start()
+    s.uplink.online()
+    s.line.block()
+    s.line.buffered = MiB + 1
+    s.live('s1')
+    s.uplink.offline()
+    await s.line.flush(true)
+    await s.again()
+    expect(s.rewatched).toEqual([])
+    expect(s.line.news()).toEqual([])
+  })
+
+  it('goes on for the others when one session cannot repeat it', async () => {
+    const s = await start({
+      rewatch(sessionId) {
+        if (sessionId === 's1') throw new Error(CONTENT)
+        s.live(sessionId, 0)
+      },
+    })
+    s.uplink.online()
+    s.line.buffered = MiB + 1
+    s.live('s1')
+    s.live('s2')
+    await s.line.flush(true)
+    s.uplink.send(state)
+    expect(s.line.news()).toEqual(['live s2 0', 'commands_state'])
+    expect(s.lines).toEqual([
+      {
+        level: 'error',
+        message: 'live content not repeated',
+        fields: { sessionId: 's1', code: 'internal' },
+      },
+    ])
+  })
+})
+
+describe('titles and options', () => {
+  it('go out at once, and the latest again after the reconciliation', async () => {
+    const s = await start()
+    s.open.add('s1')
+    s.uplink.online()
+    s.uplink.info.emit('s1', { title: 'one', options: options('a') })
+    s.uplink.info.emit('s1', { options: options('b') })
+    expect(s.line.news()).toEqual(['info s1 one a', 'info s1 - b'])
+    s.uplink.offline()
+    s.uplink.info.emit('s1', { title: 'two' })
+    s.uplink.reportInfo()
+    await s.add('s1')
+    s.uplink.online()
+    s.uplink.send(state)
+    s.uplink.reportInfo()
+    await idle()
+    expect(s.line.news()).toEqual(['s1: 1', 'commands_state', 'info s1 two b'])
+  })
+
+  it('of closed sessions go out only once more', async () => {
+    const s = await start()
+    s.open.add('s2')
+    s.uplink.info.emit('s1', { title: 'one' })
+    s.uplink.info.emit('s2', { title: 'two' })
+    s.uplink.online()
+    s.uplink.reportInfo()
+    expect(s.line.news()).toEqual(['info s1 one -', 'info s2 two -'])
+    await s.again()
+    s.uplink.reportInfo()
+    expect(s.line.news()).toEqual(['info s2 two -'])
+  })
+
+  it('of closed sessions are kept until they are really out', async () => {
+    const s = await start()
+    s.uplink.info.emit('s1', { title: 'one' })
+    s.uplink.online()
+    s.line.buffered = 4 * MiB + 1
+    s.uplink.reportInfo()
+    s.uplink.offline()
+    s.line.buffered = 0
+    s.uplink.online()
+    s.line.open = false
+    s.uplink.reportInfo()
+    s.line.open = true
+    await s.again()
+    s.uplink.reportInfo()
+    expect(s.line.news()).toEqual(['info s1 one -'])
+  })
+
+  it('that are newer than the report are not forgotten with it', async () => {
+    const s = await start()
+    s.uplink.info.emit('s1', { title: 'one' })
+    s.uplink.online()
+    s.line.block()
+    s.line.buffered = 4 * MiB + 1
+    s.uplink.reportInfo()
+    s.uplink.info.emit('s1', { title: 'two' })
+    await s.line.flush()
+    expect(s.line.news()).toEqual(['info s1 one -'])
+    await s.again()
+    s.uplink.reportInfo()
+    await s.line.flush(true)
+    expect(s.line.news()).toEqual(['info s1 two -'])
+  })
+})
+
+describe('a deleted session', () => {
+  it('sends nothing any more, whatever waits or comes', async () => {
+    const stored = gate()
+    let slow = false
+    const s = await start({
+      spool: storingAfter(() => (slow ? stored.opened : Promise.resolve())),
+      rewatch: (sessionId) => s.live(sessionId),
+    })
+    await s.add('s1', 4, long)
+    await s.add('s2')
+    s.line.block()
+    s.uplink.online()
+    await idle()
+    expect(s.line.news()).toEqual(['s1: 1 2 3'])
+    s.uplink.info.emit('s1', { title: 'one' })
+    s.uplink.info.emit('s2', { title: 'two' })
+    s.live('s1')
+    slow = true
+    const appended = s.uplink.append('s1', say())
+    s.live('s1')
+    s.uplink.gone('s1')
+
+    s.live('s1')
+    s.uplink.info.emit('s1', { title: 'one' })
+    stored.open()
+    expect(await appended).toBe(5)
+    await s.line.flush(true)
+    s.live('s1')
+    s.uplink.reportInfo()
+    expect(s.line.news()).toEqual(['s2: 1', 'info s2 two -', 'info s2 two -'])
+    await s.again()
+    expect(s.line.news()).toEqual(['s2: 1'])
+    expect(s.rewatched).toEqual([])
+    expect(s.seqs('s1')).toEqual([1, 2, 3, 4, 5])
+  })
+
+  it('is gone from the spool after `drop`', async () => {
+    const s = await start()
+    s.uplink.online()
+    await s.add('s1', 2)
+    s.uplink.gone('s1')
+    await s.uplink.drop('s1')
+    expect(s.spool.sessions()).toEqual([])
+    // 编号从头来，也照样发
+    s.line.news()
+    await s.add('s1')
+    expect(s.line.news()).toEqual(['s1: 1'])
+  })
+
+  it('stays silent when it cannot be dropped, until that works', async () => {
+    const error = new EdgeError('storage_error', 'broken')
+    let broken = true
+    const s = await start({
+      spool: (real) => ({
+        drop: (sessionId) => (broken ? Promise.reject(error) : real.drop(sessionId)),
+      }),
+    })
+    await s.add('s1')
+    s.uplink.gone('s1')
+    await expect(s.uplink.drop('s1')).rejects.toBe(error)
+    s.uplink.online()
+    await idle()
+    expect(s.line.news()).toEqual([])
+    broken = false
+    await s.uplink.drop('s1')
+    expect(s.spool.sessions()).toEqual([])
+  })
+})
+
+describe('settling', () => {
+  /** 等着的，完了会变 */
+  function settling(s: Awaited<ReturnType<typeof start>>) {
+    const waiting = { over: false }
+    void s.uplink.settled(5000).then(() => (waiting.over = true))
+    return waiting
+  }
+
+  it('is over when all records are confirmed and the rest is written', async () => {
+    const s = await start()
+    await s.add('s1', 2)
+    s.line.block()
+    s.uplink.online()
+    s.uplink.send(result('c1'))
+    const waiting = settling(s)
+    await idle()
+    await s.line.flush()
+    s.uplink.acked(ack('s1', 1))
+    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([2]))
+    await idle()
+    expect(waiting.over).toBe(false)
+    s.uplink.acked(ack('s1', 2))
+    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([]))
+    await idle()
+    // 结果还没写出去
+    expect(s.line.news()).toEqual(['s1: 1 2', 'result c1'])
+    expect(waiting.over).toBe(false)
+    await s.line.flush()
+    expect(waiting.over).toBe(true)
+    expect(s.clock.pending()).toBe(0)
+  })
+
+  it('is over when the time is up', async () => {
+    const s = await start()
+    s.uplink.online()
+    await s.add('s1')
+    const waiting = settling(s)
+    s.clock.advance(4999)
+    await idle()
+    expect(waiting.over).toBe(false)
+    s.clock.advance(1)
+    await idle()
+    expect(waiting.over).toBe(true)
+  })
+
+  it('is over when the connection is lost', async () => {
+    const s = await start()
+    s.uplink.online()
+    await s.add('s1')
+    const waiting = settling(s)
+    await idle()
+    expect(waiting.over).toBe(false)
+    s.uplink.offline()
+    await idle()
+    expect(waiting.over).toBe(true)
+    expect(s.clock.pending()).toBe(0)
+  })
+
+  it('has nothing to wait for while offline, or for a deleted session', async () => {
+    const s = await start()
+    await s.add('s1')
+    await s.uplink.settled(5000)
+    s.uplink.online()
+    await idle()
+    const waiting = settling(s)
+    await idle()
+    expect(waiting.over).toBe(false)
+    s.uplink.gone('s1')
+    await idle()
+    expect(waiting.over).toBe(true)
+    await s.uplink.settled(5000)
+    expect(s.clock.pending()).toBe(0)
+  })
+})
+
+describe('with a real connection', () => {
+  it('keeps the order and the limits when the center does not read, and when the line is cut', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    const center = await startCenter()
+    const clock = manualClock()
+    const { log, lines } = memoryLog()
+    logs.push(lines)
+    const spool = await openSpool(await tempDir())
+    const real = createConnection({
+      config: {
+        ...{ home: '/nowhere', serverUrl: center.url, machineId: 'm1', credential: 'c' },
+        ...{ allowedRoots: ['~'], insecure: true, idleMinutes: 10, codex: {} },
+      },
+      ...{ edgeVersion: '0.1.0', clock, log },
+    })
+    /** 交给连接、还没写出去的最多有过多少 */
+    let most = 0
+    const connection: Pick<Connection, 'send' | 'buffered' | 'drained'> = {
+      send(m) {
+        const taken = real.send(m)
+        most = Math.max(most, real.buffered)
+        return taken
+      },
+      get buffered() {
+        return real.buffered
+      },
+      drained: () => real.drained(),
+    }
+    const rewatched: string[] = []
+    const uplink = createUplink({
+      ...{ connection, spool, clock, log, isOpen: () => true },
+      rewatch: (sessionId) => void rewatched.push(sessionId),
+    })
+    for (let i = 0; i < 15; i++) await uplink.append('s1', long)
+    await uplink.append('s2', say())
+    real.start({
+      online: () => uplink.online(),
+      offline: () => uplink.offline(),
+      message: (m) => m.type === 'records_ack' && uplink.acked(m),
+      state: () => {},
+    })
+    try {
+      const first = await center.online()
+      first.socket.pause()
+      await vi.waitFor(() => expect(real.buffered).toBeGreaterThan(0), soon)
+      uplink.send(result('c1'))
+      uplink.live.emit('s1', 't1', { kind: 'usage', used: 1, size: 2 })
+      first.socket.resume()
+      await first.heard('command_result')
+      const all = '1 2 3 4 5 6 7 8 9 10 11 12 13 14 15'
+      const heard = first.received.slice(1).map(brief)
+      expect(heard.at(-1)).toBe('result c1')
+      expect(heard[1]).toBe('s2: 1')
+      const seqs = (texts: string[]) =>
+        texts.flatMap((text) => (text.startsWith('s1: ') ? [text.slice(4)] : [])).join(' ')
+      expect(seqs(heard)).toBe(all)
+      expect(most).toBeLessThan(4 * MiB + 100)
+      await vi.waitFor(() => expect(rewatched).toEqual(['s1']), soon)
+
+      first.send(ack('s1', 6))
+      first.send(ack('s2', 1))
+      await vi.waitFor(() => expect(spool.pending('s1')).toHaveLength(9), soon)
+      await vi.waitFor(() => expect(spool.sessions()).toEqual(['s1']), soon)
+      first.cut()
+      await vi.waitFor(() => expect(clock.armed(500)).toBe(1), soon)
+      await uplink.append('s1', say())
+      clock.advance(500)
+      const second = await center.online()
+      await vi.waitFor(() => {
+        const again = second.received.slice(1).map(brief)
+        expect(seqs(again)).toBe('7 8 9 10 11 12 13 14 15 16')
+      }, soon)
+      const settled = uplink.settled(5000)
+      second.send(ack('s1', 16))
+      await settled
+      expect(spool.sessions()).toEqual([])
+    } finally {
+      const stopped = real.stop()
+      clock.advance(2000)
+      await stopped
+    }
+  })
+})

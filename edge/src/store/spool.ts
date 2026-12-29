@@ -30,7 +30,8 @@ export type NewRecord = WithoutSeq<DurableRecord>
 
 export interface Spool {
   append(sessionId: string, record: NewRecord, lastSeq?: number): Promise<number>
-  pending(sessionId: string): DurableRecord[]
+  /** 只要编号比 `after` 大的。每次都重新解析，积压很多时不便宜 */
+  pending(sessionId: string, after?: number): DurableRecord[]
   ack(sessionId: string, ackedSeq: number): Promise<void>
   drop(sessionId: string): Promise<void>
   /** 有未确认记录的会话 */
@@ -173,10 +174,12 @@ export async function openSpool(dir: string, opts: { limitBytes?: number } = {})
       })
     },
 
-    pending(sessionId) {
+    pending(sessionId, after = 0) {
       checkId(sessionId)
       const entries = sessions.get(sessionId)?.entries ?? []
-      return entries.map((entry) => JSON.parse(entry.line) as DurableRecord)
+      return entries
+        .filter((entry) => entry.seq > after)
+        .map((entry) => JSON.parse(entry.line) as DurableRecord)
     },
 
     async ack(sessionId, ackedSeq) {
