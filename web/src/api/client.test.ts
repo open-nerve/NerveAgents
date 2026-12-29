@@ -259,3 +259,35 @@ it('clears the deadline on success and never sends an invalid target', async () 
   })
   expect(sent).toHaveBeenCalledTimes(1)
 })
+
+it.each(['network', 'server'])(
+  'does not replay a numbered write after a login change on %s failure',
+  async (fault) => {
+    const listener = vi.fn()
+    const leave = onUnauthorized(listener)
+    let writes = 0
+    server.use(
+      http.post('/api' + route, () => {
+        writes++
+        if (writes > 1) return HttpResponse.json({ turnId: 't1' })
+        return fault === 'network'
+          ? HttpResponse.error()
+          : HttpResponse.json({ error: { code: 'internal' } }, { status: 500 })
+      }),
+    )
+    const first = api.request('POST', route, {}, once)
+    leave()
+    const remove = onUnauthorized(listener)
+    try {
+      await expect(first).rejects.toMatchObject(
+        fault === 'network'
+          ? { code: 'command_result_unknown', status: 0 }
+          : { code: 'internal', status: 500 },
+      )
+      expect(writes).toBe(1)
+      expect(listener).not.toHaveBeenCalled()
+    } finally {
+      remove()
+    }
+  },
+)

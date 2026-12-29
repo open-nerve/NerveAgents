@@ -107,6 +107,9 @@ async function request<T>(
   // 这些接口不支持按编号去重，误传 idempotent 也不能重做。
   const retryable =
     idempotent && !['/login', '/password', '/logout', '/enroll-codes'].includes(endpoint)
+  // 第一次请求可能根本没送到。发起操作的登录已经结束时，不能带着
+  // 新登录的 Cookie 重发旧操作。没有注册登录监听的独立客户端照常工作。
+  const sameLogin = () => listeners.every((listener) => unauthorized.has(listener))
   const fallback = method === 'GET' ? 'internal' : 'command_result_unknown'
   const init: RequestInit = {
     method,
@@ -128,12 +131,12 @@ async function request<T>(
       answer = await send(url, init, signal)
     } catch {
       signal?.throwIfAborted()
-      if (retry) continue
+      if (retry && sameLogin()) continue
       throw new ApiError(fallback)
     }
     signal?.throwIfAborted()
     const { response, text } = answer
-    if (retry && response.status === 500) continue
+    if (retry && response.status === 500 && sameLogin()) continue
     if (response.status === 401) {
       for (const listener of listeners) if (unauthorized.has(listener)) listener()
     }

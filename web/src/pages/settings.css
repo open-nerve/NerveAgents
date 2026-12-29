@@ -1,0 +1,84 @@
+.settings-link[aria-current='page'] {
+  background: var(--weak);
+  color: var(--accent-strong);
+}
+.settings-layout,
+.settings-column {
+  display: grid;
+  align-items: start;
+  gap: 22px;
+}
+.settings-layout {
+  grid-template-columns: minmax(0, 1.5fr) minmax(280px, 1fr);
+}
+.settings-panel {
+  padding: 26px;
+  overflow-wrap: anywhere;
+}
+.settings-panel h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.settings-panel h2 svg {
+  color: var(--accent);
+}
+.settings-panel form,
+.settings-panel label,
+.settings-panel form > button {
+  margin-top: 20px;
+}
+.settings-panel input,
+.settings-panel select {
+  display: block;
+  margin-top: 7px;
+  font-weight: 400;
+}
+.settings-panel .muted {
+  font-size: 0.92rem;
+}
+.settings-panel #password-rules {
+  font-size: 0.86rem;
+  margin-top: 4px;
+}
+.settings-panel .caution {
+  margin-top: 14px;
+}
+.settings-panel .settings-logout {
+  border-top: 1px solid var(--border);
+  padding-top: 20px;
+  margin-top: 22px;
+}
+.settings-panel dl div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+}
+.settings-panel dt {
+  color: var(--muted);
+}
+.settings-panel dd {
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 750px) {
+  .settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .settings-panel {
+    padding: 20px;
+  }
+}
+@media (max-width: 580px) {
+  .settings-link span {
+    display: none;
+  }
+  .topbar .language {
+    font-size: 0;
+    gap: 0;
+    padding: 8px;
+  }
+}

@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useState } from 'react'
+import { useCallback, useLayoutEffect, useState, useRef } from 'react'
 import { Navigate, useLocation } from 'react-router'
 import { useQuery, useQueryClient, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Me } from '@nerveagents/protocol'
@@ -25,49 +25,8 @@ function CheckLogin() {
     staleTime: Infinity,
     retry: false,
   })
-  const [client] = useState(
-    () =>
-      new QueryClient({
-        defaultOptions: {
-          queries: {
-            networkMode: 'always',
-            retry: false,
-            refetchOnWindowFocus: 'always',
-            refetchOnReconnect: 'always',
-          },
-        },
-      }),
-  )
   const location = useLocation()
   const root = useQueryClient()
-  const signOut = useCallback(() => {
-    root.setQueryData(identity, null)
-    client.clear()
-  }, [root, client])
-  useLayoutEffect(() => {
-    if (!data) return
-    // 另一个标签页重新登录后，旧请求的 401 可能迟到。共用的 Cookie
-    // 可能已经更新，只核实身份，不重复写入。
-    const controller = new AbortController()
-    const { signal } = controller
-    let checking = false
-    const stop = onUnauthorized(() => {
-      if (checking) return
-      checking = true
-      void api
-        .request<Me>('GET', '/me', undefined, { signal })
-        .catch((cause) => {
-          if (!signal.aborted && cause instanceof ApiError && cause.status === 401) signOut()
-        })
-        .finally(() => {
-          checking = false
-        })
-    })
-    return () => {
-      stop()
-      controller.abort()
-    }
-  }, [data, signOut])
   if (error)
     return (
       <div className="center-stage">
@@ -95,9 +54,60 @@ function CheckLogin() {
         : '/machines'
     return <Navigate replace to={path} />
   }
+  return <SignedIn me={data} />
+}
+
+// 每次登录创建独立的业务缓存。退出后，已发出的写请求可能晚到，
+// 它们的回调不能把旧数据写进新登录，也不能让新登录退出。
+function SignedIn({ me }: { me: Me }) {
+  const active = useRef(false)
+  const [client] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: {
+          queries: {
+            networkMode: 'always',
+            retry: false,
+            refetchOnWindowFocus: 'always',
+            refetchOnReconnect: 'always',
+          },
+        },
+      }),
+  )
+  const root = useQueryClient()
+  const signOut = useCallback(() => {
+    if (!active.current) return
+    root.setQueryData(identity, null)
+    client.clear()
+  }, [root, client])
+  useLayoutEffect(() => {
+    // 另一个标签页重新登录后，旧请求的 401 可能迟到。共用的 Cookie
+    // 可能已经更新，只核实身份，不重复写入。
+    active.current = true
+    const controller = new AbortController()
+    const { signal } = controller
+    let checking = false
+    const stop = onUnauthorized(() => {
+      if (checking) return
+      checking = true
+      void api
+        .request<Me>('GET', '/me', undefined, { signal })
+        .catch((cause) => {
+          if (!signal.aborted && cause instanceof ApiError && cause.status === 401) signOut()
+        })
+        .finally(() => {
+          checking = false
+        })
+    })
+    return () => {
+      active.current = false
+      stop()
+      controller.abort()
+    }
+  }, [signOut])
   return (
     <QueryClientProvider client={client}>
-      <Shell me={data} signOut={signOut} />
+      <Shell me={me} signOut={signOut} />
     </QueryClientProvider>
   )
 }

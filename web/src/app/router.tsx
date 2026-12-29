@@ -1,3 +1,4 @@
+import { Settings } from '../pages/Settings.js'
 import { lazy, Suspense } from 'react'
 import { Loading, Feedback } from '../components/Feedback.js'
 import { ApiError } from '../api/client.js'
@@ -25,6 +26,7 @@ export function AppRoutes() {
   const { t } = useTranslation()
   return (
     <Routes>
+      <Route path="/settings" element={<Settings />} />
       <Route
         path="/sessions/:sessionId"
         element={

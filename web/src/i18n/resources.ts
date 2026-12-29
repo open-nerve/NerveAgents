@@ -1,3 +1,5 @@
+import enSettings from './settings.en.json'
+import zhSettings from './settings.zh.json'
 import enChat from './chat.en.json'
 import enTimeline from './timeline.en.json'
 import enApproval from './approval.en.json'
@@ -23,6 +25,7 @@ export const resources = {
   zh: {
     translation: {
       ...zh,
+      settings: zhSettings,
       chat: zhChat,
       timeline: zhTimeline,
       approval: zhApproval,
@@ -37,6 +40,7 @@ export const resources = {
   en: {
     translation: {
       ...en,
+      settings: enSettings,
       chat: enChat,
       timeline: enTimeline,
       approval: enApproval,

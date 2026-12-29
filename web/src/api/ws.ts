@@ -67,7 +67,7 @@ function once(stop: Stop): Stop {
 
 export function createLiveSocket(options: {
   onUnauthorized(): void
-  onReconnected(): void
+  onReconnected(me: Me): void
 }): LiveSocket {
   const listeners = new Set<Listener>()
   const observers = new Set<() => void>()
@@ -112,10 +112,11 @@ export function createLiveSocket(options: {
   // 只有现在的 /me 回答 401 才是退出，中心或网络不通时继续等。
   async function checkLogin() {
     const request = new AbortController()
+    let account: Me
     checking = request
     arm(SILENCE_MS, retry)
     try {
-      await api.request<Me>('GET', '/me', undefined, { signal: request.signal })
+      account = await api.request<Me>('GET', '/me', undefined, { signal: request.signal })
     } catch (error) {
       if (request.signal.aborted) return
       if (error instanceof ApiError && error.status === 401) {
@@ -126,7 +127,7 @@ export function createLiveSocket(options: {
     }
     if (request.signal.aborted) return
     checking = undefined
-    connect()
+    connect(account)
   }
 
   function send(socket: WebSocket, message: WebToCenter): boolean {
@@ -139,7 +140,7 @@ export function createLiveSocket(options: {
     }
   }
 
-  function connect() {
+  function connect(account?: Me) {
     let socket: WebSocket
     try {
       socket = new WebSocket(wsUrl())
@@ -162,7 +163,7 @@ export function createLiveSocket(options: {
       }
       const recovered = status === 'reconnecting'
       transition('online')
-      if (recovered && line === socket) options.onReconnected()
+      if (recovered && line === socket && account) options.onReconnected(account)
     })
     socket.addEventListener('message', ({ data }) => {
       if (line !== socket) return

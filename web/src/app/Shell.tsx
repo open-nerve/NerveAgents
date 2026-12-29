@@ -1,8 +1,9 @@
+import { AccountChanges } from './accountChanges.js'
 import { useEffect, useMemo, useState } from 'react'
-import { Link } from 'react-router'
+import { Link, NavLink } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
-import { ShieldCheck, WifiOff } from 'lucide-react'
+import { Settings2, ShieldCheck, WifiOff } from 'lucide-react'
 import type { Me } from '@nerveagents/protocol'
 import { refreshProjects } from '../api/projects.js'
 import { createLiveSocket } from '../api/ws.js'
@@ -67,6 +68,10 @@ function Navigation() {
             </span>
           )}
           <Language />
+          <NavLink to="/settings" className="subtle settings-link" aria-label={t('nav.settings')}>
+            <Settings2 size={18} />
+            <span>{t('nav.settings')}</span>
+          </NavLink>
         </nav>
       </header>
       {status === 'reconnecting' && (
@@ -81,11 +86,13 @@ function Navigation() {
 
 export function Shell({ me, signOut }: { me: Me; signOut: () => void }) {
   const client = useQueryClient()
+  const [account, setAccount] = useState(me)
   const live = useMemo(
     () =>
       createLiveSocket({
         onUnauthorized: signOut,
-        onReconnected: () => {
+        onReconnected: (latest) => {
+          setAccount(latest)
           void client.cancelQueries({ queryKey: ['projects'] })
           void client.invalidateQueries()
         },
@@ -102,10 +109,12 @@ export function Shell({ me, signOut }: { me: Me; signOut: () => void }) {
     return () => window.removeEventListener('focus', refresh)
   }, [client])
   return (
-    <AccountContext.Provider value={{ me, signOut, live }}>
+    <AccountContext.Provider value={{ me: account, signOut, live }}>
       <Navigation />
       <main className="wrap page" tabIndex={-1} id="main">
-        <AppRoutes />
+        <AccountChanges>
+          <AppRoutes />
+        </AccountChanges>
       </main>
       <Scope />
     </AccountContext.Provider>

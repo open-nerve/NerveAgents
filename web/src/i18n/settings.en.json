@@ -1,0 +1,21 @@
+{
+  "password": "Change password",
+  "scope": "Changing your password keeps this browser signed in and signs out all other browsers.",
+  "current": "Current password",
+  "new": "New password",
+  "confirm": "Confirm new password",
+  "rules": "Use at least 12 characters and no more than 1,024 bytes. Avoid repeating a single character.",
+  "mismatch": "The new passwords do not match. Nothing was submitted. Check both entries.",
+  "verify": "The server did not confirm the change. Your new password may already work. Try signing in with it in another browser before submitting again.",
+  "changed": "Password changed. Other browsers have been signed out.",
+  "browser": "This browser",
+  "language": "Language",
+  "zh": "中文",
+  "en": "English",
+  "logout": "Sign out",
+  "leaving": "Signing out…",
+  "logoutUnknown": "We could not confirm sign-out. This browser may still have access. Close all tabs for this server, then open it again to check.",
+  "versions": "Versions",
+  "center": "Server",
+  "edge": "Available edge program"
+}
