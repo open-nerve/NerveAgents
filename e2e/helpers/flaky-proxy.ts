@@ -37,6 +37,12 @@ export interface Proxy {
     from: F,
     type: T,
   ): Extract<MessageFrom<F>, { type: T }>[]
+  /** 有一边要停了：到下一次连上之前，断开和连不上都是应该的 */
+  excuse(): void
+  /** 既不是我们断的、也没有 `excuse` 过的断开，按先后 */
+  readonly ends: string[]
+  /** 安排了、还没有等到那条消息的 */
+  waiting(): string[]
   /** 经过了什么：时间、方向和种类，没有内容 */
   trace(): string
   close(): Promise<void>
@@ -58,6 +64,7 @@ interface Pair {
   center: WebSocket
   /** 正要断开：后面的都不再传，对方答了我们的 ping 就叫它 */
   ending?: () => void
+  excused?: boolean
 }
 
 const opposite = { edge: 'center', center: 'edge' } as const
@@ -86,6 +93,8 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
   const messages: Record<From, (EdgeToCenter | CenterToEdge)[]> = { edge: [], center: [] }
   const rules: Rule[] = []
   const pairs = new Set<Pair>()
+  const ends: string[] = []
+  let excused = false
   let state: 'open' | 'cut' | 'frozen' = 'open'
   let thawed = Promise.resolve()
   let thaw = () => {}
@@ -108,7 +117,10 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
       autoPong: false,
       perMessageDeflate: false,
     })
-    center.on('error', () => socket.destroy())
+    center.on('error', () => {
+      if (!excused && state !== 'cut') ends.push('refused by the center')
+      socket.destroy()
+    })
     socket.on('close', () => center.terminate())
     center.on('open', () => {
       if (state === 'cut') return void socket.destroy()
@@ -118,11 +130,16 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
 
   function join(pair: Pair): void {
     pairs.add(pair)
+    excused = false
     note('connected')
     for (const from of ['edge', 'center'] as const) {
       const to = pair[opposite[from]]
       pair[from]
-        .on('message', (data) => pass(pair, from, data))
+        .on('message', (data, isBinary) => {
+          // 发成二进制的，两边都不认
+          if (isBinary) return fault(new Error(`a message of the ${from} is binary`))
+          pass(pair, from, data)
+        })
         .on('ping', (data) => pair.ending ?? to.ping(data))
         .on('pong', (data) => {
           if (data.toString() === OURS) pair.ending?.()
@@ -130,7 +147,10 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
         })
         .on('error', () => {})
         .on('close', (code, reason) => {
-          if (pairs.delete(pair)) note(`closed by the ${from} (${code})`)
+          if (pairs.delete(pair)) {
+            note(`closed by the ${from} (${code})`)
+            if (!pair.excused) ends.push(`closed by the ${from} (${code})`)
+          }
           // 1005 和 1006 是没说代号、没说就断了，不能照着发
           if (code === 1006) to.terminate()
           else if (code === 1005) to.close()
@@ -232,6 +252,12 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
       void rules.push({ from, type, change: change as (message: object) => object }),
     passed: <F extends From, T extends TypeFrom<F>>(from: F, type: T) =>
       messages[from].filter((m): m is Extract<MessageFrom<F>, { type: T }> => m.type === type),
+    excuse() {
+      excused = true
+      for (const pair of pairs) pair.excused = true
+    },
+    ends,
+    waiting: () => rules.map(({ from, type }) => `${type} from the ${from}`),
     trace: () => lines.join('\n'),
     async close() {
       cut()

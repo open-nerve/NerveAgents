@@ -43,10 +43,11 @@ function check(name: string, value: unknown, from: string): void {
   throw new Error(`${from} is not a ${name}: ${faults.join(', ')}`)
 }
 
-/** `fault` 在推送的消息不合定义时叫到 */
-export function createApi(url: string, fault: (error: Error) => void) {
+/** `fault` 在推送的消息不合定义时叫到。凭证一类的都放进 `secrets` */
+export function createApi(url: string, fault: (error: Error) => void, secrets: Set<string>) {
   const cookies = new Map<string, string>()
   const pushes: P.CenterToWeb[] = []
+  const fetched = new Map<P.CenterToWeb, P.TimelineRecord[]>()
   const watched = new Set<string>()
   let socket: WebSocket | undefined
 
@@ -74,6 +75,7 @@ export function createApi(url: string, fault: (error: Error) => void) {
     for (const cookie of response.headers.getSetCookie()) {
       const [, name, value] = /^([^=]+)=([^;]*)/.exec(cookie)!
       cookies.set(name!, value!)
+      if (value) secrets.add(value)
     }
     const text = await response.text()
     const value: unknown = text === '' ? undefined : JSON.parse(text)
@@ -100,12 +102,19 @@ export function createApi(url: string, fault: (error: Error) => void) {
   }
 
   const api = {
-    signIn: (password: string) => ask<P.Me>('POST', '/login', 'Me', { password }),
+    signIn(password: string) {
+      secrets.add(password)
+      return ask<P.Me>('POST', '/login', 'Me', { password })
+    },
     me: () => ask<P.Me>('GET', '/me', 'Me'),
     changePassword: (currentPassword: string, newPassword: string) =>
       ask<void>('POST', '/password', undefined, { currentPassword, newPassword }),
 
-    createCode: () => ask<P.CreatedEnrollCode>('POST', '/enroll-codes', 'CreatedEnrollCode'),
+    async createCode() {
+      const made = await ask<P.CreatedEnrollCode>('POST', '/enroll-codes', 'CreatedEnrollCode')
+      secrets.add(made.code)
+      return made
+    },
     codes: () => ask<P.EnrollCodeList>('GET', '/enroll-codes', 'EnrollCodeList'),
     revokeCode: (id: string) => ask<void>('DELETE', `/enroll-codes/${id}`),
     enroll: (code: string) =>
@@ -153,6 +162,11 @@ export function createApi(url: string, fault: (error: Error) => void) {
     /** 等到回合结束 */
     ended: async (id: string, turnId: string): Promise<P.TurnEndBody> =>
       (await api.recorded(id, 'turn_end', turnId)).body,
+    /** 等到消息的指令也有了结局。第一条的结果可能比回合结束来得晚，那之前中心不接下一条 */
+    async finished(id: string, prompted: P.PromptResponse): Promise<P.TurnEndBody> {
+      await api.settled(prompted.commandId)
+      return api.ended(id, prompted.turnId)
+    },
     /** agent 说过的话 */
     texts: async (id: string): Promise<string[]> =>
       (await records(id)).flatMap((r) => (r.kind === 'agent_message' ? [r.body.text] : [])),
@@ -183,15 +197,19 @@ export function createApi(url: string, fault: (error: Error) => void) {
       await once(mine, 'open', { signal: AbortSignal.timeout(patient.timeout) })
       for (const id of watched) await api.watch(id)
     },
-    /** 推送里看着这个会话 */
+    /** 推送里看着这个会话。和网页一样，每次订阅之后取一遍记录 */
     async watch(id: string): Promise<P.Session> {
       watched.add(id)
       const before = pushes.length
       socket!.send(JSON.stringify({ type: 'subscribe', sessionId: id }))
-      return (await api.pushed('subscribed', (push) => push.session.id === id, before)).session
+      const push = await api.pushed('subscribed', (push) => push.session.id === id, before)
+      fetched.set(push, await records(id))
+      return push.session
     },
     /** 收到过的推送，按先后 */
     pushes,
+    /** 每次订阅之后取到的记录 */
+    fetched,
     /** 等到有这样一条推送，从第 `after` 条看起 */
     pushed: <T extends P.CenterToWeb['type']>(
       type: T,

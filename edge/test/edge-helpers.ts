@@ -97,9 +97,10 @@ export async function writeHome({ home, credential, codex, ...rest }: EdgeConfig
 export const stateDir = ({ home, machineId }: EdgeConfig, ...names: string[]) =>
   join(home, 'machines', machineId, ...names)
 
-/** 起来了的程序，标准错误要接着管道 */
+/** 起来了的程序，两个输出都要接着管道 */
 export interface Started {
   child: ChildProcess
+  stdout(): string
   /** 写到标准错误的全部 */
   stderr(): string
   /** 其中的日志 */
@@ -112,10 +113,13 @@ export interface Program extends Started {
 }
 
 export function follow(child: ChildProcess): Started {
+  let stdout = ''
   let stderr = ''
+  child.stdout!.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk))
   child.stderr!.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk))
   return {
     child,
+    stdout: () => stdout,
     stderr: () => stderr,
     logs: () =>
       stderr
@@ -132,7 +136,7 @@ const programs: Program[] = []
 export function startProgram(cli: string, home: string, nodeArgs: string[] = []): Program {
   const child = spawn(process.execPath, [...nodeArgs, cli, 'run'], {
     env: { ...process.env, NERVEAGENTS_HOME: home },
-    stdio: ['ignore', 'ignore', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe'],
   })
   const program: Program = { ...follow(child), home }
   programs.push(program)

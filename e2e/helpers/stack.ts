@@ -42,8 +42,10 @@ export interface Options {
   scenario?: Scenario
   /** 边缘程序的配置里和平时不同的几项 */
   config?: Partial<EdgeConfig>
-  /** 这个测试里两边本来就该有的警告 */
+  /** 这个测试里两边本来就该有的警告，写成 `说明: 原因` */
   warnings?: string[]
+  /** 这个测试里哪几条连接该自己断开，写法见 `Proxy.ends` */
+  ends?: unknown[]
 }
 
 export interface Stack {
@@ -62,6 +64,8 @@ export interface Stack {
   stopEdge(edge?: Program): Promise<void>
   killEdge(): Promise<void>
   startEdge(home?: string): Promise<void>
+  /** 启动过的边缘程序用过的目录 */
+  homes: Set<string>
   stopServer(): Promise<void>
   /** 地址和原来的一样，浏览器也连上了 */
   startServer(): Promise<void>
@@ -76,11 +80,12 @@ export interface Stack {
   logged(message: string): Promise<Fields>
   /** 只为了读，和把一个时间改到过去 */
   sql<T>(query: string): Promise<T[]>
-  /** 两边写到标准错误的全部 */
-  logs(): { center: string; edge: string }
+  /** 两边写到标准输出和标准错误的全部 */
+  written(): string
   /** 不能出现在日志里的 */
-  secrets: string[]
+  secrets: Set<string>
   warnings: string[]
+  ends: unknown[]
   /** 线上经过的和两边的日志，没通过时看 */
   report(): string
   /** 有一边自己退出，或者哪条消息不合定义，就在这里报错 */
@@ -119,8 +124,20 @@ async function psql(run: Run, database: string, query: string): Promise<unknown[
   return lines.map((line) => JSON.parse(line) as unknown)
 }
 
-export async function startStack(options: Options = {}): Promise<Stack> {
-  const { scenario = {}, config: over, warnings = [] } = options
+/** 写进一个文件，在错误里说是哪个。直接打出来的话，同时跑的测试会混在一起 */
+async function explain(error: unknown, name: string, report: string): Promise<unknown> {
+  if (!(error instanceof Error)) return error
+  const { reports } = inject('run')
+  const file = join(reports, `${name}.log`)
+  await mkdir(reports, { recursive: true })
+  await writeFile(file, `${name}\n${error.message}\n${report}\n`)
+  error.message += `\n经过见 ${file}`
+  return error
+}
+
+/** `name` 是没起来的时候，写经过的文件的名字 */
+export async function startStack(options: Options = {}, name = 'stack'): Promise<Stack> {
+  const { scenario = {}, config: over, warnings = [], ends = [] } = options
   const run = inject('run')
   const { port, release } = await claimPort(run)
   const url = `http://127.0.0.1:${port}`
@@ -129,6 +146,7 @@ export async function startStack(options: Options = {}): Promise<Stack> {
   const undo: (() => unknown)[] = [release]
   const centers: Started[] = []
   const edges: Program[] = []
+  const secrets = new Set([password, run.postgres.password])
 
   let fault!: (error: Error) => void
   const broken = new Promise<never>((_, reject) => (fault = reject))
@@ -151,8 +169,14 @@ export async function startStack(options: Options = {}): Promise<Stack> {
     if (code !== 0) throw new Error(`${name} has ended with ${signal ?? code}`)
   }
 
+  async function kill(program: Started): Promise<void> {
+    expected.add(program)
+    program.child.kill('SIGKILL')
+    await program.exited
+  }
+
   async function browser(withPassword: string): Promise<Api> {
-    const one = createApi(url, fault)
+    const one = createApi(url, fault, secrets)
     await one.signIn(withPassword)
     undo.push(() => one.close())
     await one.connect()
@@ -167,10 +191,11 @@ export async function startStack(options: Options = {}): Promise<Stack> {
       NA_DATABASE_URL: `postgres://postgres:${databasePassword}@${host}/${database}?sslmode=disable`,
       NA_REDIS_URL: run.redis,
       NA_INITIAL_PASSWORD: password,
+      ...run.mark,
     }
     const child = spawn(SERVER, {
       env: { ...process.env, ...env },
-      stdio: ['ignore', 'ignore', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'],
     })
     const center = follow(child)
     centers.push(center)
@@ -195,15 +220,12 @@ export async function startStack(options: Options = {}): Promise<Stack> {
     await psql(run, 'postgres', `CREATE DATABASE ${database}`)
     undo.push(() => psql(run, 'postgres', `DROP DATABASE ${database} WITH (FORCE)`))
     undo.push(async () => {
-      for (const center of centers) {
-        expected.add(center)
-        center.child.kill('SIGKILL')
-        await center.exited
-      }
+      for (const center of centers) await kill(center)
     })
     await startServer()
     const api = await browser(password)
     const { machineId, credential } = await api.enroll((await api.createCode()).code)
+    secrets.add(credential)
 
     const proxy = (link = await startProxy(url, fault))
     undo.push(() => proxy.close())
@@ -219,25 +241,29 @@ export async function startStack(options: Options = {}): Promise<Stack> {
 
     let projectId: string | undefined
     const stack: Stack = {
-      ...{ api, password, browser, machineId, agent, config, warnings, broken, report, stop },
-      link: proxy,
-      secrets: [password, credential, run.postgres.password],
+      ...{ api, password, browser, machineId, agent, config, secrets, warnings, ends },
+      ...{ broken, report, stop, link: proxy, homes: new Set() },
       get edge() {
         return edges.at(-1)!
       },
       async startEdge(home = config.home) {
         const edge = startProgram(CLI, home)
+        stack.homes.add(home)
         edges.push(edge)
         guard('the edge program', edge)
       },
-      stopEdge: (edge = edges.at(-1)) => terminate('the edge program', edge),
-      async killEdge() {
-        const { child, exited } = stack.edge
-        expected.add(stack.edge)
-        child.kill('SIGKILL')
-        await exited
+      async stopEdge(edge = stack.edge) {
+        if (edge === stack.edge) proxy.excuse()
+        await terminate('the edge program', edge)
       },
-      stopServer: () => terminate('the center', centers.at(-1)),
+      async killEdge() {
+        proxy.excuse()
+        await kill(stack.edge)
+      },
+      async stopServer() {
+        proxy.excuse()
+        await terminate('the center', centers.at(-1))
+      },
       async startServer() {
         await startServer()
         await api.connect()
@@ -264,10 +290,7 @@ export async function startStack(options: Options = {}): Promise<Stack> {
           return line
         }, patient),
       sql: async <T>(query: string) => (await psql(run, database, query)) as T[],
-      logs: () => ({
-        center: centers.map((center) => center.stderr()).join(''),
-        edge: edges.map((edge) => edge.stderr()).join(''),
-      }),
+      written: () => [...centers, ...edges].map((one) => one.stdout() + one.stderr()).join(''),
     }
     await stack.startEdge()
     // 第一次检测完，才知道 agent 能不能用
@@ -278,25 +301,34 @@ export async function startStack(options: Options = {}): Promise<Stack> {
     await Promise.race([online, broken])
     return stack
   } catch (error) {
-    console.error(report())
+    const explained = await explain(error, name, report())
     await stop().catch(() => {})
-    throw error
+    throw explained
   }
 }
 
+/** 比 vitest 自己的早，这样超时的也说得出经过 */
+const LONGEST = 170_000
+
 /**
  * 一个测试：起一套程序，做完 `body`，核对每次都不变的事，收拾干净。
- * 没通过的话，打出线上经过了哪些消息，和两边的日志
+ * 没通过的话，错误里有一个文件：线上经过了哪些消息，和两边的日志
  */
 export function scene(name: string, options: Options, body: (s: Stack) => Promise<void>): void {
-  test(name, async ({ onTestFinished, onTestFailed }) => {
-    const stack = await startStack(options)
+  test(name, async ({ onTestFinished }) => {
+    const stack = await startStack(options, name)
     onTestFinished(() => stack.stop())
-    onTestFailed(() => console.error(stack.report()))
     const play = async () => {
       await body(stack)
       await checkAll(stack)
     }
-    await Promise.race([play(), stack.broken])
+    const late = sleep(LONGEST, undefined, { ref: false }).then(() => {
+      throw new Error('the test does not end')
+    })
+    try {
+      await Promise.race([play(), stack.broken, late])
+    } catch (error) {
+      throw await explain(error, name, stack.report())
+    }
   })
 }

@@ -1,12 +1,12 @@
 // 设计第 13 节的“接入和生命周期”，一行一个测试
-import { readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { expect, vi } from 'vitest'
 import { adaptersOf } from '../../edge/test/driver/helpers.js'
 import { gate, NEVER, say, stateDir, writeHome } from '../../edge/test/edge-helpers.js'
 import { patient, refusal } from '../helpers/api.js'
-import { scene, work, type Stack } from '../helpers/stack.js'
+import { scene, work, type Options, type Stack } from '../helpers/stack.js'
 
 const connections = (s: Stack) =>
   s.link
@@ -24,6 +24,15 @@ const gaveUp = (s: Stack, state: string, edge = s.edge) =>
 
 /** 平时断了一秒左右就会再连。这么久都没有，就是不连了 */
 const RETRIED = 4000
+
+/** 握手被拒绝一次。哪一边先断开都行 */
+const rejected = (reason: string, state: string): Options => ({
+  warnings: [
+    `a machine cannot connect: rejected: ${reason}`,
+    `not connected to the center: ${state}`,
+  ],
+  ends: [expect.stringMatching(/^closed by the (edge \(1006\)|center \(1008\))$/)],
+})
 
 scene('接入码：正常使用、过期、重复使用、已作废', {}, async ({ api, machineId, sql }) => {
   // 第一个已经给边缘程序用掉了，它连上了
@@ -56,7 +65,7 @@ scene('接入码：正常使用、过期、重复使用、已作废', {}, async 
   expect(status).toMatchObject({ [good.id]: 'used', [old.id]: 'expired', [unwanted.id]: 'revoked' })
 })
 
-scene('协议版本不匹配的边缘连接', { warnings: ['a machine cannot connect'] }, async (s) => {
+scene('协议版本不匹配的边缘连接', rejected('protocol_mismatch', 'needs_upgrade'), async (s) => {
   await s.stopEdge()
   s.link.changeNext('edge', 'hello', (hello) => ({
     ...hello,
@@ -74,7 +83,7 @@ scene('协议版本不匹配的边缘连接', { warnings: ['a machine cannot con
   await s.api.until(s.machineId, 'online')
 })
 
-scene('已移除的机器再连接', { warnings: ['a machine cannot connect'] }, async (s) => {
+scene('已移除的机器再连接', rejected('credential_invalid', 'revoked'), async (s) => {
   await s.newSession()
   s.link.cut()
   await s.api.until(s.machineId, 'offline')
@@ -165,7 +174,7 @@ scene('机器离线时发指令', {}, async (s) => {
 })
 
 const endless = {
-  turns: [[say('m1', '说到这里'), work('t1'), gate('go'), say('m2', '又说'), NEVER]],
+  turns: [[say('m1', '说到这里'), work('t1'), gate('go'), say('m2', '又说'), work('t2'), NEVER]],
 }
 
 /** 中心没有它了，边缘这边也什么都没留下 */
@@ -197,10 +206,18 @@ scene('机器离线时删除会话，之后机器上线', { scenario: endless },
   await s.api.shows(id, ['说到这里'])
   s.link.cut()
   await s.api.until(s.machineId, 'offline')
+  await s.open('go')
+  await vi.waitFor(async () => {
+    expect(await readFile(stateDir(s.config, 'spool', `${id}.jsonl`), 'utf8')).toContain('又说')
+  }, patient)
   await s.api.removeSession(id)
   expect(await adaptersOf(s.agent)).not.toEqual([])
 
   s.link.restore()
+  // 一连上就把攒着的报上去，这才知道会话没有了
+  await vi.waitFor(() => {
+    expect(s.link.passed('center', 'session_gone')).toMatchObject([{ sessionId: id }])
+  }, patient)
   await forgotten(s, id)
   // 之后再连上，也没有它的记录
   const sent = s.link.passed('edge', 'records').length
@@ -213,7 +230,7 @@ scene('机器离线时删除会话，之后机器上线', { scenario: endless },
   expect(s.link.passed('edge', 'records')).toHaveLength(sent)
 })
 
-scene('改密码', { warnings: ['a sign-in is refused'] }, async (s) => {
+scene('改密码', { warnings: ['a sign-in is refused: password_incorrect'] }, async (s) => {
   const other = await s.browser(s.password)
   const closed = other.closed()
   const changed = `${s.password}-2`
@@ -231,7 +248,12 @@ scene('改密码', { warnings: ['a sign-in is refused'] }, async (s) => {
 
 // ---- 表里没有的 ----
 
-scene('两个边缘程序用同一份凭证', {}, async (s) => {
+const replaced = {
+  warnings: ['not connected to the center: replaced'],
+  ends: ['closed by the center (4001)'],
+}
+
+scene('两个边缘程序用同一份凭证', replaced, async (s) => {
   const first = s.edge
   const home = join(s.agent.dir, 'home-2')
   await writeHome({ ...s.config, home })

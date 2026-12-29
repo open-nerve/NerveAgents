@@ -1,12 +1,13 @@
 // 每个测试最后都核对的事，不管中间出过什么故障
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, vi } from 'vitest'
-import type { TimelineRecord } from '@nerveagents/protocol'
+import type { Session, TimelineRecord } from '@nerveagents/protocol'
 import { adaptersOf } from '../../edge/test/driver/helpers.js'
 import { startedBy, stateDir } from '../../edge/test/edge-helpers.js'
-import { patient } from './api.js'
+import { patient, type Api } from './api.js'
 import type { Stack } from './stack.js'
 
 export async function checkAll(s: Stack): Promise<void> {
@@ -19,10 +20,12 @@ export async function checkAll(s: Stack): Promise<void> {
   }, patient)
   await s.stopEdge()
   // 它退出的时候，它启动的都已经没了
-  expect(await startedBy(s.edge.home)).toEqual([])
+  for (const home of s.homes) expect(await startedBy(home)).toEqual([])
   await s.end()
   // 停下来的时候也没有留下没收尾的
   expect(await unfinished(s)).toEqual([])
+  expect(s.link.ends, 'a connection has ended by itself').toEqual(s.ends)
+  expect(s.link.waiting(), 'the test has waited for a message in vain').toEqual([])
   checkLogs(s, texts)
 }
 
@@ -33,15 +36,19 @@ async function unfinished(s: Stack): Promise<unknown[]> {
     UNION ALL SELECT json_build_array('turn', status) FROM turn WHERE ended_at IS NULL
     UNION ALL SELECT json_build_array('session to be closed') FROM session_tombstone
     UNION ALL SELECT json_build_array('removed session') FROM session WHERE removed_at IS NOT NULL`)
-  const files = async (name: string) =>
-    (await readdir(stateDir(s.config, name))).map((file) => join(name, file))
-  const spool = await files('spool')
-  // 第一行不是记录
-  const lines = await Promise.all(
-    spool.map(async (file) => (await readFile(stateDir(s.config, file), 'utf8')).split('\n')),
-  )
-  const waiting = spool.filter((_, i) => lines[i]!.length > 2)
-  return [...open, ...waiting, ...(await files('commands')), ...(await files('turns'))]
+  const left: string[] = []
+  for (const home of s.homes) {
+    for (const name of ['spool', 'commands', 'turns']) {
+      const dir = stateDir({ ...s.config, home }, name)
+      for (const file of await readdir(dir)) {
+        // 暂存的第一行不是记录
+        const isEmpty =
+          name === 'spool' && (await readFile(join(dir, file), 'utf8')).split('\n').length <= 2
+        if (!isEmpty) left.push(join(name, file))
+      }
+    }
+  }
+  return [...open, ...left]
 }
 
 interface Said {
@@ -49,7 +56,7 @@ interface Said {
   text: string
 }
 
-/** 每个会话的时间线和 agent 自己的历史一致。返回出现过的每段话 */
+/** 每个会话的时间线和 agent 自己的历史一致，和网页手里的也一致。返回出现过的每段话 */
 async function checkTimelines(s: Stack): Promise<string[]> {
   const prompts = (await s.agent.log())
     .filter(({ kind, method }) => kind === 'request' && method === 'session/prompt')
@@ -62,12 +69,20 @@ async function checkTimelines(s: Stack): Promise<string[]> {
   const all: string[] = []
   for (const { id, native } of sessions) {
     const records = await s.api.records(id)
-    checkTurns(records)
+    const reasons = checkTurns(records)
+    await vi.waitFor(async () => {
+      const page = pageOf(s.api, id)
+      expect(page.records.map(short)).toEqual(records.map(short))
+      expect(Object.fromEntries(page.turns)).toEqual(Object.fromEntries(reasons))
+      expect(page.session).toEqual(await s.api.session(id))
+    }, patient)
     const shown = records.flatMap((record): Said[] => {
       if (record.kind === 'agent_message') return [{ who: 'agent', text: record.body.text }]
-      // 没有交到 agent 手里的，它的历史里也没有
-      const known = record.kind === 'user_message' && prompts.includes(record.body.text)
-      return known ? [{ who: 'user', text: record.body.text }] : []
+      if (record.kind !== 'user_message') return []
+      const { text } = record.body
+      // 没做成的，可能没有交到 agent 手里，它的历史里也就没有
+      const isLost = /^(failed|cancelled)$/.test(reasons.get(record.turnId)!)
+      return isLost && !prompts.includes(text) ? [] : [{ who: 'user', text }]
     })
     const said = native === null ? [] : await historyOf(s, native)
     expect(joined(shown, said).map(brief)).toEqual(said.map(brief))
@@ -77,30 +92,69 @@ async function checkTimelines(s: Stack): Promise<string[]> {
 }
 
 /** 太长的只看开头、长度和哈希，对不上的时候才读得了 */
-function brief({ who, text }: Said): string {
+function cut(text: string): string {
   const hash = createHash('sha256').update(text).digest('hex').slice(0, 8)
-  return `${who}: ${text.length > 200 ? `${text.slice(0, 50)}… ${text.length} ${hash}` : text}`
+  return text.length > 200 ? `${text.slice(0, 50)}… ${text.length} ${hash}` : text
 }
 
-/** 每个回合：一条用户的消息，恰好一个结尾，没有还在等的审批 */
-function checkTurns(records: TimelineRecord[]): void {
-  for (const turnId of new Set(records.map((record) => record.turnId))) {
-    const turn = records.filter((record) => record.turnId === turnId)
-    const count = (kind: TimelineRecord['kind']) => turn.filter((r) => r.kind === kind).length
-    expect([turn[0]!.kind, count('user_message'), count('turn_end')]).toEqual([
-      'user_message',
-      1,
-      1,
-    ])
-    const states = turn.flatMap((r) => (r.kind === 'approval' ? [r.body.state.status] : []))
-    expect(states).not.toContain('pending')
+const brief = ({ who, text }: Said) => `${who}: ${cut(text)}`
+const short = (record: TimelineRecord) =>
+  'text' in record.body ? { ...record, body: { text: cut(record.body.text) } } : record
+
+/**
+ * 每个回合的记录连在一起：开头是用户的消息，最后是结尾，都只有一条，没有还在等的审批。
+ * 返回每个回合是怎么结束的
+ */
+function checkTurns(records: TimelineRecord[]): Map<string, string> {
+  const reasons = new Map<string, string>()
+  let turnId: string | undefined
+  for (const record of records) {
+    const isFirst = turnId === undefined
+    turnId ??= record.turnId
+    expect(record.turnId, 'the records of two turns are mixed up').toBe(turnId)
+    expect(record.kind === 'user_message', 'a turn begins with a message of the user').toBe(isFirst)
+    if (record.kind === 'approval') expect(record.body.state.status).not.toBe('pending')
+    if (record.kind !== 'turn_end') continue
+    expect(reasons.has(turnId), 'a turn has two ends').toBe(false)
+    reasons.set(turnId, record.body.reason)
+    turnId = undefined
   }
+  expect(turnId, 'a turn has no end').toBeUndefined()
+  return reasons
+}
+
+/** 网页手里的会话：每次订阅之后取一遍记录，别的都只靠推送 */
+function pageOf({ pushes, fetched }: Api, id: string) {
+  const records = new Map<number, TimelineRecord>()
+  const turns = new Map<string, string>()
+  let session: Session | undefined
+  for (const push of pushes) {
+    if ('session' in push && push.session.id === id) {
+      session = push.session
+      for (const record of fetched.get(push) ?? []) {
+        records.set(record.id, record)
+        if (record.kind === 'turn_end') turns.set(record.turnId, record.body.reason)
+      }
+    }
+    if (!('sessionId' in push) || push.sessionId !== id) continue
+    if (push.type === 'record') records.set(push.record.id, push.record)
+    if (push.type === 'turn') turns.set(push.turn.id, push.turn.status)
+    if (push.type === 'approval') {
+      const record = records.get(push.recordId)
+      if (record?.kind !== 'approval') throw new Error('the page does not know this approval')
+      const body = { ...record.body, state: push.state }
+      records.set(record.id, { ...record, body })
+    }
+  }
+  return { records: [...records.values()].sort((a, b) => a.id - b.id), turns, session }
 }
 
 /** agent 那边存下的：用户的消息，和它说完了的话 */
 async function historyOf(s: Stack, native: string): Promise<Said[]> {
   const file = join(s.agent.dir, 'state/sessions', `${native}.json`)
-  const { history } = JSON.parse(await readFile(file, 'utf8')) as {
+  // 收到第一条消息才有这个文件
+  const saved = existsSync(file) ? await readFile(file, 'utf8') : '{"history":[]}'
+  const { history } = JSON.parse(saved) as {
     history: { sessionUpdate: string; content: { text: string } }[]
   }
   return history.flatMap(({ sessionUpdate, content }): Said[] => {
@@ -128,23 +182,27 @@ function joined(shown: Said[], said: Said[]): Said[] {
   return result
 }
 
-/** 每个测试都可能断线 */
-const USUAL = 'not connected to the center'
+/** 断线的次数由代理核对，见 `Proxy.ends` */
+const USUAL = 'not connected to the center: connecting'
 
-/** 两边都没有不该有的警告和错误，日志里没有凭证，也没有对话的内容 */
+/** 两边只写日志，没有不该有的警告和错误，里面没有凭证、目录，也没有对话的内容 */
 function checkLogs(s: Stack, texts: string[]): void {
-  const { center, edge } = s.logs()
-  expect(center).not.toContain('DATA RACE')
-  const complaints = `${center}\n${edge}`
-    .split('\n')
-    .filter((line) => /"level":"(warn|error)"/i.test(line))
-    .filter((line) => ![USUAL, ...s.warnings].some((message) => line.includes(`"${message}"`)))
+  const written = s.written()
+  const complaints = written.split('\n').filter((line) => {
+    if (!line.startsWith('{')) return line !== ''
+    const log = JSON.parse(line) as Record<string, string>
+    if (!/^(warn|error)$/i.test(log['level']!)) return false
+    const what = `${log['msg'] ?? log['message']}: ${log['reason'] ?? log['state']}`
+    return ![USUAL, ...s.warnings].includes(what)
+  })
   expect(complaints).toEqual([])
-  for (const secret of [...s.secrets, ...texts]) {
+  const titles = s.api.pushes.flatMap((push) => {
+    if ('session' in push) return push.session.title ?? []
+    if (push.type === 'live') return 'title' in push.event ? push.event.title : []
+    return push.type === 'record' && 'title' in push.record.body ? push.record.body.title : []
+  })
+  for (const secret of [...s.secrets, s.agent.dir, ...titles, ...texts]) {
     // 不能把它打出来
-    expect(
-      center.includes(secret) || edge.includes(secret),
-      'a credential or what was said is in a log',
-    ).toBe(false)
+    expect(written.includes(secret), 'something private is in a log').toBe(false)
   }
 }

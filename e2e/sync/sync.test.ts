@@ -19,14 +19,18 @@ const remembers = (s: Stack, text: string) =>
     expect(all.some((history) => history.includes(text))).toBe(true)
   }, patient)
 
-/** 等到回合的结尾进了暂存。日志说结束了的时候，它可能还没写进去 */
-const spooled = (s: Stack, id: string) =>
+/** 等到回合的结尾进了暂存，或者已经到了中心。日志说结束了的时候，它可能还没写进去 */
+const stored = (s: Stack, id: string, turnId: string) =>
   vi.waitFor(async () => {
-    expect(await readFile(stateDir(s.config, 'spool', `${id}.jsonl`), 'utf8')).toMatch(/"turn_end"/)
+    const spool = await readFile(stateDir(s.config, 'spool', `${id}.jsonl`), 'utf8')
+    const isEnd = (line: string) => line.includes('"turn_end"') && line.includes(turnId)
+    if (!spool.split('\n').some(isEnd)) {
+      expect((await s.api.records(id)).at(-1)).toMatchObject({ turnId, kind: 'turn_end' })
+    }
   }, patient)
 
 /** 被杀之后，记下的最后一条会再报一遍，中心不收第二份 */
-const REPEATED = ['a record is skipped']
+const REPEATED = ['a record is skipped: the session has this message already']
 
 const talkative = {
   turns: [
@@ -81,7 +85,7 @@ scene('边缘在“已暂存、未发送”时重启', { scenario: talkative }, 
   const cut = s.link.cutBefore('edge', 'records')
   const { turnId } = await s.api.prompt(id, '开始干活')
   await cut
-  await spooled(s, id)
+  await stored(s, id, turnId)
   expect(await s.api.texts(id)).toEqual([])
 
   await s.killEdge()
@@ -96,8 +100,9 @@ scene(
   { warnings: REPEATED, scenario: { turns: [[...talkative.turns[0]!, work('t3'), NEVER]] } },
   async (s) => {
     const { id } = await s.newSession()
-    const { turnId } = await s.api.prompt(id, '开始干活')
+    const { turnId, commandId } = await s.api.prompt(id, '开始干活')
     await s.api.shows(id, ALL.slice(0, 1))
+    await s.api.settled(commandId)
     // 边缘程序停住，agent 接着说：它来不及知道的，只有重放里有
     s.edge.child.kill('SIGSTOP')
     await s.open('go')
@@ -119,11 +124,11 @@ scene('同一条指令被投递两次', {}, async (s) => {
   // 紧接着又来一次，那时还在做
   s.link.repeatNext('center', 'command')
   const first = await s.api.prompt(id, '第一件事')
-  await s.api.ended(id, first.turnId)
+  await s.api.finished(id, first)
   // 做完了又来一次
   s.link.repeatNext('center', 'command', 'command_result')
   const second = await s.api.prompt(id, '第二件事')
-  await s.api.ended(id, second.turnId)
+  await s.api.finished(id, second)
 
   const results = () =>
     s.link.passed('edge', 'command_result').filter((m) => m.commandId === second.commandId)
@@ -185,7 +190,7 @@ scene('指令已被边缘执行，结果没送回，连接断开后恢复', {}, 
       () => expect(s.api.statuses(commandId).at(-1)?.status).toBe('unknown'),
       patient,
     )
-    await spooled(s, id)
+    await stored(s, id, turnId)
     if (text === '第三件事') {
       // 做过了什么，重启之后也记得
       await s.killEdge()
@@ -203,8 +208,9 @@ scene('指令已被边缘执行，结果没送回，连接断开后恢复', {}, 
 
 scene('中心重启', { scenario: talkative }, async (s) => {
   const { id } = await s.newSession()
-  const { turnId } = await s.api.prompt(id, '开始干活')
+  const { turnId, commandId } = await s.api.prompt(id, '开始干活')
   await s.api.shows(id, ALL.slice(0, 1))
+  await s.api.settled(commandId)
   await s.stopServer()
   await s.open('go')
   await s.logged('turn ended')
@@ -224,7 +230,10 @@ scene('中心重启', { scenario: talkative }, async (s) => {
 
 // ---- 表里没有的 ----
 
-scene('连接没断但不再有动静', { scenario: talkative }, async (s) => {
+/** 两边都自己断开，先看到哪一边的都行 */
+const eitherEnd = expect.stringMatching(/^closed by the (edge|center) \(1006\)$/) as unknown
+
+scene('连接没断但不再有动静', { scenario: talkative, ends: [eitherEnd] }, async (s) => {
   const { id } = await s.newSession()
   const { turnId } = await s.api.prompt(id, '开始干活')
   await s.api.shows(id, ALL.slice(0, 1))
@@ -241,7 +250,10 @@ scene('连接没断但不再有动静', { scenario: talkative }, async (s) => {
     expect((await s.api.machine(s.machineId)).status).toBe('offline')
     return performance.now() - began
   }, long)
-  expect(Math.max(...(await Promise.all([edge, center])))).toBeLessThan(32_000)
+  const noticed = await Promise.all([edge, center])
+  expect(Math.max(...noticed)).toBeLessThan(32_000)
+  // 最后一次动静是十秒之内的事，所以也不能比这更早
+  expect(Math.min(...noticed)).toBeGreaterThan(19_000)
 
   s.link.restore()
   expect((await s.api.ended(id, turnId)).reason).toBe('completed')
@@ -250,8 +262,7 @@ scene('连接没断但不再有动静', { scenario: talkative }, async (s) => {
 
 scene('指令还在做的时候，连接断开又恢复', {}, async (s) => {
   const { id } = await s.newSession()
-  const { turnId } = await s.api.prompt(id, '开始干活')
-  await s.api.ended(id, turnId)
+  await s.api.finished(id, await s.api.prompt(id, '开始干活'))
   // 适配器停住，指令就一直做不完
   const adapter = await vi.waitFor(async () => {
     // 检测用的那个可能还没退出

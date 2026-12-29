@@ -2,6 +2,7 @@
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { expect, vi } from 'vitest'
 import type { ApprovalBody, OptionId } from '@nerveagents/protocol'
 import { adaptersOf, alive, commandPids } from '../../edge/test/driver/helpers.js'
@@ -83,7 +84,7 @@ scene(
     ]
     const chosen: string[] = []
     for (const [i, { kind, reason }] of rounds.entries()) {
-      const { turnId } = await s.api.prompt(id, `清理第 ${i + 1} 个目录`)
+      const prompted = await s.api.prompt(id, `清理第 ${i + 1} 个目录`)
       const { approvalId, options, state } = await approval(s, id, i + 1)
       expect(state).toEqual({ status: 'pending' })
       expect((await s.api.session(id)).currentTurn?.status).toBe('awaiting_approval')
@@ -91,7 +92,7 @@ scene(
       chosen.push(optionId)
       const { commandId } = await s.api.answer(id, approvalId, optionId)
       expect(await s.api.settled(commandId)).toMatchObject({ status: 'done' })
-      expect((await s.api.ended(id, turnId)).reason).toBe(reason)
+      expect((await s.api.finished(id, prompted)).reason).toBe(reason)
       expect((await approval(s, id, i + 1)).state).toEqual({ status: 'answered', optionId })
     }
     expect(new Set(chosen).size).toBe(2)
@@ -146,7 +147,7 @@ scene(
 scene(
   '回合进行中适配器进程退出',
   {
-    warnings: ['adapter exited'],
+    warnings: ['adapter exited: adapter exited (code 1)'],
     scenario: {
       turns: [
         [
@@ -159,12 +160,12 @@ scene(
   },
   async (s) => {
     const { id } = await s.newSession()
-    const { turnId } = await s.api.prompt(id, '清理目录')
+    const prompted = await s.api.prompt(id, '清理目录')
     await approval(s, id)
     await s.open('go')
-    expect((await s.api.ended(id, turnId)).reason).toBe('interrupted')
+    expect((await s.api.finished(id, prompted)).reason).toBe('interrupted')
     expect((await approval(s, id)).state).toEqual({ status: 'expired' })
-    expect((await s.api.recorded(id, 'notice', turnId)).body.code).toBe('adapter_exited')
+    expect((await s.api.recorded(id, 'notice')).body.code).toBe('adapter_exited')
     // 会话还能接着用
     const next = await s.api.prompt(id, '继续')
     expect((await s.api.ended(id, next.turnId)).reason).toBe('completed')
@@ -187,8 +188,8 @@ scene('回合进行中再发消息', { scenario: { turns: [[gate('go')]] } }, as
 
 scene('运行中改模型、强度、档位', { scenario: { turns: [[gate('go')]] } }, async (s) => {
   const { id } = await s.newSession()
-  const { turnId } = await s.api.prompt(id, '开始干活')
-  await s.logged('turn started')
+  const { turnId, commandId } = await s.api.prompt(id, '开始干活')
+  await s.api.settled(commandId)
   const changes: [OptionId, string][] = [
     ['model', 'fake-small'],
     ['effort', 'high'],
@@ -212,22 +213,19 @@ scene('运行中改模型、强度、档位', { scenario: { turns: [[gate('go')]
   expect((await s.api.session(id)).chosenOptions).toEqual(Object.fromEntries(changes))
 })
 
-scene(
-  '新建会话后过了空闲时间才发第一条消息',
-  // 不到一秒
-  { config: { idleMinutes: 0.01 } },
-  async (s) => {
-    const { id, projectId } = await s.newSession()
-    // 和网页一样，新建之前先看有哪些可选项：适配器这时就起来了
-    await s.api.options(projectId)
-    for (const texts of [['Done.'], ['Done.', 'Done.']]) {
-      await vi.waitFor(async () => expect(await adaptersOf(s.agent)).toEqual([]), patient)
-      const { turnId } = await s.api.prompt(id, `第 ${texts.length} 条消息`)
-      expect((await s.api.ended(id, turnId)).reason).toBe('completed')
-      expect(await s.api.texts(id)).toEqual(texts)
-    }
-  },
-)
+scene('新建会话后过了空闲时间才发第一条消息', { config: { idleMinutes: 0.01 } }, async (s) => {
+  const { id, projectId } = await s.newSession()
+  // 和网页一样，新建之前先看有哪些可选项：适配器这时就起来了
+  await s.api.options(projectId)
+  // 空闲时间是 600 毫秒
+  await sleep(1000)
+  for (const texts of [['Done.'], ['Done.', 'Done.']]) {
+    await vi.waitFor(async () => expect(await adaptersOf(s.agent)).toEqual([]), patient)
+    const prompted = await s.api.prompt(id, `第 ${texts.length} 条消息`)
+    expect((await s.api.finished(id, prompted)).reason).toBe('completed')
+    expect(await s.api.texts(id)).toEqual(texts)
+  }
+})
 
 scene('第一条消息附带了一个无效的选项', {}, async (s) => {
   const { id } = await s.newSession({ model: 'no-such-model' })
@@ -254,7 +252,7 @@ scene('第一条消息附带了一个无效的选项', {}, async (s) => {
 scene(
   '适配器退出时留下了还在运行的子进程',
   {
-    warnings: ['adapter exited'],
+    warnings: ['adapter exited: adapter exited (code 1)'],
     scenario: {
       turns: [
         [
@@ -269,7 +267,7 @@ scene(
   },
   async (s) => {
     const { id } = await s.newSession()
-    const { turnId } = await s.api.prompt(id, '跑一条很久的命令')
+    const prompted = await s.api.prompt(id, '跑一条很久的命令')
     await vi.waitFor(() => expect(existsSync(join(s.agent.dir, 'member'))).toBe(true), patient)
     const member = Number(await readFile(join(s.agent.dir, 'member'), 'utf8'))
     const left = [...(await commandPids(s.agent, 'command')), member]
@@ -280,7 +278,7 @@ scene(
     expect(await running()).toEqual(left)
 
     await s.open('go')
-    expect((await s.api.ended(id, turnId)).reason).toBe('interrupted')
+    expect((await s.api.finished(id, prompted)).reason).toBe('interrupted')
     const next = await s.api.prompt(id, '继续')
     // agent 又打开了这个会话，那时它们都已经没了
     await vi.waitFor(async () => expect(await promptsSeen(s)).toBe(2), patient)
