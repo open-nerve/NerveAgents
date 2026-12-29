@@ -21,11 +21,13 @@ const tooOld: AgentStatus = { ...known, installed: true, version: '0.139.9' }
 /** 没问到登录没有 */
 const unasked: AgentStatus = { ...known, installed: true, version: '0.150.0' }
 
-function start(first: AgentStatus | Promise<AgentStatus> = fine) {
+type Answer = AgentStatus | Promise<AgentStatus> | Error
+
+function start(first: Answer = fine) {
   const clock = manualClock()
   const { log, lines } = memoryLog()
   const sent: EdgeToCenter[] = []
-  let answer: AgentStatus | Promise<AgentStatus> | Error = first
+  let answer = first
   let asked = 0
   const reporter = createStatusReporter({
     drivers: {
@@ -55,7 +57,7 @@ function start(first: AgentStatus | Promise<AgentStatus> = fine) {
     /** 报过的，每次报的是什么 */
     reported: () => sent.map((m) => (m.type === 'machine_status' ? m.agents : m)),
     /** 之后检测出来是这个 */
-    becomes: (next: typeof answer) => void (answer = next),
+    becomes: (next: Answer) => void (answer = next),
     /** 这么久之后才再检测一次。返回时检测完了 */
     async after(ms: number) {
       const before = asked
@@ -167,6 +169,17 @@ describe('detecting again', () => {
     s.reporter.online()
     expect(s.asked()).toBe(2)
     slow.open()
+    await s.after(USUAL)
+  })
+
+  it('every 30 seconds as long as nothing is known about an agent', async () => {
+    const s = start(new Error('SECRET'))
+    await s.after(SOON)
+    await s.after(SOON)
+    expect(s.reported()).toEqual([[]])
+    s.becomes(fine)
+    await s.after(SOON)
+    expect(s.reported()).toEqual([[], [fine]])
     await s.after(USUAL)
   })
 

@@ -10,7 +10,7 @@ import type { Logger } from '../log.js'
 import type { Uplink } from './uplink.js'
 
 const USUAL_MS = 5 * 60_000
-/** 用户正在机器上安装、登录或者升级的话，弄好之后很快就能用 */
+/** 用户正在机器上安装、登录或者升级的话，弄好之后很快就能用。还不知道能不能用的也一样 */
 const UNUSABLE_MS = 30_000
 
 export interface StatusReporter {
@@ -65,8 +65,11 @@ export function createStatusReporter(deps: {
       latest = found
       uplink.send(found)
     }
+    // 一次都没有检测成的，不在里面
+    const isIncomplete = agents.length < Object.keys(drivers).length
+    const ms = isIncomplete || agents.some(isUnusable) ? UNUSABLE_MS : USUAL_MS
     // 做完才排下一次，所以不会有两次同时在做
-    cancelTimer = clock.after(agents.some(isUnusable) ? UNUSABLE_MS : USUAL_MS, () => {
+    cancelTimer = clock.after(ms, () => {
       running = detect()
     })
   }

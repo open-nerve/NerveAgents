@@ -105,6 +105,15 @@ describe('keeping records', () => {
     expect(spool.pending('nobody', 1)).toEqual([])
   })
 
+  it('gives no more than asked for, and does not parse the others', async () => {
+    const spool = await openSpool(await filled(5))
+    const parse = vi.spyOn(JSON, 'parse')
+    expect(seqs(spool.pending('s1', 1, 2))).toEqual([2, 3])
+    expect(parse).toHaveBeenCalledTimes(2)
+    expect(seqs(spool.pending('s1', 3, 2))).toEqual([4, 5])
+    expect(seqs(spool.pending('s1', 4, 2))).toEqual([5])
+  })
+
   it('refuses ids that could leave the directory', async () => {
     const dir = await tempDir()
     const spool = await openSpool(dir)

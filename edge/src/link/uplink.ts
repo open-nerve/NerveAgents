@@ -56,6 +56,8 @@ interface Line {
   readonly backlog: Set<string>
   /** 别的消息，`backlog` 空了才轮到 */
   queue: Queued[]
+  /** 补发一批时出了错的会话。后面的记录不能直接发，不然中间缺一段 */
+  readonly failed: Set<string>
   /** 丢过实时内容、还没有从头报过的会话 */
   readonly dropped: Set<string>
   /** 会话的记录正在写盘时，它之后的实时内容 */
@@ -63,6 +65,9 @@ interface Line {
   /** 上面有东西在等 */
   busy: boolean
 }
+
+/** 事件循环转一圈，定时器和别的连接都轮得到 */
+const letOthersRun = () => new Promise<void>((resolve) => setImmediate(resolve))
 
 export function createUplink(deps: {
   connection: Pick<Connection, 'send' | 'buffered' | 'drained'>
@@ -79,10 +84,17 @@ export function createUplink(deps: {
   const deleted = new Set<string>()
   /** 每个会话有几条记录正在写盘 */
   const writing = new Map<string, number>()
+  /** 正在从暂存里清掉确认过的会话。值是这期间又确认到了几号，0 是没有 */
+  const clearing = new Map<string, number>()
   /** `settled` 还没返回的，情况变了都叫一声 */
   const settling = new Set<() => void>()
   let line: Line | undefined
-  /** 正在从头报：这时的实时内容不丢，不然自己就能造成积压，没完没了 */
+  /** 交给过连接几条 */
+  let given = 0
+  /**
+   * 正在从头报：这时的实时内容不看积压，不然自己就能造成积压，没完没了。
+   * 会话正好有记录在写盘的话还是要等，写完再按平时的规矩，积压着就丢掉，之后再报一遍
+   */
   let repeating = false
 
   const lookAgain = () => [...settling].forEach((look) => look())
@@ -95,13 +107,14 @@ export function createUplink(deps: {
   /** 连接不收就是断了，不等它来说 */
   function give(m: EdgeToCenter): boolean {
     const taken = connection.send(m)
-    if (!taken) offline()
+    if (taken) given++
+    else offline()
     return taken
   }
 
   function giveRecords(on: Line, sessionId: string, records: DurableRecord[]): void {
-    on.sent.set(sessionId, records.at(-1)!.seq)
-    give({ type: 'records', sessionId, records })
+    const taken = give({ type: 'records', sessionId, records })
+    if (taken) on.sent.set(sessionId, records.at(-1)!.seq)
   }
 
   function giveQueued({ m, sent }: Queued): void {
@@ -110,9 +123,18 @@ export function createUplink(deps: {
 
   const isFree = (on: Line) => !on.busy && connection.buffered <= MAX_BUFFERED_BYTES
 
+  /** 一样出了错，后面的照常 */
+  function attempt(step: () => void): void {
+    try {
+      step()
+    } catch (error) {
+      log.error('a step of the uplink has failed', { code: codeOf(error) })
+    }
+  }
+
   function enqueue(queued: Queued): void {
     if (!line) return
-    if (isFree(line)) return giveQueued(queued)
+    if (isFree(line)) return attempt(() => giveQueued(queued))
     line.queue.push(queued)
     void work(line)
   }
@@ -123,8 +145,10 @@ export function createUplink(deps: {
     on.busy = true
     while (on.backlog.size + on.queue.length + on.dropped.size > 0) {
       await connection.drained()
+      // 写得快的时候上面那句不让出事件循环，几万条积压会把别的都挡住好几秒
+      await letOthersRun()
       if (on !== line) return
-      next(on)
+      attempt(() => next(on))
     }
     on.busy = false
     lookAgain()
@@ -152,17 +176,22 @@ export function createUplink(deps: {
   /** 每次只发一批，剩下的排到别的会话后面：一个积压很多的不会挡住别人 */
   function nextBatch(on: Line, sessionId: string): void {
     on.backlog.delete(sessionId)
-    const left = spool.pending(sessionId, on.sent.get(sessionId))
-    const [batch] = toBatches(left.slice(0, MAX_RECORDS))
-    if (!batch) return
+    // 下面出了错就留在里面，等这个会话有了新的记录再试
+    on.failed.add(sessionId)
+    // 多要一条，才知道后面还有没有
+    const left = spool.pending(sessionId, on.sent.get(sessionId), MAX_RECORDS + 1)
+    const [batch = []] = toBatches(left)
+    if (batch.length > 0) giveRecords(on, sessionId, batch)
+    on.failed.delete(sessionId)
     if (batch.length < left.length) on.backlog.add(sessionId)
-    giveRecords(on, sessionId, batch)
   }
 
   /** 已经在暂存里了。排着队的会话从暂存里读，可能在这之前就读到并且发了 */
   function stored(sessionId: string, record: DurableRecord): void {
     if (!line || deleted.has(sessionId) || record.seq <= (line.sent.get(sessionId) ?? 0)) return
-    if (isFree(line)) return giveRecords(line, sessionId, [record])
+    if (isFree(line) && !line.failed.has(sessionId)) {
+      return giveRecords(line, sessionId, [record])
+    }
     line.backlog.add(sessionId)
     void work(line)
   }
@@ -192,11 +221,38 @@ export function createUplink(deps: {
     const held = line?.held.get(sessionId) ?? []
     line?.held.delete(sessionId)
     held.forEach(giveLive)
+    lookAgain()
+  }
+
+  /** 每清一次都要重写整个文件。所以一个会话同时只清一次，这期间来的只留最大的，接着清 */
+  async function clear(sessionId: string, ackedSeq: number): Promise<void> {
+    const waiting = clearing.get(sessionId)
+    if (waiting !== undefined) {
+      return void clearing.set(sessionId, Math.max(waiting, ackedSeq))
+    }
+    for (let seq = ackedSeq; seq > 0; seq = clearing.get(sessionId)!) {
+      clearing.set(sessionId, 0)
+      try {
+        await spool.ack(sessionId, seq)
+      } catch (error) {
+        log.warn('confirmed records not cleared', { sessionId, code: codeOf(error) })
+      }
+    }
+    clearing.delete(sessionId)
+    lookAgain()
+  }
+
+  /** 都交出去了，记录也都写了盘、确认了。断线了就没有什么可等 */
+  function isSettled(): boolean {
+    const open = [...writing.keys(), ...spool.sessions()].some((id) => !deleted.has(id))
+    return !line || !(line.busy || open)
   }
 
   function gone(sessionId: string): void {
     deleted.add(sessionId)
     infos.delete(sessionId)
+    // 删掉之后编号从头来，等着的不能再用
+    if (clearing.has(sessionId)) clearing.set(sessionId, 0)
     if (line) {
       for (const waiting of [line.backlog, line.dropped, line.held]) waiting.delete(sessionId)
       line.queue = line.queue.filter(({ m }) => !('sessionId' in m) || m.sessionId !== sessionId)
@@ -245,6 +301,7 @@ export function createUplink(deps: {
         sent: new Map(),
         backlog: new Set(waiting),
         queue: [],
+        failed: new Set(),
         dropped: new Set(),
         held: new Map(),
         busy: false,
@@ -267,17 +324,12 @@ export function createUplink(deps: {
 
     acked({ sessionId, ackedSeq }) {
       const sent = line?.sent.get(sessionId)
-      if (sent === undefined) return
+      if (sent === undefined || deleted.has(sessionId)) return
       if (ackedSeq > sent) {
         log.warn('the center has confirmed more than was sent', { sessionId, ackedSeq, sent })
       }
       // 没发过的中心不可能有，不能跟着清掉
-      spool
-        .ack(sessionId, Math.min(ackedSeq, sent))
-        .catch((error: unknown) => {
-          log.warn('confirmed records not cleared', { sessionId, code: codeOf(error) })
-        })
-        .finally(lookAgain)
+      void clear(sessionId, Math.min(ackedSeq, sent))
     },
 
     gone,
@@ -297,10 +349,13 @@ export function createUplink(deps: {
           resolve()
         }
         const look = () => {
-          const unconfirmed = spool.sessions().some((sessionId) => !deleted.has(sessionId))
-          if (line && (line.busy || unconfirmed)) return
-          // 最后交出去的也要写完
-          void connection.drained().then(finish)
+          if (!isSettled()) return
+          const before = given
+          // 最后交出去的也要写完。等的时候可能又有新的
+          void connection.drained().then(() => {
+            if (isSettled() && given === before) finish()
+            else look()
+          })
         }
         const cancel = clock.after(ms, finish)
         settling.add(look)
