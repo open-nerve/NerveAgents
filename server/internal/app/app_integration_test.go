@@ -4,6 +4,8 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -33,6 +35,11 @@ func newApp(t *testing.T, publicURL string) *App {
 	t.Helper()
 	// Nothing answers there, and only the health check says so.
 	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
+	return appUsingRedis(t, publicURL, client)
+}
+
+func appUsingRedis(t *testing.T, publicURL string, client *redis.Client) *App {
+	t.Helper()
 	t.Cleanup(func() { _ = client.Close() })
 	a, err := New(t.Context(), Deps{
 		Config:  config.Config{PublicURL: publicURL, InitialPassword: password},
@@ -218,4 +225,36 @@ func TestNew_WeakInitialPassword_IsReportedAsSuch(t *testing.T) {
 	var weak *apierr.Error
 	require.ErrorAs(t, err, &weak)
 	assert.Equal(t, protocol.ErrorCodePasswordTooWeak, weak.Code)
+}
+
+type pingRefusal string
+
+func (e pingRefusal) Error() string                             { return string(e) }
+func (pingRefusal) RedisError()                                 {}
+func (pingRefusal) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (pingRefusal) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (e pingRefusal) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "ping" {
+			return e
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func TestApp_HealthRedisDoesNotQuoteTheReply(t *testing.T) {
+	log := testutil.CaptureLog(t)
+	marker := rand.Text()
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
+	client.AddHook(pingRefusal("ERR " + marker))
+	h := appUsingRedis(t, "https://na.example", client).Handler()
+	res := send(h, "GET", "/healthz", "")
+	require.Equal(t, http.StatusOK, res.Code)
+	require.Contains(t, res.Body.String(), `"redis":"down"`)
+	lines := log.Lines(t, "health check failed")
+	require.Len(t, lines, 1)
+	require.False(t, strings.Contains(fmt.Sprint(lines)+res.Body.String(), marker))
+	require.Equal(t, "refused by redis: ERR", lines[0]["error"])
 }

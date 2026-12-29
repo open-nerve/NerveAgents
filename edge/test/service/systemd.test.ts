@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { installService } from '../../src/cli/install-service.js'
+import { uninstall } from '../../src/cli/uninstall.js'
 import { installationId, installInitial, withMaintenance } from '../../src/service/installation.js'
 import { acquireLock } from '../../src/service/lock.js'
 import { unitMarker, unitPath, UNIT } from '../../src/service/systemd.js'
@@ -417,4 +418,72 @@ it.each([
   expect(await commands()).toEqual([])
   expect((await stat(unitPath())).nlink).toBe(before.nlink)
   expect(await readFile(pending, 'utf8')).toBe(text)
+})
+
+it.each(['different', 'unset'])(
+  'keeps an enabled unit when XDG_CONFIG_HOME is %s',
+  async (choice) => {
+    const original = process.env.XDG_CONFIG_HOME
+    const registered = unitPath()
+    expect(await installService(io)).toBe(0)
+    vi.stubEnv('STATE', 'inactive')
+    vi.stubEnv('XDG_CONFIG_HOME', choice === 'unset' ? undefined : join(root, 'another'))
+    const before = await commands()
+    expect(await uninstall(io)).toBe(2)
+    expect(err).toContain('XDG_CONFIG_HOME')
+    expect(await installService(io)).toBe(2)
+    expect(await commands()).toEqual(before)
+    await access(registered)
+    await access(join(home, 'credential'))
+    vi.stubEnv('XDG_CONFIG_HOME', original)
+    expect(await uninstall(io)).toBe(0)
+    await noUnit()
+  },
+)
+
+it.each(['symlink', 'hardlink'])(
+  'will not trust a replaced service location marker (%s)',
+  async (kind) => {
+    expect(await installService(io)).toBe(0)
+    const marker = join(home, '.service-location')
+    const saved = await readFile(marker, 'utf8')
+    expect(saved.includes(root)).toBe(false)
+    // Match the expected length so the size check alone cannot pass this test.
+    const name = 'x'.repeat(saved.length)
+    const outside = join(home, name)
+    await writeFile(outside, saved)
+    await rm(marker)
+    if (kind === 'symlink') await symlink(name, marker)
+    else await link(outside, marker)
+    expect(await uninstall(io)).toBe(2)
+    expect((await readFile(outside, 'utf8')) === saved).toBe(true)
+    await access(join(home, 'credential'))
+  },
+)
+
+it.each(['selected', 'extra'])(
+  'preserves a foreign %s release before removing anything',
+  async (kind) => {
+    expect(await installService(io)).toBe(0)
+    const before = await commands()
+    const name = randomUUID()
+    const target = join(home, 'releases', name)
+    await mkdir(target, { mode: 0o700 })
+    await writeFile(join(target, 'other'), 'keep')
+    if (kind === 'selected') {
+      await rm(join(home, 'current'))
+      await symlink('releases/' + name, join(home, 'current'))
+    }
+    expect(await uninstall(io)).toBe(2)
+    expect(await commands()).toEqual(before)
+    expect(await readFile(join(target, 'other'), 'utf8')).toBe('keep')
+    await access(unitPath())
+  },
+)
+
+it('allows removing a failed enrollment before any program was selected', async () => {
+  await rm(join(home, 'current'))
+  await rm(join(home, 'releases'), { recursive: true })
+  expect(await uninstall(io)).toBe(0)
+  expect(await commands()).toEqual([])
 })

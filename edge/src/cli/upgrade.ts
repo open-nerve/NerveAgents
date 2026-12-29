@@ -41,8 +41,24 @@ async function managed(home: string) {
 const activeState = () => runSystemctl('show', '--property=ActiveState', '--value', UNIT)
 const inactive = (value: string) => value === 'inactive' || value === 'failed'
 
+// Type=exec 可在新版拿锁前就返回成功。若程序随即崩溃，systemd 正等着重试，
+// 只在回退本次新版时取消。持锁复查，避免把已经启动的另一个实例当成待重启任务。
+async function cancelRestart(home: string, failed: string) {
+  const pending = async () =>
+    (await runSystemctl('show', '--property=SubState', '--value', UNIT)) === 'auto-restart'
+  if (!(await pending())) throw confirm()
+  const release = await acquireLock(home)
+  try {
+    await managed(home)
+    if ((await currentRelease(home)) !== failed || !(await pending())) throw confirm()
+    await runSystemctl('stop', UNIT)
+  } finally {
+    await release()
+  }
+}
+
 // false 表示答复丢失，进程已释放运行锁，服务可能还在收尾。只恢复，不升级。
-async function stop(home: string, yes: boolean): Promise<boolean> {
+async function stop(home: string, yes: boolean, failed?: string): Promise<boolean> {
   await managed(home)
   if ((await isRunning(home)) && (await activeState()) !== 'active')
     throw new InstallationError('Stop the manually started program before upgrading this service.')
@@ -56,8 +72,13 @@ async function stop(home: string, yes: boolean): Promise<boolean> {
     if (await isRunning(home)) throw confirm()
     return false
   }
-  if (state === 'absent' && ((await isRunning(home)) || !inactive(await activeState())))
-    throw confirm()
+  if (state === 'absent') {
+    if (await isRunning(home)) throw confirm()
+    const active = await activeState()
+    if (inactive(active)) return true
+    if (!failed || active !== 'activating') throw confirm()
+    await cancelRestart(home, failed)
+  }
   // stopped 表示程序已经主动关闭。绝不能再发 stop，它可能会打断刚启动的另一个实例。
   return true
 }
@@ -111,7 +132,7 @@ async function replace(home: string, old: string, next: string, version: string,
       const selected = await currentRelease(home)
       if (selected === next) {
         // 即使升级时传了 --yes，也没有确认中断新版本刚接到的回合。
-        await stop(home, false)
+        await stop(home, false, next)
         await switchRelease(home, old)
       } else if (selected !== old || (await isRunning(home))) {
         throw confirm()

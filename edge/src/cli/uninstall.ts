@@ -1,12 +1,12 @@
 import { rm, unlink, writeFile } from 'node:fs/promises'
 import { homeDir } from '../config/config.js'
-import { InstallationError, verifyHome, withMaintenance } from '../service/installation.js'
+import { InstallationError, verifyRemoval, withMaintenance } from '../service/installation.js'
 import { acquireLock, AlreadyRunningError } from '../service/lock.js'
 import { ownedUnit, runSystemctl, UNIT, unitPath, verifyUnit } from '../service/systemd.js'
 import type { CliIO } from './main.js'
 
 async function remove(home: string) {
-  await verifyHome(home)
+  await verifyRemoval(home)
   const unit = await ownedUnit(home)
   if (unit !== undefined) {
     await verifyUnit()
@@ -27,7 +27,7 @@ async function remove(home: string) {
         throw error
       }
     }
-    await verifyHome(home)
+    await verifyRemoval(home)
     await rm(home, { recursive: true })
   } finally {
     await release()

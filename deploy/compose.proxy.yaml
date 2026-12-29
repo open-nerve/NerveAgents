@@ -21,10 +21,10 @@ services:
       - -ec
       - |
         case "$$NA_PUBLIC_URL" in
-          https://*) ;;
+          [Hh][Tt][Tt][Pp][Ss]://*) ;;
           *) echo 'NA_PUBLIC_URL must use HTTPS with this proxy.' >&2; exit 1 ;;
         esac
-        host=$${NA_PUBLIC_URL#https://}
+        host=$${NA_PUBLIC_URL#*://}
         host=$${host%%/*}
         case "$$host" in
           "["*"]"*) server_name=$${host#?}; server_name=$${server_name%%]*}; site="[$$server_name]" ;;

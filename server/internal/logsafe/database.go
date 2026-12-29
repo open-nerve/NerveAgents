@@ -22,6 +22,8 @@ func DatabaseConnection(err error) error {
 	switch {
 	case errors.Is(err, context.Canceled):
 		return fmt.Errorf("connect to database: %w", context.Canceled)
+	case errors.Is(err, net.ErrClosed):
+		return fmt.Errorf("connect to database: %w", net.ErrClosed)
 	case errors.As(err, &pgErr):
 		reason := "the server refused the connection"
 		switch pgErr.Code {

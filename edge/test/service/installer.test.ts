@@ -65,7 +65,7 @@ async function setup(problem = '') {
   await once(server, 'listening')
   const addr = server.address()
   if (!addr || typeof addr === 'string') throw Error('no test port')
-  const center = 'http://127.0.0.1:' + addr.port + '/sub/'
+  const center = (problem === 'case' ? 'HtTp' : 'http') + '://127.0.0.1:' + addr.port + '/sub/'
   const args = ['--server=' + center, '--code=' + code, '--insecure']
   return {
     args,
@@ -98,14 +98,17 @@ async function setup(problem = '') {
   }
 }
 
-it('keeps a subpath and a leading dash, then installs the service', async () => {
-  const t = await setup()
-  const result = await t.run()
-  expect(result.success).toBe(true)
-  expect(result.calls).toBe('enroll\ninstall-service\n')
-  expect(result.output).toContain('PATH')
-  expect(t.requests.sort()).toEqual(['/sub/edge/package.sha256', '/sub/edge/package.tgz'])
-})
+it.each(['plain', 'case'])(
+  'keeps a subpath and a leading dash, then installs the service (%s)',
+  async (problem) => {
+    const t = await setup(problem)
+    const result = await t.run()
+    expect(result.success).toBe(true)
+    expect(result.calls).toBe('enroll\ninstall-service\n')
+    expect(result.output).toContain('PATH')
+    expect(t.requests.sort()).toEqual(['/sub/edge/package.sha256', '/sub/edge/package.tgz'])
+  },
+)
 
 it.each(['node', 'codex'])('checks %s before downloading', async (problem) => {
   const t = await setup(problem)

@@ -44,6 +44,7 @@ func failedConnection(t *testing.T, failure error) (string, error) {
 
 func TestRequests_DatabaseDown_OnlyRepeatedFailuresAreLimited(t *testing.T) {
 	marker, refused := failedConnection(t, syscall.ECONNREFUSED)
+	closedMarker, closed := failedConnection(t, net.ErrClosed)
 	_, canceled := failedConnection(t, context.Canceled)
 	_, timeout := failedConnection(t, syscall.ETIMEDOUT)
 	logged := testutil.CaptureLog(t)
@@ -70,6 +71,7 @@ func TestRequests_DatabaseDown_OnlyRepeatedFailuresAreLimited(t *testing.T) {
 		}
 		fail(timeout)
 		fail(timeout)
+		fail(closed)
 		fail(errors.New("disk full"))
 		fail(&pgconn.PgError{Code: "22P02", Message: marker})
 		fail(refused)
@@ -77,15 +79,17 @@ func TestRequests_DatabaseDown_OnlyRepeatedFailuresAreLimited(t *testing.T) {
 		fail(refused)
 	})
 	assert.False(t, strings.Contains(logged.String(), marker), "a value reached the log")
+	assert.False(t, strings.Contains(logged.String(), closedMarker), "a value reached the log")
 	lines := logged.Lines(t, "a request failed")
-	require.Equal(t, 7, len(lines))
+	require.Equal(t, 8, len(lines))
 	assert.Equal(t, "DEBUG", lines[0]["level"])
 	assert.Equal(t, "DEBUG", lines[1]["level"])
 	assert.Contains(t, lines[2]["error"], "connection refused")
 	assert.Contains(t, lines[3]["error"], "timed out")
-	assert.Contains(t, lines[4]["error"], "disk full")
-	assert.Contains(t, lines[5]["error"], "22P02")
-	assert.EqualValues(t, 300, lines[6]["not_logged"])
+	assert.Equal(t, "read account: connect to database: "+net.ErrClosed.Error(), lines[4]["error"])
+	assert.Contains(t, lines[5]["error"], "disk full")
+	assert.Contains(t, lines[6]["error"], "22P02")
+	assert.EqualValues(t, 300, lines[7]["not_logged"])
 }
 
 func TestRequests_DatabaseBack_FirstFailureIsLoggedAgain(t *testing.T) {

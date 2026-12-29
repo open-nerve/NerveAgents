@@ -162,7 +162,13 @@ func start(ctx context.Context, d Deps, l limits) (*App, error) {
 		reads:     l.reads,
 		health: httpapi.Health(d.Version,
 			map[string]httpapi.Check{"database": d.Pool.Ping},
-			map[string]httpapi.Check{"redis": func(ctx context.Context) error { return d.Redis.Ping(ctx).Err() }}),
+			map[string]httpapi.Check{"redis": func(ctx context.Context) error {
+				if err := d.Redis.Ping(ctx).Err(); err != nil {
+					// A Redis error can quote the command or part of a previous reply.
+					return errors.New(logsafe.Redis(err))
+				}
+				return nil
+			}}),
 		account: a.auth,
 		pages:   untracked(a.pages),
 		webRoutes: func(r chi.Router) {

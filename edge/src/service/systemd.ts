@@ -1,5 +1,6 @@
 // 只管理当前用户自己的单元。名字相同不代表是本次安装创建的服务。
 import { execFile } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
 import type { Stats } from 'node:fs'
 import {
   link,
@@ -69,8 +70,38 @@ async function interruptedStage(home: string, file: Stats) {
   }
 }
 
+// 不记录路径本身。换了 XDG_CONFIG_HOME 的终端也不能把找不到旧服务当成未注册。
+export async function checkUnitLocation(home: string, remember = false) {
+  const marker = join(home, '.service-location')
+  const identity = createHash('sha256').update(unitPath()).digest('hex') + '\n'
+  const file = await info(marker)
+  if (file) {
+    if (
+      !file.isFile() ||
+      file.uid !== process.getuid!() ||
+      file.nlink !== 1 ||
+      file.size !== identity.length ||
+      (await readFile(marker, 'utf8')) !== identity
+    )
+      throw new InstallationError(
+        'Check the service location and use the original XDG_CONFIG_HOME before continuing.',
+      )
+  } else if (remember) {
+    const stage = join(home, '.location-' + randomUUID())
+    try {
+      await writeWhole(stage, identity)
+      await rename(stage, marker)
+      await syncDir(home)
+    } catch (error) {
+      await rm(stage, { force: true })
+      throw error
+    }
+  }
+}
+
 /** 安装、升级、卸载都持有管理锁。不能覆盖同名的其他服务。 */
 export async function ownedUnit(home: string): Promise<string | undefined> {
+  await checkUnitLocation(home)
   const path = unitPath()
   const file = await info(path)
   if (!file) return undefined

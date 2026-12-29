@@ -51,7 +51,7 @@ install() {
     center=$(node -e '
         try {
             const s = process.argv[1], url = new URL(s)
-            if (!/^https?:\/\//.test(s) || /[\\\s?#]/.test(s) || url.username || url.password ||
+            if (!/^https?:\/\//i.test(s) || /[\\\s?#]/.test(s) || url.username || url.password ||
                 (url.protocol !== "https:" && process.argv[2] !== "true")) process.exit(1)
             process.stdout.write(url.origin + url.pathname.replace(/\/+$/, ""))
         } catch { process.exit(1) }

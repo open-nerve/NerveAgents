@@ -12,6 +12,7 @@ import {
 import { isRunning } from '../service/lock.js'
 import { readStatus } from '../service/status.js'
 import {
+  checkUnitLocation,
   enableLinger,
   ownedUnit,
   prepareUnitDirectory,
@@ -85,6 +86,7 @@ async function install(home: string) {
         'Another program or service is running. Wait for active turns to finish, stop it and retry install-service.',
       )
   }
+  await checkUnitLocation(home, true)
   if (text !== existing) await saveUnit(home, existing, text)
   await runSystemctl('daemon-reload')
   await verifyUnit()

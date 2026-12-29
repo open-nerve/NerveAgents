@@ -147,12 +147,29 @@ export async function currentRelease(home: string): Promise<string> {
   const target = await readlink(join(home, 'current'))
   if (!target.startsWith('releases/') || !UUID.test(target.slice('releases/'.length)))
     throw unsafe()
+  await verifyRelease(home, target)
+  return target
+}
+
+async function verifyRelease(home: string, target: string) {
   const dir = join(home, target)
   await ownDir(dir)
   const marker = join(dir, RELEASE_MARKER)
   await regularFile(marker)
   if ((await readFile(marker, 'utf8')) !== (await releaseMarker(home, target))) throw unsafe()
-  return target
+}
+
+// 卸载还会删除 current 以外的版本。中断安装可以没有 current，不能替外来目录认领归属。
+export async function verifyRemoval(home: string) {
+  await verifyHome(home)
+  if (await info(join(home, 'current'))) await currentRelease(home)
+  const dir = join(home, 'releases')
+  if (!(await info(dir))) return
+  await ownDir(dir)
+  for (const name of await readdir(dir)) {
+    if (!UUID.test(name)) throw unsafe()
+    await verifyRelease(home, 'releases/' + name)
+  }
 }
 
 async function releaseMarker(home: string, target: string) {

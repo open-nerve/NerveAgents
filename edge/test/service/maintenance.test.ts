@@ -9,6 +9,7 @@ import {
   readFile,
   readlink,
   realpath,
+  rename,
   rm,
   stat,
   symlink,
@@ -26,7 +27,8 @@ import {
   withMaintenance,
 } from '../../src/service/installation.js'
 import { unitMarker, unitPath, UNIT } from '../../src/service/systemd.js'
-import { acquireLock } from '../../src/service/lock.js'
+import * as systemd from '../../src/service/systemd.js'
+import { acquireLock, isRunning } from '../../src/service/lock.js'
 
 const { stop, status } = vi.hoisted(() => ({ stop: vi.fn(), status: vi.fn() }))
 vi.mock('../../src/service/status.js', () => ({ requestIdleStop: stop, readStatus: status }))
@@ -86,6 +88,7 @@ if [ "$1" = show ]; then
  case "$*" in
    *FragmentPath*) echo "$FRAGMENT";;
    *DropInPaths*) echo "$DROP_INS";;
+   *SubState*) echo "$SUB_STATE";;
    *ActiveState*)
     if [ "$ACTIVE_STATE" = failed-query ];then exit 4;fi
     if [ -f "$HOME/stopped" ];then echo inactive;exit 0;fi
@@ -115,6 +118,7 @@ fi
   vi.stubEnv('FAIL', '')
   vi.stubEnv('ACTIVE_STATE', 'active')
   vi.stubEnv('BAD_START', '')
+  vi.stubEnv('SUB_STATE', 'running')
   vi.stubEnv('FRAGMENT', unitPath())
   vi.stubEnv('DROP_INS', '/usr/lib/systemd/user/service.d/global.conf')
   status.mockReset().mockImplementation(async () => ({
@@ -128,6 +132,7 @@ fi
   })
 })
 afterEach(async () => {
+  vi.restoreAllMocks()
   vi.unstubAllEnvs()
   vi.unstubAllGlobals()
   await rm(root, { recursive: true, force: true })
@@ -272,6 +277,30 @@ it.each(['nerveagents-edge.service.d', 'nerveagents-.service.d'])(
     expect(existsSync(unitPath())).toBe(true)
   },
 )
+
+// Type=exec 已经成功返回，但新版 run 在获取运行锁前就退出。跳过状态轮询的十五秒。
+async function restarting() {
+  await installed()
+  await serve()
+  const before = await current()
+  const local = await vi.importActual<typeof import('../../src/service/status.js')>(
+    '../../src/service/status.js',
+  )
+  status.mockResolvedValueOnce({ runningTurns: 0 }).mockImplementationOnce(async () => {
+    const clock = performance
+    vi.stubGlobal('performance', { now: () => clock.now() + 16000 })
+    vi.stubEnv('ACTIVE_STATE', 'activating')
+    vi.stubEnv('SUB_STATE', 'auto-restart')
+    return local.readStatus(home)
+  })
+  stop
+    .mockImplementationOnce(async () => {
+      vi.stubEnv('ACTIVE_STATE', 'inactive')
+      return 'stopped'
+    })
+    .mockImplementationOnce(local.requestIdleStop)
+  return { before, local }
+}
 
 describe('upgrade', () => {
   it('recovers the unchanged release if the idle shutdown reply is lost after exit', async () => {
@@ -524,6 +553,85 @@ describe('upgrade', () => {
     expect(await upgrade(io, true)).not.toBe(0)
     expect(await version()).toBe('0.1.0')
     expect(await calls()).toEqual(['stop ' + UNIT])
+  })
+  it('cancels auto-restart under the run lock and restores the old release', async () => {
+    const { before, local } = await restarting()
+    // 用崩溃后留下的套接字验证，只有运行锁能证明进程还在。
+    const socket = join(home, 'run', 'status.sock')
+    const close = await local.serveStatus(home, () => undefined, vi.fn())
+    try {
+      await rename(socket, socket + '.stale')
+    } finally {
+      await close()
+    }
+    await rename(socket + '.stale', socket)
+    expect((await stat(socket)).isSocket()).toBe(true)
+    const run = systemd.runSystemctl
+    const locks: boolean[] = []
+    vi.spyOn(systemd, 'runSystemctl').mockImplementation(async (...args) => {
+      if (args[1] === '--property=SubState' || args[0] === 'stop') locks.push(await isRunning(home))
+      return run(...args)
+    })
+    expect(await upgrade(io, false)).toBe(2)
+    expect(await current()).toBe(before)
+    expect(await calls()).toEqual(['start ' + UNIT, 'stop ' + UNIT, 'start ' + UNIT])
+    expect(locks).toEqual([false, true, true])
+    expect(await isRunning(home)).toBe(false)
+    expect(output).toMatch(/previous.*running/i)
+  })
+  it.each(['running', 'new instance', 'foreign service', 'different release'] as const)(
+    'leaves auto-restart alone after a change to %s',
+    async (change) => {
+      const { before } = await restarting()
+      let release: (() => Promise<void>) | undefined
+      const run = systemd.runSystemctl
+      let changed = false
+      vi.spyOn(systemd, 'runSystemctl').mockImplementation(async (...args) => {
+        const result = await run(...args)
+        if (args[1] === '--property=SubState' && !changed) {
+          changed = true
+          if (change === 'running') vi.stubEnv('SUB_STATE', 'running')
+          if (change === 'new instance') release = await acquireLock(home)
+          if (change === 'foreign service') vi.stubEnv('FRAGMENT', other)
+          if (change === 'different release') {
+            await rm(join(home, 'current'))
+            await symlink(before, join(home, 'current'))
+          }
+        }
+        return result
+      })
+      try {
+        expect(await upgrade(io, false)).toBe(2)
+        expect(changed).toBe(true)
+        expect(await calls()).toEqual(['start ' + UNIT])
+        expect(await isRunning(home)).toBe(change === 'new instance')
+        expect(existsSync(join(home, before))).toBe(true)
+        expect(output).toMatch(/previous.*retained/i)
+      } finally {
+        await release?.()
+      }
+    },
+  )
+  it('keeps a pre-existing auto-restart pending without confirmation', async () => {
+    await installed()
+    await serve()
+    stop.mockResolvedValueOnce('absent')
+    vi.stubEnv('ACTIVE_STATE', 'activating')
+    vi.stubEnv('SUB_STATE', 'auto-restart')
+    expect(await upgrade(io, false)).toBe(2)
+    expect(await calls()).toEqual([])
+    expect(await version()).toBe('0.1.0')
+    expect(output).toContain('--yes')
+  })
+  it('retains both versions if canceling auto-restart fails', async () => {
+    const { before } = await restarting()
+    vi.stubEnv('FAIL', 'stop')
+    expect(await upgrade(io, false)).toBe(2)
+    expect(await calls()).toEqual(['start ' + UNIT, 'stop ' + UNIT])
+    expect(await version()).toBe('0.2.0')
+    expect(existsSync(join(home, before))).toBe(true)
+    expect(await isRunning(home)).toBe(false)
+    expect(output).toMatch(/previous.*retained/i)
   })
   it('restores the original program and restarts it after a failed start', async () => {
     await installed()
