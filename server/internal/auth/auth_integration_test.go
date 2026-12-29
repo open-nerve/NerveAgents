@@ -1289,15 +1289,15 @@ func TestLog_WhatIsNotStored_IsNotSaid(t *testing.T) {
 
 // Whoever guesses can do so all day. They must neither fill the log nor go unnoticed.
 func TestLog_RefusedPasswords_AreLimitedAndCounted(t *testing.T) {
-	s := newSite(t, publicURL)
-	browser, id := s.signIn()
 	another := func(n int) option { return from(fmt.Sprintf("203.0.%d.%d", n/256, n%256)) }
-	guess := func(address option) *httptest.ResponseRecorder { return s.login("wrong", address) }
-	change := func(address option) *httptest.ResponseRecorder {
+	guess := func(s *site, _ *http.Cookie, address option) *httptest.ResponseRecorder {
+		return s.login("wrong", address)
+	}
+	change := func(s *site, browser *http.Cookie, address option) *httptest.ResponseRecorder {
 		return s.changePassword("wrong", "a-new-password", signedInWith(browser), address)
 	}
 	for name, tc := range map[string]struct {
-		attempt func(address option) *httptest.ResponseRecorder
+		attempt func(s *site, browser *http.Cookie, address option) *httptest.ResponseRecorder
 		address func(n int) option
 		want    line
 	}{
@@ -1305,17 +1305,22 @@ func TestLog_RefusedPasswords_AreLimitedAndCounted(t *testing.T) {
 		"too many attempts": {guess, func(int) option { return from("198.51.100.1") },
 			line{"msg": "a sign-in is refused", "reason": "rate_limited"}},
 		"wrong current password": {change, another,
-			line{"msg": "a change of the password is refused", "reason": "password_incorrect", "login": id}},
+			line{"msg": "a change of the password is refused", "reason": "password_incorrect"}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			s := newSite(t, publicURL) // each its own, as the lines left out in one would count in the next
+			browser, id := s.signIn()
 			tc.want["level"] = "WARN"
+			if name == "wrong current password" {
+				tc.want["login"] = id
+			}
 			logged := func() []line {
 				return slices.DeleteFunc(s.log.Lines(t, tc.want["msg"].(string)), func(l line) bool { return l["reason"] != tc.want["reason"] })
 			}
 			before, begun, refused := len(logged()), time.Now(), 0
 			for n := 0; len(logged()) < before+3; n++ {
 				require.Less(t, time.Since(begun), timeout, "no third line")
-				if strings.Contains(tc.attempt(tc.address(n)).Body.String(), tc.want["reason"].(string)) {
+				if strings.Contains(tc.attempt(s, browser, tc.address(n)).Body.String(), tc.want["reason"].(string)) {
 					refused++
 				}
 			}
