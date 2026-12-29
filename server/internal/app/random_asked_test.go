@@ -227,23 +227,30 @@ func (r *round) checkFirstChoices(journal testutil.SimJournal, living []string) 
 		})
 	for _, session := range living {
 		for _, option := range []protocol.OptionID{protocol.OptionIDModel, protocol.OptionIDEffort, protocol.OptionIDMode} {
-			choices := r.firstChoices(session, option)
-			check := func(what string, options protocol.ChosenOptions, from, to int) {
+			chosen := r.firstChoices(session, option)
+			// The choices, and what the agent has in place of one that it does not know: that
+			// counts from then on. Not for the message itself, though: what the agent has is
+			// what that message has said, whether it is right or not.
+			choicesFor := func(message *operation) []choice {
+				choices := slices.Clone(chosen)
+				for _, p := range prompts[session] {
+					if p.reports && p.o != message {
+						choices = append(choices, choice{value: valueOf(selected(testutil.Offered(p.options)), option), from: p.o.from, to: p.o.to})
+					}
+				}
+				return choices
+			}
+			check := func(what string, options protocol.ChosenOptions, choices []choice, from, to int) {
 				expected, _ := current(choices, from, to)
 				if value := valueOf(options, option); !slices.Contains(expected, value) {
 					r.t.Errorf("%s has %s=%q, but the user has chosen last: %q", what, option, value, expected)
 				}
 			}
 			for _, p := range prompts[session] {
-				if p.reports { // what the agent has in place of a choice that it does not know counts from then on
-					choices = append(choices, choice{value: valueOf(selected(testutil.Offered(p.options)), option), from: p.o.from, to: p.o.to})
-				}
-			}
-			for _, p := range prompts[session] {
-				check(fmt.Sprintf("the message %s in %s", p.o, r.short(session)), p.options, p.o.from, p.o.to)
+				check(fmt.Sprintf("the message %s in %s", p.o, r.short(session)), p.options, choicesFor(p.o), p.o.from, p.o.to)
 			}
 			if r.server.has(`SELECT native_session_id IS NULL FROM session WHERE id = $1`, session) {
-				check(r.short(session), r.chosenOptions(session), never, never)
+				check(r.short(session), r.chosenOptions(session), choicesFor(nil), never, never)
 			}
 		}
 	}
