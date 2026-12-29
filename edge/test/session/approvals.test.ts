@@ -19,6 +19,10 @@ const answers = async (s: Started) =>
     .filter((e) => e.method === 'session/request_permission' && e.kind === 'response')
     .map((e) => (e.result as { outcome: unknown }).outcome)
 
+/** agent 取消时不等回答就结束回合，所以回答可能比回合的结束晚到 */
+const expectCancelled = (s: Started) =>
+  vi.waitFor(async () => expect(await answers(s)).toEqual([{ outcome: 'cancelled' }]), slow)
+
 async function asked(s: Started) {
   await s.prompt()
   return (await s.recorded('approval_requested')).body
@@ -77,7 +81,7 @@ describe('an approval', { timeout: 30_000 }, () => {
       { kind: 'approval_resolved', body: { approvalId, outcome: 'expired' } },
       { kind: 'turn_end', body: { reason: 'cancelled' } },
     ])
-    expect(await answers(s)).toEqual([{ outcome: 'cancelled' }])
+    await expectCancelled(s)
     const cancels = (await s.f.log()).filter((e) => e.method === 'session/cancel')
     expect(cancels).toHaveLength(1)
     await s.expectWorks()
@@ -478,7 +482,7 @@ describe('an approval shows everything it grants', { timeout: 30_000 }, () => {
       { kind: 'notice', body: { code: 'internal' } },
       { kind: 'turn_end', body: { reason: 'cancelled' } },
     ])
-    expect(await answers(s)).toEqual([{ outcome: 'cancelled' }])
+    await expectCancelled(s)
     await s.expectWorks()
   })
 
@@ -496,7 +500,7 @@ describe('an approval shows everything it grants', { timeout: 30_000 }, () => {
       { kind: 'notice', body: { code: 'internal' } },
       { kind: 'turn_end', body: { reason: 'cancelled' } },
     ])
-    expect(await answers(s)).toEqual([{ outcome: 'cancelled' }])
+    await expectCancelled(s)
     await s.expectWorks()
   })
 
