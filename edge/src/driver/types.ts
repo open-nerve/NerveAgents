@@ -84,7 +84,10 @@ export type DriverEvent =
   | { type: 'options_changed'; options: SessionOptions }
   | { type: 'title_changed'; title: string }
   | { type: 'usage'; used: number; size: number }
-  /** 适配器没了，这个会话对象不能再用。`message` 是驱动自己的话，会进日志，不能带 agent 说的内容 */
+  /**
+   * 适配器或者它背后的 CLI 没了，这个会话对象不能再用。进行中的回合留下的命令这时已经结束。
+   * `message` 是驱动自己的话，会进日志，不能带 agent 说的内容
+   */
   | { type: 'error'; code: ErrorCode; message: string }
 
 export type AgentProfile = {
@@ -93,6 +96,11 @@ export type AgentProfile = {
   adapterCommand: string[]
   /** 用哪个环境变量把 cliPath 告诉适配器 */
   cliPathEnv: string
+  /**
+   * CLI 起的每条命令，环境里的哪个变量是它的 `toolCallId`。适配器没了以后靠它和我们自己的记号
+   * 找出留下来的命令；没有的话就不找
+   */
+  toolCallEnv?: string
   env: Record<string, string>
   minCliVersion: string
   verifiedCliVersion: string

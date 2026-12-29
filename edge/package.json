@@ -17,15 +17,17 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "build": "tsup",
-    "conformance": "tsup --no-config --entry.run conformance/run.ts --format esm --target node22 --out-dir node_modules/.cache/conformance --silent && node node_modules/.cache/conformance/run.js"
+    "conformance": "tsup --silent && tsup --no-config --entry.run conformance/run.ts --format esm --target node22 --out-dir node_modules/.cache/conformance --silent && node node_modules/.cache/conformance/run.js"
   },
   "dependencies": {
     "@agentclientprotocol/codex-acp": "2.18.0",
-    "@agentclientprotocol/sdk": "2.16.1"
+    "@agentclientprotocol/sdk": "2.16.1",
+    "ws": "8.23.4"
   },
   "devDependencies": {
     "@nerveagents/protocol": "workspace:*",
     "@types/node": "22.20.8",
+    "@types/ws": "8.18.2",
     "tsup": "9.0.0",
     "vitest": "5.1.2"
   }

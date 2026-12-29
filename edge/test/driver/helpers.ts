@@ -1,6 +1,7 @@
 // 驱动测试共用：起假 agent、按顺序读事件、确认进程没了
 import { readdirSync, readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { expect, vi } from 'vitest'
 import { codexProfile } from '../../src/agents/codex.js'
 import { createAcpDriver } from '../../src/driver/acp/acp-driver.js'
@@ -79,6 +80,13 @@ export function reader(session: DriverSession) {
 export async function alive(pid: number): Promise<boolean> {
   const text = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => undefined)
   return text !== undefined && text[text.lastIndexOf(')') + 2] !== 'Z'
+}
+
+/** 剧本用 `toolId` 留下的命令：带着它的 shell，和子进程 */
+export async function commandPids(f: Fake, pidFile: string): Promise<number[]> {
+  const pid = Number(await readFile(join(f.dir, pidFile), 'utf8'))
+  const stat = await readFile(`/proc/${pid}/stat`, 'latin1')
+  return [Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]), pid]
 }
 
 /** 进程组里还活着的进程。同步读，调用的那一刻是什么就是什么 */

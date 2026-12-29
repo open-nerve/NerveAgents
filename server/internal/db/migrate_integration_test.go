@@ -87,8 +87,6 @@ func TestOpen_MalformedURL_ErrorHidesPasswordFragments(t *testing.T) { // 重点
 	}
 }
 
-// Each removal holds a connection for as long as it takes to delete a history. The
-// driver itself would allow only 4 on a small server.
 // While an attempt goes on, it takes one of the connections that the pool can have.
 func TestOpen_AnAttemptToConnect_EndsAfterFiveSecondsOrWhatTheURLSays(t *testing.T) {
 	url := testutil.EmptyDB(t)
@@ -102,6 +100,8 @@ func TestOpen_AnAttemptToConnect_EndsAfterFiveSecondsOrWhatTheURLSays(t *testing
 	}
 }
 
+// Each removal holds a connection for as long as it takes to delete a history. The
+// driver itself would allow only 4 on a small server.
 func TestOpen_NumberOfConnections(t *testing.T) {
 	url := testutil.EmptyDB(t)
 	config, err := pgx.ParseConfig(url)

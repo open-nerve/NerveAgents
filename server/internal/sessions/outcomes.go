@@ -99,8 +99,8 @@ func (c *change) promptEnded(ctx context.Context, cmd dbgen.Command, o commands.
 
 // promptWanted says no if the prompt would start a turn that is over, or that the
 // user has cancelled: the cancel would get to the machine first, or has already.
-func promptWanted(ctx context.Context, tx *store.Tx, cmd dbgen.Command) (bool, error) {
-	params, err := paramsOf[protocol.PromptParams](cmd)
+func promptWanted(ctx context.Context, tx *store.Tx, cmd *dbgen.Command) (bool, error) {
+	params, err := paramsOf[protocol.PromptParams](*cmd)
 	if err != nil {
 		return false, err
 	}
@@ -115,7 +115,15 @@ func promptWanted(ctx context.Context, tx *store.Tx, cmd dbgen.Command) (bool, e
 		return false, nil
 	}
 	cancelled, err := hasUserCancelled(ctx, tx, t.Turn.SessionID, params.TurnID)
-	return !cancelled, err
+	if err != nil || cancelled {
+		return false, err
+	}
+	// Nobody can change the options during the first prompt. Reports from
+	// a previously opened adapter cannot supersede that first choice.
+	if params.NativeSessionID == nil {
+		return true, nil
+	}
+	return resendWithOptions(ctx, tx, cmd, params.Options)
 }
 
 func hasUserCancelled(ctx context.Context, tx *store.Tx, sessionID, turnID string) (bool, error) {
@@ -168,8 +176,8 @@ func (c *change) answerEnded(ctx context.Context, cmd dbgen.Command, o commands.
 	return nil
 }
 
-func answerWanted(ctx context.Context, tx *store.Tx, cmd dbgen.Command) (bool, error) {
-	params, err := paramsOf[protocol.AnswerApprovalParams](cmd)
+func answerWanted(ctx context.Context, tx *store.Tx, cmd *dbgen.Command) (bool, error) {
+	params, err := paramsOf[protocol.AnswerApprovalParams](*cmd)
 	if err != nil {
 		return false, err
 	}
@@ -196,8 +204,8 @@ func (c *change) setOptionEnded(ctx context.Context, _ dbgen.Command, o commands
 
 // setOptionWanted says no if the user has changed the same option since: the older
 // choice would replace the newer one.
-func setOptionWanted(ctx context.Context, tx *store.Tx, cmd dbgen.Command) (bool, error) {
-	params, err := paramsOf[protocol.SetOptionParams](cmd)
+func setOptionWanted(ctx context.Context, tx *store.Tx, cmd *dbgen.Command) (bool, error) {
+	params, err := paramsOf[protocol.SetOptionParams](*cmd)
 	if err != nil {
 		return false, err
 	}
@@ -207,7 +215,55 @@ func setOptionWanted(ctx context.Context, tx *store.Tx, cmd dbgen.Command) (bool
 	if err != nil {
 		return false, fmt.Errorf("look for later changes of the option: %w", err)
 	}
-	return !changed, nil
+	if changed {
+		return false, nil
+	}
+	return resendWithOptions(ctx, tx, cmd, params.Options)
+}
+
+// Only the options change. Keep the same command id, message, turn and
+// requested edit, and never resend a command reported as running or seen.
+func resendWithOptions(ctx context.Context, tx *store.Tx, cmd *dbgen.Command, options protocol.ChosenOptions) (bool, error) {
+	if cmd.SessionID == nil {
+		return false, errors.New("a command to resend has no session")
+	}
+	current, err := optionsForCommand(ctx, tx, *cmd.SessionID, true)
+	if err != nil {
+		return false, err
+	}
+	// The mode change that a prompt relied on may have expired while the
+	// prompt itself is still in time. Never silently fall back to another
+	// permission mode. A later, explicit edit is allowed to change it.
+	if cmd.Kind == string(protocol.CommandKindPrompt) && !sameValue(options.Mode, current.Mode) {
+		if current.Mode == nil {
+			return false, nil
+		}
+		later, err := tx.IsModeChosenLater(ctx, dbgen.IsModeChosenLaterParams{
+			SessionID: *cmd.SessionID, ID: cmd.ID, Mode: *current.Mode,
+		})
+		if err != nil {
+			return false, fmt.Errorf("look for a later permission change: %w", err)
+		}
+		if !later {
+			return false, nil
+		}
+	}
+	if sameValue(options.Mode, current.Mode) && sameValue(options.Model, current.Model) && sameValue(options.Effort, current.Effort) {
+		return true, nil
+	}
+	encoded, err := json.Marshal(current)
+	if err != nil {
+		return false, fmt.Errorf("encode current options: %T", err)
+	}
+	cmd.Params, err = tx.RefreshCommandOptions(ctx, dbgen.RefreshCommandOptionsParams{ID: cmd.ID, Options: encoded})
+	if err != nil {
+		return false, fmt.Errorf("store the options of a command before resending: %w", err)
+	}
+	return true, nil
+}
+
+func sameValue(a, b *string) bool {
+	return a == b || a != nil && b != nil && *a == *b
 }
 
 // closeEnded forgets a deleted session once the machine has closed it. Otherwise

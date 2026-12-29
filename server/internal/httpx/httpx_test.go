@@ -78,9 +78,11 @@ func TestWriteError_EveryCodeHasItsStatus(t *testing.T) {
 		protocol.ErrorCodeDirNotADirectory:       422,
 		protocol.ErrorCodeDirNotAllowed:          422,
 		protocol.ErrorCodeDirNotFound:            422,
+		protocol.ErrorCodeDirNotResponding:       422,
 		protocol.ErrorCodeNativeSessionLost:      422,
 		protocol.ErrorCodeOptionInvalid:          422,
 		protocol.ErrorCodePasswordTooWeak:        422,
+		protocol.ErrorCodeSessionInUse:           422,
 		protocol.ErrorCodeSpoolFull:              422,
 	}
 

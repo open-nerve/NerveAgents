@@ -53,8 +53,9 @@ func (h heardConn) Read(p []byte) (int, error) {
 // Whatever the library writes at the same time, which is only a close frame, is
 // a single Write too, so the two cannot mix.
 const (
-	opPing = 0x9
-	opPong = 0xA
+	opClose = 0x8
+	opPing  = 0x9
+	opPong  = 0xA
 
 	finalFrame = 0x80
 )

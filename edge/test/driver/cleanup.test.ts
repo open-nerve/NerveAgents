@@ -1,16 +1,37 @@
 import { chmod, readFile, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createAcpDriver } from '../../src/driver/acp/acp-driver.js'
 import { startAdapter, type AdapterProcess } from '../../src/driver/acp/adapter-process.js'
+import { ADAPTER_ENV, endLeftovers, existingPids } from '../../src/driver/acp/leftovers.js'
 import type { DriverSession } from '../../src/driver/types.js'
 import { EdgeError } from '../../src/errors.js'
 import type { Step } from '../fake-agent/scenario.js'
-import { alive, cleanup, fake, groupMembers, open, driverOf, slow, type Fake } from './helpers.js'
+import type { Fields, Logger } from '../../src/log.js'
+import {
+  alive,
+  cleanup,
+  commandPids,
+  driverOf,
+  fake,
+  groupMembers,
+  open,
+  openOn,
+  profileOf,
+  reader,
+  slow,
+  type Fake,
+} from './helpers.js'
+
+// 照样是真的，只是可以让它出一次错
+vi.mock('../../src/driver/acp/leftovers.js', { spy: true })
 
 const adapters: AdapterProcess[] = []
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   await Promise.all(adapters.splice(0).map((adapter) => adapter.killGroup()))
   await cleanup()
 })
@@ -232,6 +253,20 @@ describe('an adapter that does not answer', { timeout: 30_000 }, () => {
 })
 
 describe('the adapter process', { timeout: 30_000 }, () => {
+  it('always overrides a marker supplied in the settings', async () => {
+    const f = await fake()
+    const record = `require('node:fs').writeFileSync('marker', process.env.${ADAPTER_ENV})`
+    const adapter = startAdapter({
+      command: [process.execPath, '-e', record],
+      cwd: f.dir,
+      env: { [ADAPTER_ENV]: 'from-settings' },
+    })
+    adapters.push(adapter)
+    expect(await adapter.exited).toBe('code 0')
+    expect(adapter.marker).not.toBe('from-settings')
+    expect(await readFile(join(f.dir, 'marker'), 'utf8')).toBe(adapter.marker)
+  })
+
   // 写完再改名，测试不会读到写了一半的进程号
   const ready = 'echo $$ > ready.tmp\nmv ready.tmp ready'
 
@@ -275,5 +310,250 @@ describe('the adapter process', { timeout: 30_000 }, () => {
     expect(await adapter.stop()).toBe('signal SIGTERM')
     expect(Date.now() - started).toBeGreaterThanOrEqual(2000)
     expect(groupMembers(pid)).toEqual([])
+  })
+})
+
+describe('commands outside the group of the adapter', { timeout: 40_000 }, () => {
+  const call = (id: string, more = {}): Step => ({
+    ...{ do: 'tool', id, kind: 'execute', titles: ['make'] },
+    ...more,
+  })
+  const command = (toolId: string, pidFile: string): Step => ({
+    ...{ do: 'spawn_orphan', toolId, pidFile },
+  })
+  const said = (id: string): Step => ({ do: 'message', id, parts: ['on it'] })
+  const go: Step = { do: 'gate', file: 'go' }
+  const areAlive = (pids: number[]) => Promise.all(pids.map(alive))
+
+  /** 第一个回合留下一个后台的服务，第二个回合有一条命令在跑，另外还有不归它管的 */
+  async function twoTurns(ending: Step[], serviceId = 'old') {
+    const service = [call(serviceId, { status: 'completed' }), command(serviceId, 'service')]
+    // 之前的回合留下的，这个回合里也可能有它的更新
+    const update = { sessionUpdate: 'tool_call_update', status: 'completed' }
+    const second: Step[] = [
+      { do: 'ignore_cancel' },
+      call('old', { wire: update }),
+      call('t1'),
+      command('t1', 'command'),
+      { do: 'spawn_orphan', pidFile: 'plain', ownGroup: true },
+      said('m1'),
+      go,
+      ...ending,
+    ]
+    // 编号是模型服务给的，别的会话里可能有一样的
+    const other = await open({ turns: [[call('t1'), command('t1', 'other'), said('m1'), go]] })
+    other.session.prompt('go')
+    await other.until('message_delta')
+    const { f, session, until, ended } = await open({ turns: [service, second] })
+    session.prompt('go')
+    await until('turn_end')
+    session.prompt('go on')
+    await until('message_delta')
+    const plain = Number(await readFile(join(f.dir, 'plain'), 'utf8'))
+    const others = [
+      ...(await commandPids(other.f, 'other')),
+      ...(await commandPids(f, 'service')),
+      plain,
+    ]
+    return { f, session, until, ended, mine: await commandPids(f, 'command'), others }
+  }
+
+  async function onlyMineAreGone(s: Awaited<ReturnType<typeof twoTurns>>) {
+    expect(await areAlive(s.mine)).toEqual([false, false])
+    expect(await areAlive(s.others)).toEqual(s.others.map(() => true))
+    // 先结束的是 shell，它没有接着跑下一条
+    expect(existsSync(join(s.f.dir, 'command.next'))).toBe(false)
+  }
+
+  it.each<[string, Step]>([
+    ['the CLI is gone', { do: 'cli_gone', exitCode: null, signal: 'SIGKILL' }],
+    ['the adapter exits', { do: 'exit', code: 3 }],
+  ])('are gone when error arrives, those of the turn only: %s', async (_, ending) => {
+    const s = await twoTurns([ending])
+    await writeFile(join(s.f.dir, 'go'), '')
+    await s.until('error')
+    await onlyMineAreGone(s)
+  })
+
+  it('are gone when a session that does not react to the cancel is closed', async () => {
+    const s = await twoTurns([])
+    s.session.cancel()
+    expect(await areAlive(s.mine)).toEqual([true, true])
+    await s.session.close()
+    await onlyMineAreGone(s)
+  })
+
+  it('spares the old service even if the new command has the same id', async () => {
+    const s = await twoTurns([{ do: 'cli_gone', exitCode: null, signal: 'SIGKILL' }], 't1')
+    await writeFile(join(s.f.dir, 'go'), '')
+    await s.until('error')
+    await onlyMineAreGone(s)
+  })
+
+  it('does not guess which command belongs to this turn when the earlier list is unavailable', async () => {
+    vi.mocked(existingPids).mockImplementationOnce(() => {
+      throw new Error('unavailable')
+    })
+    const s = await twoTurns([{ do: 'exit', code: 3 }], 't1')
+    await writeFile(join(s.f.dir, 'go'), '')
+    await s.until('error')
+    expect(await areAlive(s.mine)).toEqual([true, true])
+    expect(await areAlive(s.others)).toEqual(s.others.map(() => true))
+  })
+
+  it('are found by the id of an approval too', async () => {
+    // 工具调用的开始还没有到
+    const unseen = call('t2', { wire: { sessionUpdate: 'tool_call_update' } })
+    const asks: Step = { do: 'permission', toolId: 't2', title: 'make' }
+    const { f, session, approval, until } = await open({
+      turns: [[unseen, asks, command('t2', 'command'), said('m1'), { do: 'exit', code: 3 }]],
+    })
+    session.prompt('go')
+    session.answerApproval((await approval()).approvalNativeId, 'yes')
+    await until('error')
+    const pid = Number(await readFile(join(f.dir, 'command'), 'utf8'))
+    expect(await alive(pid)).toBe(false)
+  })
+
+  it.each<[string, Step[]]>([
+    ['the session is closed', []],
+    ['the adapter exits', [{ do: 'after_turn', steps: [{ do: 'exit', code: 3 }] }]],
+  ])('stay when no turn is running: %s', async (_, after) => {
+    const { f, session, until } = await open({
+      turns: [[call('t1'), command('t1', 'command'), ...after]],
+    })
+    session.prompt('go')
+    await until('turn_end')
+    const pids = await commandPids(f, 'command')
+    if (after.length > 0) await until('error')
+    else await session.close()
+    expect(await areAlive(pids)).toEqual([true, true])
+  })
+
+  it('stay when the turn completes while the session is being closed', async () => {
+    // 关闭时审批被回了取消，它接着就做完了，应答还来得及
+    const { f, session, approval } = await open({
+      turns: [
+        [
+          call('t1'),
+          command('t1', 'command'),
+          { do: 'ignore_cancel' },
+          { do: 'permission', title: 'May I?' },
+        ],
+      ],
+      linger: 500,
+    })
+    session.prompt('go')
+    await approval()
+    const pids = await commandPids(f, 'command')
+    await session.close()
+    expect(await areAlive(pids)).toEqual([true, true])
+  })
+
+  it('are gone when the CLI dies after a cancel that nobody reacts to', async () => {
+    const gone: Step = { do: 'cli_gone', exitCode: null, signal: 'SIGKILL' }
+    const s = await twoTurns([gone])
+    s.session.cancel()
+    await writeFile(join(s.f.dir, 'go'), '')
+    await s.until('error')
+    await onlyMineAreGone(s)
+    // 只报一次
+    expect(await s.ended()).toBe(true)
+  })
+
+  it('are gone when the CLI dies while the session is being closed', async () => {
+    // 关闭时审批被回了取消，CLI 这时没了，1001 的应答还来得及
+    const { f, session, approval, until, ended } = await open({
+      turns: [
+        [
+          ...[call('t1'), command('t1', 'command')],
+          { do: 'ignore_cancel' },
+          { do: 'permission', title: 'May I?' },
+          { do: 'cli_gone', exitCode: null, signal: 'SIGKILL' },
+        ],
+      ],
+      linger: 500,
+    })
+    session.prompt('go')
+    await approval()
+    const pids = await commandPids(f, 'command')
+    await session.close()
+    expect(await areAlive(pids)).toEqual([false, false])
+    // 是我们关的，不算出错
+    expect(await until('activity')).toEqual([expect.objectContaining({ status: 'failed' })])
+    expect(await ended()).toBe(true)
+  })
+
+  it('without an id are left alone', async () => {
+    const f = await fake({
+      turns: [[call(''), command('', 'command'), { do: 'exit', code: 3 }]],
+    })
+    const session = await openOn(f)
+    session.prompt('go')
+    await reader(session).until('error')
+    expect(await areAlive(await commandPids(f, 'command'))).toEqual([true, true])
+  })
+
+  function recorder() {
+    const logs: { message: string; fields: Fields | undefined }[] = []
+    const write = (message: string, fields?: Fields) => void logs.push({ message, fields })
+    const log: Logger = { info: write, warn: write, error: write }
+    return { logs, log }
+  }
+
+  it.each(['the adapter exits', 'the session is closed'])(
+    'do not hold the session up when they cannot be searched for: %s',
+    async (how) => {
+      vi.mocked(endLeftovers).mockRejectedValueOnce(new Error('a secret path'))
+      const { logs, log } = recorder()
+      const f = await fake({
+        turns: [[call('t1'), said('m1'), go, { do: 'exit', code: 3 }]],
+      })
+      const session = await driverOf(f, { log }).open({ cwd: f.dir })
+      const { until, ended } = reader(session)
+      session.prompt('go')
+      await until('message_delta')
+      if (how === 'the adapter exits') {
+        await writeFile(join(f.dir, 'go'), '')
+        await until('error')
+      }
+      await session.close()
+      expect(await ended()).toBe(true)
+      expect(logs).toEqual([
+        { message: 'cannot search for commands left running', fields: { agent: 'codex' } },
+      ])
+    },
+  )
+
+  it('do not hold the session up for ever, and are counted in the log', async () => {
+    const { logs, log } = recorder()
+    const f = await fake({
+      turns: [[call('t1'), command('t1', 'command'), { do: 'exit', code: 3 }]],
+    })
+    const session = await driverOf(f, { log }).open({ cwd: f.dir })
+    const { until, ended } = reader(session)
+    // 发给单个进程的信号都不起作用
+    const kill = process.kill.bind(process)
+    vi.spyOn(process, 'kill').mockImplementation((pid, signal) =>
+      pid > 0 && signal !== 0 ? true : kill(pid, signal),
+    )
+    session.prompt('go')
+    expect((await until('error')).at(-1)).toMatchObject({ message: 'adapter exited (code 3)' })
+    expect(await ended()).toBe(true)
+    expect(logs).toEqual([
+      { message: 'commands left running', fields: { agent: 'codex', count: 2 } },
+    ])
+  })
+
+  it('are not searched for by a driver of an agent that does not mark them', async () => {
+    const f = await fake({
+      turns: [[call('t1'), command('t1', 'command'), { do: 'exit', code: 3 }]],
+    })
+    const profile = profileOf(f)
+    delete profile.toolCallEnv
+    const session = await createAcpDriver(profile).open({ cwd: f.dir })
+    session.prompt('go')
+    await reader(session).until('error')
+    expect(await areAlive(await commandPids(f, 'command'))).toEqual([true, true])
   })
 })

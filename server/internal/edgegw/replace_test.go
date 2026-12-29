@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"slices"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -28,13 +30,64 @@ func TestReplace_TheNewConnectionTakesOver_AndTheMachineStaysOnline(t *testing.T
 		s.connected = func(_ context.Context, id string) error { stillOnline(id); return nil }
 	})
 	c := s.connect("m1")
-	old.ExpectClosed()
+	assert.Equal(t, edgegw.StatusReplaced, old.ExpectClosed())
 	c.Send(report(1))
 	s.wait("m1", "handle", 1)
 	assert.Equal(t, []string{"hello", "connected", "online", "hello", "disconnected", "connected", "handle"}, s.of("m1"))
 
 	require.NoError(t, s.gateway.Send("m1", ack("s", 1)))
 	testutil.Expect[*protocol.RecordsAck](c)
+}
+
+// Two programs with one credential would replace each other without end if the old one
+// did not get to know. While it is sending, closing its connection at once would reset
+// it, and many clients then drop what they have not read yet.
+func TestReplace_TheOldOneIsSending_IsReadUntilItKnows(t *testing.T) {
+	s := newSite(t, quiet)
+	for round := range 10 {
+		id := fmt.Sprint("m", round)
+		old := s.deaf(id)
+		sent, read := make(chan error, 1), make(chan error, 1)
+		go func() {
+			var err error
+			for err == nil {
+				err = old.Write(context.Background(), websocket.MessageText, padded(encode(report(1)), 64<<10))
+			}
+			sent <- err
+		}()
+		go func() {
+			var err error
+			for err == nil {
+				_, _, err = old.Read(context.Background())
+			}
+			read <- err
+		}()
+		s.wait(id, "handle", 1)
+		s.connect(id)
+		assert.Equal(t, edgegw.StatusReplaced, websocket.CloseStatus(waitFor(t, "the old one is closed", read)))
+		err := waitFor(t, "the old one stops sending", sent)
+		assert.False(t, errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE), "%v", err)
+	}
+}
+
+// A machine that has come back from a dead network has an old connection that takes
+// nothing any more. The new one does not wait for it.
+func TestReplace_TheOldOneIsStuckInAMessage_TheNewOneBeginsAtOnce(t *testing.T) {
+	s := newSite(t, quiet)
+	s.network.Free = onlyMessages
+	old := s.connect("m1")
+	s.network.Lock()
+	defer s.network.Unlock()
+	require.NoError(t, s.gateway.Send("m1", prompt(1<<20)))
+	testutil.WaitRunning(t, "internal/edgegw.(*conn).writeText", "internal/testutil.heldConn.Write")
+
+	c := testutil.DialEdge(t, s.url)
+	start := time.Now()
+	c.Hello("m1", secret)
+	s.wait("m1", "connected", 2)
+	assert.Less(t, time.Since(start), time.Second)
+	// It is cut, and not told in the middle of the message.
+	assert.EqualValues(t, -1, old.ExpectClosed())
 }
 
 func TestReplace_WhileTheOldOneIsHandling_WaitsForIt(t *testing.T) {
@@ -145,7 +198,7 @@ func TestReplace_SeveralWait_OnlyTheLastGetsItsTurn(t *testing.T) {
 	second, release := s.holdOld("m1")
 	third := testutil.DialEdge(t, s.url)
 	third.Hello("m1", secret)
-	second.ExpectClosed()
+	assert.Equal(t, edgegw.StatusReplaced, second.ExpectClosed())
 	assert.True(t, s.gateway.Online("m1"))
 	release()
 	s.wait("m1", "connected", 2)

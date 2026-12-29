@@ -542,8 +542,6 @@ func TestRedeem_ChecksTheRequestAndCutsWhatTheMachineSays(t *testing.T) {
 	}, machine.OS)
 }
 
-// Both change the same code at the same time: the one that the database serves
-// first wins, and the other learns why it did not.
 // Anybody can send one.
 func TestRedeem_LargeRequest_IsRefusedUnread(t *testing.T) {
 	s := newSite(t, publicURL)
@@ -556,6 +554,8 @@ func TestRedeem_LargeRequest_IsRefusedUnread(t *testing.T) {
 	assert.Equal(t, http.StatusCreated, s.send("POST", "/edge/enroll", body(16<<10)).Code)
 }
 
+// Both change the same code at the same time: the one that the database serves
+// first wins, and the other learns why it did not.
 func TestRedeem_AndRevoke_ExactlyOneWins(t *testing.T) {
 	for name, redeemFirst := range map[string]bool{"redeeming first": true, "revoking first": false} {
 		t.Run(name, func(t *testing.T) {

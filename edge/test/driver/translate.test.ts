@@ -3,7 +3,8 @@ import process from 'node:process'
 import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
 import { describe, expect, it } from 'vitest'
-import { agentText, Translator } from '../../src/driver/acp/translate.js'
+import { RequestError } from '@agentclientprotocol/sdk'
+import { agentText, cliExit, Translator } from '../../src/driver/acp/translate.js'
 
 const chunk = (text: string, messageId?: string) => ({
   sessionUpdate: 'agent_message_chunk',
@@ -464,5 +465,21 @@ describe('agent error text', () => {
     ['no access for ops@corp.ex_ample today', 'no access for … today'],
   ])('leaves no part of an address in %j', (message, shown) => {
     expect(agentText(new Error(message))).toBe(shown)
+  })
+})
+
+describe('a CLI that is gone', () => {
+  const failure = (code: number, data?: unknown) => new RequestError(code, 'a secret path', data)
+
+  it('is told by the code only, in our own words', () => {
+    const data = { exitCode: null, signal: 'SIGTERM', message: 'a secret path' }
+    expect(cliExit(failure(1001, data))).toBe('agent CLI exited (signal SIGTERM)')
+    expect(agentText(failure(1001, data))).toBe('agent CLI exited (signal SIGTERM)')
+    expect(cliExit(failure(1001))).toBe('agent CLI exited (unknown)')
+    for (const signal of ['toString', 'SIGNOTHING', 9]) {
+      expect(cliExit(failure(1001, { exitCode: 1.5, signal }))).toBe('agent CLI exited (unknown)')
+    }
+    expect(cliExit(failure(-32603, data))).toBeUndefined()
+    expect(cliExit(Object.assign(new Error('x'), { code: 1001 }))).toBeUndefined()
   })
 })

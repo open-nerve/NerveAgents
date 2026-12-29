@@ -108,7 +108,7 @@ describe('reopening with the history', { timeout: 30_000 }, () => {
     expect(await methodsSeen(f)).toContain('session/load')
   })
 
-  it('gives an interrupted tool call and an unfinished message', async () => {
+  it('gives an interrupted tool call, and nothing of an unfinished message', async () => {
     const run: Step = { do: 'tool', id: 't1', kind: 'execute', titles: ['ls'] }
     const talk = chunkOf('m2', 'half a ')
     const { f, session, until } = await open({
@@ -123,8 +123,6 @@ describe('reopening with the history', { timeout: 30_000 }, () => {
       expect.objectContaining({ messageId: 'm1' }),
       expect.objectContaining({ type: 'message_done', messageId: 'm1' }),
       { ...activity, title: 'ls', status: 'failed', replayed: true },
-      { type: 'message_delta', messageId: 'm2', text: 'half a ', replayed: true },
-      { type: 'message_done', messageId: 'm2', replayed: true },
     ])
   })
 
@@ -347,5 +345,37 @@ describe('reopening without the history', { timeout: 30_000 }, () => {
     const f = await fake()
     await expect(openOn(f, { replayHistory: true })).rejects.toMatchObject({ code: 'internal' })
     expect(await f.log()).toEqual([])
+  })
+})
+
+describe('a session that is open somewhere else', { timeout: 30_000 }, () => {
+  it.each([false, true])('is refused until it is closed (history: %s)', async (replayHistory) => {
+    const { f, session, until } = await open()
+    session.prompt('go')
+    await until('turn_end')
+    const input = { nativeSessionId: session.nativeSessionId, replayHistory }
+    await expect(openOn(f, input)).rejects.toMatchObject({
+      code: 'session_in_use',
+      message: 'the session is open in another program',
+    })
+    // 原来的那个照常用
+    session.prompt('go on')
+    expect((await until('turn_end')).at(-1)).toMatchObject({ reason: 'completed' })
+    await session.close()
+    await expectNoAdapters(f)
+    const second = await openOn(f, input)
+    second.prompt('again')
+    expect((await reader(second).until('turn_end')).at(-1)).toMatchObject({ reason: 'completed' })
+  })
+
+  it('is the only invalid request that is told like this', async () => {
+    // 每个请求都拒绝，不说原因
+    const refuse = `require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+      const error = { code: -32600, message: 'no' }
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: JSON.parse(line).id, error }))
+    })`
+    const f = await fake()
+    const driver = driverOf(f, {}, { adapterCommand: [process.execPath, '-e', refuse] })
+    await expect(driver.open({ cwd: f.dir })).rejects.toMatchObject({ code: 'internal' })
   })
 })

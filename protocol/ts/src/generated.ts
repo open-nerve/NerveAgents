@@ -7,6 +7,7 @@ export const ERROR_CODES: readonly ErrorCode[] = [
   'dir_not_found',
   'dir_not_a_directory',
   'dir_not_allowed',
+  'dir_not_responding',
   'dir_duplicate',
   'agent_not_installed',
   'agent_not_signed_in',
@@ -36,6 +37,7 @@ export const ERROR_CODES: readonly ErrorCode[] = [
   'password_incorrect',
   'password_too_weak',
   'origin_mismatch',
+  'session_in_use',
 ]
 
 export interface EnrollRequest {
@@ -282,6 +284,7 @@ export interface NoticeBody {
     | 'dir_not_found'
     | 'dir_not_a_directory'
     | 'dir_not_allowed'
+    | 'dir_not_responding'
     | 'dir_duplicate'
     | 'agent_not_installed'
     | 'agent_not_signed_in'
@@ -311,6 +314,7 @@ export interface NoticeBody {
     | 'password_incorrect'
     | 'password_too_weak'
     | 'origin_mismatch'
+    | 'session_in_use'
   message: string
   /**
    * 只在 code 是 option_invalid 时有，指明是哪一项
@@ -536,6 +540,7 @@ export interface ErrorDetail {
     | 'dir_not_found'
     | 'dir_not_a_directory'
     | 'dir_not_allowed'
+    | 'dir_not_responding'
     | 'dir_duplicate'
     | 'agent_not_installed'
     | 'agent_not_signed_in'
@@ -565,6 +570,7 @@ export interface ErrorDetail {
     | 'password_incorrect'
     | 'password_too_weak'
     | 'origin_mismatch'
+    | 'session_in_use'
   message: string
   /**
    * 只在 code 是 option_invalid 时有，指明是哪一项
@@ -967,6 +973,7 @@ export type ErrorCode =
   | 'dir_not_found'
   | 'dir_not_a_directory'
   | 'dir_not_allowed'
+  | 'dir_not_responding'
   | 'dir_duplicate'
   | 'agent_not_installed'
   | 'agent_not_signed_in'
@@ -996,6 +1003,7 @@ export type ErrorCode =
   | 'password_incorrect'
   | 'password_too_weak'
   | 'origin_mismatch'
+  | 'session_in_use'
 
 export type AgentKind = 'codex'
 

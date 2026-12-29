@@ -36,14 +36,19 @@ describe('running turns', () => {
     const first = await openRunningTurns(dir)
     await first.mark('s1', turn)
     await Promise.all([
-      first.addNativeId('s1', 'm1'),
-      first.addNativeId('s1', 'm2'),
-      first.addNativeId('s1', 'm1'),
+      first.addNativeId('s1', 'm1', '你好 🙂'),
+      first.addNativeId('s1', 'm2', 'two'),
+      // 写记录没写成再试的时候，又会来一次
+      first.addNativeId('s1', 'm1', '你好 🙂'),
       first.addApproval('s1', 'a1'),
       first.addApproval('s1', 'a2'),
       first.resolveApproval('s1', 'a1'),
     ])
-    const expected = [{ ...marked, nativeIds: ['m1', 'm2'], pendingApprovals: ['a2'] }]
+    const nativeIds = [
+      { nativeId: 'm1', length: 5, hash: hashPrompt('你好 🙂') },
+      { nativeId: 'm2', length: 3, hash: hashPrompt('two') },
+    ]
+    const expected = [{ ...marked, nativeIds, pendingApprovals: ['a2'] }]
     expect(first.all()).toEqual(expected)
     expect((await openRunningTurns(dir)).all()).toEqual(expected)
     expect(await modes(dir)).toEqual({ '.': 0o700, 's1.json': 0o600 })
@@ -53,13 +58,13 @@ describe('running turns', () => {
     const dir = await tempDir()
     const turns = await openRunningTurns(dir)
     await turns.mark('s1', turn)
-    await turns.addNativeId('s1', 'm1')
+    await turns.addNativeId('s1', 'm1', 'one')
     await turns.mark('s1', turn)
     expect(turns.all()).toEqual([marked])
     await turns.clear('s1')
     await turns.clear('s1')
     // 清掉之后迟到的更新不能把标记带回来
-    await turns.addNativeId('s1', 'm2')
+    await turns.addNativeId('s1', 'm2', 'two')
     await turns.addApproval('s1', 'a2')
     await turns.resolveApproval('s1', 'a2')
     expect(turns.all()).toEqual([])
@@ -71,15 +76,25 @@ describe('running turns', () => {
     const input = { ...turn, options: { model: 'large' } }
     await turns.mark('s1', input)
     input.options.model = 'changed'
-    turns.all()[0]!.nativeIds.push('changed')
+    turns.all()[0]!.nativeIds.push({ nativeId: 'changed', length: 0, hash: '' })
     expect(turns.all()).toEqual([marked])
+  })
+
+  it('ignores a late clear for the previous turn, even while writing the new one', async () => {
+    const dir = await tempDir()
+    const turns = await openRunningTurns(dir)
+    await turns.mark('s1', turn)
+    const next = turns.mark('s1', { ...turn, turnId: 't2' })
+    await turns.clear('s1', 't1')
+    await next
+    expect((await openRunningTurns(dir)).all()).toEqual([{ ...marked, turnId: 't2' }])
   })
 
   it('refuses ids that could leave the directory', async () => {
     const turns = await openRunningTurns(await tempDir())
     const invalid = { code: 'invalid_request' }
     await expect(turns.mark('../x', turn)).rejects.toMatchObject(invalid)
-    await expect(turns.addNativeId('', 'm')).rejects.toMatchObject(invalid)
+    await expect(turns.addNativeId('', 'm', 'x')).rejects.toMatchObject(invalid)
     await expect(turns.clear('a'.repeat(65))).rejects.toMatchObject(invalid)
   })
 
@@ -113,13 +128,28 @@ describe('running turns', () => {
     expect(turns.all()).toEqual([])
   })
 
+  it.each([
+    ['only an id', 'm1'],
+    ['no id', { length: 1, hash: hashPrompt('x') }],
+    ['no length', { nativeId: 'm1', hash: hashPrompt('x') }],
+    ['a negative length', { nativeId: 'm1', length: -1, hash: hashPrompt('x') }],
+    ['a hash that is something else', { nativeId: 'm1', length: 1, hash: 'x' }],
+    ['nothing', null],
+  ])('are damaged if there is %s of a message', async (_, message) => {
+    const dir = await tempDir()
+    await openRunningTurns(dir)
+    const file = { version: 1, ...turn, nativeIds: [message], pendingApprovals: [] }
+    await writeFile(join(dir, 's1.json'), JSON.stringify(file))
+    expect((await openRunningTurns(dir)).damaged).toEqual(['s1'])
+  })
+
   it('sync the content before putting it in place, then the directory', async () => {
     const dir = await tempDir()
     const turns = await openRunningTurns(dir)
     await turns.mark('s1', turn)
     await expectSyncOrder(
       join(dir, 's1.json'),
-      () => turns.addNativeId('s1', 'm1'),
+      () => turns.addNativeId('s1', 'm1', 'one'),
       () => turns.mark('other', turn),
     )
   })
@@ -130,11 +160,13 @@ describe('running turns', () => {
     await turns.mark('s1', turn)
     const restore = await breakDir(dir)
     const storage = { code: 'storage_error' }
-    await expect(turns.addNativeId('s1', 'm1')).rejects.toMatchObject(storage)
+    await expect(turns.addNativeId('s1', 'm1', 'one')).rejects.toMatchObject(storage)
     await expect(turns.clear('s1')).rejects.toMatchObject(storage)
     expect(turns.all()).toEqual([marked])
     await restore()
-    await turns.addNativeId('s1', 'm2')
-    expect((await openRunningTurns(dir)).all()).toEqual([{ ...marked, nativeIds: ['m2'] }])
+    await turns.addNativeId('s1', 'm2', 'two')
+    expect((await openRunningTurns(dir)).all()).toMatchObject([
+      { ...marked, nativeIds: [{ nativeId: 'm2' }] },
+    ])
   })
 })

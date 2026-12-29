@@ -35,6 +35,8 @@ export type InfoSink = {
 
 export interface SessionManagerDeps {
   drivers: Partial<Record<AgentKind, AgentDriver>>
+  /** 目录能不能用，真实路径是什么。会话管理不认识允许范围 */
+  checkDir(path: string): Promise<{ resolvedPath: string }>
   records: RecordSink
   live: LiveSink
   info: InfoSink
@@ -61,6 +63,8 @@ type OpenInput = {
 
 interface Adapter {
   readonly driver: DriverSession
+  /** 它在这个目录里干活，打开以后换不了 */
+  readonly cwd: string
   /** 进程没了，它的事件也都处理完了；或者关不掉，不再管它了 */
   readonly gone: Promise<void>
   leave(): void
@@ -68,8 +72,11 @@ interface Adapter {
   closing?: Promise<void>
 }
 
-export function driverFor(deps: SessionManagerDeps, agent: AgentKind): AgentDriver {
-  const driver = deps.drivers[agent]
+export function driverFor(
+  { drivers }: Pick<SessionManagerDeps, 'drivers'>,
+  agent: AgentKind,
+): AgentDriver {
+  const driver = drivers[agent]
   if (!driver) throw new EdgeError('agent_not_installed', 'this agent is not supported here')
   return driver
 }
@@ -78,7 +85,7 @@ export function driverFor(deps: SessionManagerDeps, agent: AgentKind): AgentDriv
 const notRecorded = () => new EdgeError('storage_error', 'the turn could not be recorded yet')
 
 /** 等 `work` 的结果，但 `signal` 一中止就抛出它的 `reason`，不再等 */
-async function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+export async function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   let leave = () => {}
   const aborted = new Promise<never>((_, reject) => {
     leave = () => reject(signal.reason)
@@ -123,6 +130,10 @@ export class Session {
     return this.current?.turnId
   }
 
+  get isOpen(): boolean {
+    return this.adapter !== undefined
+  }
+
   // ---- 外面来的操作 ----
 
   async prompt(p: PromptParams): Promise<PromptResult> {
@@ -136,11 +147,12 @@ export class Session {
     this.current = current
     this.lastTurnId = p.turnId
     try {
-      return await this.enqueue(
-        () =>
-          this.withAdapter({ ...p, operation }, (driver) => this.handOver(driver, p, operation)),
-        operation,
-      )
+      return await this.enqueue(async () => {
+        const checked = await this.checkDir(p, operation.signal)
+        return this.withAdapter({ ...checked, operation }, (driver) =>
+          this.handOver(driver, checked, operation),
+        )
+      }, operation)
     } catch (error) {
       // 取消时已经让出来了，现在占着的可能是下一条消息
       if (this.current === current) this.release()
@@ -184,7 +196,10 @@ export class Session {
       this.reportChange({ options: driver.options })
       return { options: driver.options }
     }
-    return this.enqueue(() => this.withAdapter(input, change), operation)
+    return this.enqueue(
+      async () => this.withAdapter(await this.checkDir(input, operation.signal), change),
+      operation,
+    )
   }
 
   async close(): Promise<void> {
@@ -263,6 +278,13 @@ export class Session {
     for (const operation of this.stoppable) operation.abort(reason)
   }
 
+  /** 换成真实路径。适配器已经开着也要查：目录可能已经不在了，或者现在指到了别处 */
+  private async checkDir<T extends { cwd: string }>(p: T, signal: AbortSignal): Promise<T> {
+    // 被叫停就不等了：它什么也没改，过一会儿自己就结束
+    const { resolvedPath } = await unlessAborted(this.deps.checkDir(p.cwd), signal)
+    return { ...p, cwd: resolvedPath }
+  }
+
   /** 用适配器做一件事。它刚好已经退出了的话，等它收拾完，重开一次再做 */
   private async withAdapter<T>(
     input: OpenInput,
@@ -281,8 +303,10 @@ export class Session {
   private async open(input: OpenInput): Promise<Adapter> {
     const { agent, cwd, nativeSessionId, options, skipRefusedOptions, limitMs, operation } = input
     const { signal } = operation
+    // 目录现在在别处了，要换一个。回合做到一半的不换：改选项和目录无关，下一条消息再换
+    const moved = this.adapter && this.adapter.cwd !== cwd && !this.turn
     // 旧的进程没了才能开新的
-    if (this.adapter?.closing) await this.adapter.gone
+    if (moved || this.adapter?.closing) await this.closeAdapter()
     signal.throwIfAborted()
     if (this.adapter) return this.adapter
     // 适配器一直有动静却不应答的话，驱动不会放弃
@@ -303,7 +327,7 @@ export class Session {
     }
     let leave = () => {}
     const gone = new Promise<void>((resolve) => (leave = resolve))
-    const adapter: Adapter = { driver, gone, leave }
+    const adapter: Adapter = { driver, cwd, gone, leave }
     this.adapter = adapter
     void this.listen(adapter)
     this.deps.log.info('session opened', { sessionId: this.id })

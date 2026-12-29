@@ -25,6 +25,8 @@ export interface SessionManager {
   setWatching(sessionId: string, on: boolean): void
   listOptions(p: ListOptionsParams): Promise<ListOptionsResult>
   runningTurns(): { sessionId: string; turnId: string }[]
+  /** 适配器开着 */
+  isOpen(sessionId: string): boolean
   /** 进行中的回合记为 interrupted，关掉所有适配器。之后的调用都拒绝 */
   stop(): Promise<void>
 }
@@ -85,6 +87,7 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
     },
 
     async closeSession(sessionId) {
+      signal.throwIfAborted()
       checkId(sessionId)
       // 上次启动留下的标记也要清掉，不然下次启动又会打开它
       const marked = deps.runningTurns.all().some((turn) => turn.sessionId === sessionId)
@@ -111,6 +114,8 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
       [...sessions].flatMap(([sessionId, { runningTurnId: turnId }]) =>
         turnId === undefined ? [] : [{ sessionId, turnId }],
       ),
+
+    isOpen: (sessionId) => sessions.get(sessionId)?.isOpen ?? false,
 
     stop() {
       stopped ??= (async () => {

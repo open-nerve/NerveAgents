@@ -171,6 +171,28 @@ func (q *Queries) HasUserCancelled(ctx context.Context, arg HasUserCancelledPara
 	return exists, err
 }
 
+const isModeChosenLater = `-- name: IsModeChosenLater :one
+SELECT EXISTS (
+    SELECT 1 FROM command WHERE session_id = $1::text AND kind = 'set_option' AND id > $2::text
+      AND status IN ('sent', 'done') AND params->>'option' = 'mode' AND params->>'value' = $3::text
+)
+`
+
+type IsModeChosenLaterParams struct {
+	SessionID string
+	ID        string
+	Mode      string
+}
+
+// A prompt can take a different permission mode only by the user's later
+// choice. An older or failed choice cannot justify changing its permissions.
+func (q *Queries) IsModeChosenLater(ctx context.Context, arg IsModeChosenLaterParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isModeChosenLater, arg.SessionID, arg.ID, arg.Mode)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const isOptionChangedLater = `-- name: IsOptionChangedLater :one
 SELECT EXISTS (
     SELECT 1 FROM command WHERE session_id = $1::text AND kind = 'set_option' AND id > $2::text
@@ -391,4 +413,24 @@ func (q *Queries) MarkCommandsUnknown(ctx context.Context, arg MarkCommandsUnkno
 		return nil, err
 	}
 	return items, nil
+}
+
+const refreshCommandOptions = `-- name: RefreshCommandOptions :one
+UPDATE command SET params = jsonb_set(params, '{options}', $1::jsonb)
+WHERE id = $2 AND kind IN ('prompt', 'set_option') AND finished_at IS NULL
+RETURNING params
+`
+
+type RefreshCommandOptionsParams struct {
+	Options json.RawMessage
+	ID      string
+}
+
+// The machine has not seen this command. Keep the parameters it will
+// actually receive, with the options in force at the time of redelivery.
+func (q *Queries) RefreshCommandOptions(ctx context.Context, arg RefreshCommandOptionsParams) (json.RawMessage, error) {
+	row := q.db.QueryRow(ctx, refreshCommandOptions, arg.Options, arg.ID)
+	var params json.RawMessage
+	err := row.Scan(&params)
+	return params, err
 }

@@ -16,19 +16,26 @@ import { EdgeError } from '../errors.js'
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/
 
+export const isId = (value: unknown): value is string => typeof value === 'string' && ID.test(value)
+
 /** 编号来自网络另一头，又要用来当文件名 */
 export function checkId(id: string): void {
-  if (!ID.test(id)) throw new EdgeError('invalid_request', 'invalid id')
+  if (!isId(id)) throw new EdgeError('invalid_request', 'invalid id')
 }
 
-/** 把文件系统的错误换成 `storage_error`。原来的说明里带完整路径，只留错误代号 */
+/** 把文件系统的错误换成 `storage_error`。原来的说明里带完整路径，只留错误代号；它自己放在 `cause` 里 */
 export async function guard<T>(what: string, run: () => Promise<T>): Promise<T> {
   try {
     return await run()
   } catch (error) {
     if (error instanceof EdgeError) throw error
     const { code } = error as NodeJS.ErrnoException
-    throw new EdgeError('storage_error', `cannot access ${what}: ${code ?? 'unknown error'}`)
+    const wrapped = new EdgeError(
+      'storage_error',
+      `cannot access ${what}: ${code ?? 'unknown error'}`,
+    )
+    wrapped.cause = error
+    throw wrapped
   }
 }
 
@@ -191,10 +198,11 @@ export function parseJson(text: string): unknown {
   }
 }
 
-/** 读一个目录里一条一个文件的记录。内容不对的改名留着，编号记进 `damaged` */
+/** 读一个目录里一条一个文件的记录。内容不对的默认另起一个名字留着，keep 保留原名。编号记进 `damaged` */
 export async function openJsonDir<T>(
   dir: string,
   parse: (id: string, value: unknown) => T | undefined,
+  original: 'remove' | 'keep' = 'remove',
 ): Promise<{ entries: Map<string, T>; damaged: string[] }> {
   const entries = new Map<string, T>()
   const damaged: string[] = []
@@ -206,7 +214,7 @@ export async function openJsonDir<T>(
       continue
     }
     await keepAside(path)
-    await removeFile(path)
+    if (original === 'remove') await removeFile(path)
     damaged.push(id)
   }
   return { entries, damaged }

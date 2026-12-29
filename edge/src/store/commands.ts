@@ -20,23 +20,27 @@ const WHAT = 'command file'
 export type StoredResult = Omit<CommandResult, 'type' | 'commandId'>
 
 type State = { state: 'running' } | { state: 'done'; result: StoredResult }
-type Entry = State & { turnId?: string }
+type Entry = State & { turnId?: string; optionOrder?: number }
 
 export interface CommandStore {
   /** 第一次见到这条指令返回 true。已经记过的不改动，返回 false */
   begin(commandId: string, turnId?: string): Promise<boolean>
+  /** 改好选项就记下次序，随结果一起写盘。写不成的也要能对账，重试不重新排 */
+  noteOptionChange(commandId: string): void
+  readonly optionOrder: ReadonlyMap<string, number>
   finish(commandId: string, result: StoredResult): Promise<void>
   get(commandId: string): State | undefined
   /** 打开时还是“正在执行”、到现在也没有结果的 */
   interrupted(): { commandId: string; turnId?: string }[]
   unacked(): { commandId: string; result: StoredResult }[]
-  ack(commandId: string): Promise<void>
+  /** 中心确认的结果可能只在内存里，本机还只有开始执行的记录 */
+  ack(commandId: string, resultInMemory?: boolean): Promise<void>
   readonly damaged: string[]
 }
 
 function parseEntry(commandId: string, value: unknown): Entry | undefined {
   const file = (value ?? {}) as Record<string, unknown>
-  const { version, state, turnId, result } = file
+  const { version, state, turnId, result, optionOrder } = file
   if (version !== FORMAT_VERSION) return undefined
   if (turnId !== undefined && typeof turnId !== 'string') return undefined
   const turn = turnId === undefined ? {} : { turnId }
@@ -48,14 +52,30 @@ function parseEntry(commandId: string, value: unknown): Entry | undefined {
   } catch {
     return undefined
   }
-  return { state, result: result as StoredResult, ...turn }
+  const entry: Entry = { state, result: result as StoredResult, ...turn }
+  // 旧文件没有次序，仍然可以读出结果
+  if (optionOrder !== undefined) {
+    if (typeof optionOrder !== 'number' || !Number.isSafeInteger(optionOrder) || optionOrder <= 0) {
+      return undefined
+    }
+    entry.optionOrder = optionOrder
+  }
+  return entry
 }
 
 export async function openCommandStore(dir: string): Promise<CommandStore> {
-  const { entries, damaged } = await guard(WHAT, () => openJsonDir(dir, parseEntry))
+  // 坏文件的原名留到 finish 原子替换它。结果写不成就又重启，也不会把它当成新指令
+  const { entries, damaged } = await guard(WHAT, () => openJsonDir(dir, parseEntry, 'keep'))
   const leftRunning = [...entries].filter(([, e]) => e.state === 'running').map(([id]) => id)
   const queue = keyedQueue()
   const pathOf = (commandId: string) => join(dir, `${commandId}.json`)
+  const optionOrder = new Map<string, number>()
+  let lastOrder = 0
+  for (const [id, entry] of entries) {
+    if (entry.optionOrder === undefined) continue
+    optionOrder.set(id, entry.optionOrder)
+    lastOrder = Math.max(lastOrder, entry.optionOrder)
+  }
 
   /** 定格要写的内容，并用读的时候那套规则检查 */
   function encode(commandId: string, entry: Entry): string {
@@ -71,13 +91,19 @@ export async function openCommandStore(dir: string): Promise<CommandStore> {
 
   return {
     damaged,
+    optionOrder,
+
+    noteOptionChange(commandId) {
+      checkId(commandId)
+      if (!optionOrder.has(commandId)) optionOrder.set(commandId, ++lastOrder)
+    },
 
     async begin(commandId, turnId) {
       checkId(commandId)
       const turn = turnId === undefined ? {} : { turnId }
       const content = encode(commandId, { state: 'running', ...turn })
       return queue(commandId, async () => {
-        if (entries.has(commandId)) return false
+        if (entries.has(commandId) || damaged.includes(commandId)) return false
         await save(commandId, content)
         return true
       })
@@ -85,7 +111,12 @@ export async function openCommandStore(dir: string): Promise<CommandStore> {
 
     async finish(commandId, result) {
       checkId(commandId)
-      const content = encode(commandId, { state: 'done', result })
+      const order = optionOrder.get(commandId)
+      const content = encode(commandId, {
+        state: 'done',
+        result,
+        ...(order && { optionOrder: order }),
+      })
       return queue(commandId, () => save(commandId, content))
     },
 
@@ -111,12 +142,13 @@ export async function openCommandStore(dir: string): Promise<CommandStore> {
         entry.state === 'done' ? [{ commandId, result: structuredClone(entry.result) }] : [],
       ),
 
-    async ack(commandId) {
+    async ack(commandId, resultInMemory) {
       checkId(commandId)
       return queue(commandId, async () => {
-        if (entries.get(commandId)?.state !== 'done') return
+        if (!resultInMemory && entries.get(commandId)?.state !== 'done') return
         await guard(WHAT, () => removeFile(pathOf(commandId)))
         entries.delete(commandId)
+        optionOrder.delete(commandId)
       })
     },
   }

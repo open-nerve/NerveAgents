@@ -14,6 +14,7 @@ import { agentText, isRecord } from './translate.js'
 const PROTOCOL_VERSION = 1
 const AUTH_REQUIRED = -32000
 const SESSION_NOT_FOUND = -32002
+const INVALID_REQUEST = -32600
 export const CANCELLED = { outcome: { outcome: 'cancelled' as const } }
 
 export type PermissionResponse =
@@ -108,6 +109,11 @@ export class AdapterConnection {
     return this.link.signal
   }
 
+  /** 适配器这一次启动的记号 */
+  get marker(): string {
+    return this.adapter.marker
+  }
+
   /** 适配器进程一退出就给出结果；这时管道里可能还有没读的消息 */
   get exited(): Promise<string> {
     return this.adapter.exited
@@ -196,10 +202,14 @@ export class AdapterConnection {
     if (!(error instanceof RequestError)) {
       return new EdgeError('internal', 'the adapter gave an answer that cannot be read')
     }
+    const { code: given, data } = error
+    if (given === INVALID_REQUEST && isRecord(data) && data.reason === 'thread_active_writer') {
+      return new EdgeError('session_in_use', 'the session is open in another program')
+    }
     const code =
-      error.code === AUTH_REQUIRED
+      given === AUTH_REQUIRED
         ? 'agent_not_signed_in'
-        : error.code === SESSION_NOT_FOUND
+        : given === SESSION_NOT_FOUND
           ? 'native_session_lost'
           : 'internal'
     return new EdgeError(code, agentText(error))

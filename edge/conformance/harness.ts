@@ -21,12 +21,13 @@ import { parseEdgeToCenter } from '@nerveagents/protocol/validate'
 import { systemClock } from '../src/clock.js'
 import type { AgentDriver, DriverSession } from '../src/driver/types.js'
 import { codeOf } from '../src/errors.js'
-import { createSessionManager } from '../src/session/session-manager.js'
+import { createSessionManager, type SessionManagerDeps } from '../src/session/session-manager.js'
 import { openRunningTurns } from '../src/store/running-turns.js'
 import { openSpool } from '../src/store/spool.js'
+import type { Manager } from './program.js'
 
 const TURN_MS = 180_000
-const SESSION = 'conformance'
+export const SESSION = 'conformance'
 const POLL_MS = 20
 
 /** 我们的程序或者 agent 的行为和期望的不一样 */
@@ -62,8 +63,12 @@ export interface Bench {
   readonly driver: AgentDriver
   /** agent 干活的目录，一开始是空的 */
   readonly dir: string
-  /** `driver` 换掉这一个会话用的驱动 */
-  chat(opts?: { idleMs?: number; driver?: AgentDriver }): Promise<Chat>
+  /** `driver` 换掉这一个会话用的驱动，`manager` 换掉整个会话管理 */
+  chat(opts?: {
+    idleMs?: number
+    driver?: AgentDriver
+    manager?: (deps: SessionManagerDeps) => Manager
+  }): Promise<Chat>
   /** 这一刻被检查的程序起的、还活着的进程 */
   processes(): Process[]
   /** 等到 `read` 有结果 */
@@ -253,6 +258,7 @@ async function startChat(
   signal: AbortSignal,
   stateDir: string,
   idleMs: number,
+  create: (deps: SessionManagerDeps) => Manager,
 ): Promise<Chat> {
   const spool = await openSpool(join(stateDir, 'spool'))
   const marks = await openRunningTurns(join(stateDir, 'running'))
@@ -277,8 +283,9 @@ async function startChat(
       invalid++
     }
   }
-  const manager = createSessionManager({
+  const manager = create({
     drivers: { [bench.agent]: bench.driver },
+    checkDir: (path) => Promise.resolve({ resolvedPath: path }),
     records: {
       append(sessionId, record, lastSeq) {
         if (record.kind === 'turn_end') leftAtEnd.set(record.turnId, bench.processes())
@@ -490,9 +497,9 @@ export async function createBench(input: {
   }
   return {
     ...bench,
-    async chat({ idleMs = 600_000, driver: other = driver } = {}) {
+    async chat({ idleMs = 600_000, driver: other = driver, manager = createSessionManager } = {}) {
       const state = join(root, `state-${chats.length + 1}`)
-      const chat = await startChat({ ...bench, driver: other }, signal, state, idleMs)
+      const chat = await startChat({ ...bench, driver: other }, signal, state, idleMs, manager)
       chats.push(chat)
       return chat
     },

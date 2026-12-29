@@ -8,9 +8,10 @@ import { checkCli, VERSION_TIMEOUT_MS } from '../version.js'
 import { Background } from './background.js'
 import { AdapterConnection, CANCELLED, type PermissionResponse } from './connection.js'
 import { detectAgent, SIGN_IN_TIMEOUT_MS } from './detect.js'
+import { endLeftovers, existingPids } from './leftovers.js'
 import { OPTION_IDS, parseOptions, toSessionOptions, type AgentOptions } from './options.js'
 import { Replay, reopenSession } from './reopen.js'
-import { agentText, isRecord, Translator, type TurnResult } from './translate.js'
+import { agentText, cliExit, isRecord, Translator, type TurnResult } from './translate.js'
 
 const INVALID_PARAMS = -32602
 export const RESPONSE_TIMEOUT_MS = 60_000
@@ -22,6 +23,9 @@ type PendingApproval = {
   respond(response: PermissionResponse): void
 }
 
+/** `toolCalls`：这个回合起的工具调用，它没结束适配器就没了的话，要靠编号找它们留下的命令 */
+type Turn = { cancelled: boolean; toolCalls: Set<string>; before: ReadonlySet<number> | undefined }
+
 class AcpSession implements DriverSession {
   nativeSessionId = ''
   readonly events = new AsyncQueue<DriverEvent>()
@@ -30,7 +34,8 @@ class AcpSession implements DriverSession {
   private current: AgentOptions = parseOptions(undefined)
   private readonly approvals = new Map<string, PendingApproval>()
   private approvalCount = 0
-  private turn: { cancelled: boolean } | undefined
+  private turn: Turn | undefined
+  private hadToolCalls = false
   private replay: Replay | undefined
   private losing: Promise<void> | undefined
   /** 适配器没了就中止 */
@@ -41,9 +46,10 @@ class AcpSession implements DriverSession {
   private readonly connection: AdapterConnection
 
   constructor(
-    profile: AgentProfile,
+    private readonly profile: AgentProfile,
     cwd: string,
     private readonly responseMs: number,
+    private readonly log: Logger | undefined,
   ) {
     this.connection = new AdapterConnection(profile, cwd, {
       update: (update) => this.receive(update),
@@ -104,7 +110,7 @@ class AcpSession implements DriverSession {
       throw new EdgeError('adapter_exited', 'the adapter is gone')
     }
     if (this.turn) throw new EdgeError('turn_in_progress', 'a turn is running')
-    this.turn = { cancelled: false }
+    this.turn = { cancelled: false, toolCalls: new Set(), before: this.beforeTurn() }
     this.connection.agent
       .request(methods.agent.session.prompt, {
         sessionId: this.nativeSessionId,
@@ -115,9 +121,23 @@ class AcpSession implements DriverSession {
         (error: unknown) => {
           // 连接断了由 adapterLost 报告，不算回合自己结束
           if (this.connection.signal.aborted) return
+          // CLI 没了按适配器没了处理：它在跑的命令没人管了，要先结束，才能有下一个回合
+          const gone = cliExit(error)
+          if (gone !== undefined) return this.adapterLost(gone)
           this.finishTurn({ error: agentText(error) })
         },
       )
+  }
+
+  /** 只有旧回合用过工具，才可能有特意留下的后台服务。分不清就不单独结束命令。 */
+  private beforeTurn(): ReadonlySet<number> | undefined {
+    if (!this.hadToolCalls || !this.profile.toolCallEnv) return new Set()
+    try {
+      return existingPids()
+    } catch {
+      this.log?.warn('cannot identify earlier commands', { agent: this.profile.kind })
+      return undefined
+    }
   }
 
   cancel(): void {
@@ -230,12 +250,15 @@ class AcpSession implements DriverSession {
   }
 
   private async shutDown(): Promise<void> {
+    // 适配器先出了事的话，留下的命令由 reportLoss 结束
+    const turn = this.losing ? undefined : this.turn
     for (const pending of this.approvals.values()) pending.respond(CANCELLED)
     this.approvals.clear()
     // 适配器先出了事的话，等剩下的输出和 error 都发完，这之前不能掐断连接
     await this.losing
     await this.connection.answersSent()
     await this.connection.close()
+    await this.endCommands(turn)
     this.events.end()
   }
 
@@ -253,29 +276,65 @@ class AcpSession implements DriverSession {
       return
     }
     if (!this.turn && !this.replay && TURN_ONLY.has(kind)) return
+    // 只看开始的这一条：后面的更新可能是之前的回合特意留在后台的
+    if (kind === 'tool_call' && isRecord(update)) this.noteToolCall(update)
+    // 只收到更新也可能有留下的服务，下一回合开始前要记下进程号。
+    if (kind === 'tool_call_update' && this.turn) this.hadToolCalls = true
     this.emit(this.translator.update(update))
   }
 
-  private adapterLost(): void {
+  private noteToolCall({ toolCallId }: Record<string, unknown>): void {
+    // 空的等于没有编号，翻译时也不认
+    if (!this.turn || typeof toolCallId !== 'string' || !toolCallId) return
+    this.hadToolCalls = true
+    this.turn.toolCalls.add(toolCallId)
+  }
+
+  /** `cliGone`：只是 CLI 没了，适配器还在 */
+  private adapterLost(cliGone?: string): void {
     if (this.lost.signal.aborted || this.closing) return
     this.lost.abort()
     this.withdrawAll()
-    this.losing = this.reportLoss()
+    this.losing = this.reportLoss(cliGone)
   }
 
-  private async reportLoss(): Promise<void> {
+  private async reportLoss(cliGone: string | undefined): Promise<void> {
     // 进程先退出的话，管道里剩下的话都读完连接才会断
-    await this.connection.disconnected()
+    if (cliGone === undefined) await this.connection.disconnected()
     // 连接也可能是单方面断的（比如一条消息超过 32 MiB），这时进程还在
     const reason = await this.connection.stopProcess()
-    this.emit([{ type: 'error', code: 'adapter_exited', message: `adapter exited (${reason})` }])
+    // 剩下的话里可能有回合的应答，到这里还没有的才是没结束
+    await this.endCommands(this.turn)
+    const message = cliGone ?? `adapter exited (${reason})`
+    this.emit([{ type: 'error', code: 'adapter_exited', message }])
     this.events.end()
   }
 
+  /** 适配器已经没了，结束这个回合留下来的命令。不会抛出错误：会话总要能报告、能关掉 */
+  private async endCommands(turn: Turn | undefined): Promise<void> {
+    const { kind, toolCallEnv } = this.profile
+    if (!turn?.before || toolCallEnv === undefined || turn.toolCalls.size === 0) return
+    try {
+      const count = await endLeftovers(
+        this.connection.marker,
+        toolCallEnv,
+        turn.toolCalls,
+        turn.before,
+      )
+      if (count > 0) this.log?.warn('commands left running', { agent: kind, count })
+    } catch {
+      this.log?.warn('cannot search for commands left running', { agent: kind })
+    }
+  }
+
   private finishTurn(result: TurnResult): void {
+    const events = this.translator.turnEnd(result)
+    // 关闭的时候回合正好做完了：还在跑的是特意留在后台的
+    const completed = events.some((e) => e.type === 'turn_end' && e.reason === 'completed')
+    if (completed) this.turn?.toolCalls.clear()
     this.turn = undefined
     this.withdrawAll()
-    this.emit(this.translator.turnEnd(result))
+    this.emit(events)
   }
 
   private askPermission(params: unknown, signal: AbortSignal): Promise<PermissionResponse> {
@@ -283,6 +342,7 @@ class AcpSession implements DriverSession {
     if (!this.turn || this.turn.cancelled || this.lost.signal.aborted || this.closing) {
       return Promise.resolve(CANCELLED)
     }
+    if (isRecord(params) && isRecord(params.toolCall)) this.noteToolCall(params.toolCall)
     const { events, shown } = this.translator.approval(params)
     const approvalNativeId = `approval-${++this.approvalCount}`
     this.emit(events)
@@ -366,7 +426,7 @@ export function createAcpDriver(
       }
       await checkCli(profile, versionMs)
       signal?.throwIfAborted()
-      const session = new AcpSession(profile, cwd, responseMs)
+      const session = new AcpSession(profile, cwd, responseMs, opts.log)
       await session.start({
         cwd,
         ...(nativeSessionId !== undefined && { nativeSessionId }),

@@ -136,7 +136,7 @@ func TestState_Running_IsWaitedForAndNotSentAgain(t *testing.T) {
 func TestState_UnseenInTime_IsSentAgainWithTheSameID(t *testing.T) {
 	s := newSite(t, commands.Options{})
 	asked := []string{}
-	s.commands.BeforeResend(protocol.CommandKindPrompt, func(_ context.Context, _ *store.Tx, c dbgen.Command) (bool, error) {
+	s.commands.BeforeResend(protocol.CommandKindPrompt, func(_ context.Context, _ *store.Tx, c *dbgen.Command) (bool, error) {
 		asked = append(asked, c.ID)
 		assert.Contains(t, string(c.Params), text)
 		return true, nil
@@ -198,7 +198,7 @@ func assertUndelivered(t *testing.T, s *site, id string, calls *finishes) {
 func TestState_UnseenAfterTheDeadline_IsUndelivered(t *testing.T) {
 	s := newSite(t, commands.Options{})
 	calls := s.finishes(protocol.CommandKindPrompt)
-	s.commands.BeforeResend(protocol.CommandKindPrompt, func(context.Context, *store.Tx, dbgen.Command) (bool, error) {
+	s.commands.BeforeResend(protocol.CommandKindPrompt, func(context.Context, *store.Tx, *dbgen.Command) (bool, error) {
 		t.Error("asked in vain")
 		return true, nil
 	})
@@ -212,7 +212,7 @@ func TestState_UnseenAfterTheDeadline_IsUndelivered(t *testing.T) {
 func TestState_NotWantedAnyMore_IsUndelivered(t *testing.T) {
 	s := newSite(t, commands.Options{})
 	calls := s.finishes(protocol.CommandKindPrompt)
-	s.commands.BeforeResend(protocol.CommandKindPrompt, func(context.Context, *store.Tx, dbgen.Command) (bool, error) {
+	s.commands.BeforeResend(protocol.CommandKindPrompt, func(context.Context, *store.Tx, *dbgen.Command) (bool, error) {
 		return false, nil
 	})
 	id := s.createPrompt()
@@ -224,7 +224,7 @@ func TestState_NotWantedAnyMore_IsUndelivered(t *testing.T) {
 func TestState_CannotBeDecided_StaysUnknown(t *testing.T) {
 	s := newSite(t, commands.Options{})
 	broken := assert.AnError
-	s.commands.BeforeResend(protocol.CommandKindPrompt, func(context.Context, *store.Tx, dbgen.Command) (bool, error) {
+	s.commands.BeforeResend(protocol.CommandKindPrompt, func(context.Context, *store.Tx, *dbgen.Command) (bool, error) {
 		return false, broken
 	})
 	id := s.createPrompt()
@@ -246,7 +246,7 @@ func TestState_CannotBeDecided_StaysUnknown(t *testing.T) {
 func TestState_UnseenButInTheQueue_IsLeftAlone(t *testing.T) {
 	s := newSite(t, commands.Options{})
 	calls := s.finishes(protocol.CommandKindPrompt)
-	s.commands.BeforeResend(protocol.CommandKindPrompt, func(context.Context, *store.Tx, dbgen.Command) (bool, error) {
+	s.commands.BeforeResend(protocol.CommandKindPrompt, func(context.Context, *store.Tx, *dbgen.Command) (bool, error) {
 		return false, nil
 	})
 	s.reconnect()
@@ -376,7 +376,7 @@ func TestState_CreatorIsLate_DoesNotSendWhatIsUndelivered(t *testing.T) {
 func TestState_CreatorGoesOnWhileItIsDecided_DoesNotSend(t *testing.T) {
 	s := newSite(t, commands.Options{})
 	id, proceed := s.createLater()
-	s.commands.BeforeResend(protocol.CommandKindCheckDir, func(context.Context, *store.Tx, dbgen.Command) (bool, error) {
+	s.commands.BeforeResend(protocol.CommandKindCheckDir, func(context.Context, *store.Tx, *dbgen.Command) (bool, error) {
 		proceed()
 		return false, nil
 	})

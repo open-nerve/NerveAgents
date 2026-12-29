@@ -1,0 +1,9 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node"],
+    // 引用的 edge/test 里用到 tsup，见 edge/tsconfig.json
+    "skipLibCheck": true
+  },
+  "include": ["helpers", "sync", "vitest.config.ts"]
+}

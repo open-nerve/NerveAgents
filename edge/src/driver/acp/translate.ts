@@ -1,8 +1,10 @@
 // 把 ACP 的更新翻成我们的事件。这里不碰连接和进程，只记自己攒下的状态。
 // 传进来的是线路上的原样数据，每个字段都先检查再用：不认识的东西忽略，不报错
 import { randomUUID } from 'node:crypto'
+import { constants } from 'node:os'
 import { RequestError } from '@agentclientprotocol/sdk'
 import type { ApprovalDetail, ApprovalOption, Usage } from '@nerveagents/protocol'
+import { segmentId } from '../segments.js'
 import type { ActivityStatus, DriverEvent } from '../types.js'
 
 type Diff = NonNullable<ApprovalDetail['diffs']>[number]
@@ -38,9 +40,27 @@ const MESSAGE_LIMIT = 500
 // 长度都有上限，很长的文字里找起来也不会慢
 const EMAIL = /[^\s@<>()[\]{}"`,;:=/\\]{1,64}@[\p{L}\p{N}_-]{1,63}(?:\.[\p{L}\p{N}_-]{1,63})+/gu
 
+// Codex 的适配器用它表示 CLI 没了，自己还在
+const CLI_GONE = 1001
+
+/** 是不是 CLI 没了，是的话说它怎么没的。适配器的说明里带着 CLI 的错误输出，不用 */
+export function cliExit(error: unknown): string | undefined {
+  if (!(error instanceof RequestError) || error.code !== CLI_GONE) return undefined
+  const { signal, exitCode } = isRecord(error.data) ? error.data : {}
+  const known = typeof signal === 'string' && Object.hasOwn(constants.signals, signal)
+  const how = known
+    ? `signal ${signal}`
+    : Number.isInteger(exitCode)
+      ? `code ${exitCode}`
+      : 'unknown'
+  return `agent CLI exited (${how})`
+}
+
 /** agent 报错时给用户看的说明。里面可能带账号邮箱，换掉之后才能截断 */
 export function agentText(error: unknown): string {
   if (!(error instanceof Error)) return 'request failed'
+  const gone = cliExit(error)
+  if (gone !== undefined) return gone
   const data = error instanceof RequestError && isRecord(error.data) ? error.data : {}
   // 官方库把原因放在 details，Codex 的适配器在回合失败时放在 message。空的等于没有
   const reason = text(data.details) || text(data.message)
@@ -336,7 +356,7 @@ export class Translator {
     const base = messageId ?? `edge-${randomUUID()}`
     const segment = (this.segments.get(base) ?? 0) + 1
     this.segments.set(base, segment)
-    const id = segment === 1 ? base : `${base}#${segment}`
+    const id = segmentId(base, segment)
     this.message = { base, id, unnamed: messageId === undefined }
     return this.message
   }

@@ -18,6 +18,7 @@ import {
   createSessionManager,
   type RecordSink,
   type SessionManager,
+  type SessionManagerDeps,
 } from '../../src/session/session-manager.js'
 import { openRunningTurns, type RunningTurns } from '../../src/store/running-turns.js'
 import { openSpool } from '../../src/store/spool.js'
@@ -63,6 +64,8 @@ export function manualClock() {
   return {
     ...clock,
     armed,
+    /** 还有几个定时器 */
+    pending: () => timers.length,
     /** 等到有一个这么长的定时器 */
     untilArmed: (ms: number) => vi.waitFor(() => expect(armed(ms)).toBeGreaterThan(0), slow),
     advance(ms: number) {
@@ -87,6 +90,8 @@ type Options = {
   records?: (spool: RecordSink) => RecordSink
   marks?: (marks: RunningTurns) => RunningTurns
   driver?: (driver: AgentDriver) => AgentDriver
+  /** 不给的话，什么目录都能用 */
+  checkDir?: SessionManagerDeps['checkDir']
 }
 
 type Info = { title?: string; options?: SessionOptions }
@@ -123,6 +128,7 @@ export async function start(scenario: Scenario = {}, opts: Options = {}) {
   const base = createAcpDriver(profileOf(f))
   const manager = createSessionManager({
     drivers: { codex: watched(opts.driver?.(base) ?? base, opened) },
+    checkDir: opts.checkDir ?? ((path) => Promise.resolve({ resolvedPath: path })),
     records: opts.records?.(spool) ?? spool,
     runningTurns: opts.marks?.(marks) ?? marks,
     // 交出去的都要合协议

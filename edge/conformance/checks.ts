@@ -2,22 +2,29 @@
 // 只用最低的强度和只读档：命令和改动都要先经过我们同意，而我们只同意自己要的
 import { existsSync, readFileSync } from 'node:fs'
 import { readdir, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import process from 'node:process'
 import type { AgentKind, ChosenOptions, FileDiff, OptionChoice } from '@nerveagents/protocol'
+import { systemClock } from '../src/clock.js'
 import type { AgentDriver, DriverEvent } from '../src/driver/types.js'
-import { EdgeError } from '../src/errors.js'
-import { hashPrompt } from '../src/store/running-turns.js'
+import { parseSegmentId, segmentId } from '../src/driver/segments.js'
+import { codeOf, EdgeError } from '../src/errors.js'
+import { recover } from '../src/recovery.js'
+import { openCommandStore } from '../src/store/commands.js'
+import { hashPrompt, openRunningTurns, type TurnMark } from '../src/store/running-turns.js'
+import { openSpool } from '../src/store/spool.js'
 import {
   expect,
   ModeNotFound,
   NotDone,
+  SESSION,
   stillRunning,
   within,
   type Bench,
   type Chat,
   type Process,
 } from './harness.js'
+import { startProgram } from './program.js'
 
 const SHORT_MS = 10_000
 const LONG_COMMAND = 'sleep 120'
@@ -25,6 +32,8 @@ const LONG_COMMAND = 'sleep 120'
 const EXACT_TEXT = '\n  Answer with the single word: ok\r\n\t（好的 🙂）  \n\n'
 /** 每次改动都要问的那一档，各家的编号不同 */
 const READ_ONLY: Record<AgentKind, string> = { codex: 'read-only' }
+/** 适配器起的 CLI 进程，命令行里有这个 */
+const CLI: Record<AgentKind, string> = { codex: 'app-server' }
 /** 会显示账号或者改登录状态的命令 */
 const ACCOUNT_COMMANDS: Record<AgentKind, string[]> = { codex: ['status', 'logout'] }
 
@@ -429,6 +438,141 @@ async function killedAdapter(bench: Bench): Promise<void> {
   await complete(chat, 'Do not run anything. Answer with the single word: ok')
 }
 
+async function killedCli(bench: Bench): Promise<void> {
+  const chat = await carefulChat(bench)
+  // 在沙箱外面，由一个 shell 带着，和真实的构建一样：CLI 没了它还在，结束适配器也够不着
+  const command = `touch running.txt && ${LONG_COMMAND} && echo done`
+  const { turnId, approval } = await askForCommand(chat, command)
+  await approval.allow()
+  const running = await bench.until('the command runs below a shell', SHORT_MS, () => {
+    const all = bench.processes()
+    const child = all.find((p) => p.command === LONG_COMMAND)
+    const shell = all.find((p) => p.pid === child?.parent && p.command.includes('echo done'))
+    return child && shell && [shell, child]
+  })
+  // 取选项的那个适配器也收拾完，剩下的才是这个会话的
+  await bench.driver.close()
+  const [adapter] = bench.processes().filter((p) => p.parent === process.pid)
+  const [cli, ...more] = bench
+    .processes()
+    .filter((p) => p.parent === adapter?.pid && p.command.includes(CLI[bench.agent]))
+  expect(cli && more.length === 0, 'one CLI is running below the adapter')
+  process.kill(cli.pid, 'SIGKILL')
+  await within('the turn ends soon after a kill', SHORT_MS, chat.end(turnId, 'interrupted'))
+  const left = [...stillRunning(running), ...(chat.leftAtEnd.get(turnId) ?? [])]
+  expect(noProcess(left), 'no process is left when the end is recorded')
+  const [notice] = chat.records(turnId, 'notice')
+  expect(
+    notice?.body.message === 'agent CLI exited (signal SIGKILL)',
+    'the notice tells why, in our own words',
+  )
+  await complete(chat, 'Do not run anything. Answer with the single word: ok')
+}
+
+async function killedEdge(bench: Bench): Promise<void> {
+  const program = await startProgram(bench)
+  const chat = await bench.chat({ manager: program.manager })
+  chat.chosen = await careful(bench)
+  const turnId = await startLongCommand(bench, chat)
+  const { text } = chat.sent.at(-1)!
+  const said = () =>
+    chat.records(turnId, 'agent_message').map((r): Said => [r.nativeId, r.body.text])
+  const before = said()
+  expect(program.isMarked(SESSION), 'the running turn has a mark')
+
+  const startedAt = performance.now()
+  await program.restart()
+  // 上一个适配器可能还占着会话，恢复最多等它 15 秒
+  await within('the turn ends soon after a restart', 40_000, chat.end(turnId, 'interrupted'))
+  bench.note(`recovered in ${((performance.now() - startedAt) / 1000).toFixed(1)} s`)
+  expect(chat.records(turnId, 'notice').length === 0, 'the session could be read again')
+  expect(
+    JSON.stringify(said().slice(0, before.length)) === JSON.stringify(before),
+    'what was said before the kill is kept as it was',
+  )
+  await bench.until('the mark is cleared', SHORT_MS, () => !program.isMarked(SESSION) || undefined)
+  await complete(chat, 'Do not run anything. Answer with the single word: ok')
+  await chat.stop()
+  expect(noProcess(bench.processes()), 'no process is left after stopping')
+
+  // 要是标记里一句都没来得及记下，从重放里找回来的也是一样的。第一条只记了一半，就接着往后记
+  const again = join(dirname(bench.dir), 'again')
+  const promptHash = hashPrompt(text)
+  const turn = { turnId, cwd: bench.dir, nativeSessionId: chat.nativeSessionId, promptHash }
+  const original = whole(said())
+  const check = (messages: Said[]) =>
+    expect(JSON.stringify(whole(messages)) === JSON.stringify(original), SAME)
+  check(await recovered(bench, join(again, 'none'), turn))
+  const [first] = original
+  if (!first) return bench.note('nothing was said, so no message was split')
+  const [base, textOfFirst] = first
+  const letters = [...textOfFirst]
+  const at = letters.length >> 1
+  const half: Said = [segmentId(base, 1), letters.slice(0, at).join('')]
+  if (!half[1].trim() || !letters.slice(at).join('').trim())
+    return bench.note('the first message was too short to split')
+  const rest = await recovered(bench, join(again, 'half'), turn, half)
+  check(rest)
+  // CLI 重放时可以合并或拆开原文。第一段须原样补发，余文用新的编号。
+  const pieces = rest.filter(([id]) => parseSegmentId(id).base === base)
+  expect(
+    pieces.length > 1 &&
+      pieces[0]![0] === half[0] &&
+      pieces[0]![1] === half[1] &&
+      new Set(pieces.map(([id]) => id)).size === pieces.length,
+    'the rest of a split message has a separate id',
+  )
+}
+
+type Said = [nativeId: string, text: string]
+const SAME = 'the replay has the same messages of this turn, and only them'
+
+/** 各条消息的整条文字，不管分成了几段 */
+function whole(said: Said[]): Said[] {
+  const texts = new Map<string, string>()
+  for (const [nativeId, text] of said) {
+    const { base } = parseSegmentId(nativeId)
+    texts.set(base, (texts.get(base) ?? '') + text)
+  }
+  return [...texts]
+}
+
+/** 只凭标记恢复这个回合，返回补记的消息。`marked` 是标记里已经有的一条 */
+async function recovered(
+  bench: Bench,
+  dir: string,
+  turn: Pick<TurnMark, 'turnId' | 'cwd' | 'nativeSessionId' | 'promptHash'>,
+  marked?: Said,
+): Promise<Said[]> {
+  const runningTurns = await openRunningTurns(join(dir, 'turns'))
+  const spool = await openSpool(join(dir, 'spool'))
+  await runningTurns.mark(SESSION, { ...turn, agent: bench.agent, options: {}, lastSeq: 0 })
+  if (marked) await runningTurns.addNativeId(SESSION, ...marked)
+  await recover({
+    drivers: { [bench.agent]: bench.driver },
+    runningTurns,
+    spool,
+    commands: await openCommandStore(join(dir, 'commands')),
+    checkDir: (path) => Promise.resolve({ resolvedPath: path }),
+    clock: systemClock,
+    log: { info() {}, warn() {}, error() {} },
+  })
+  return spool
+    .pending(SESSION)
+    .flatMap((r): Said[] => (r.kind === 'agent_message' ? [[r.nativeId, r.body.text]] : []))
+}
+
+async function inUse(bench: Bench): Promise<void> {
+  const chat = await carefulChat(bench)
+  await complete(chat, 'Answer with the single word: ok')
+  const input = { cwd: bench.dir, nativeSessionId: chat.nativeSessionId }
+  const refused = await bench.driver.open(input).then(() => 'opened', codeOf)
+  expect(refused === 'session_in_use', `a second client is refused as in use, not ${refused}`)
+  await chat.stop()
+  const session = await bench.driver.open(input)
+  await session.close()
+}
+
 export const checks: Check[] = [
   { name: 'detect', run: detect },
   { name: 'list-options', run: listOptions },
@@ -442,4 +586,7 @@ export const checks: Check[] = [
   { name: 'replay', run: replayedHistory },
   { name: 'idle-and-resume', run: idleAndResume },
   { name: 'killed-adapter', run: killedAdapter },
+  { name: 'killed-cli', run: killedCli },
+  { name: 'killed-edge', run: killedEdge },
+  { name: 'in-use', run: inUse },
 ]
