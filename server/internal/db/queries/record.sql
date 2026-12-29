@@ -16,10 +16,17 @@ WHERE r.id = ANY(@ids::bigint[]) AND r.kind <> 'approval_resolved' ORDER BY r.id
 
 -- The next two find those of the records nearest to a certain one that the timeline
 -- shows, in the order of their distance from it, without their content.
+--
+-- The session is a range from itself to itself, and comes first in the order. So only
+-- record_by_session has that order. With "session_id =" the primary key has it too, and
+-- PostgreSQL takes it for a large session: if the records of that are old, it then goes
+-- through all later ones of the other sessions first.
 -- name: ListRecordSizesBefore :many
 SELECT id, body_size FROM record
-WHERE session_id = @session_id AND id < @id AND kind <> 'approval_resolved' ORDER BY id DESC LIMIT @max;
+WHERE session_id >= @session_id AND session_id <= @session_id AND id < @id AND kind <> 'approval_resolved'
+ORDER BY session_id DESC, id DESC LIMIT @max;
 
 -- name: ListRecordSizesAfter :many
 SELECT id, body_size FROM record
-WHERE session_id = @session_id AND id > @id AND kind <> 'approval_resolved' ORDER BY id LIMIT @max;
+WHERE session_id >= @session_id AND session_id <= @session_id AND id > @id AND kind <> 'approval_resolved'
+ORDER BY session_id, id LIMIT @max;

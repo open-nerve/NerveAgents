@@ -48,7 +48,8 @@ func (q *Queries) CreateRecord(ctx context.Context, arg CreateRecordParams) (int
 
 const listRecordSizesAfter = `-- name: ListRecordSizesAfter :many
 SELECT id, body_size FROM record
-WHERE session_id = $1 AND id > $2 AND kind <> 'approval_resolved' ORDER BY id LIMIT $3
+WHERE session_id >= $1 AND session_id <= $1 AND id > $2 AND kind <> 'approval_resolved'
+ORDER BY session_id, id LIMIT $3
 `
 
 type ListRecordSizesAfterParams struct {
@@ -84,7 +85,8 @@ func (q *Queries) ListRecordSizesAfter(ctx context.Context, arg ListRecordSizesA
 
 const listRecordSizesBefore = `-- name: ListRecordSizesBefore :many
 SELECT id, body_size FROM record
-WHERE session_id = $1 AND id < $2 AND kind <> 'approval_resolved' ORDER BY id DESC LIMIT $3
+WHERE session_id >= $1 AND session_id <= $1 AND id < $2 AND kind <> 'approval_resolved'
+ORDER BY session_id DESC, id DESC LIMIT $3
 `
 
 type ListRecordSizesBeforeParams struct {
@@ -100,6 +102,11 @@ type ListRecordSizesBeforeRow struct {
 
 // The next two find those of the records nearest to a certain one that the timeline
 // shows, in the order of their distance from it, without their content.
+//
+// The session is a range from itself to itself, and comes first in the order. So only
+// record_by_session has that order. With "session_id =" the primary key has it too, and
+// PostgreSQL takes it for a large session: if the records of that are old, it then goes
+// through all later ones of the other sessions first.
 func (q *Queries) ListRecordSizesBefore(ctx context.Context, arg ListRecordSizesBeforeParams) ([]ListRecordSizesBeforeRow, error) {
 	rows, err := q.db.Query(ctx, listRecordSizesBefore, arg.SessionID, arg.ID, arg.Max)
 	if err != nil {
