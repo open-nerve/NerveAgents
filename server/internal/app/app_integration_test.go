@@ -109,7 +109,7 @@ func TestRouter_GuardsTheRoutesOfTheWebPageOnly(t *testing.T) {
 	a := newApp(t, "https://na.example")
 	ok := func(w http.ResponseWriter, r *http.Request) { httpx.WriteJSON(w, 200, auth.WebSessionID(r.Context())) }
 	h := newRouter(routing{
-		around: a.track, health: http.NotFound, account: a.auth, pages: http.NotFoundHandler(),
+		around: a.track, reads: time.Minute, health: http.NotFound, account: a.auth, pages: http.NotFoundHandler(),
 		webRoutes: func(r chi.Router) {
 			r.Get("/things", ok)
 			r.Post("/things", ok)

@@ -33,6 +33,7 @@ type Service struct {
 	publicURL string
 	now       func() time.Time
 	machines  *machines.Service
+	timeout   time.Duration // how long a change may take
 
 	refused logsafe.Limit // for the codes that do not work, which anybody can try
 }
@@ -40,7 +41,7 @@ type Service struct {
 // New returns a Service for the server that machines reach at publicURL, a valid
 // NA_PUBLIC_URL without a trailing slash.
 func New(st *store.Store, publicURL string, now func() time.Time, machines *machines.Service) *Service {
-	return &Service{store: st, publicURL: publicURL, now: now, machines: machines}
+	return &Service{store: st, publicURL: publicURL, now: now, machines: machines, timeout: 10 * time.Second}
 }
 
 // Create makes a new code. Its text is only in the answer.
@@ -48,6 +49,8 @@ func (s *Service) Create(ctx context.Context) (protocol.CreatedEnrollCode, error
 	code, hash := ids.Secret()
 	id, now := ids.New(), s.now()
 	expiresAt := now.Add(codeLifetime)
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
 	err := s.store.Tx(ctx, func(tx *store.Tx) error {
 		if err := tx.DeleteOldEnrollCodes(ctx, now.Add(-listed)); err != nil {
 			return fmt.Errorf("remove old codes: %w", err)
@@ -99,6 +102,8 @@ func (s *Service) Revoke(ctx context.Context, id string) error {
 		return refusal(protocol.ErrorCodeEnrollCodeInvalid)
 	}
 	now := s.now()
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
 	// Outside a transaction, nobody would find out what has become of it if the answer of
 	// the database got lost.
 	return s.store.Tx(ctx, func(tx *store.Tx) error {
@@ -132,6 +137,8 @@ func (s *Service) Redeem(ctx context.Context, req protocol.EnrollRequest) (proto
 
 func (s *Service) redeem(ctx context.Context, req protocol.EnrollRequest) (protocol.EnrollResponse, error) {
 	hash, now := ids.Hash(req.Code), s.now()
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
 	var response protocol.EnrollResponse
 	err := s.store.Tx(ctx, func(tx *store.Tx) error {
 		id, err := tx.UseEnrollCode(ctx, dbgen.UseEnrollCodeParams{CodeHash: hash, Now: now})

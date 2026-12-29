@@ -39,6 +39,7 @@ type Service struct {
 
 	refusedSignIns, refusedChanges refusals
 
+	readTimeout  time.Duration // for looking for a login, or the password
 	writeTimeout time.Duration // see endLogins
 }
 
@@ -59,7 +60,7 @@ func New(st *store.Store, publicURL, version string, now func() time.Time) *Serv
 		passwords: newHasher(),
 		failures:  newLimiter(now),
 
-		writeTimeout: 10 * time.Second,
+		readTimeout: 10 * time.Second, writeTimeout: 10 * time.Second,
 	}
 }
 
@@ -211,6 +212,8 @@ func (s *Service) replacePassword(ctx context.Context, oldHash, password, keepWe
 // findLogin returns the id of the login with this token, or "" if there is none
 // or it has expired. If renewed is true, it has 30 days from now on again.
 func (s *Service) findLogin(ctx context.Context, token string) (webSessionID string, renewed bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, s.readTimeout)
+	defer cancel()
 	now := s.now()
 	login, err := s.store.Read().FindWebSession(ctx, dbgen.FindWebSessionParams{TokenHash: ids.Hash(token), Now: now})
 	if errors.Is(err, pgx.ErrNoRows) {

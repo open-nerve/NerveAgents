@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -88,6 +89,19 @@ func TestOpen_MalformedURL_ErrorHidesPasswordFragments(t *testing.T) { // 重点
 
 // Each removal holds a connection for as long as it takes to delete a history. The
 // driver itself would allow only 4 on a small server.
+// While an attempt goes on, it takes one of the connections that the pool can have.
+func TestOpen_AnAttemptToConnect_EndsAfterFiveSecondsOrWhatTheURLSays(t *testing.T) {
+	url := testutil.EmptyDB(t)
+	for given, want := range map[string]time.Duration{
+		url: 5 * time.Second, url + "&connect_timeout=2": 2 * time.Second, url + "&connect_timeout=60": time.Minute,
+	} {
+		pool, err := db.Open(t.Context(), given)
+		require.NoError(t, err, given)
+		assert.Equal(t, want, pool.Config().ConnConfig.ConnectTimeout, given)
+		pool.Close()
+	}
+}
+
 func TestOpen_NumberOfConnections(t *testing.T) {
 	url := testutil.EmptyDB(t)
 	config, err := pgx.ParseConfig(url)

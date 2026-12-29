@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"syscall"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -17,6 +18,12 @@ import (
 // long history has a connection for minutes, and the default of the driver is the
 // number of processors, or 4.
 const maxConns = 20
+
+// connectTimeout is how long an attempt to connect may take if the URL does not say
+// connect_timeout. With the 2 minutes of the driver, a database that was frozen for a
+// moment would be missed for much longer: each attempt takes one of the connections that
+// the pool can have.
+const connectTimeout = 5 * time.Second
 
 // Open returns a pool for the database at url, after checking that the database
 // answers. Its errors never quote url or the driver's messages: with a password
@@ -38,8 +45,8 @@ func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-// poolConfig is pgxpool.ParseConfig with another default for the number of
-// connections.
+// poolConfig is pgxpool.ParseConfig with other defaults for the number of connections and
+// for the time that it takes to connect.
 func poolConfig(url string) (*pgxpool.Config, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
@@ -52,6 +59,9 @@ func poolConfig(url string) (*pgxpool.Config, error) {
 	}
 	if _, given := plain.RuntimeParams["pool_max_conns"]; !given {
 		cfg.MaxConns = maxConns
+	}
+	if cfg.ConnConfig.ConnectTimeout == 0 {
+		cfg.ConnConfig.ConnectTimeout = connectTimeout
 	}
 	return cfg, nil
 }

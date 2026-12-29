@@ -27,5 +27,8 @@ func (s *Service) CountedFailures() int {
 	return total
 }
 
+// SetReadTimeout changes how long it may take to look for a login or the password.
+func (s *Service) SetReadTimeout(limit time.Duration) { s.readTimeout = limit }
+
 // SetWriteTimeout changes how long a change to the logins may take.
 func (s *Service) SetWriteTimeout(limit time.Duration) { s.writeTimeout = limit }

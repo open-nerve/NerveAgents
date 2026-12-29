@@ -311,6 +311,25 @@ func TestRevoke_TheDatabaseIsLostDuringTheCommit(t *testing.T) {
 	}
 }
 
+func TestChanges_TheDatabaseDoesNotAnswer_AreGivenUp(t *testing.T) {
+	s := newSite(t, publicURL)
+	code := s.create()
+	var line testutil.Line
+	service := enroll.New(store.New(line.Pool(t, s.pool, 2), s.recorder), publicURL, s.clock, s.machines)
+	service.SetTimeout(50 * time.Millisecond)
+	line.Hold()
+	defer line.Release()
+	for what, change := range map[string]func(context.Context) error{
+		"create": func(ctx context.Context) error { _, err := service.Create(ctx); return err },
+		"revoke": func(ctx context.Context) error { return service.Revoke(ctx, code.ID) },
+		"redeem": func(ctx context.Context) error { _, err := service.Redeem(ctx, request(code.Code)); return err },
+	} {
+		done := make(chan error, 1)
+		go func() { done <- change(t.Context()) }()
+		assert.ErrorIs(t, testutil.Receive(t, what, done), context.DeadlineExceeded)
+	}
+}
+
 func TestList_TheCodesOfTheLastDay_NewestFirst(t *testing.T) {
 	s := newSite(t, publicURL)
 	assert.JSONEq(t, `{"items":[]}`, s.send("GET", "/enroll-codes", "").Body.String())

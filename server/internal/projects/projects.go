@@ -218,7 +218,10 @@ func (s *Service) Rename(ctx context.Context, id, name string) (protocol.Project
 // Options returns what a new session in the project can choose from, as the agent
 // says at this moment. The errors for the user are those of commands.Run.
 func (s *Service) Options(ctx context.Context, id string, agent protocol.AgentKind) (protocol.SessionOptions, error) {
-	project, err := s.Get(ctx, id)
+	// The time that the machine takes does not count.
+	reading, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	project, err := s.Get(reading, id)
 	if err != nil {
 		return protocol.SessionOptions{}, err
 	}

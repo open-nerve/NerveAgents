@@ -396,6 +396,19 @@ func TestRoutes_DatabaseFails_IsNotNotFound(t *testing.T) {
 	testutil.RequireError(t, s.Send("GET", "/projects/"+project.ID+"/options?agent=codex", ""), 500, protocol.ErrorCodeInternal)
 }
 
+// The pages have no limit for this request, as the machine may take its time.
+func TestOptions_TheDatabaseDoesNotAnswer_AreGivenUp(t *testing.T) {
+	pool := testutil.NewDB(t)
+	var line testutil.Line
+	s := newSiteOn(t, pool, line.Pool(t, pool, 2), commands.Options{}, sessions.Options{})
+	project := s.project("/a")
+	s.projects.SetTimeout(50 * time.Millisecond)
+	line.Hold()
+	defer line.Release()
+	answer := s.Sending("GET", "/projects/"+project.ID+"/options?agent=codex", "")
+	testutil.RequireError(t, testutil.Receive(t, "the options", answer), 500, protocol.ErrorCodeInternal)
+}
+
 func TestOptions_AreWhatTheAgentSaysNow(t *testing.T) {
 	s := newSite(t)
 	project := s.project("/secret/a")

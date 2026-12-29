@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -106,7 +107,9 @@ func (s *Service) me() protocol.Me {
 // to try a password has to go through here, as it limits the guessing.
 func (s *Service) checkPassword(w http.ResponseWriter, r *http.Request, password string) (hash string, err error) {
 	// Needed first: it is the key that tells valid device cookies from made up ones.
-	hash, err = s.store.Read().GetPasswordHash(r.Context())
+	reading, cancel := context.WithTimeout(r.Context(), s.readTimeout)
+	defer cancel()
+	hash, err = s.store.Read().GetPasswordHash(reading)
 	if err != nil {
 		return "", fmt.Errorf("read the account: %w", err)
 	}

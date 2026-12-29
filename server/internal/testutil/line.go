@@ -23,6 +23,7 @@ type Line struct {
 	mu       sync.Mutex
 	conns    map[*LineConn]struct{}
 	cut      bool
+	held     bool
 	refused  int
 	atCommit func(*LineConn) // or nil
 }
@@ -66,6 +67,26 @@ func (l *Line) Repair() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.cut = false
+}
+
+// Hold has the other side fall silent, like a program that is frozen: connections can be
+// opened, and nothing that is sent gets an answer. That is so until Release.
+func (l *Line) Hold() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.held = true
+}
+
+// Release has the other side go on, with what was sent meanwhile on the connections that
+// are still open.
+func (l *Line) Release() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.held = false
+	for c := range l.conns {
+		_, _ = c.Conn.Write(c.waiting) // if it fails, so does the next read
+		c.waiting = nil
+	}
 }
 
 // Carry has all connections of a pool with this configuration go over the line.
@@ -134,8 +155,9 @@ func (l *Line) BreakAtCommit(carriedOut, stays bool) {
 // LineConn is a connection over a Line.
 type LineConn struct {
 	net.Conn
-	line *Line
-	deaf atomic.Bool
+	line    *Line
+	deaf    atomic.Bool
+	waiting []byte // what was sent while the line was held, guarded by its mutex
 }
 
 // LoseAnswer has the connection break when the next answer comes, which is lost.
@@ -151,6 +173,15 @@ func (c *LineConn) Write(b []byte) (int, error) {
 		if fn != nil {
 			fn(c)
 		}
+	}
+	c.line.mu.Lock()
+	held := c.line.held
+	if held {
+		c.waiting = append(c.waiting, b...)
+	}
+	c.line.mu.Unlock()
+	if held {
+		return len(b), nil
 	}
 	return c.Conn.Write(b)
 }

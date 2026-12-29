@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -46,6 +47,7 @@ type limits struct {
 	sweeps    time.Duration // between two sweeps
 	connected time.Duration // for a machine that has just connected to be put in order, less than edgegw.Options.PongTimeout
 	callback  time.Duration // for those callbacks of the gateway that have no limit of their own
+	reads     time.Duration // for the GET requests of the pages, see limitReads
 	grace     time.Duration // for what is going on when the server stops, before it is cut off
 	answer    time.Duration // after that, for a client to take its answer
 	commit    time.Duration // for a commit, and then once more for finding out what has become of it
@@ -56,7 +58,7 @@ type limits struct {
 
 func defaults() limits {
 	return limits{
-		sweeps: time.Hour, connected: 25 * time.Second, callback: 10 * time.Second,
+		sweeps: time.Hour, connected: 25 * time.Second, callback: 10 * time.Second, reads: 10 * time.Second,
 		grace: 5 * time.Second, answer: 5 * time.Second, commit: 10 * time.Second,
 	}
 }
@@ -153,6 +155,7 @@ func start(ctx context.Context, d Deps, l limits) (*App, error) {
 	a.handler = newRouter(routing{
 		base:   config.BasePath(d.Config.PublicURL),
 		around: a.track,
+		reads:  l.reads,
 		health: httpapi.Health(d.Version,
 			map[string]httpapi.Check{"database": d.Pool.Ping},
 			map[string]httpapi.Check{"redis": func(ctx context.Context) error { return d.Redis.Ping(ctx).Err() }}),
@@ -204,6 +207,7 @@ func every(ctx context.Context, interval time.Duration, work ...func(context.Con
 type routing struct {
 	base    string // the path of the public URL; everything is below it
 	around  func(http.Handler) http.Handler
+	reads   time.Duration // see limitReads
 	health  http.HandlerFunc
 	account *auth.Service
 	pages   http.Handler // the web sockets of the pages
@@ -213,6 +217,24 @@ type routing struct {
 	// What edgeRoutes adds is open: edge programs have credentials of their own.
 	// All of it has to be below /edge/.
 	edgeRoutes func(chi.Router)
+}
+
+// limitReads gives every GET request of a page a limit, so that nobody looks at a page
+// that is loading for minutes when the database hangs. Changes have limits of their own,
+// as some go on without the client.
+func limitReads(limit time.Duration) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// The options of a project come from its machine, which may take longer.
+			waits := strings.HasSuffix(chi.RouteContext(r.Context()).RoutePattern(), "/projects/{id}/options")
+			if r.Method == http.MethodGet && !waits {
+				ctx, cancel := context.WithTimeout(r.Context(), limit)
+				defer cancel()
+				r = r.WithContext(ctx)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 func newRouter(to routing) http.Handler {
@@ -230,7 +252,7 @@ func newRouter(to routing) http.Handler {
 		r.Group(to.edgeRoutes)
 		r.With(to.account.RequireSameOriginForWebSocket, to.account.RequireLogin).Method(http.MethodGet, "/ws", to.pages)
 		r.Group(func(r chi.Router) {
-			r.Use(to.account.RequireSameOrigin)
+			r.Use(limitReads(to.reads), to.account.RequireSameOrigin)
 			to.account.Routes(r)
 			r.Group(func(r chi.Router) {
 				r.Use(to.account.RequireLogin)

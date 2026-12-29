@@ -1086,6 +1086,31 @@ func TestWriting_DatabaseHangs_IsGivenUp(t *testing.T) {
 	assert.Empty(t, s.allRevoked())
 }
 
+// The database accepts connections and does not answer. Every request looks for its login
+// or for the password first, whatever its method, and so does the web socket.
+func TestReading_DatabaseDoesNotAnswer_IsGivenUp(t *testing.T) {
+	s := newSite(t, publicURL)
+	cookie, _ := s.signIn()
+	var line testutil.Line
+	service := auth.New(store.New(line.Pool(t, s.pool, 2), testutil.NewRecorder(t)), publicURL, "1.2.3", s.clock)
+	service.SetReadTimeout(50 * time.Millisecond)
+	r := chi.NewRouter()
+	service.Routes(r)
+	s.handler = r
+
+	line.Hold()
+	defer line.Release()
+	begun := time.Now()
+	for path, body := range map[string]string{
+		"/login": `{"password":"` + password + `"}`, "/logout": "", "/password": `{"currentPassword":"` + password + `","newPassword":"a-new-password"}`,
+	} {
+		answer := make(chan *httptest.ResponseRecorder, 1)
+		go func() { answer <- s.send("POST", path, body, signedInWith(cookie)) }()
+		requireError(t, testutil.Receive(t, path, answer), 500, protocol.ErrorCodeInternal)
+	}
+	assert.Less(t, time.Since(begun), 5*time.Second, "changes have a longer limit")
+}
+
 // failCommits makes the commit of everything that ends a login fail.
 func (s *site) failCommits() {
 	s.t.Helper()
