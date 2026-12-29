@@ -1,6 +1,6 @@
 // 把一段一段来的文字拼成整条消息。实时内容和最后的记录出自同一份文字，所以一定对得上
 import type { MessageDeltaEvent } from '@nerveagents/protocol'
-import { dropNul, fit, isHigh, MAX_TEXT_BYTES } from './limits.js'
+import { clean, dropNul, fit, isHigh, MAX_TEXT_BYTES } from './limits.js'
 
 export interface Message {
   messageId: string
@@ -28,7 +28,8 @@ export class Assembler {
   private readonly messages = new Map<string, Unfinished>()
 
   /** 加上一段，返回要实时发出去的部分。到了上限以后的都不要了，实时的也停在那里 */
-  add(messageId: string, piece: string): MessageDeltaEvent | undefined {
+  add(nativeId: string, piece: string): MessageDeltaEvent | undefined {
+    const messageId = clean(nativeId)
     let message = this.messages.get(messageId)
     if (!message) {
       message = { text: '', room: MAX_TEXT_BYTES, truncated: false, half: '' }
@@ -52,7 +53,8 @@ export class Assembler {
   }
 
   /** 这条消息说完了。没有文字的返回 undefined */
-  finish(messageId: string): Message | undefined {
+  finish(nativeId: string): Message | undefined {
+    const messageId = clean(nativeId)
     const message = this.messages.get(messageId)
     this.messages.delete(messageId)
     if (!message?.text) return undefined

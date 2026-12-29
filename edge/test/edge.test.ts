@@ -1,0 +1,622 @@
+import { mkdir, mkdtemp, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { checkDir } from '../src/checkdir.js'
+import { describeCrash } from '../src/cli/run.js'
+import type { EdgeConfig } from '../src/config/config.js'
+import { runEdge } from '../src/edge.js'
+import { openCommandStore } from '../src/store/commands.js'
+import { hashPrompt, openRunningTurns, type RunningTurn } from '../src/store/running-turns.js'
+import { openSpool } from '../src/store/spool.js'
+import {
+  adaptersOf,
+  cleanup as endAgents,
+  expectNoAdapters,
+  fake,
+  methodsSeen,
+  openOn,
+} from './driver/helpers.js'
+import {
+  buildProgram,
+  configOf,
+  CREDENTIAL,
+  endPrograms,
+  gate,
+  NEVER,
+  openDesk,
+  patient,
+  readJson,
+  say,
+  startProgram,
+  stateDir,
+  talk,
+  writeHome,
+} from './edge-helpers.js'
+import type { Scenario, Step } from './fake-agent/scenario.js'
+import { cleanup as closeCenters, memoryLog, watchSockets } from './link/helpers.js'
+import { manualClock, noAdapters } from './session/helpers.js'
+import { cleanup as removeDirs, fileHandlePrototype, ioError } from './store/helpers.js'
+
+vi.mock('../src/checkdir.js', { spy: true })
+
+const edges: { stop(): Promise<void> }[] = []
+
+afterEach(async () => {
+  await endPrograms()
+  vi.restoreAllMocks()
+  // 先断开，停止就不用等确认
+  await closeCenters()
+  await Promise.all(edges.splice(0).map((edge) => edge.stop()))
+  await endAgents()
+  await removeDirs()
+})
+
+const UNKNOWN = { ok: false, error: { code: 'command_result_unknown' } }
+const REVOKED = { type: 'hello_rejected', reason: 'credential_invalid', message: 'x' } as const
+
+async function setUp(scenario: Scenario = {}) {
+  const f = await fake(scenario)
+  const desk = await openDesk()
+  return { f, desk, config: configOf(f, desk.url) }
+}
+
+async function launch(config: EdgeConfig, clock?: ReturnType<typeof manualClock>) {
+  const { log, lines } = memoryLog()
+  const edge = await runEdge(config, { log, ...(clock && { clock }) })
+  edges.push(edge)
+  return { ...edge, lines }
+}
+
+/** 上次的程序在一个回合的中途没了 */
+async function leaveTurn(config: EdgeConfig, over: Partial<RunningTurn> = {}): Promise<void> {
+  const marks = await openRunningTurns(stateDir(config, 'turns'))
+  await marks.mark('s1', {
+    ...{ turnId: 't1', agent: 'codex', cwd: config.allowedRoots[0]!, nativeSessionId: 'n1' },
+    ...{ options: {}, lastSeq: 0, promptHash: hashPrompt('go') },
+    ...over,
+  })
+}
+
+/** 上次的程序做一条指令的中途没了 */
+async function leaveCommand(config: EdgeConfig, commandId: string): Promise<void> {
+  await (await openCommandStore(stateDir(config, 'commands'))).begin(commandId)
+}
+
+/** `work` 现在做完了没有 */
+function watching(work: Promise<unknown>) {
+  const seen = { over: false }
+  void work.then(() => (seen.over = true))
+  return seen
+}
+
+/** 已经能做的都做了 */
+const turnOfLoop = () => new Promise((resolve) => setTimeout(resolve, 20))
+
+describe('the start', { timeout: 60_000 }, () => {
+  it('connects only after the recovery; the agents are looked at meanwhile', async () => {
+    const { f, desk, config } = await setUp({ turns: [[say('m1', 'x')]] })
+    const nativeSessionId = await talk(f, ['go'])
+    const elsewhere = await openOn(f, { nativeSessionId })
+    await leaveTurn(config, { nativeSessionId })
+    const sockets = watchSockets()
+    const clock = manualClock()
+    const edge = await launch(config, clock)
+    expect(edge.status()).toEqual({
+      ...{ link: 'connecting', recovering: true, runningTurns: 0, waitingRecords: 0 },
+      damaged: { spool: 0, commands: 0, turns: 0 },
+    })
+    // 会话在别处开着，恢复还在等
+    await clock.untilArmed(1000)
+    await vi.waitFor(() => {
+      expect(edge.status().agents).toMatchObject([{ kind: 'codex', installed: true }])
+    }, patient)
+    expect(edge.status().recovering).toBe(true)
+    expect(sockets.all).toEqual([])
+    sockets.stop()
+
+    await elsewhere.close()
+    clock.advance(1000)
+    const peer = await desk.serve()
+    expect(await peer.heard('machine_status')).toMatchObject({ agents: [{ kind: 'codex' }] })
+    await desk.recorded('turn_end')
+    expect(desk.kept().map(({ kind }) => kind)).toEqual(['agent_message', 'turn_end'])
+    await vi.waitFor(() => {
+      expect(edge.status()).toMatchObject({ link: 'online', recovering: false, waitingRecords: 0 })
+    }, patient)
+    // 两次准备，恢复试了两次，检测一次
+    const starts = (await methodsSeen(f)).filter((method) => method === 'initialize')
+    expect(starts).toHaveLength(5)
+  })
+
+  it('keeps the state of each machine id to itself, in directories of its own', async () => {
+    const { desk, config } = await setUp()
+    await leaveTurn(config)
+    await leaveCommand(config, 'c1')
+    const spool = await openSpool(stateDir(config, 'spool'))
+    const body = { text: 'of the old machine' }
+    const at = '2026-12-28T00:00:00.000Z'
+    await spool.append('s1', { kind: 'agent_message', turnId: 't1', nativeId: 'm1', at, body })
+
+    const now = { ...config, machineId: 'm2' }
+    const edge = await launch(now)
+    const peer = await desk.serve('c1')
+    expect(await peer.heard('commands_state')).toMatchObject({ seen: [], unseen: ['c1'] })
+    expect(edge.status().waitingRecords).toBe(0)
+    expect(desk.raw()).toEqual([])
+    expect(await readdir(stateDir(config, 'turns'))).toEqual(['s1.json'])
+    const dirs = ['..', '.', 'spool', 'commands', 'turns'].map((name) => stateDir(now, name))
+    for (const dir of dirs) expect((await stat(dir)).mode & 0o777).toBe(0o700)
+  })
+
+  it('goes on with damaged files, and counts them', async () => {
+    const { desk, config } = await setUp()
+    for (const [name, file] of [
+      ['spool', 's1.jsonl'],
+      ['commands', 'c1.json'],
+      ['turns', 's1.json'],
+    ] as const) {
+      await mkdir(stateDir(config, name), { recursive: true })
+      await writeFile(stateDir(config, name, file), '{"secret"\n')
+    }
+    const edge = await launch(config)
+    const peer = await desk.serve('c1', 'c2')
+    // 在连上之前就写下了，下次启动也还知道
+    expect(await readJson(stateDir(config, 'commands', 'c1.json'))).toMatchObject({ state: 'done' })
+    const { seen, unseen } = await peer.heard('commands_state')
+    expect(seen).toMatchObject([{ commandId: 'c1', ...UNKNOWN }])
+    expect(unseen).toEqual(['c2'])
+    const damaged = { spool: 1, commands: 1, turns: 1 }
+    expect(edge.status()).toMatchObject({ link: 'online', damaged })
+    expect(edge.lines.filter(({ level }) => level === 'warn')).toEqual([
+      { level: 'warn', message: 'damaged files were set aside', fields: damaged },
+    ])
+  })
+
+  it('is completed even if the disk is full, and the next one does the rest', async () => {
+    const { desk, config } = await setUp()
+    await leaveTurn(config)
+    await leaveCommand(config, 'c1')
+    const write = vi.spyOn(await fileHandlePrototype(), 'write')
+    write.mockRejectedValue(ioError('ENOSPC'))
+    const first = await launch(config)
+    const peer = await desk.serve('c1')
+    expect((await peer.heard('commands_state')).seen).toMatchObject([UNKNOWN])
+    expect(first.status()).toMatchObject({ link: 'online', recovering: false, waitingRecords: 0 })
+    await first.stop()
+    expect(await readdir(stateDir(config, 'turns'))).toEqual(['s1.json'])
+
+    write.mockRestore()
+    await launch(config)
+    await desk.serve()
+    await desk.recorded('turn_end')
+    expect(desk.kept().map(({ kind }) => kind)).toEqual(['notice', 'turn_end'])
+    expect(await readdir(stateDir(config, 'turns'))).toEqual([])
+  })
+})
+
+describe('what the center sends', { timeout: 60_000 }, () => {
+  it('gets to the part that handles it, also after a new connection', async () => {
+    const title: Step = { do: 'title', title: 'About birds' }
+    const turn = [title, say('m1', 'Looking.'), gate('more'), say('m2', 'Done.')]
+    const { f, desk, config } = await setUp({ turns: [turn] })
+    const edge = await launch(config)
+    const first = await desk.serve()
+    first.send({ type: 'watch', sessionId: 's1', on: true })
+    const prompt = desk.prompt(first, f, { text: 'a question' })
+    expect(await desk.result(prompt)).toMatchObject({ ok: true })
+    expect(edge.status().runningTurns).toBe(1)
+    await vi.waitFor(() => {
+      const live = first.received.filter((m) => m.type === 'live')
+      expect(JSON.stringify(live)).toContain('Looking.')
+    }, patient)
+    expect(await first.heard('session_info')).toMatchObject({ sessionId: 's1' })
+
+    first.cut()
+    await vi.waitFor(() => expect(edge.status().link).toBe('connecting'), patient)
+    expect(edge.status().problem).toMatch(/lost/)
+    await writeFile(join(f.dir, 'more'), '')
+    await vi.waitFor(() => {
+      expect(edge.status()).toMatchObject({ runningTurns: 0, waitingRecords: 3 })
+    }, patient)
+
+    const second = await desk.serve()
+    await desk.recorded('turn_end')
+    expect(desk.kept().map(({ kind }) => kind)).toEqual([
+      ...['agent_message', 'agent_message', 'turn_end'],
+    ])
+    await second.heard('machine_status')
+    await vi.waitFor(() => {
+      const titles = second.received.flatMap((m) => (m.type === 'session_info' ? [m.title] : []))
+      expect(titles).toContain('About birds')
+    }, patient)
+    // 确认过的都不留
+    await vi.waitFor(async () => {
+      expect(edge.status().waitingRecords).toBe(0)
+      expect(await readdir(stateDir(config, 'commands'))).toEqual([])
+    }, patient)
+    expect(edge.status().problem).toBeUndefined()
+
+    // 适配器还开着
+    expect(await adaptersOf(f)).not.toEqual([])
+    second.send({ type: 'session_gone', sessionId: 's1' })
+    await expectNoAdapters(f)
+    await vi.waitFor(async () => {
+      expect(await readdir(stateDir(config, 'spool'))).toEqual([])
+    }, patient)
+
+    const logs = JSON.stringify(edge.lines)
+    for (const secret of [CREDENTIAL, f.dir, 'question', 'Looking', 'birds']) {
+      expect(logs).not.toContain(secret)
+    }
+  })
+
+  it('a session is closed when it was idle for the time in the config', async () => {
+    const { f, desk, config } = await setUp()
+    const clock = manualClock()
+    await launch({ ...config, idleMinutes: 2 }, clock)
+    desk.prompt(await desk.serve(), f)
+    await desk.recorded('turn_end')
+    await clock.untilArmed(120_000)
+    clock.advance(119_999)
+    await turnOfLoop()
+    expect(await adaptersOf(f)).not.toEqual([])
+    clock.advance(1)
+    await expectNoAdapters(f)
+  })
+
+  it('no result is sent on a connection before the center has asked', async () => {
+    const { f, desk, config } = await setUp()
+    await launch(config)
+    const first = await desk.serve()
+    await first.heard('commands_state')
+    first.cut()
+    const second = await vi.waitFor(() => desk.center.online(), patient)
+    const checked = desk.command(second, 'check_dir', { path: f.dir })
+    await vi.waitFor(async () => {
+      const file = stateDir(config, 'commands', `${checked}.json`)
+      expect(await readJson(file)).toMatchObject({ state: 'done' })
+    }, patient)
+    second.send({ type: 'commands_pending', commandIds: [] })
+    await second.heard('commands_state')
+    expect(await second.heard('command_result')).toMatchObject({ commandId: checked, ok: true })
+    const types = second.received.map(({ type }) => type)
+    expect(types.indexOf('command_result')).toBeGreaterThan(types.indexOf('commands_state'))
+  })
+})
+
+describe('the stop', { timeout: 60_000 }, () => {
+  /** 一个连着的程序，有个回合正在进行。中心从现在起不确认 */
+  async function busy() {
+    const clock = manualClock()
+    const s = await setUp({ turns: [[say('m1', 'x'), NEVER]] })
+    const edge = await launch(s.config, clock)
+    const peer = await s.desk.serve()
+    const prompt = s.desk.prompt(peer, s.f)
+    await s.desk.result(prompt)
+    s.desk.confirming = false
+    return { ...s, edge, peer, clock }
+  }
+
+  it('ends the running turn, and waits until the center has confirmed that', async () => {
+    const { f, desk, config, edge, peer } = await busy()
+    const stopped = edge.stop()
+    const seen = watching(stopped)
+    expect(edge.stop()).toBe(stopped)
+    const end = await desk.recorded('turn_end')
+    expect(end.body).toMatchObject({ reason: 'interrupted' })
+    await vi.waitFor(() => noAdapters(f), patient)
+    await turnOfLoop()
+    expect(seen.over).toBe(false)
+    expect(peer.closed).toBeUndefined()
+    peer.send({ type: 'records_ack', sessionId: 's1', ackedSeq: end.seq })
+    await stopped
+    expect(await peer.ended()).toBe(1000)
+    expect(edge.status()).toMatchObject({ link: 'connecting', runningTurns: 0, waitingRecords: 0 })
+    expect(await readdir(stateDir(config, 'turns'))).toEqual([])
+  })
+
+  it('does not wait longer than 5 seconds for a center that is silent', async () => {
+    const { f, desk, config, edge, peer, clock } = await busy()
+    const stopped = edge.stop()
+    const seen = watching(stopped)
+    await desk.recorded('turn_end')
+    await vi.waitFor(() => noAdapters(f), patient)
+    await clock.untilArmed(5000)
+    clock.advance(4999)
+    await turnOfLoop()
+    expect(seen.over).toBe(false)
+    clock.advance(1)
+    await stopped
+    expect(await peer.ended()).toBe(1000)
+    expect(edge.status().waitingRecords).toBeGreaterThan(0)
+
+    // 下次启动再发，一条不多一条不少
+    desk.confirming = true
+    const next = await launch(config)
+    await desk.serve()
+    await vi.waitFor(() => expect(next.status().waitingRecords).toBe(0), patient)
+    expect(desk.kept().map(({ kind }) => kind)).toEqual(['agent_message', 'turn_end'])
+  })
+
+  it('a directory that hangs is part of the 5 seconds', async () => {
+    const s = await busy()
+    let answer = () => {}
+    vi.mocked(checkDir).mockImplementationOnce(
+      (path) => new Promise((resolve) => (answer = () => resolve({ resolvedPath: path }))),
+    )
+    const checked = s.desk.command(s.peer, 'check_dir', { path: s.f.dir })
+    await vi.waitFor(() => expect(checkDir).toHaveBeenCalledTimes(2), patient)
+    const stopped = s.edge.stop()
+    const seen = watching(stopped)
+    await s.desk.recorded('turn_end')
+    await s.clock.untilArmed(5000)
+    s.clock.advance(3000)
+    answer()
+    // 它的结果还赶得上
+    expect(await s.desk.result(checked)).toMatchObject({ ok: true })
+    await s.clock.untilArmed(2000)
+    s.clock.advance(1999)
+    await turnOfLoop()
+    expect(seen.over).toBe(false)
+    s.clock.advance(1)
+    await stopped
+  })
+
+  it('and may hang on', async () => {
+    const { desk, config, f } = await setUp()
+    const clock = manualClock()
+    const edge = await launch(config, clock)
+    const peer = await desk.serve()
+    vi.mocked(checkDir)
+      .mockClear()
+      .mockReturnValueOnce(new Promise(() => {}))
+    desk.command(peer, 'check_dir', { path: f.dir })
+    await vi.waitFor(() => expect(checkDir).toHaveBeenCalled(), patient)
+    const stopped = edge.stop()
+    await clock.untilArmed(5000)
+    clock.advance(5000)
+    await stopped
+    expect(await peer.ended()).toBe(1000)
+  })
+
+  it('breaks off a message that waits for its directory', async () => {
+    const { f, desk, config } = await setUp()
+    const edge = await launch(config, manualClock())
+    const peer = await desk.serve()
+    vi.mocked(checkDir)
+      .mockClear()
+      .mockReturnValueOnce(new Promise(() => {}))
+    const prompt = desk.prompt(peer, f)
+    await vi.waitFor(() => expect(checkDir).toHaveBeenCalled(), patient)
+    await edge.stop()
+    expect(await desk.result(prompt)).toMatchObject({ error: { code: 'command_undelivered' } })
+  })
+
+  it('works during the recovery: nothing is left running, and it never connects', async () => {
+    const { f, config } = await setUp({ turns: [[say('m1', 'x')]], replayGapMs: 60_000 })
+    const nativeSessionId = await talk(f, ['go'])
+    await leaveTurn(config, { nativeSessionId })
+    const sockets = watchSockets()
+    const edge = await launch(config, manualClock())
+    await vi.waitFor(async () => expect(await methodsSeen(f)).toContain('session/load'), patient)
+    await edge.stop()
+    await noAdapters(f)
+    await turnOfLoop()
+    expect(sockets.all).toEqual([])
+    sockets.stop()
+    expect(await readdir(stateDir(config, 'turns'))).toEqual(['s1.json'])
+    expect(edge.status()).toMatchObject({ recovering: false, waitingRecords: 0 })
+  })
+
+  it('works from the first moment', async () => {
+    const { f, config } = await setUp()
+    await leaveTurn(config)
+    const sockets = watchSockets()
+    const edge = await launch(config, manualClock())
+    await edge.stop()
+    await noAdapters(f)
+    await turnOfLoop()
+    expect(sockets.all).toEqual([])
+    sockets.stop()
+    expect(await readdir(stateDir(config, 'turns'))).toEqual(['s1.json'])
+  })
+
+  it('a machine that has been removed stops its agents, and says why', async () => {
+    const { f, config, desk, edge, peer, clock } = await busy()
+    peer.cut()
+    await vi.waitFor(() => expect(edge.status().link).toBe('connecting'), patient)
+    clock.advance(1000)
+    const again = await desk.center.greeted()
+    again.send(REVOKED)
+    await vi.waitFor(() => expect(edge.status().link).toBe('revoked'), patient)
+    expect(edge.status().problem).toMatch(/has been removed/)
+    await expectNoAdapters(f)
+    await vi.waitFor(() => expect(edge.status().runningTurns).toBe(0), patient)
+    // 没有什么会再动：不重连，也不再检测
+    await vi.waitFor(() => expect(clock.pending()).toBe(0), patient)
+    const left = (await openSpool(stateDir(config, 'spool'))).pending('s1')
+    expect(left.at(-1)).toMatchObject({ kind: 'turn_end', body: { reason: 'interrupted' } })
+    await edge.stop()
+    expect(edge.status().link).toBe('revoked')
+  })
+})
+
+describe('nerveagents-edge run', { timeout: 90_000 }, () => {
+  let top: string
+  let cli: string
+  beforeAll(async () => {
+    top = await realpath(await mkdtemp(join(tmpdir(), 'nerveagents-edge-')))
+    cli = await buildProgram(top)
+  }, 60_000)
+  afterAll(() => rm(top, { recursive: true }))
+
+  async function begin(scenario: Scenario = {}) {
+    const s = await setUp(scenario)
+    await writeHome(s.config)
+    return { ...s, start: (nodeArgs?: string[]) => startProgram(cli, s.config.home, nodeArgs) }
+  }
+
+  /** 到第一个回合正在进行的时候 */
+  async function busy() {
+    const s = await begin({ turns: [[say('m1', 'x'), NEVER]] })
+    const program = s.start()
+    const peer = await s.desk.serve()
+    await s.desk.result(s.desk.prompt(peer, s.f))
+    return { ...s, program, peer }
+  }
+
+  it.each(['SIGTERM', 'SIGINT'] as const)('%s ends it normally', async (signal) => {
+    const { f, desk, program } = await busy()
+    program.child.kill(signal)
+    expect(await program.exited).toEqual([0, null])
+    expect((await desk.recorded('turn_end')).body).toMatchObject({ reason: 'interrupted' })
+    await noAdapters(f)
+    expect(program.stderr()).not.toContain(CREDENTIAL)
+  })
+
+  it('a second signal ends it at once', async () => {
+    const { desk, program } = await busy()
+    desk.confirming = false
+    program.child.kill('SIGTERM')
+    await desk.recorded('turn_end')
+    program.child.kill('SIGINT')
+    expect(await program.exited).toEqual([1, null])
+  })
+
+  it('a signal during the recovery ends it, too', async () => {
+    const s = await begin({ turns: [[say('m1', 'x')]], replayGapMs: 60_000 })
+    await leaveTurn(s.config, { nativeSessionId: await talk(s.f, ['go']) })
+    const program = s.start()
+    await vi.waitFor(async () => expect(await methodsSeen(s.f)).toContain('session/load'), patient)
+    program.child.kill('SIGTERM')
+    expect(await program.exited).toEqual([0, null])
+    await noAdapters(s.f)
+    expect(await readdir(stateDir(s.config, 'turns'))).toEqual(['s1.json'])
+  })
+
+  it('stays when the machine has been removed, until it is asked to end', async () => {
+    const s = await begin()
+    const program = s.start()
+    const peer = await vi.waitFor(() => s.desk.center.greeted(), patient)
+    peer.send(REVOKED)
+    await vi.waitFor(() => {
+      expect(program.logs()).toContainEqual(expect.objectContaining({ state: 'revoked' }))
+    }, patient)
+    await expectNoAdapters(s.f)
+    // 没有别的事在做，也不能自己结束
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect(program.child.exitCode).toBeNull()
+    program.child.kill('SIGTERM')
+    expect(await program.exited).toEqual([0, null])
+  })
+
+  it('a check of a directory that hangs does not keep it from ending', async () => {
+    const own = await mkdtemp(join(top, 'hanging-'))
+    const hanging = await buildProgram(own)
+    const left = join(own, 'left')
+    // 真的检查过 10 秒会被杀掉；程序先结束的话，它看到输入断了
+    await writeFile(
+      join(own, 'dist/checkdir-child.js'),
+      `import { writeFileSync } from 'node:fs'
+       process.stdin.on('end', () => writeFileSync(${JSON.stringify(left)}, '')).resume()`,
+    )
+    const s = await begin()
+    const program = startProgram(hanging, s.config.home)
+    const peer = await s.desk.serve()
+    const checked = s.desk.command(peer, 'check_dir', { path: s.f.dir })
+    await vi.waitFor(async () => {
+      const file = stateDir(s.config, 'commands', `${checked}.json`)
+      expect(await readJson(file)).toMatchObject({ state: 'running' })
+    }, patient)
+    program.child.kill('SIGTERM')
+    expect(await program.exited).toEqual([0, null])
+    await vi.waitFor(async () => expect(await readdir(own)).toContain('left'), patient)
+  })
+
+  type Breakage = (home: string, config: EdgeConfig) => Promise<unknown>
+  it.each<[string, RegExp, Breakage]>([
+    ['there is no config', /config\.json.*ENOENT/, (home) => rm(join(home, 'config.json'))],
+    [
+      'the config is not valid',
+      /config\.json: serverUrl is missing/,
+      (home) => writeFile(join(home, 'config.json'), JSON.stringify({ secret: CREDENTIAL })),
+    ],
+    ['there is no credential', /credential.*ENOENT/, (home) => rm(join(home, 'credential'))],
+    [
+      'a file is where a store has to be',
+      /spool file.*\n.*machines\/m1\/spool/,
+      async (_, config) => {
+        await mkdir(stateDir(config), { recursive: true })
+        await writeFile(stateDir(config, 'spool'), '')
+      },
+    ],
+    [
+      'a file of a store cannot be read',
+      /command file.*\n.*machines\/m1\/commands\/c1\.json/,
+      async (_, config) => {
+        await mkdir(stateDir(config, 'commands'), { recursive: true })
+        // 指着自己的链接
+        await symlink('c1.json', stateDir(config, 'commands', 'c1.json'))
+      },
+    ],
+  ])('does not start if %s: exit code 2, and says what to do', async (_, reason, breakIt) => {
+    const s = await begin()
+    await breakIt(s.config.home, s.config)
+    const program = s.start()
+    expect(await program.exited).toEqual([2, null])
+    const text = program.stderr()
+    expect(text).toMatch(reason)
+    expect(text).toContain(s.config.home)
+    expect(text).toMatch(/start it again/)
+    expect(text).not.toContain(CREDENTIAL)
+    // 给人看的话，不是日志，也没有调用栈
+    expect(program.logs()).toEqual([])
+    expect(text).not.toMatch(/\n\s+at /)
+  })
+
+  it.each([
+    ['throw', 'throw new TypeError("a secret\\n    at secret")', 'TypeError'],
+    ['rejection', 'void Promise.reject(new RangeError("a secret"))', 'RangeError'],
+  ])('an uncaught error (%s): only its kind and where', async (_, code, kind) => {
+    const preload = join(top, `${kind}.mjs`)
+    await writeFile(
+      preload,
+      `const timer = setInterval(() => {
+         if (process.listenerCount('uncaughtException') === 0) return
+         clearInterval(timer)
+         ${code}
+       }, 5)`,
+    )
+    const program = (await begin()).start(['--import', preload])
+    expect(await program.exited).toEqual([1, null])
+    const last = program.logs().at(-1)!
+    expect(last).toMatchObject({ level: 'error', message: 'uncaught error', error: kind })
+    expect(last.stack).toContain(`${kind}.mjs:4`)
+    expect(program.stderr()).not.toContain('secret')
+  })
+})
+
+describe('the description of an uncaught error', () => {
+  it('has the kind and the positions, whatever the message is', () => {
+    for (const message of ['', 'secret', 'secret\n    at secret (x)', 'Error']) {
+      const { error, stack } = describeCrash(new SyntaxError(message))
+      expect(error).toBe('SyntaxError')
+      expect(stack).toMatch(/^at .*edge\.test\.ts:\d+:\d+/)
+      expect(stack).not.toContain('secret')
+    }
+  })
+
+  it('leaves out the positions if the message cannot be told from them', () => {
+    const changed = new Error('secret\n    at secret (x)')
+    // 有人看过以后就定下来了
+    expect(changed.stack).toContain('secret')
+    changed.message = 'another'
+    expect(describeCrash(changed)).toEqual({ error: 'Error', stack: undefined })
+  })
+
+  it('has nothing of what is not an error', () => {
+    expect(describeCrash('a secret')).toEqual({ error: 'string', stack: undefined })
+    expect(describeCrash(undefined)).toEqual({ error: 'undefined', stack: undefined })
+  })
+})

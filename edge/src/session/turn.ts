@@ -112,12 +112,12 @@ export class Turn {
     if (this.over) return
     switch (event.type) {
       case 'message_delta': {
-        const piece = this.texts.add(clean(event.messageId), event.text)
+        const piece = this.texts.add(event.messageId, event.text)
         if (piece) this.deps.live(piece)
         return
       }
       case 'message_done': {
-        const message = this.texts.finish(clean(event.messageId))
+        const message = this.texts.finish(event.messageId)
         if (message) this.writeMessage(message)
         return
       }

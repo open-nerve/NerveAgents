@@ -57,7 +57,8 @@ const failureOf = (error: unknown): StoredResult =>
     : // 原来的说明里什么都可能有
       failure('internal', 'the edge program has failed to do this')
 
-const UNKNOWN = failure(
+/** 开始做了，做没做成不知道 */
+export const UNKNOWN_RESULT = failure(
   'command_result_unknown',
   'the edge program cannot tell whether this was carried out',
 )
@@ -99,7 +100,7 @@ export function createCommandHandler(deps: {
     const stored = store.get(commandId)
     if (stored?.state === 'done') return stored.result
     // 以前的程序留下的，做没做、做成没有都不知道
-    return stored || store.damaged.includes(commandId) ? UNKNOWN : undefined
+    return stored || store.damaged.includes(commandId) ? UNKNOWN_RESULT : undefined
   }
 
   /** 现在发不出去就算了：不管写没写成，下次对账都会带上 */

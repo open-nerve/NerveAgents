@@ -72,8 +72,11 @@ interface Adapter {
   closing?: Promise<void>
 }
 
-export function driverFor(deps: SessionManagerDeps, agent: AgentKind): AgentDriver {
-  const driver = deps.drivers[agent]
+export function driverFor(
+  { drivers }: Pick<SessionManagerDeps, 'drivers'>,
+  agent: AgentKind,
+): AgentDriver {
+  const driver = drivers[agent]
   if (!driver) throw new EdgeError('agent_not_installed', 'this agent is not supported here')
   return driver
 }
@@ -82,7 +85,7 @@ export function driverFor(deps: SessionManagerDeps, agent: AgentKind): AgentDriv
 const notRecorded = () => new EdgeError('storage_error', 'the turn could not be recorded yet')
 
 /** 等 `work` 的结果，但 `signal` 一中止就抛出它的 `reason`，不再等 */
-async function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+export async function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   let leave = () => {}
   const aborted = new Promise<never>((_, reject) => {
     leave = () => reject(signal.reason)

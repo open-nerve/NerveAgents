@@ -23,14 +23,19 @@ export function checkId(id: string): void {
   if (!isId(id)) throw new EdgeError('invalid_request', 'invalid id')
 }
 
-/** 把文件系统的错误换成 `storage_error`。原来的说明里带完整路径，只留错误代号 */
+/** 把文件系统的错误换成 `storage_error`。原来的说明里带完整路径，只留错误代号；它自己放在 `cause` 里 */
 export async function guard<T>(what: string, run: () => Promise<T>): Promise<T> {
   try {
     return await run()
   } catch (error) {
     if (error instanceof EdgeError) throw error
     const { code } = error as NodeJS.ErrnoException
-    throw new EdgeError('storage_error', `cannot access ${what}: ${code ?? 'unknown error'}`)
+    const wrapped = new EdgeError(
+      'storage_error',
+      `cannot access ${what}: ${code ?? 'unknown error'}`,
+    )
+    wrapped.cause = error
+    throw wrapped
   }
 }
 
