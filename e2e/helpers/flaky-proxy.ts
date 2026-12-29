@@ -66,6 +66,20 @@ const parse = { edge: parseEdgeToCenter, center: parseCenterToEdge }
 /** 我们自己的 ping，不往另一头传 */
 const OURS = 'proxy'
 
+/** 等 `start` 里的事发生，最多 30 秒 */
+function soon(what: string, start: (done: () => void) => void): Promise<void> {
+  const happened = new Promise<void>((resolve, reject) => {
+    const tooLate = () => reject(new Error(`no ${what} within 30 seconds`))
+    const timer = setTimeout(tooLate, 30_000).unref()
+    start(() => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
+  happened.catch(() => {}) // 测试在这之前就没通过的话，没有人在等
+  return happened
+}
+
 /** `fault` 在经过的消息不合定义时叫到 */
 export async function startProxy(centerUrl: string, fault: (error: Error) => void): Promise<Proxy> {
   const lines: string[] = []
@@ -148,7 +162,7 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
   function cut(): void {
     leave('cut')
     for (const pair of pairs) {
-      pair.ending ??= () => {}
+      pair.ending = () => {} // 已经断了，后面的 `close` 不能再断一次
       pair.edge.terminate()
       pair.center.terminate()
     }
@@ -181,7 +195,7 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
       }
     },
     cutBefore: (from, type) =>
-      new Promise((done) => {
+      soon(`${type} from the ${from}`, (done) => {
         const before = () => {
           cut()
           done()
@@ -190,14 +204,14 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
         rules.push({ from, type, before })
       }),
     cutAfter: (from, type) =>
-      new Promise((done) => {
+      soon(`${type} from the ${from}`, (done) => {
         // 对方按次序读，答了这个 ping 就是前面的都收到了
         const after = (pair: Pair, to: WebSocket) => {
           pair.ending = () => {
             cut()
             done()
           }
-          to.once('close', pair.ending).ping(OURS)
+          to.once('close', () => pair.ending?.()).ping(OURS)
         }
         rules.push({ from, type, after })
       }),

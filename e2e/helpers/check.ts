@@ -17,10 +17,12 @@ export async function checkAll(s: Stack): Promise<void> {
   await vi.waitFor(async () => {
     expect((await adaptersOf(s.agent)).length).toBeLessThanOrEqual(sessions)
   }, patient)
+  await s.stopEdge()
+  // 它退出的时候，它启动的都已经没了
+  expect(await startedBy(s.edge.home)).toEqual([])
   await s.end()
-  // 停下来的时候也没有留下什么
+  // 停下来的时候也没有留下没收尾的
   expect(await unfinished(s)).toEqual([])
-  expect(await startedBy(s.config.home)).toEqual([])
   checkLogs(s, texts)
 }
 
@@ -126,8 +128,8 @@ function joined(shown: Said[], said: Said[]): Said[] {
   return result
 }
 
-/** 断线和重发带来的，每个测试都可能有 */
-const USUAL = ['not connected to the center', 'a record is skipped']
+/** 每个测试都可能断线 */
+const USUAL = 'not connected to the center'
 
 /** 两边都没有不该有的警告和错误，日志里没有凭证，也没有对话的内容 */
 function checkLogs(s: Stack, texts: string[]): void {
@@ -136,10 +138,13 @@ function checkLogs(s: Stack, texts: string[]): void {
   const complaints = `${center}\n${edge}`
     .split('\n')
     .filter((line) => /"level":"(warn|error)"/i.test(line))
-    .filter((line) => ![...USUAL, ...s.warnings].some((message) => line.includes(`"${message}"`)))
+    .filter((line) => ![USUAL, ...s.warnings].some((message) => line.includes(`"${message}"`)))
   expect(complaints).toEqual([])
   for (const secret of [...s.secrets, ...texts]) {
     // 不能把它打出来
-    expect(center.includes(secret) || edge.includes(secret), 'a secret is in a log').toBe(false)
+    expect(
+      center.includes(secret) || edge.includes(secret),
+      'a credential or what was said is in a log',
+    ).toBe(false)
   }
 }

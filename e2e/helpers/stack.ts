@@ -6,6 +6,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import process from 'node:process'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { inject, test, vi } from 'vitest'
@@ -143,7 +144,10 @@ export async function startStack(options: Options = {}): Promise<Stack> {
     if (!program || expected.has(program)) return
     expected.add(program)
     program.child.kill('SIGTERM')
-    const [code, signal] = await program.exited
+    const late = sleep(patient.timeout, undefined, { ref: false }).then(() => {
+      throw new Error(`${name} does not end`)
+    })
+    const [code, signal] = await Promise.race([program.exited, late])
     if (code !== 0) throw new Error(`${name} has ended with ${signal ?? code}`)
   }
 
@@ -203,7 +207,8 @@ export async function startStack(options: Options = {}): Promise<Stack> {
 
     const proxy = (link = await startProxy(url, fault))
     undo.push(() => proxy.close())
-    const agent = await fakeAgent(scenario)
+    // 真实的适配器也不会马上退出：边缘程序不等它的话，最后就看得到
+    const agent = await fakeAgent({ linger: 300, ...scenario })
     undo.push(() => agent.cleanup())
     const config = { ...configOf(agent, proxy.url), machineId, credential, ...over }
     await writeHome(config)

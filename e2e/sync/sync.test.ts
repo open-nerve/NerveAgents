@@ -2,6 +2,7 @@
 import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, vi } from 'vitest'
+import { adaptersOf } from '../../edge/test/driver/helpers.js'
 import { gate, NEVER, say, stateDir } from '../../edge/test/edge-helpers.js'
 import { patient } from '../helpers/api.js'
 import { scene, work, type Stack } from '../helpers/stack.js'
@@ -23,6 +24,9 @@ const spooled = (s: Stack, id: string) =>
   vi.waitFor(async () => {
     expect(await readFile(stateDir(s.config, 'spool', `${id}.jsonl`), 'utf8')).toMatch(/"turn_end"/)
   }, patient)
+
+/** 被杀之后，记下的最后一条会再报一遍，中心不收第二份 */
+const REPEATED = ['a record is skipped']
 
 const talkative = {
   turns: [
@@ -89,7 +93,7 @@ scene('边缘在“已暂存、未发送”时重启', { scenario: talkative }, 
 
 scene(
   '边缘在回合进行中重启',
-  { scenario: { turns: [[...talkative.turns[0]!, work('t3'), NEVER]] } },
+  { warnings: REPEATED, scenario: { turns: [[...talkative.turns[0]!, work('t3'), NEVER]] } },
   async (s) => {
     const { id } = await s.newSession()
     const { turnId } = await s.api.prompt(id, '开始干活')
@@ -208,10 +212,13 @@ scene('中心重启', { scenario: talkative }, async (s) => {
   await s.startServer()
   expect((await s.api.ended(id, turnId)).reason).toBe('completed')
   expect(await s.api.texts(id)).toEqual(ALL)
-  // 没有事在做的时候重启也一样
-  await s.restartServer()
-  await s.api.until(s.machineId, 'online')
+  // 指令的结果还没送到，又重启一次
+  const cut = s.link.cutBefore('edge', 'command_result')
   const next = await s.api.prompt(id, '继续')
+  await cut
+  await s.restartServer()
+  s.link.restore()
+  expect(await s.api.settled(next.commandId)).toMatchObject({ status: 'done' })
   expect((await s.api.ended(id, next.turnId)).reason).toBe('completed')
 })
 
@@ -239,6 +246,38 @@ scene('连接没断但不再有动静', { scenario: talkative }, async (s) => {
   s.link.restore()
   expect((await s.api.ended(id, turnId)).reason).toBe('completed')
   expect(await s.api.texts(id)).toEqual(ALL)
+})
+
+scene('指令还在做的时候，连接断开又恢复', {}, async (s) => {
+  const { id } = await s.newSession()
+  const { turnId } = await s.api.prompt(id, '开始干活')
+  await s.api.ended(id, turnId)
+  // 适配器停住，指令就一直做不完
+  const adapter = await vi.waitFor(async () => {
+    // 检测用的那个可能还没退出
+    const pids = await adaptersOf(s.agent)
+    expect(pids).toHaveLength(1)
+    return pids[0]!
+  }, patient)
+  process.kill(adapter, 'SIGSTOP')
+  try {
+    const cut = s.link.cutAfter('center', 'command')
+    const changed = s.api.setOption(id, 'model', 'fake-small')
+    changed.catch(() => {}) // 前面没通过的话，没有人等它
+    await cut
+    s.link.restore()
+    const states = () => s.link.passed('edge', 'commands_state').flatMap(({ running }) => running)
+    await vi.waitFor(() => expect(states()).toHaveLength(1), patient)
+    const [commandId] = states()
+    expect(s.api.statuses(commandId!).at(-1)?.status).not.toBe('done')
+
+    process.kill(adapter, 'SIGCONT')
+    expect((await changed).options?.model?.current).toBe('fake-small')
+    const sent = s.link.passed('center', 'command').filter((m) => m.commandId === commandId)
+    expect(sent).toHaveLength(1)
+  } finally {
+    process.kill(adapter, 'SIGCONT')
+  }
 })
 
 const PAGES = Array.from({ length: 24 }, (_, i) => `第 ${i + 1} 页${'字'.repeat(170_000)}`)
@@ -289,6 +328,7 @@ scene(
 scene(
   '边缘被杀时，一条消息正好被工具调用隔成两段',
   {
+    warnings: REPEATED,
     scenario: {
       turns: [
         [say('m1', '前一半'), work('t1'), gate('go'), say('m1', '后一半'), work('t2'), NEVER],

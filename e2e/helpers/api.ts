@@ -68,6 +68,8 @@ export function createApi(url: string, fault: (error: Error) => void) {
         ...(method === 'POST' && { 'idempotency-key': randomUUID() }),
       },
       ...(body && { body: JSON.stringify(body) }),
+      // 中心自己最多等一条指令 30 秒
+      signal: AbortSignal.timeout(45_000),
     })
     for (const cookie of response.headers.getSetCookie()) {
       const [, name, value] = /^([^=]+)=([^;]*)/.exec(cookie)!
@@ -178,7 +180,7 @@ export function createApi(url: string, fault: (error: Error) => void) {
         }
         pushes.push(push)
       })
-      await once(mine, 'open')
+      await once(mine, 'open', { signal: AbortSignal.timeout(patient.timeout) })
       for (const id of watched) await api.watch(id)
     },
     /** 推送里看着这个会话 */
@@ -212,7 +214,10 @@ export function createApi(url: string, fault: (error: Error) => void) {
         return last!
       }, limit),
     /** WebSocket 关了没有，代号是什么 */
-    closed: async () => (await once(socket!, 'close'))[0] as number,
+    closed: async () => {
+      const signal = AbortSignal.timeout(patient.timeout)
+      return (await once(socket!, 'close', { signal }))[0] as number
+    },
     close: () => socket?.terminate(),
   }
   return api

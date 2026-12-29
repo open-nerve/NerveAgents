@@ -174,7 +174,10 @@ scene(
 
 scene('回合进行中再发消息', { scenario: { turns: [[gate('go')]] } }, async (s) => {
   const { id } = await s.newSession()
-  const { turnId } = await s.api.prompt(id, '第一件事')
+  const { turnId, commandId } = await s.api.prompt(id, '第一件事')
+  // 马上就发，和已经交给 agent 之后再发
+  expect(await refusal(s.api.prompt(id, '第二件事'))).toMatchObject({ code: 'turn_in_progress' })
+  await s.api.settled(commandId)
   expect(await refusal(s.api.prompt(id, '第二件事'))).toMatchObject({ code: 'turn_in_progress' })
   await s.open('go')
   expect((await s.api.ended(id, turnId)).reason).toBe('completed')
