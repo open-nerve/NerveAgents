@@ -2,22 +2,28 @@
 // 只用最低的强度和只读档：命令和改动都要先经过我们同意，而我们只同意自己要的
 import { existsSync, readFileSync } from 'node:fs'
 import { readdir, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import process from 'node:process'
 import type { AgentKind, ChosenOptions, FileDiff, OptionChoice } from '@nerveagents/protocol'
+import { systemClock } from '../src/clock.js'
 import type { AgentDriver, DriverEvent } from '../src/driver/types.js'
 import { codeOf, EdgeError } from '../src/errors.js'
-import { hashPrompt } from '../src/store/running-turns.js'
+import { recover } from '../src/recovery.js'
+import { openCommandStore } from '../src/store/commands.js'
+import { hashPrompt, openRunningTurns } from '../src/store/running-turns.js'
+import { openSpool } from '../src/store/spool.js'
 import {
   expect,
   ModeNotFound,
   NotDone,
+  SESSION,
   stillRunning,
   within,
   type Bench,
   type Chat,
   type Process,
 } from './harness.js'
+import { startProgram } from './program.js'
 
 const SHORT_MS = 10_000
 const LONG_COMMAND = 'sleep 120'
@@ -462,6 +468,61 @@ async function killedCli(bench: Bench): Promise<void> {
   await complete(chat, 'Do not run anything. Answer with the single word: ok')
 }
 
+async function killedEdge(bench: Bench): Promise<void> {
+  const program = await startProgram(bench)
+  const chat = await bench.chat({ manager: program.manager })
+  chat.chosen = await careful(bench)
+  const turnId = await startLongCommand(bench, chat)
+  const { text } = chat.sent.at(-1)!
+  const said = () => chat.records(turnId, 'agent_message').map((r) => [r.nativeId, r.body.text])
+  const before = said()
+  expect(program.isMarked(SESSION), 'the running turn has a mark')
+
+  const startedAt = performance.now()
+  await program.restart()
+  // 上一个适配器可能还占着会话，恢复最多等它 15 秒
+  await within('the turn ends soon after a restart', 40_000, chat.end(turnId, 'interrupted'))
+  bench.note(`recovered in ${((performance.now() - startedAt) / 1000).toFixed(1)} s`)
+  expect(chat.records(turnId, 'notice').length === 0, 'the session could be read again')
+  // 没有重复的，`end` 里已经查过
+  expect(
+    JSON.stringify(said().slice(0, before.length)) === JSON.stringify(before),
+    'what was said before the kill is recorded once',
+  )
+  await bench.until('the mark is cleared', SHORT_MS, () => !program.isMarked(SESSION) || undefined)
+  await complete(chat, 'Do not run anything. Answer with the single word: ok')
+  await chat.stop()
+  expect(noProcess(bench.processes()), 'no process is left after stopping')
+
+  // 要是标记里一句都没来得及记下，从重放里找回来的也是一样的
+  const again = join(dirname(bench.dir), 'again')
+  const runningTurns = await openRunningTurns(join(again, 'turns'))
+  const spool = await openSpool(join(again, 'spool'))
+  await runningTurns.mark(SESSION, {
+    turnId,
+    agent: bench.agent,
+    cwd: bench.dir,
+    nativeSessionId: chat.nativeSessionId,
+    options: {},
+    lastSeq: 0,
+    promptHash: hashPrompt(text),
+  })
+  await recover({
+    drivers: { [bench.agent]: bench.driver },
+    runningTurns,
+    spool,
+    commands: await openCommandStore(join(again, 'commands')),
+    checkDir: (path) => Promise.resolve({ resolvedPath: path }),
+    clock: systemClock,
+    log: { info() {}, warn() {}, error() {} },
+  })
+  const found = spool.pending(SESSION).flatMap((r) => ('nativeId' in r ? [r] : []))
+  expect(
+    JSON.stringify(found.map((r) => [r.nativeId, r.body.text])) === JSON.stringify(said()),
+    'the replay has the same messages of this turn, and only them',
+  )
+}
+
 async function inUse(bench: Bench): Promise<void> {
   const chat = await carefulChat(bench)
   await complete(chat, 'Answer with the single word: ok')
@@ -487,5 +548,6 @@ export const checks: Check[] = [
   { name: 'idle-and-resume', run: idleAndResume },
   { name: 'killed-adapter', run: killedAdapter },
   { name: 'killed-cli', run: killedCli },
+  { name: 'killed-edge', run: killedEdge },
   { name: 'in-use', run: inUse },
 ]
