@@ -3,6 +3,7 @@ package machines
 import (
 	"context"
 	"fmt"
+	"log/slog"
 
 	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/ids"
@@ -69,6 +70,7 @@ func (s *Service) delete(ctx context.Context, id string) error {
 			return nil // another removal was faster, and tells the pages
 		}
 		tx.AfterCommit(func() {
+			slog.Info("a machine has been removed", "machine", id)
 			// Behind any announcement that has read the machine before it was
 			// gone, so that no page gets it back.
 			s.announcing.Lock()

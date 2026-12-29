@@ -3,6 +3,7 @@ package auth
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/httpx"
+	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
 
@@ -38,11 +40,13 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	passwordHash, err := s.checkPassword(w, r, req.Password)
 	if err != nil {
+		s.refusedSignIns.log("a sign-in is refused", err)
 		httpx.WriteError(w, r, err)
 		return
 	}
 	token, err := s.signIn(r.Context(), passwordHash, tokenOf(r))
 	if err != nil {
+		s.refusedSignIns.log("a sign-in is refused", err)
 		httpx.WriteError(w, r, err)
 		return
 	}
@@ -76,13 +80,16 @@ func (s *Service) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, err)
 		return
 	}
+	login := WebSessionID(r.Context())
 	oldHash, err := s.checkPassword(w, r, req.CurrentPassword)
 	if err != nil {
+		s.refusedChanges.log("a change of the password is refused", err, "login", login)
 		httpx.WriteError(w, r, err)
 		return
 	}
-	newHash, err := s.replacePassword(r.Context(), oldHash, req.NewPassword, WebSessionID(r.Context()))
+	newHash, err := s.replacePassword(r.Context(), oldHash, req.NewPassword, login)
 	if err != nil {
+		s.refusedChanges.log("a change of the password is refused", err, "login", login)
 		httpx.WriteError(w, r, err)
 		return
 	}
@@ -129,6 +136,27 @@ func (s *Service) checkPassword(w http.ResponseWriter, r *http.Request, password
 	}
 	takeBack()
 	return hash, nil
+}
+
+// refusals limits the lines about passwords that are not accepted, as somebody can try
+// them all day. A wrong password and one that is not looked at have a limit each, so
+// that neither hides the other.
+type refusals struct{ wrong, notChecked logsafe.Limit }
+
+// log says that something is refused, if err is about the password. Nothing in the line
+// comes from the request: who it was is in the log of the reverse proxy.
+func (r *refusals) log(what string, err error, about ...any) {
+	var refused *apierr.Error
+	if !errors.As(err, &refused) {
+		return
+	}
+	limit := &r.wrong
+	if refused.Code == protocol.ErrorCodeRateLimited {
+		limit = &r.notChecked
+	}
+	if skipped, ok := limit.Allow(); ok {
+		slog.Warn(what, append(about, "reason", refused.Code, "not_logged", skipped)...)
+	}
 }
 
 // rateLimited returns the error for somebody who should try again after wait, and

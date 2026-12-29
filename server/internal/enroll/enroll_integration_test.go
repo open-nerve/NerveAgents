@@ -453,6 +453,27 @@ func TestSecrets_AreNeitherStoredNorLoggedNorPushed(t *testing.T) {
 	}
 }
 
+func TestLog_SaysWhatBecomesOfTheCodes(t *testing.T) {
+	s := newSite(t, publicURL)
+	used, revoked := s.create(), s.create()
+	machine := s.enrolled(request(used.Code)).MachineID
+	require.Equal(t, http.StatusNoContent, s.revoke(revoked.ID).Code)
+	requireError(t, s.revoke(revoked.ID), 409, protocol.ErrorCodeEnrollCodeRevoked)
+
+	type line = map[string]any
+	for what, lines := range map[string][]line{
+		"an enrolment code has been made":    {{"enroll_code": used.ID}, {"enroll_code": revoked.ID}},
+		"an enrolment code has been used":    {{"enroll_code": used.ID, "machine": machine}},
+		"an enrolment code has been revoked": {{"enroll_code": revoked.ID}},
+		"a machine has been added":           {{"machine": machine}},
+	} {
+		for _, line := range lines {
+			line["level"], line["msg"] = "INFO", what
+		}
+		assert.Equal(t, lines, s.log.Lines(t, what))
+	}
+}
+
 // Anybody can try codes, as often as they like.
 func TestLog_RefusedCodes_AreLimitedAndCounted(t *testing.T) {
 	s := newSite(t, publicURL)

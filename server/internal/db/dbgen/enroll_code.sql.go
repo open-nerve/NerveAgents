@@ -125,9 +125,9 @@ func (q *Queries) RevokeEnrollCode(ctx context.Context, arg RevokeEnrollCodePara
 	return result.RowsAffected(), nil
 }
 
-const useEnrollCode = `-- name: UseEnrollCode :execrows
+const useEnrollCode = `-- name: UseEnrollCode :one
 UPDATE enroll_code SET used_at = $1::timestamptz
-WHERE code_hash = $2 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > $1::timestamptz
+WHERE code_hash = $2 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > $1::timestamptz RETURNING id
 `
 
 type UseEnrollCodeParams struct {
@@ -137,10 +137,9 @@ type UseEnrollCodeParams struct {
 
 // Takes the code, if it can still be used. Of several who try at the same time
 // only one does: the others wait for it, and then find the code used.
-func (q *Queries) UseEnrollCode(ctx context.Context, arg UseEnrollCodeParams) (int64, error) {
-	result, err := q.db.Exec(ctx, useEnrollCode, arg.Now, arg.CodeHash)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+func (q *Queries) UseEnrollCode(ctx context.Context, arg UseEnrollCodeParams) (string, error) {
+	row := q.db.QueryRow(ctx, useEnrollCode, arg.Now, arg.CodeHash)
+	var id string
+	err := row.Scan(&id)
+	return id, err
 }

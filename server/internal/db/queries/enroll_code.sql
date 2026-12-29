@@ -15,9 +15,9 @@ DELETE FROM enroll_code WHERE created_at <= @until;
 
 -- Takes the code, if it can still be used. Of several who try at the same time
 -- only one does: the others wait for it, and then find the code used.
--- name: UseEnrollCode :execrows
+-- name: UseEnrollCode :one
 UPDATE enroll_code SET used_at = @now::timestamptz
-WHERE code_hash = @code_hash AND used_at IS NULL AND revoked_at IS NULL AND expires_at > @now::timestamptz;
+WHERE code_hash = @code_hash AND used_at IS NULL AND revoked_at IS NULL AND expires_at > @now::timestamptz RETURNING id;
 
 -- name: RevokeEnrollCode :execrows
 UPDATE enroll_code SET revoked_at = @now::timestamptz

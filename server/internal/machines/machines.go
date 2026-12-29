@@ -69,7 +69,10 @@ func (s *Service) Add(ctx context.Context, tx *store.Tx, os protocol.MachineOS) 
 	if err != nil {
 		return "", "", fmt.Errorf("store the machine: %w", err)
 	}
-	tx.AfterCommit(func() { s.announce(ctx, id) })
+	tx.AfterCommit(func() {
+		slog.Info("a machine has been added", "machine", id)
+		s.announce(ctx, id)
+	})
 	return id, credential, nil
 }
 
@@ -126,6 +129,7 @@ func (s *Service) Rename(ctx context.Context, id, name string) (protocol.Machine
 		if err != nil {
 			return fmt.Errorf("rename the machine: %w", err)
 		}
+		tx.AfterCommit(func() { slog.Info("a machine has been renamed", "machine", id) })
 		return nil
 	})
 	if err != nil {

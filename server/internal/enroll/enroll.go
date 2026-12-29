@@ -56,6 +56,7 @@ func (s *Service) Create(ctx context.Context) (protocol.CreatedEnrollCode, error
 		if err != nil {
 			return fmt.Errorf("store the code: %w", err)
 		}
+		tx.AfterCommit(func() { slog.Info("an enrolment code has been made", "enroll_code", id) })
 		return nil
 	})
 	if err != nil {
@@ -106,6 +107,7 @@ func (s *Service) Revoke(ctx context.Context, id string) error {
 			return fmt.Errorf("revoke the code: %w", err)
 		}
 		if n > 0 {
+			tx.AfterCommit(func() { slog.Info("an enrolment code has been revoked", "enroll_code", id) })
 			return nil
 		}
 		row, err := tx.GetEnrollCode(ctx, id)
@@ -132,17 +134,18 @@ func (s *Service) redeem(ctx context.Context, req protocol.EnrollRequest) (proto
 	hash, now := ids.Hash(req.Code), s.now()
 	var response protocol.EnrollResponse
 	err := s.store.Tx(ctx, func(tx *store.Tx) error {
-		n, err := tx.UseEnrollCode(ctx, dbgen.UseEnrollCodeParams{CodeHash: hash, Now: now})
-		if err != nil {
-			return fmt.Errorf("use the code: %w", err)
-		}
-		if n == 0 {
+		id, err := tx.UseEnrollCode(ctx, dbgen.UseEnrollCodeParams{CodeHash: hash, Now: now})
+		if errors.Is(err, pgx.ErrNoRows) {
 			row, err := tx.FindEnrollCode(ctx, hash)
 			return whyNot(row, err, now)
+		}
+		if err != nil {
+			return fmt.Errorf("use the code: %w", err)
 		}
 		response.MachineID, response.Credential, err = s.machines.Add(ctx, tx, protocol.MachineOS{
 			Hostname: req.Hostname, Platform: req.Platform, Arch: req.Arch,
 		})
+		tx.AfterCommit(func() { slog.Info("an enrolment code has been used", "enroll_code", id, "machine", response.MachineID) })
 		return err
 	})
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1085,17 +1086,23 @@ func TestWriting_DatabaseHangs_IsGivenUp(t *testing.T) {
 	assert.Empty(t, s.allRevoked())
 }
 
+// failCommits makes the commit of everything that ends a login fail.
+func (s *site) failCommits() {
+	s.t.Helper()
+	_, err := s.pool.Exec(s.t.Context(), `
+		CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$;
+		CREATE CONSTRAINT TRIGGER fail_at_commit AFTER DELETE ON web_session
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail()`)
+	require.NoError(s.t, err)
+}
+
 // The database may have carried out a commit that failed for us, so the logins
 // count as ended.
 func TestWriting_UnknownOutcome_IsReported(t *testing.T) {
 	s := newSite(t, publicURL)
 	cookie, _ := s.signIn()
 	_, other := s.signIn()
-	_, err := s.pool.Exec(t.Context(), `
-		CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$;
-		CREATE CONSTRAINT TRIGGER fail_at_commit AFTER DELETE ON web_session
-			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail()`)
-	require.NoError(t, err)
+	s.failCommits()
 	requireError(t, s.changePassword(password, "a-new-password", signedInWith(cookie)), 500, protocol.ErrorCodeInternal)
 	assert.Equal(t, [][]string{{other}}, s.allRevoked())
 }
@@ -1210,5 +1217,86 @@ func TestSecrets_AreNeitherLoggedNorStored(t *testing.T) {
 		if secret != "argon2id" {
 			assert.NotContains(t, stored, secret)
 		}
+	}
+}
+
+type line = map[string]any
+
+// The owner of a server on the internet has to see who comes in. The lines have nothing
+// but these fields, so no address either.
+func TestLog_SaysWhoComesIn(t *testing.T) {
+	s := newSite(t, publicURL)
+	browser, id := s.signIn()
+	_, other := s.signIn()
+	assert.Equal(t, []line{
+		{"level": "INFO", "msg": "a browser has signed in", "login": id},
+		{"level": "INFO", "msg": "a browser has signed in", "login": other},
+	}, s.log.Lines(t, "a browser has signed in"))
+
+	require.Equal(t, http.StatusNoContent, s.changePassword(password, "a-new-password", signedInWith(browser)).Code)
+	assert.Equal(t, []line{{"level": "INFO", "msg": "the password has been changed", "login": id, "logins_ended": 1.0}},
+		s.log.Lines(t, "the password has been changed"))
+
+	require.Equal(t, http.StatusNoContent, s.send("POST", "/logout", "", signedInWith(browser)).Code)
+	requireError(t, s.send("POST", "/logout", "", signedInWith(browser)), 401, protocol.ErrorCodeUnauthorized)
+	assert.Equal(t, []line{{"level": "INFO", "msg": "a browser has signed out", "login": id}},
+		s.log.Lines(t, "a browser has signed out"))
+	assert.Empty(t, s.log.Lines(t, "a sign-in is refused"))
+}
+
+func TestLog_WhatIsNotStored_IsNotSaid(t *testing.T) {
+	s := newSite(t, publicURL)
+	browser, _ := s.signIn()
+	s.signIn()
+	s.failCommits()
+	requireError(t, s.login(password, signedInWith(browser)), 500, protocol.ErrorCodeInternal)
+	requireError(t, s.changePassword(password, "a-new-password", signedInWith(browser)), 500, protocol.ErrorCodeInternal)
+	requireError(t, s.send("POST", "/logout", "", signedInWith(browser)), 500, protocol.ErrorCodeInternal)
+	assert.Len(t, s.log.Lines(t, "a browser has signed in"), 2)
+	assert.Empty(t, s.log.Lines(t, "the password has been changed"))
+	assert.Empty(t, s.log.Lines(t, "a browser has signed out"))
+}
+
+// Whoever guesses can do so all day. They must neither fill the log nor go unnoticed.
+func TestLog_RefusedPasswords_AreLimitedAndCounted(t *testing.T) {
+	s := newSite(t, publicURL)
+	browser, id := s.signIn()
+	another := func(n int) option { return from(fmt.Sprintf("203.0.%d.%d", n/256, n%256)) }
+	guess := func(address option) *httptest.ResponseRecorder { return s.login("wrong", address) }
+	change := func(address option) *httptest.ResponseRecorder {
+		return s.changePassword("wrong", "a-new-password", signedInWith(browser), address)
+	}
+	for name, tc := range map[string]struct {
+		attempt func(address option) *httptest.ResponseRecorder
+		address func(n int) option
+		want    line
+	}{
+		"wrong password": {guess, another, line{"msg": "a sign-in is refused", "reason": "password_incorrect"}},
+		"too many attempts": {guess, func(int) option { return from("198.51.100.1") },
+			line{"msg": "a sign-in is refused", "reason": "rate_limited"}},
+		"wrong current password": {change, another,
+			line{"msg": "a change of the password is refused", "reason": "password_incorrect", "login": id}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.want["level"] = "WARN"
+			logged := func() []line {
+				return slices.DeleteFunc(s.log.Lines(t, tc.want["msg"].(string)), func(l line) bool { return l["reason"] != tc.want["reason"] })
+			}
+			before, begun, refused := len(logged()), time.Now(), 0
+			for n := 0; len(logged()) < before+3; n++ {
+				require.Less(t, time.Since(begun), timeout, "no third line")
+				if strings.Contains(tc.attempt(tc.address(n)).Body.String(), tc.want["reason"].(string)) {
+					refused++
+				}
+			}
+			assert.GreaterOrEqual(t, time.Since(begun), 2*time.Second, "one line a second")
+			counted := 0
+			for _, l := range logged()[before:] {
+				counted += 1 + int(l["not_logged"].(float64))
+				delete(l, "not_logged")
+				assert.Equal(t, tc.want, l)
+			}
+			assert.Equal(t, refused, counted, "none is missing")
+		})
 	}
 }

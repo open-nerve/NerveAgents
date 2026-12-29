@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -35,6 +36,8 @@ type Service struct {
 	passwords *hasher
 	failures  *limiter
 	onRevoked []func(webSessionIDs []string)
+
+	refusedSignIns, refusedChanges refusals
 
 	writeTimeout time.Duration // see endLogins
 }
@@ -144,12 +147,14 @@ func (s *Service) signIn(ctx context.Context, passwordHash, previousToken string
 		if err != nil {
 			return nil, fmt.Errorf("remove previous logins: %w", err)
 		}
+		id := ids.New()
 		err = tx.CreateWebSession(ctx, dbgen.CreateWebSessionParams{
-			ID: ids.New(), TokenHash: tokenHash, CreatedAt: now, ExpiresAt: now.Add(loginLifetime),
+			ID: id, TokenHash: tokenHash, CreatedAt: now, ExpiresAt: now.Add(loginLifetime),
 		})
 		if err != nil {
 			return nil, fmt.Errorf("store the login: %w", err)
 		}
+		tx.AfterCommit(func() { slog.Info("a browser has signed in", "login", id) })
 		return ended, nil
 	})
 	if err != nil {
@@ -166,6 +171,7 @@ func (s *Service) signOut(ctx context.Context, webSessionID string) error {
 			return nil, fmt.Errorf("remove the login: %w", err)
 		}
 		if n > 0 {
+			tx.AfterCommit(func() { slog.Info("a browser has signed out", "login", webSessionID) })
 			ended = []string{webSessionID}
 		}
 		return ended, nil
@@ -191,6 +197,9 @@ func (s *Service) replacePassword(ctx context.Context, oldHash, password, keepWe
 		if ended, err = tx.DeleteOtherWebSessions(ctx, keepWebSessionID); err != nil {
 			return nil, fmt.Errorf("remove the other logins: %w", err)
 		}
+		tx.AfterCommit(func() {
+			slog.Info("the password has been changed", "login", keepWebSessionID, "logins_ended", len(ended))
+		})
 		return ended, nil
 	})
 	if err != nil {

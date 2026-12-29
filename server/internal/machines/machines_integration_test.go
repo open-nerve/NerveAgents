@@ -687,6 +687,18 @@ func TestRemove_DeletesAllOfItAnnouncesItAndReportsIt(t *testing.T) {
 	assert.Equal(t, []string{id}, s.allRemoved())
 }
 
+func TestLog_SaysWhatBecomesOfTheMachines(t *testing.T) {
+	s := newSite(t)
+	id, _ := s.add(linux)
+	require.Equal(t, http.StatusOK, s.rename(id, "a secret name").Code)
+	requireError(t, s.rename(ids.New(), "a secret name"), 404, protocol.ErrorCodeMachineNotFound)
+	require.Equal(t, http.StatusNoContent, s.send("DELETE", "/machines/"+id, "").Code)
+	requireError(t, s.send("DELETE", "/machines/"+id, ""), 404, protocol.ErrorCodeMachineNotFound)
+	for _, what := range []string{"a machine has been added", "a machine has been renamed", "a machine has been removed"} {
+		assert.Equal(t, []map[string]any{{"level": "INFO", "msg": what, "machine": id}}, s.log.Lines(t, what))
+	}
+}
+
 // lockRow keeps whoever wants to change the machine waiting until release.
 func (s *site) lockRow() (release func()) {
 	s.t.Helper()
