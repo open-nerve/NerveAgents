@@ -57,11 +57,16 @@ export async function startProgram(bench: Bench): Promise<Program> {
 
   let deps: Parameters<Program['manager']>[0] | undefined
   let line: WebSocket | undefined
+  /** 握过手了，可以发指令 */
+  let isConnected = false
   let child: ChildProcess
   let lastSeq = 0
   let commands = 0
   let isValid = true
   const watched = new Set<string>()
+  /** 每条消息的原生编号和文字 */
+  const messages = new Map<string, string>()
+  let isRepeatedExactly = true
   /** 还没有结果的是 undefined */
   const results = new Map<string, StoredResult | undefined>()
 
@@ -79,6 +84,7 @@ export async function startProgram(bench: Bench): Promise<Program> {
         say({ type: 'hello_ok', serverVersion: m.edgeVersion })
         say({ type: 'commands_pending', commandIds: waiting })
         for (const sessionId of watched) say({ type: 'watch', sessionId, on: true })
+        isConnected = true
         return
       }
       case 'commands_state':
@@ -91,9 +97,17 @@ export async function startProgram(bench: Bench): Promise<Program> {
         return deps?.info.emit(m.sessionId, m)
       case 'records':
         for (const record of m.records) {
-          // 没收到确认会重发，编号一样的只算一次。原生编号重复的留着，由检查来数
+          // 没收到确认会重发，编号一样的只算一次
           if (record.seq <= lastSeq) continue
           lastSeq = record.seq
+          // 恢复时最后一条会再记一次，原生编号有过的就跳过，和真的中心一样
+          if (record.kind === 'agent_message') {
+            const { nativeId, body } = record
+            const recorded = messages.get(nativeId)
+            isRepeatedExactly &&= (recorded ?? body.text) === body.text
+            if (recorded !== undefined) continue
+            messages.set(nativeId, body.text)
+          }
           await deps?.records.append(m.sessionId, record)
         }
         say({ type: 'records_ack', sessionId: m.sessionId, ackedSeq: lastSeq })
@@ -136,9 +150,7 @@ export async function startProgram(bench: Bench): Promise<Program> {
     params: Extract<Command, { kind: K }>['params'],
   ): Promise<StoredResult['result']> {
     const commandId = `c${++commands}`
-    await bench.until('the program is connected', COMMAND_MS, () =>
-      line?.readyState === line?.OPEN ? true : undefined,
-    )
+    await bench.until('the program is connected', COMMAND_MS, () => isConnected || undefined)
     results.set(commandId, undefined)
     say({ type: 'command', commandId, kind, params } as Command)
     const { ok, error, result } = await bench.until('a command has a result', COMMAND_MS, () =>
@@ -153,6 +165,7 @@ export async function startProgram(bench: Bench): Promise<Program> {
     const code = await ended('SIGTERM').finally(() => center.close())
     expect(code === 0, `the program ends normally when it is asked to, not with ${code}`)
     expect(isValid, 'everything the program sends follows the protocol')
+    expect(isRepeatedExactly, 'a message that is recorded again has the same text')
   }
 
   return {
@@ -174,7 +187,7 @@ export async function startProgram(bench: Bench): Promise<Program> {
     },
     async restart() {
       await ended('SIGKILL')
-      line = undefined
+      isConnected = false
       start()
     },
     isMarked: (sessionId) =>

@@ -88,9 +88,9 @@ describe('a turn', { timeout: 30_000 }, () => {
             await marks.mark(sessionId, turn)
             steps.push('mark')
           },
-          async addNativeId(sessionId, nativeId) {
-            steps.push(`add ${nativeId}`)
-            await marks.addNativeId(sessionId, nativeId)
+          async addNativeId(sessionId, nativeId, text) {
+            steps.push(`add ${nativeId} ${text}`)
+            await marks.addNativeId(sessionId, nativeId, text)
           },
           async clear(sessionId) {
             steps.push('clear')
@@ -128,7 +128,7 @@ describe('a turn', { timeout: 30_000 }, () => {
     await vi.waitFor(() => expect(s.marks.all()).toEqual([]), slow)
     expect(steps).toEqual([
       ...['open', 'mark', 'hand over'],
-      ...['agent_message', 'add m1', 'agent_message', 'add m2'],
+      ...['add m1 one', 'agent_message', 'add m2 two', 'agent_message'],
       ...['turn_end', 'clear'],
     ])
   })

@@ -7,10 +7,11 @@ import process from 'node:process'
 import type { AgentKind, ChosenOptions, FileDiff, OptionChoice } from '@nerveagents/protocol'
 import { systemClock } from '../src/clock.js'
 import type { AgentDriver, DriverEvent } from '../src/driver/types.js'
+import { parseSegmentId } from '../src/driver/segments.js'
 import { codeOf, EdgeError } from '../src/errors.js'
 import { recover } from '../src/recovery.js'
 import { openCommandStore } from '../src/store/commands.js'
-import { hashPrompt, openRunningTurns } from '../src/store/running-turns.js'
+import { hashPrompt, openRunningTurns, type TurnMark } from '../src/store/running-turns.js'
 import { openSpool } from '../src/store/spool.js'
 import {
   expect,
@@ -474,7 +475,8 @@ async function killedEdge(bench: Bench): Promise<void> {
   chat.chosen = await careful(bench)
   const turnId = await startLongCommand(bench, chat)
   const { text } = chat.sent.at(-1)!
-  const said = () => chat.records(turnId, 'agent_message').map((r) => [r.nativeId, r.body.text])
+  const said = () =>
+    chat.records(turnId, 'agent_message').map((r): Said => [r.nativeId, r.body.text])
   const before = said()
   expect(program.isMarked(SESSION), 'the running turn has a mark')
 
@@ -484,43 +486,65 @@ async function killedEdge(bench: Bench): Promise<void> {
   await within('the turn ends soon after a restart', 40_000, chat.end(turnId, 'interrupted'))
   bench.note(`recovered in ${((performance.now() - startedAt) / 1000).toFixed(1)} s`)
   expect(chat.records(turnId, 'notice').length === 0, 'the session could be read again')
-  // 没有重复的，`end` 里已经查过
   expect(
     JSON.stringify(said().slice(0, before.length)) === JSON.stringify(before),
-    'what was said before the kill is recorded once',
+    'what was said before the kill is kept as it was',
   )
   await bench.until('the mark is cleared', SHORT_MS, () => !program.isMarked(SESSION) || undefined)
   await complete(chat, 'Do not run anything. Answer with the single word: ok')
   await chat.stop()
   expect(noProcess(bench.processes()), 'no process is left after stopping')
 
-  // 要是标记里一句都没来得及记下，从重放里找回来的也是一样的
+  // 要是标记里一句都没来得及记下，从重放里找回来的也是一样的。第一条只记了一半，就接着往后记
   const again = join(dirname(bench.dir), 'again')
-  const runningTurns = await openRunningTurns(join(again, 'turns'))
-  const spool = await openSpool(join(again, 'spool'))
-  await runningTurns.mark(SESSION, {
-    turnId,
-    agent: bench.agent,
-    cwd: bench.dir,
-    nativeSessionId: chat.nativeSessionId,
-    options: {},
-    lastSeq: 0,
-    promptHash: hashPrompt(text),
-  })
+  const promptHash = hashPrompt(text)
+  const turn = { turnId, cwd: bench.dir, nativeSessionId: chat.nativeSessionId, promptHash }
+  expect(whole(await recovered(bench, join(again, 'none'), turn)) === whole(said()), SAME)
+  const [first] = said()
+  if (!first) return bench.note('nothing was said, so no message was split')
+  const letters = [...first[1]]
+  const half: Said = [first[0], letters.slice(0, letters.length >> 1).join('')]
+  const rest = await recovered(bench, join(again, 'half'), turn, half)
+  expect(whole(rest) === whole(said()), SAME)
+  expect(rest.length === said().length + 1, 'the rest of a split message is one more message')
+}
+
+type Said = [nativeId: string, text: string]
+const SAME = 'the replay has the same messages of this turn, and only them'
+
+/** 各条消息的整条文字，不管分成了几段 */
+function whole(said: Said[]): string {
+  const texts = new Map<string, string>()
+  for (const [nativeId, text] of said) {
+    const { base } = parseSegmentId(nativeId)
+    texts.set(base, (texts.get(base) ?? '') + text)
+  }
+  return JSON.stringify([...texts])
+}
+
+/** 只凭标记恢复这个回合，返回补记的消息。`marked` 是标记里已经有的一条 */
+async function recovered(
+  bench: Bench,
+  dir: string,
+  turn: Pick<TurnMark, 'turnId' | 'cwd' | 'nativeSessionId' | 'promptHash'>,
+  marked?: Said,
+): Promise<Said[]> {
+  const runningTurns = await openRunningTurns(join(dir, 'turns'))
+  const spool = await openSpool(join(dir, 'spool'))
+  await runningTurns.mark(SESSION, { ...turn, agent: bench.agent, options: {}, lastSeq: 0 })
+  if (marked) await runningTurns.addNativeId(SESSION, ...marked)
   await recover({
     drivers: { [bench.agent]: bench.driver },
     runningTurns,
     spool,
-    commands: await openCommandStore(join(again, 'commands')),
+    commands: await openCommandStore(join(dir, 'commands')),
     checkDir: (path) => Promise.resolve({ resolvedPath: path }),
     clock: systemClock,
     log: { info() {}, warn() {}, error() {} },
   })
-  const found = spool.pending(SESSION).flatMap((r) => ('nativeId' in r ? [r] : []))
-  expect(
-    JSON.stringify(found.map((r) => [r.nativeId, r.body.text])) === JSON.stringify(said()),
-    'the replay has the same messages of this turn, and only them',
-  )
+  return spool
+    .pending(SESSION)
+    .flatMap((r): Said[] => (r.kind === 'agent_message' ? [[r.nativeId, r.body.text]] : []))
 }
 
 async function inUse(bench: Bench): Promise<void> {

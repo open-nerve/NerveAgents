@@ -27,16 +27,25 @@ export interface TurnMark {
   promptHash: string
 }
 
+/** 一条消息，或者被隔开的一段。文字不存，长度和哈希够在重放里认出它来 */
+export interface MarkedMessage {
+  nativeId: string
+  /** 和 `hash` 一样，按写进记录的文字算 */
+  length: number
+  hash: string
+}
+
 export type RunningTurn = TurnMark & {
   sessionId: string
-  nativeIds: string[]
+  /** 按先后。写在记录之前，所以最后一条可能还没有记录 */
+  nativeIds: MarkedMessage[]
   pendingApprovals: string[]
 }
 
 export interface RunningTurns {
   mark(sessionId: string, turn: TurnMark): Promise<void>
-  /** 这个和下面两个：会话没有标记时什么也不做 */
-  addNativeId(sessionId: string, nativeId: string): Promise<void>
+  /** 这个和下面两个：会话没有标记时什么也不做。`text` 是要写进记录的文字，编号已经有了就不改 */
+  addNativeId(sessionId: string, nativeId: string, text: string): Promise<void>
   addApproval(sessionId: string, approvalId: string): Promise<void>
   resolveApproval(sessionId: string, approvalId: string): Promise<void>
   clear(sessionId: string): Promise<void>
@@ -44,7 +53,7 @@ export interface RunningTurns {
   readonly damaged: string[]
 }
 
-/** 消息文字的 SHA-256，十六进制。写标记和恢复时在重放里找，都用它 */
+/** 文字的 SHA-256，十六进制。用户的和 agent 的消息都用它：写标记时，和恢复时在重放里找 */
 export const hashPrompt = (text: string) => createHash('sha256').update(text).digest('hex')
 
 const HASH = /^[0-9a-f]{64}$/
@@ -55,7 +64,15 @@ const isOptions = (value: unknown) =>
   value !== null &&
   !Array.isArray(value) &&
   Object.entries(value).every(([key, chosen]) => OPTION_KEYS.includes(key) && isString(chosen))
+const isHash = (value: unknown) => typeof value === 'string' && HASH.test(value)
+const isCount = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0
 const isStrings = (value: unknown) => Array.isArray(value) && value.every(isString)
+const isMessages = (value: unknown) =>
+  Array.isArray(value) &&
+  value.every((message: unknown) => {
+    const { nativeId, length, hash } = (message ?? {}) as Record<string, unknown>
+    return isString(nativeId) && isCount(length) && isHash(hash)
+  })
 
 function parseTurn(sessionId: string, value: unknown): RunningTurn | undefined {
   const file = (value ?? {}) as Record<string, unknown>
@@ -66,11 +83,9 @@ function parseTurn(sessionId: string, value: unknown): RunningTurn | undefined {
     [turnId, cwd, nativeSessionId].every(isString) &&
     agent === 'codex' &&
     isOptions(options) &&
-    Number.isSafeInteger(lastSeq) &&
-    (lastSeq as number) >= 0 &&
-    typeof promptHash === 'string' &&
-    HASH.test(promptHash) &&
-    isStrings(nativeIds) &&
+    isCount(lastSeq) &&
+    isHash(promptHash) &&
+    isMessages(nativeIds) &&
     isStrings(pendingApprovals)
   if (!valid) return undefined
   const turn = { turnId, agent, cwd, nativeSessionId, options, lastSeq, promptHash }
@@ -93,10 +108,10 @@ export async function openRunningTurns(dir: string): Promise<RunningTurns> {
   }
 
   /** 改一个列表。没有变化就不写盘 */
-  async function change(
+  async function change<K extends 'nativeIds' | 'pendingApprovals'>(
     sessionId: string,
-    field: 'nativeIds' | 'pendingApprovals',
-    edit: (list: string[]) => string[],
+    field: K,
+    edit: (list: RunningTurn[K]) => RunningTurn[K],
   ): Promise<void> {
     checkId(sessionId)
     return queue(sessionId, async () => {
@@ -106,9 +121,6 @@ export async function openRunningTurns(dir: string): Promise<RunningTurns> {
       if (list !== turn[field]) await save({ ...turn, [field]: list })
     })
   }
-
-  const add = (value: string) => (list: string[]) =>
-    list.includes(value) ? list : [...list, value]
 
   return {
     damaged,
@@ -121,8 +133,16 @@ export async function openRunningTurns(dir: string): Promise<RunningTurns> {
       )
     },
 
-    addNativeId: (sessionId, nativeId) => change(sessionId, 'nativeIds', add(nativeId)),
-    addApproval: (sessionId, approvalId) => change(sessionId, 'pendingApprovals', add(approvalId)),
+    addNativeId: (sessionId, nativeId, text) =>
+      change(sessionId, 'nativeIds', (list) =>
+        list.some((message) => message.nativeId === nativeId)
+          ? list
+          : [...list, { nativeId, length: text.length, hash: hashPrompt(text) }],
+      ),
+    addApproval: (sessionId, approvalId) =>
+      change(sessionId, 'pendingApprovals', (list) =>
+        list.includes(approvalId) ? list : [...list, approvalId],
+      ),
     resolveApproval: (sessionId, approvalId) =>
       change(sessionId, 'pendingApprovals', (list) =>
         list.includes(approvalId) ? list.filter((id) => id !== approvalId) : list,

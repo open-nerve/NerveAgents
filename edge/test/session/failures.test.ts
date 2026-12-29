@@ -851,6 +851,32 @@ describe('a record that cannot be stored', { timeout: 30_000 }, () => {
     await s.expectWorks()
   })
 
+  it('and is a message that the mark does not know: is not written before the mark', async () => {
+    let broken = true
+    const tool: Step = { do: 'tool', id: 't1', kind: 'execute', titles: ['ls'] }
+    const s = await start(
+      { turns: [[say('m1', 'x'), say('m2', 'y'), tool, { do: 'wait' }]] },
+      {
+        marks: (marks) => ({
+          ...marks,
+          addNativeId: (...args) =>
+            broken && args[1] === 'm2'
+              ? Promise.reject(new EdgeError('storage_error', 'no'))
+              : marks.addNativeId(...args),
+        }),
+      },
+    )
+    await s.prompt()
+    await s.clock.untilArmed(RETRY_MS)
+    // 不然恢复时不知道记过它，后面的几段就会用上它的编号
+    expect(s.records().map(({ kind, body }) => ({ kind, body }))).toEqual([text('x')])
+    broken = false
+    s.clock.advance(RETRY_MS)
+    const all = [text('x'), text('y'), notice('storage_error'), end('cancelled')]
+    expect(await s.ended()).toEqual(all)
+    await s.expectWorks()
+  })
+
   it('and is the end of the turn: is written again with the reason only', async () => {
     const s = await start(
       {},

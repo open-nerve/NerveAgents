@@ -215,10 +215,7 @@ export class Turn {
 
   private writeMessage({ messageId, ...body }: Message): void {
     const record = this.record({ kind: 'agent_message', nativeId: messageId, body })
-    this.queue(async () => {
-      if (!(await this.store(record))) return
-      await this.note(() => this.deps.runningTurns.addNativeId(this.sessionId, messageId))
-    })
+    this.queue(async () => void (await this.store(record)))
   }
 
   private requestApproval(event: Extract<DriverEvent, { type: 'approval_requested' }>): void {
@@ -325,9 +322,13 @@ export class Turn {
   private async append(record: NewRecord): Promise<Failure | undefined> {
     if (this.abandoned) return 'storage_error'
     try {
-      // 审批先记进标记：写完记录就崩溃的话，重启后要知道有它，才能让它失效
+      // 先记进标记：写完记录就崩溃的话，重启后要知道有它。审批要让它失效；消息要接着它往后补，
+      // 不然被隔开的后面几段会用上它的编号，被中心当成重复的去掉
+      const { runningTurns } = this.deps
       if (record.kind === 'approval_requested') {
-        await this.deps.runningTurns.addApproval(this.sessionId, record.body.approvalId)
+        await runningTurns.addApproval(this.sessionId, record.body.approvalId)
+      } else if (record.kind === 'agent_message') {
+        await runningTurns.addNativeId(this.sessionId, record.nativeId, record.body.text)
       }
       await this.deps.records.append(this.sessionId, record, this.lastSeq)
       this.stuck = false
@@ -344,7 +345,7 @@ export class Turn {
     }
   }
 
-  /** 改标记。改不成只影响重启后的恢复：多补一条，中心会去掉重复的 */
+  /** 从标记里去掉。去不掉只影响重启后的恢复：多补一条，中心会去掉重复的 */
   private async note(change: () => Promise<void>): Promise<void> {
     try {
       await change()

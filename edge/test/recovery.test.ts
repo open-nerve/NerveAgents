@@ -22,6 +22,7 @@ import {
 import {
   buildProgram,
   configOf,
+  doAll,
   endPrograms,
   gate,
   NEVER,
@@ -40,13 +41,7 @@ import { manualClock, start } from './session/helpers.js'
 import * as sessionHelpers from './session/helpers.js'
 import { cleanup as removeDirs, ioError, tempDir } from './store/helpers.js'
 
-afterEach(async () => {
-  await endPrograms()
-  await closeCenters()
-  await sessionHelpers.cleanup()
-  await endAgents()
-  await removeDirs()
-})
+afterEach(() => doAll(endPrograms, closeCenters, sessionHelpers.cleanup, endAgents, removeDirs))
 
 const run: Step = {
   do: 'tool',
@@ -78,6 +73,9 @@ describe('a program that was killed', { timeout: 120_000 }, () => {
     cli = await buildProgram(top)
   }, 60_000)
   afterAll(() => rm(top, { recursive: true }))
+  /** 第一个程序启动时先运行的 */
+  let preload: string | undefined
+  afterEach(() => void (preload = undefined))
 
   /** 第一个程序在 `turn` 做到一半的时候 */
   async function begin(...turn: Step[]) {
@@ -85,7 +83,7 @@ describe('a program that was killed', { timeout: 120_000 }, () => {
     const desk = await openDesk()
     const config = configOf(f, desk.url)
     await writeHome(config)
-    const first = startProgram(cli, config.home)
+    const first = startProgram(cli, config.home, preload ? ['--import', preload] : [])
     const peer = await desk.serve()
     peer.send({ type: 'watch', sessionId: 's1', on: true })
     const commandId = desk.prompt(peer, f)
@@ -102,9 +100,6 @@ describe('a program that was killed', { timeout: 120_000 }, () => {
       expect(desk.raw().slice(before).at(-1)).toMatchObject({ kind: 'turn_end', turnId: 't1' })
     }, patient)
     const kept = desk.kept()
-    const ids = desk.raw().flatMap((r) => (r.kind === 'agent_message' ? [r.nativeId] : []))
-    expect(new Set(ids).size).toBe(ids.length)
-
     const result = desk.results(commandId).at(-1)
     expect(result).toMatchObject({ ok: true })
     const nativeSessionId = result!.result!.nativeSessionId as string
@@ -125,11 +120,8 @@ describe('a program that was killed', { timeout: 120_000 }, () => {
   const message = (text: string) => ({ turnId: 't1', kind: 'agent_message', body: { text } })
   const interrupted = { turnId: 't1', kind: 'turn_end', body: { reason: 'interrupted' } }
 
-  /** 等到标记里记下了 m1：之后重启，不能再写一次 */
-  const noted = (s: Begun) =>
-    vi.waitFor(async () => {
-      expect((await readJson(s.mark)).nativeIds).toEqual(['m1'])
-    }, patient)
+  /** 等到中心也收到了 m1 */
+  const noted = (s: Begun) => s.desk.recorded('agent_message')
   const seenLive = (s: Begun, text: string) =>
     vi.waitFor(() => {
       const live = s.peer.received.filter((m) => m.type === 'live')
@@ -137,9 +129,9 @@ describe('a program that was killed', { timeout: 120_000 }, () => {
     }, patient)
 
   /** 最后一句在 agent 那里说完了，程序还没读到就被杀了 */
-  async function killedBeforeReading(): Promise<Begun> {
-    const found = say('m2', 'Found it.')
-    const s = await begin(say('m1', 'Looking.'), list, gate('more'), found, run, NEVER)
+  async function killedBeforeReading(between = list, id = 'm2'): Promise<Begun> {
+    const found = say(id, 'Found it.')
+    const s = await begin(say('m1', 'Looking.'), between, gate('more'), found, run, NEVER)
     await noted(s)
     s.first.child.kill('SIGSTOP')
     await writeFile(join(s.f.dir, 'more'), '')
@@ -190,6 +182,54 @@ describe('a program that was killed', { timeout: 120_000 }, () => {
 
   it('after the last message was said, before it was stored', async () => {
     const s = await killedBeforeReading()
+    expect(await again(s)).toEqual([message('Looking.'), message('Found it.'), interrupted])
+  })
+
+  it.each<[string, Step]>([
+    ['a tool call', list],
+    ['a warning of the adapter', { do: 'message', parts: ['Careful.'] }],
+  ])('after the rest of a message that was split by %s', async (_, between) => {
+    // 平时分成两条来记，重放里是一整条
+    const s = await killedBeforeReading(between, 'm1')
+    expect(await again(s)).toEqual([message('Looking.'), message('Found it.'), interrupted])
+    const ids = s.desk.raw().flatMap((r) => (r.kind === 'agent_message' ? [r.nativeId] : []))
+    expect(ids).toEqual(['m1', 'm1', 'm1#2', expect.any(String)])
+  })
+
+  /** 记 m2 的时候自己杀掉自己：写进了标记、还没写记录，或者记录刚写完 */
+  async function killsItself(when: 'before' | 'after'): Promise<string> {
+    const preload = join(top, `${when}.mjs`)
+    await writeFile(
+      preload,
+      `import fs from 'node:fs'
+       import { syncBuiltinESMExports } from 'node:module'
+       const { open } = fs.promises
+       const has = (path) => fs.readFileSync(path, 'utf8').includes('"m2"')
+       const die = () => (process.kill(process.pid, 'SIGKILL'), new Promise(() => {}))
+       fs.promises.open = async (path, ...rest) => {
+         const isSpool = path.endsWith('/spool/s1.jsonl')
+         const isDue = isSpool && has(path.replace('spool/s1.jsonl', 'turns/s1.json'))
+         if (isDue && ${when === 'before'}) return die()
+         const handle = await open(path, ...rest)
+         if (isDue) {
+           const datasync = handle.datasync.bind(handle)
+           handle.datasync = () => datasync().then(() => has(path) && die())
+         }
+         return handle
+       }
+       syncBuiltinESMExports()`,
+    )
+    return preload
+  }
+
+  it.each(['before', 'after'] as const)('right %s the last message was stored', async (when) => {
+    preload = await killsItself(when)
+    const s = await begin(say('m1', 'Looking.'), list, say('m2', 'Found it.'), run, NEVER)
+    expect(await s.first.exited).toEqual([null, 'SIGKILL'])
+    preload = undefined
+    expect(JSON.stringify(await readJson(s.mark))).toContain('"m2"')
+    const spool = await readFile(stateDir(s.config, 'spool', 's1.jsonl'), 'utf8')
+    expect(spool.includes('"m2"')).toBe(when === 'after')
     expect(await again(s)).toEqual([message('Looking.'), message('Found it.'), interrupted])
   })
 
@@ -249,7 +289,7 @@ async function machine() {
       const { text = 'go', ...rest } = over
       const mark = { turnId: 't1', agent: 'codex' as const, cwd: '/', options: {}, lastSeq: 0 }
       await runningTurns.mark(sessionId, { ...mark, promptHash: hashPrompt(text), ...rest })
-      for (const id of nativeIds) await runningTurns.addNativeId(sessionId, id)
+      for (const [id, text] of nativeIds) await runningTurns.addNativeId(sessionId, id, text)
       for (const id of pendingApprovals) await runningTurns.addApproval(sessionId, id)
     },
     /** 写下的记录，不带编号和时间 */
@@ -260,8 +300,9 @@ async function machine() {
       }),
   }
 }
-type Marked = Partial<Omit<RunningTurn, 'nativeSessionId'>> & {
+type Marked = Partial<Omit<RunningTurn, 'nativeSessionId' | 'nativeIds'>> & {
   nativeSessionId: string
+  nativeIds?: [id: string, text: string][]
   text?: string
 }
 
@@ -297,30 +338,47 @@ const empty = (close = () => Promise.resolve()): DriverSession => ({
 })
 
 describe('the messages of the interrupted turn', { timeout: 60_000 }, () => {
-  it('are those that the mark does not name, in their order', async () => {
+  it('are the last one in the mark and those after it, in their order', async () => {
     const f = await fake({
       turns: [[say('m1', 'a'), say('m2', 'b'), say('m3', 'c'), say('m4', 'd')]],
     })
     const nativeSessionId = await talk(f, ['go'])
     const s = await machine()
-    await s.mark({ nativeSessionId, nativeIds: ['m1', 'm3'], lastSeq: 7 })
+    const nativeIds: Marked['nativeIds'] = [
+      ['m1', 'a'],
+      ['m2', 'b'],
+    ]
+    await s.mark({ nativeSessionId, nativeIds, lastSeq: 7 })
     await recover({ ...s.deps, drivers: { codex: driverOf(f) } })
-    expect(s.written()).toEqual([said('m2', 'b'), said('m4', 'd'), END])
+    // 标记写在记录之前，所以 m2 可能还没有记录
+    expect(s.written()).toEqual([said('m2', 'b'), said('m3', 'c'), said('m4', 'd'), END])
     // 本机什么编号也不记得了，从中心处理到的地方接着编
     expect(s.spool.pending('s1').map(({ seq, turnId }) => [seq, turnId])).toEqual([
       [8, 't1'],
       [9, 't1'],
       [10, 't1'],
+      [11, 't1'],
     ])
     expect(s.runningTurns.all()).toEqual([])
     // 返回时进程已经没了
     await sessionHelpers.noAdapters(f)
   })
 
+  /** 真的适配器把一条消息合成一段重放，假的也是。这里改成隔开的几段各是一段 */
+  async function keepApart(f: Fake, ...parts: string[]): Promise<void> {
+    const file = await historyFile(f)
+    const session = JSON.parse(await readFile(file, 'utf8')) as { history: Update[] }
+    const [user, message, tool, ...others] = session.history
+    const chunks = parts.map((text) => ({ ...message, content: { type: 'text', text } }))
+    const history = [user, ...chunks.flatMap((chunk) => [chunk, tool]), ...others]
+    await writeFile(file, JSON.stringify({ ...session, history }))
+  }
+
   it('are the same as if they had been recorded during the turn', async () => {
     const long = 'long \0 text 🙂'.repeat(100_000)
-    const turn = [say('m\0one', 'be\0fore '), { ...run, status: 'completed' as const }]
-    const s1 = await start({ turns: [[...turn, say('m\0one', 'after \ud83d'), say('m2', long)]] })
+    const parts = ['be\0fore ', 'after \ud83d'] as const
+    const [first, second] = parts.map((part) => say('m\0one', part))
+    const s1 = await start({ turns: [[first!, list, second!, say('m2', long)]] })
     await s1.prompt()
     await s1.recorded('turn_end')
     const { f, known } = s1
@@ -331,24 +389,104 @@ describe('the messages of the interrupted turn', { timeout: 60_000 }, () => {
       ['m2', true],
     ])
     await s1.manager.stop()
-    // 假 agent 把编号一样的合成一段，真的适配器分段重放
-    const file = await historyFile(f)
-    const session = JSON.parse(await readFile(file, 'utf8')) as { history: Update[] }
-    const [user, first, tool, ...others] = session.history
-    const part = (text: string) => ({ ...first, content: { type: 'text', text } })
-    const history = [user, part('be\0fore '), tool, part('after \ud83d'), ...others]
-    await writeFile(file, JSON.stringify({ ...session, history }))
-
-    const s = await machine()
-    await s.mark({ nativeSessionId: known.native! })
-    await recover({ ...s.deps, drivers: { codex: driverOf(f) } })
     const expected = live.map((r) => ({ kind: r.kind, id: r.nativeId, body: r.body }))
-    expect(s.written()).toEqual([...expected, END])
+    const texts = live.map((r) => [r.nativeId, r.body.text] as [string, string])
+    /** 记下了前几条的话，恢复时写什么 */
+    const recovered = async (marked: number) => {
+      const s = await machine()
+      await s.mark({ nativeSessionId: known.native!, nativeIds: texts.slice(0, marked) })
+      await recover({ ...s.deps, drivers: { codex: driverOf(f) } })
+      return s.written()
+    }
+    // 合成一段的，还没记下的就是一整条
+    expect(await recovered(0)).toEqual([said('mone', 'before after '), expected[2], END])
+    for (const marked of [1, 2, 3]) {
+      expect(await recovered(marked)).toEqual([...expected.slice(marked - 1), END])
+    }
+    await keepApart(f, ...parts)
+    for (const marked of [0, 1, 2, 3]) {
+      expect(await recovered(marked)).toEqual([...expected.slice(Math.max(0, marked - 1)), END])
+    }
+  }, 120_000)
 
-    // 只有第一段记下了
-    await s.mark({ nativeSessionId: known.native!, sessionId: 's2', nativeIds: ['mone'] })
+  /** 说过 `text` 这一条 m1、然后是 m2 的回合，标记里是 `nativeIds` */
+  async function splitTurn(text: string, nativeIds: Marked['nativeIds']) {
+    const f = await fake({ turns: [[say('m1', text), list, say('m2', 'last')]] })
+    const nativeSessionId = await talk(f, ['go'])
+    const s = await machine()
+    await s.mark({ nativeSessionId, nativeIds: nativeIds! })
     await recover({ ...s.deps, drivers: { codex: driverOf(f) } })
-    expect(s.written('s2')).toEqual([...expected.slice(1), END])
+    const warnings = s.lines.filter(({ level }) => level === 'warn')
+    return { written: s.written(), warnings }
+  }
+
+  it('go on with the next suffix, whatever came in between', async () => {
+    const { written, warnings } = await splitTurn('one two three', [
+      ['m1', 'one '],
+      // 适配器自己说的话，重放里没有
+      ['edge-1', 'Careful.'],
+      ['m1#2', 'two'],
+      ['edge-2', 'Careful.'],
+    ])
+    expect(written).toEqual([said('m1#3', ' three'), said('m2', 'last'), END])
+    expect(warnings).toEqual([])
+  })
+
+  it('keep an id of the agent that only looks like one with a suffix', async () => {
+    const f = await fake({ turns: [[say('a#1', 'x'), say('b#2', 'y'), say('#', 'z')]] })
+    const s = await machine()
+    await s.mark({ nativeSessionId: await talk(f, ['go']) })
+    await recover({ ...s.deps, drivers: { codex: driverOf(f) } })
+    expect(s.written()).toEqual([said('a#1', 'x'), said('b#2', 'y'), said('#', 'z'), END])
+  })
+
+  it('leave out blanks at the end of a message', async () => {
+    const { written } = await splitTurn('one \n\n ', [['m1', 'one']])
+    expect(written).toEqual([said('m1', 'one'), said('m2', 'last'), END])
+  })
+
+  it('have nothing more of a message whose recorded part was cut at the limit', async () => {
+    const whole = 'x'.repeat(2 * 1024 * 1024)
+    const cut = whole.slice(0, 1024 * 1024 - 2)
+    const { written, warnings } = await splitTurn(whole, [['m1', cut]])
+    const again = { ...said('m1', cut), body: { text: cut, truncated: true } }
+    expect(written).toEqual([again, said('m2', 'last'), END])
+    expect(warnings).toEqual([])
+  })
+
+  it('nor what was recorded after such a part, which cannot be found any more', async () => {
+    const cut = 'x'.repeat(1024 * 1024 - 2)
+    const { written, warnings } = await splitTurn(`${cut}xx and more`, [
+      ['m1', cut],
+      ['m1#2', 'and more'],
+    ])
+    expect(written).toEqual([said('m2', 'last'), END])
+    expect(warnings).toEqual([])
+  })
+
+  it.each([
+    ['another text', 'secret one'],
+    ['less text', 'one secret and more'],
+  ])('have nothing of a message that is replayed with %s', async (_, recorded) => {
+    const { written, warnings } = await splitTurn('one secret', [['m1', recorded]])
+    expect(written).toEqual([said('m2', 'last'), END])
+    // 说一声，但不带文字
+    const fields = { sessionId: 's1', turnId: 't1', messages: 1 }
+    expect(warnings).toEqual([{ level: 'warn', message: 'replayed text differs', fields }])
+  })
+
+  it.each<[string, Marked['nativeIds'], string[]]>([
+    ['the turn with a message in the mark', [['m1', 'one']], ['m1', 'm2']],
+    ['the turn with a later part of such a message', [['m1#2', 'one']], ['m1#2', 'm2']],
+    ['the last one if no message in the mark is replayed', [['edge-1', 'Careful.']], ['m3']],
+  ])('are of %s, if the same was said again in a terminal', async (_, nativeIds, ids) => {
+    const f = await fake({ turns: [[say('m1', 'one'), say('m2', 'two')], [say('m3', 'three')]] })
+    const nativeSessionId = await talk(f, ['go'])
+    await talk(f, ['go'], nativeSessionId)
+    const s = await machine()
+    await s.mark({ nativeSessionId, nativeIds: nativeIds! })
+    await recover({ ...s.deps, drivers: { codex: driverOf(f) } })
+    expect(s.written().map((r) => ('id' in r ? r.id : r.kind))).toEqual([...ids, 'turn_end'])
   })
 
   it('are of the last of several turns with the same text', async () => {

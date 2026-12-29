@@ -27,12 +27,14 @@ const delta = (messageId: string, offset: number, text: string): MessageDeltaEve
 export class Assembler {
   private readonly messages = new Map<string, Unfinished>()
 
+  constructor(private readonly maxBytes = MAX_TEXT_BYTES) {}
+
   /** 加上一段，返回要实时发出去的部分。到了上限以后的都不要了，实时的也停在那里 */
   add(nativeId: string, piece: string): MessageDeltaEvent | undefined {
     const messageId = clean(nativeId)
     let message = this.messages.get(messageId)
     if (!message) {
-      message = { text: '', room: MAX_TEXT_BYTES, truncated: false, half: '' }
+      message = { text: '', room: this.maxBytes, truncated: false, half: '' }
       this.messages.set(messageId, message)
     }
     if (message.truncated) return undefined

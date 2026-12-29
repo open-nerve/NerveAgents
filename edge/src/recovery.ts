@@ -6,12 +6,13 @@ import type { DriverEvent, DriverSession } from './driver/types.js'
 import { codeOf, EdgeError } from './errors.js'
 import { UNKNOWN_RESULT } from './link/commands.js'
 import type { Logger } from './log.js'
-import { Assembler, type Message } from './session/assembler.js'
+import { missingMessages } from './missing-messages.js'
+import type { Message } from './session/assembler.js'
 import { clean } from './session/limits.js'
 import { driverFor, unlessAborted, type SessionManagerDeps } from './session/session.js'
 import type { RecordSink } from './session/turn.js'
 import type { CommandStore, StoredResult } from './store/commands.js'
-import { hashPrompt, type RunningTurn, type RunningTurns } from './store/running-turns.js'
+import type { RunningTurn, RunningTurns } from './store/running-turns.js'
 import type { NewRecord } from './store/spool.js'
 
 const AT_ONCE = 4
@@ -105,7 +106,12 @@ async function lastWords(
     await session.close()
     const events: DriverEvent[] = []
     for await (const event of session.events) events.push(event)
-    return { messages: missingMessages(events, turn) }
+    const { messages, differing } = missingMessages(events, turn)
+    if (differing > 0) {
+      const { sessionId, turnId } = turn
+      deps.log.warn('replayed text differs', { sessionId, turnId, messages: differing })
+    }
+    return { messages }
   } catch (error) {
     const { code, message } =
       error instanceof EdgeError
@@ -144,26 +150,6 @@ async function pause(clock: Clock, signal: AbortSignal): Promise<boolean> {
   await unlessAborted(passed, signal).catch(() => {})
   cancel()
   return !signal.aborted
-}
-
-/** 这个回合在重放里的消息，和当时直接记下来的一模一样；去掉标记里已经有的 */
-function missingMessages(events: DriverEvent[], { promptHash, nativeIds }: RunningTurn): Message[] {
-  // 同样的话可能说过几次，没有结尾的是最后一次
-  const start = events.findLastIndex(
-    (event) => event.type === 'turn_started' && hashPrompt(event.text) === promptHash,
-  )
-  if (start < 0) return []
-  const texts = new Assembler()
-  const messages: Message[] = []
-  for (const event of events.slice(start + 1)) {
-    // 之后的是用户在终端里说的
-    if (event.type === 'turn_started') break
-    if (event.type === 'message_delta') texts.add(event.messageId, event.text)
-    if (event.type !== 'message_done') continue
-    const message = texts.finish(event.messageId)
-    if (message && !nativeIds.includes(message.messageId)) messages.push(message)
-  }
-  return messages
 }
 
 /** 都写成了才返回，返回的是提示里的原因。磁盘出错就抛出 */

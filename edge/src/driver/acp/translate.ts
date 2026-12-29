@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { constants } from 'node:os'
 import { RequestError } from '@agentclientprotocol/sdk'
 import type { ApprovalDetail, ApprovalOption, Usage } from '@nerveagents/protocol'
+import { segmentId } from '../segments.js'
 import type { ActivityStatus, DriverEvent } from '../types.js'
 
 type Diff = NonNullable<ApprovalDetail['diffs']>[number]
@@ -355,7 +356,7 @@ export class Translator {
     const base = messageId ?? `edge-${randomUUID()}`
     const segment = (this.segments.get(base) ?? 0) + 1
     this.segments.set(base, segment)
-    const id = segment === 1 ? base : `${base}#${segment}`
+    const id = segmentId(base, segment)
     this.message = { base, id, unnamed: messageId === undefined }
     return this.message
   }
