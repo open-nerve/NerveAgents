@@ -13,6 +13,8 @@ import { alive, groupMembers, slow } from './helpers.js'
 
 const NAME = 'TEST_CALL_ID'
 const started: ChildProcess[] = []
+/** 换到别的组里去的那个 */
+let detached: number | undefined
 let dir = ''
 /** 每个测试一个：找的时候看的是整台机器，别的测试也在跑 */
 let marker = ''
@@ -28,6 +30,10 @@ afterEach(async () => {
     if (groupMembers(pid!).length > 0) process.kill(-pid!, 'SIGKILL')
     await vi.waitFor(() => expect(groupMembers(pid!)).toEqual([]), slow)
   }
+  if (detached !== undefined && commandLine(detached).startsWith('sleep 604')) {
+    process.kill(detached, 'SIGKILL')
+  }
+  detached = undefined
   await rm(dir, { recursive: true, force: true })
 })
 
@@ -127,8 +133,9 @@ describe('commands that were left behind', { timeout: 30_000 }, () => {
     const [second] = await command('sleep 600', marked('c.2|.*'))
     const script = 'setsid sleep 604 & echo $! > pid; exec sleep 600'
     const [third] = await command(script, marked('c3'))
-    await vi.waitFor(() => expect(existsSync(file('pid'))).toBe(true), slow)
-    const detached = Number(readFileSync(file('pid'), 'utf8'))
+    // 写完了才有换行
+    await vi.waitFor(() => expect(readFileSync(file('pid'), 'utf8')).toMatch(/^\d+\n$/), slow)
+    detached = Number(readFileSync(file('pid'), 'utf8'))
     expect(await end('c1', 'c.2|.*', 'c3')).toBe(0)
     expect(await areAlive([first, second, third, detached])).toEqual(Array(4).fill(false))
   })

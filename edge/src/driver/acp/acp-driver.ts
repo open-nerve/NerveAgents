@@ -270,7 +270,8 @@ class AcpSession implements DriverSession {
   }
 
   private noteToolCall({ toolCallId }: Record<string, unknown>): void {
-    if (typeof toolCallId === 'string') this.turn?.toolCalls.add(toolCallId)
+    // 空的等于没有编号，翻译时也不认
+    if (typeof toolCallId === 'string' && toolCallId) this.turn?.toolCalls.add(toolCallId)
   }
 
   /** `cliGone`：只是 CLI 没了，适配器还在 */

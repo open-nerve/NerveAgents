@@ -5,6 +5,7 @@ import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAcpDriver } from '../../src/driver/acp/acp-driver.js'
 import { startAdapter, type AdapterProcess } from '../../src/driver/acp/adapter-process.js'
+import { endLeftovers } from '../../src/driver/acp/leftovers.js'
 import type { DriverSession } from '../../src/driver/types.js'
 import { EdgeError } from '../../src/errors.js'
 import type { Step } from '../fake-agent/scenario.js'
@@ -17,11 +18,15 @@ import {
   fake,
   groupMembers,
   open,
+  openOn,
   profileOf,
   reader,
   slow,
   type Fake,
 } from './helpers.js'
+
+// 照样是真的，只是可以让它出一次错
+vi.mock('../../src/driver/acp/leftovers.js', { spy: true })
 
 const adapters: AdapterProcess[] = []
 
@@ -325,7 +330,7 @@ describe('commands outside the group of the adapter', { timeout: 40_000 }, () =>
     const other = await open({ turns: [[call('t1'), command('t1', 'other'), said('m1'), go]] })
     other.session.prompt('go')
     await other.until('message_delta')
-    const { f, session, until } = await open({ turns: [service, second] })
+    const { f, session, until, ended } = await open({ turns: [service, second] })
     session.prompt('go')
     await until('turn_end')
     session.prompt('go on')
@@ -336,7 +341,7 @@ describe('commands outside the group of the adapter', { timeout: 40_000 }, () =>
       ...(await commandPids(f, 'service')),
       plain,
     ]
-    return { f, session, until, mine: await commandPids(f, 'command'), others }
+    return { f, session, until, ended, mine: await commandPids(f, 'command'), others }
   }
 
   async function onlyMineAreGone(s: Awaited<ReturnType<typeof twoTurns>>) {
@@ -406,10 +411,82 @@ describe('commands outside the group of the adapter', { timeout: 40_000 }, () =>
     expect(await areAlive(pids)).toEqual([true, true])
   })
 
-  it('do not hold the session up for ever, and are counted in the log', async () => {
+  it('are gone when the CLI dies after a cancel that nobody reacts to', async () => {
+    const gone: Step = { do: 'cli_gone', exitCode: null, signal: 'SIGKILL' }
+    const s = await twoTurns([gone])
+    s.session.cancel()
+    await writeFile(join(s.f.dir, 'go'), '')
+    await s.until('error')
+    await onlyMineAreGone(s)
+    // 只报一次
+    expect(await s.ended()).toBe(true)
+  })
+
+  it('are gone when the CLI dies while the session is being closed', async () => {
+    // 关闭时审批被回了取消，CLI 这时没了，1001 的应答还来得及
+    const { f, session, approval, until, ended } = await open({
+      turns: [
+        [
+          ...[call('t1'), command('t1', 'command')],
+          { do: 'permission', title: 'May I?' },
+          { do: 'cli_gone', exitCode: null, signal: 'SIGKILL' },
+        ],
+      ],
+      linger: 500,
+    })
+    session.prompt('go')
+    await approval()
+    const pids = await commandPids(f, 'command')
+    await session.close()
+    expect(await areAlive(pids)).toEqual([false, false])
+    // 是我们关的，不算出错
+    expect(await until('activity')).toEqual([expect.objectContaining({ status: 'failed' })])
+    expect(await ended()).toBe(true)
+  })
+
+  it('without an id are left alone', async () => {
+    const f = await fake({
+      turns: [[call(''), command('', 'command'), { do: 'exit', code: 3 }]],
+    })
+    const session = await openOn(f)
+    session.prompt('go')
+    await reader(session).until('error')
+    expect(await areAlive(await commandPids(f, 'command'))).toEqual([true, true])
+  })
+
+  function recorder() {
     const logs: { message: string; fields: Fields | undefined }[] = []
     const write = (message: string, fields?: Fields) => void logs.push({ message, fields })
     const log: Logger = { info: write, warn: write, error: write }
+    return { logs, log }
+  }
+
+  it.each(['the adapter exits', 'the session is closed'])(
+    'do not hold the session up when they cannot be searched for: %s',
+    async (how) => {
+      vi.mocked(endLeftovers).mockRejectedValueOnce(new Error('a secret path'))
+      const { logs, log } = recorder()
+      const f = await fake({
+        turns: [[call('t1'), said('m1'), go, { do: 'exit', code: 3 }]],
+      })
+      const session = await driverOf(f, { log }).open({ cwd: f.dir })
+      const { until, ended } = reader(session)
+      session.prompt('go')
+      await until('message_delta')
+      if (how === 'the adapter exits') {
+        await writeFile(join(f.dir, 'go'), '')
+        await until('error')
+      }
+      await session.close()
+      expect(await ended()).toBe(true)
+      expect(logs).toEqual([
+        { message: 'cannot search for commands left running', fields: { agent: 'codex' } },
+      ])
+    },
+  )
+
+  it('do not hold the session up for ever, and are counted in the log', async () => {
+    const { logs, log } = recorder()
     const f = await fake({
       turns: [[call('t1'), command('t1', 'command'), { do: 'exit', code: 3 }]],
     })
