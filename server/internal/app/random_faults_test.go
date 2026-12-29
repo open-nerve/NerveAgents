@@ -489,8 +489,9 @@ func (r *round) goAway(d, ahead time.Duration) {
 }
 
 // shortCommit is how long a server has for a commit, and for finding out what has become
-// of it, if its round aims at databaseGone.
-const shortCommit = 300 * time.Millisecond
+// of it, if its round aims at databaseGone. Longer than anything takes while the database
+// is there, also on a machine that is busy with other things.
+const shortCommit = time.Second
 
 func aimOf(seed uint64) *aim {
 	all := aims()
