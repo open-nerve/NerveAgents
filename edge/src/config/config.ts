@@ -1,7 +1,8 @@
 // 读 `config.json` 和 `credential`。报错和日志里只有文件和项的名字，没有值
-import { open, readFile } from 'node:fs/promises'
+import { constants, type Stats } from 'node:fs'
+import { lstat, open } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { createLogger, type Logger } from '../log.js'
 import { isId } from '../store/files.js'
 
@@ -76,7 +77,7 @@ function group(path: string, value: unknown, known: string[], unknown: string[])
   return value as Record<string, unknown>
 }
 
-function address(value: unknown, insecure: boolean): string {
+export function serverAddress(value: unknown, insecure: boolean): string {
   const text = check('serverUrl', value, isText, 'a text')
   const refuse = (must: string) => new ConfigError(`${CONFIG}: serverUrl must ${must}`)
   if (!URL.canParse(text)) throw refuse('be an address such as https://center.example.com')
@@ -90,11 +91,33 @@ function address(value: unknown, insecure: boolean): string {
   return url.origin + url.pathname.replace(/\/+$/, '')
 }
 
-async function readCredential(home: string, log: Logger): Promise<string> {
-  const text = await access(CREDENTIAL, 'read', async () => {
-    const handle = await open(join(home, CREDENTIAL))
+// 中途中断的接入可能在两个位置持有同一份私有文件。其他硬链接都不能读或改权限。
+async function enrollmentLink(home: string, name: string, info: Stats) {
+  if (info.nlink !== 2 || info.mode & 0o077) return false
+  const staged = basename(home) === '.enroll'
+  const directory = staged ? home : join(home, '.enroll')
+  const parent = await lstat(directory)
+  if (!parent.isDirectory() || parent.uid !== info.uid || parent.mode & 0o077) return false
+  const other = await lstat(join(staged ? dirname(home) : directory, name))
+  return other.isFile() && other.ino === info.ino && other.dev === info.dev
+}
+
+async function readLocal(home: string, name: string, log: Logger) {
+  return access(name, 'read', async () => {
+    const handle = await open(
+      join(home, name),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    )
     try {
-      if ((await handle.stat()).mode & 0o077) {
+      const info = await handle.stat()
+      if (
+        !info.isFile() ||
+        info.uid !== process.getuid!() ||
+        (info.nlink !== 1 && !(await enrollmentLink(home, name, info)))
+      ) {
+        throw new ConfigError(`${name}: must be a regular file owned by this user, without links`)
+      }
+      if (name === CREDENTIAL && info.mode & 0o077) {
         await access(CREDENTIAL, 'made private', () => handle.chmod(0o600))
         log.warn('other users could access the credential, its mode is now 0600', {
           file: CREDENTIAL,
@@ -105,6 +128,10 @@ async function readCredential(home: string, log: Logger): Promise<string> {
       await handle.close()
     }
   })
+}
+
+async function readCredential(home: string, log: Logger): Promise<string> {
+  const text = await readLocal(home, CREDENTIAL, log)
   const credential = text.trim()
   if (!/^\S+$/.test(credential)) {
     throw new ConfigError(`${CREDENTIAL}: must be one line with the credential`)
@@ -114,7 +141,7 @@ async function readCredential(home: string, log: Logger): Promise<string> {
 
 export async function loadConfig(home: string): Promise<EdgeConfig> {
   const log = createLogger()
-  const json = parse(await access(CONFIG, 'read', () => readFile(join(home, CONFIG), 'utf8')))
+  const json = parse(await readLocal(home, CONFIG, log))
   const unknown: string[] = []
   const settings = ['serverUrl', 'machineId', 'allowedRoots', 'insecure', 'idleMinutes', 'agents']
   const top = group('', json, settings, unknown)
@@ -130,7 +157,7 @@ export async function loadConfig(home: string): Promise<EdgeConfig> {
   const allowsHttp = check('insecure', insecure, isSwitch, 'true or false')
   const config = {
     home,
-    serverUrl: address(top.serverUrl, allowsHttp),
+    serverUrl: serverAddress(top.serverUrl, allowsHttp),
     // 本机状态的目录用它当名字
     machineId: check('machineId', top.machineId, isId, '1 to 64 letters, digits, "-" and "_"'),
     allowedRoots: check('allowedRoots', allowedRoots, isTexts, 'a list of directories'),
@@ -155,8 +182,9 @@ export async function loadConfig(home: string): Promise<EdgeConfig> {
       }),
     },
   }
+  // 未知项的名字也可能包含凭证或账号。
   if (unknown.length > 0) {
-    log.warn('unknown settings are ignored', { file: CONFIG, settings: unknown.join(', ') })
+    log.warn('unknown settings are ignored', { file: CONFIG, count: unknown.length })
   }
   return { ...config, credential: await readCredential(home, log) }
 }

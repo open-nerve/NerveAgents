@@ -84,8 +84,12 @@ export function startAdapter(input: {
 }): AdapterProcess {
   const [file = '', ...args] = input.command
   const marker = randomUUID()
-  const child = spawn(file, args, {
-    cwd: input.cwd,
+  // spawn 要等子进程执行了新程序才返回。先从本机启动，再由子进程进项目目录，
+  // 否则网络盘在检查后断开时，整个边缘都会卡在 chdir。exec 保留进程号和进程组。
+  // 目录、程序和参数全部作为独立的位置参数传入，不当作 shell 代码。
+  const launch = 'unset CDPATH; cd -P "$1" || exit 125; shift; exec "$@"'
+  const child = spawn('/bin/sh', ['-c', launch, 'nerveagents', input.cwd, file, ...args], {
+    cwd: '/',
     env: { ...process.env, ...input.env, [ADAPTER_ENV]: marker },
     detached: true,
     // 标准错误里可能有对话内容，直接丢掉
@@ -144,7 +148,8 @@ export function startAdapter(input: {
       child.stdin.destroy()
       // 组里剩下的进程一起收掉，再读完剩下的输出
       void killGroup().then(drain)
-      resolve(signal ? `signal ${signal}` : `code ${code}`)
+      const hint = code === 127 ? ' (command not found, ENOENT)' : ''
+      resolve(signal ? `signal ${signal}` : `code ${code}${hint}`)
     })
   })
   // 适配器先走一步时写入会报 EPIPE，由退出处理接手

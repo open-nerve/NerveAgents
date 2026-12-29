@@ -4,7 +4,7 @@ import edgeMessages from '../../schema/edge-messages.schema.json' with { type: '
 import errors from '../../schema/errors.schema.json' with { type: 'json' }
 import options from '../../schema/options.schema.json' with { type: 'json' }
 import records from '../../schema/records.schema.json' with { type: 'json' }
-import type { CenterToEdge, DurableRecord, EdgeToCenter } from './generated.js'
+import type { CenterToEdge, DurableRecord, EdgeToCenter, EnrollResponse } from './generated.js'
 
 export type ProtocolErrorReason = 'invalid_json' | 'unknown_type' | 'invalid_message'
 
@@ -141,4 +141,8 @@ export const parseCenterToEdge = parser<CenterToEdge>('CenterToEdge')
 export function isDurableRecord(value: unknown): value is DurableRecord {
   // ajv 第一次取用时编译，之后用缓存的
   return ajv.getSchema(`${records.$id}#/$defs/DurableRecord`)!(value) as boolean
+}
+
+export function isEnrollResponse(value: unknown): value is EnrollResponse {
+  return ajv.getSchema(`${edgeMessages.$id}#/$defs/EnrollResponse`)!(value) as boolean
 }

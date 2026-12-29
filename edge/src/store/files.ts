@@ -83,7 +83,7 @@ async function withHandle(
 }
 
 /** 新建、改名、删除之后要同步目录，断电后才算数 */
-const syncDir = (dir: string) => withHandle(dir, 'r', (handle) => handle.sync())
+export const syncDir = (dir: string) => withHandle(dir, 'r', (handle) => handle.sync())
 
 /** 磁盘快满时一次只写得进一部分，再写才报错 */
 async function writeAll(handle: FileHandle, data: Buffer, position: number): Promise<void> {

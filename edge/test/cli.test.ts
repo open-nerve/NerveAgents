@@ -29,8 +29,47 @@ describe('nerveagents-edge', () => {
   it('rejects an unknown command with usage on stderr', async () => {
     const c = capture()
     expect(await runCli(['frobnicate'], c.io)).toBe(2)
-    expect(c.err.join('')).toContain('unknown command: frobnicate')
+    expect(c.err.join('')).toContain('unknown command')
     expect(c.err.join('')).toContain('Usage: nerveagents-edge')
     expect(c.out).toEqual([])
   })
+})
+
+it('lists every management command on --help and never runs it', async () => {
+  const c = capture()
+  expect(await runCli(['--help'], c.io)).toBe(0)
+  for (const command of ['enroll', 'run', 'logs', 'upgrade', 'status', 'uninstall']) {
+    expect(c.out.join('')).toContain(command)
+  }
+  expect(c.err).toEqual([])
+})
+
+it.each([
+  ['--version', 'more'],
+  ['--help', 'extra'],
+  ['run', 'invalid'],
+  ['status', '--more'],
+  ['logs', '--more'],
+  ['uninstall', '--all'],
+  ['upgrade', '--yes', '--yes'],
+  ['enroll'],
+  ['enroll', '--server=https://center.test'],
+  ['enroll', '--code='],
+  ['enroll', '--server=https://center.test', '--server=https://center.test'],
+  ['enroll', '--insecure', '--insecure'],
+])('rejects bad arguments to %s before doing any work', async (...args) => {
+  const c = capture()
+  // Only invalid invocations. No real service or personal directory is accessed.
+  expect(await runCli(args, c.io)).toBe(2)
+  expect(c.err.join('')).toContain('Usage:')
+  expect(c.out).toEqual([])
+})
+
+it('does not repeat credentials mistakenly passed in the command line', async () => {
+  const unexpected = crypto.randomUUID()
+  for (const args of [[unexpected], ['enroll', '--code=' + unexpected, '--extra']]) {
+    const c = capture()
+    expect(await runCli(args, c.io)).toBe(2)
+    expect(c.err.join('').includes(unexpected)).toBe(false)
+  }
 })

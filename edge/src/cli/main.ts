@@ -1,6 +1,20 @@
+import { fileURLToPath } from 'node:url'
 import { PROTOCOL_VERSION } from '@nerveagents/protocol'
 import pkg from '../../package.json' with { type: 'json' }
+import { codexProfile } from '../agents/codex.js'
+import { homeDir } from '../config/config.js'
+import {
+  InstallationError,
+  installInitial,
+  verifyHome,
+  withMaintenance,
+} from '../service/installation.js'
+import { EnrollmentError, registerMachine, type Enrollment } from './enroll.js'
+import { logs } from './logs.js'
 import { run } from './run.js'
+import { status } from './status.js'
+import { uninstall } from './uninstall.js'
+import { upgrade } from './upgrade.js'
 
 export type CliIO = {
   stdout(s: string): void
@@ -10,23 +24,91 @@ export type CliIO = {
 const usage = `Usage: nerveagents-edge [command]
 
 Commands:
-  run          Connect this machine to the center, until a signal comes
+  enroll --server=URL --code=CODE [--insecure]
+               Connect this machine for the first time. HTTP requires --insecure.
+  run          Run until stopped
+  status       Show the current connection, Codex and any local problems
+  logs         Show recent service logs
+  upgrade [--yes]
+               Install the version from the center. --yes allows interrupting active turns.
+  uninstall    Remove the service and local NerveAgents data
 
 Options:
+  --help       Print this help and exit
   --version    Print the version and exit
 `
 
-export async function runCli(argv: string[], io: CliIO): Promise<number> {
-  const [command] = argv
-  if (command === undefined) {
-    io.stdout(usage)
-    return 0
+function parseEnrollment(args: string[]): Enrollment | undefined {
+  let server: string | undefined
+  let code: string | undefined
+  let insecure = false
+  for (const arg of args) {
+    if (!insecure && arg === '--insecure') insecure = true
+    else if (server === undefined && arg.startsWith('--server=')) server = arg.slice(9)
+    else if (code === undefined && arg.startsWith('--code=')) code = arg.slice(7)
+    else return
   }
-  if (command === '--version') {
-    io.stdout(`${pkg.version} (protocol ${PROTOCOL_VERSION})\n`)
-    return 0
-  }
-  if (command === 'run') return run(io.stderr)
-  io.stderr(`unknown command: ${command}\n\n${usage}`)
+  if (server && code && !/\s/.test(server + code)) return { server, code, insecure }
+}
+
+function invalid(io: CliIO, message: string) {
+  // An unexpected argument could be an enrollment code. Do not repeat it.
+  io.stderr(message + '\n\n' + usage)
   return 2
+}
+
+export async function runCli(argv: string[], io: CliIO): Promise<number> {
+  const [command, ...args] = argv
+  const badArgs = () => invalid(io, 'Invalid arguments.')
+  if (command !== 'enroll' && command !== 'upgrade' && args.length) return badArgs()
+  try {
+    switch (command) {
+      case undefined:
+      case '--help':
+        io.stdout(usage)
+        return 0
+      case '--version':
+        io.stdout(`${pkg.version} (protocol ${PROTOCOL_VERSION})\n`)
+        return 0
+      case 'run':
+        return await run(io.stderr)
+      case 'enroll': {
+        const options = parseEnrollment(args)
+        if (!options) return badArgs()
+        if (process.platform !== 'linux' || Number(process.versions.node.split('.')[0]) < 22) {
+          io.stderr('NerveAgents requires Linux and Node.js 22 or later.\n')
+          return 2
+        }
+        const home = homeDir(process.env)
+        const source = fileURLToPath(new URL('../', import.meta.url))
+        await withMaintenance(home, () =>
+          registerMachine(home, options, codexProfile({}), (action) =>
+            action === 'verify' ? verifyHome(home) : installInitial(home, source),
+          ),
+        )
+        io.stdout('Machine enrolled. Run nerveagents-edge install-service to start the service.\n')
+        return 0
+      }
+      case 'status':
+        return await status(io)
+      case 'logs':
+        return await logs(io)
+      case 'upgrade':
+        if (args.length && (args.length !== 1 || args[0] !== '--yes')) return badArgs()
+        return await upgrade(io, args.length === 1)
+      case 'uninstall':
+        return await uninstall(io)
+      default:
+        return invalid(io, 'unknown command')
+    }
+  } catch (error) {
+    if (error instanceof EnrollmentError || error instanceof InstallationError) {
+      io.stderr(error.message + '\n')
+      return 2
+    }
+    io.stderr(
+      'The command could not finish. Check disk space, access to the installation and service logs.\n',
+    )
+    return 1
+  }
 }
