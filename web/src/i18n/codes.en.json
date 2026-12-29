@@ -1,0 +1,29 @@
+{
+  "add": "Add machine",
+  "instructions": "Open a terminal on your Linux development machine. Check that Node.js 22 or later is installed and you are signed in to Codex, then run this command.",
+  "label": "Install command",
+  "copy": "Copy install command",
+  "manual": "The browser could not access the clipboard. Select and copy the full command above manually.",
+  "remaining": "{{time}} left",
+  "private": "This command contains a single-use code. Keep it private. You can only view it in this window.",
+  "manage": "Enrollment codes",
+  "hint": "Codes created in the last 24 hours. Closing the install window does not revoke the code.",
+  "empty": "No codes were created in the last 24 hours.",
+  "check": "Review newly created enrollment codes and revoke any you no longer need.",
+  "revoke": "Revoke",
+  "confirm": "Confirm revocation",
+  "revoking": "Revoking…",
+  "warning": "Revoking this code will invalidate the install command that contains it.",
+  "again": "To connect a machine, close this window and choose Add machine to get a new command.",
+  "done": "Done",
+  "used": "Machine added",
+  "usedHelp": "Check its connection in the machine list.",
+  "expired": "Enrollment code expired",
+  "revoked": "Enrollment code revoked",
+  "status": {
+    "unused": "Unused",
+    "used": "Used",
+    "expired": "Expired",
+    "revoked": "Revoked"
+  }
+}

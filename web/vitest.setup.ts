@@ -1,7 +1,15 @@
 import '@testing-library/jest-dom/vitest'
-import { cleanup } from '@testing-library/react'
+import { cleanup, configure } from '@testing-library/react'
 import { afterAll, afterEach, beforeAll, vi } from 'vitest'
 import { server } from './test/server.js'
+
+// 默认诊断包含整个页面，里面可能正在显示一次性码或输入内容。
+configure({
+  getElementError: () =>
+    Object.assign(new Error('the page did not contain the expected element'), {
+      name: 'TestingLibraryElementError',
+    }),
+})
 
 beforeAll(() => server.listen({ onUnhandledFrame: 'error' }))
 afterEach(() => {

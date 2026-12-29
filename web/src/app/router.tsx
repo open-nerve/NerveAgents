@@ -1,3 +1,5 @@
+import { Machines } from '../pages/Machines.js'
+import { MachineDetail } from '../pages/MachineDetail.js'
 import { Link, Navigate, Route, Routes } from 'react-router'
 import { useTranslation } from 'react-i18next'
 
@@ -6,7 +8,8 @@ export function AppRoutes() {
   return (
     <Routes>
       <Route path="/" element={<Navigate to="/machines" replace />} />
-      <Route path="/machines" element={<h1>{t('nav.machines')}</h1>} />
+      <Route path="/machines" element={<Machines />} />
+      <Route path="/machines/:machineId" element={<MachineDetail />} />
       <Route
         path="*"
         element={

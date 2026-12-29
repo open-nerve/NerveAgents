@@ -16,7 +16,8 @@
     "network": "Cannot reach the server",
     "networkImpact": "The latest data is unavailable.",
     "networkAction": "Check your network and server, then try again.",
-    "wait": "Try again in {{seconds}} seconds."
+    "wait": "Try again in {{seconds}} seconds.",
+    "nameHint": "Use 1 to 200 characters without control characters."
   },
   "nav": {
     "machines": "Machines",

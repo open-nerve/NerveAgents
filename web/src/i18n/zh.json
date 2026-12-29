@@ -16,7 +16,8 @@
     "network": "暂时连不上中心",
     "networkImpact": "还没有取得最新数据。",
     "networkAction": "检查网络和中心运行状态后重试。",
-    "wait": "请在 {{seconds}} 秒后再试。"
+    "wait": "请在 {{seconds}} 秒后再试。",
+    "nameHint": "请使用 1 到 200 个字符，不含控制字符。"
   },
   "nav": {
     "machines": "机器",
