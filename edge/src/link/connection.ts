@@ -26,7 +26,7 @@ const STEADY_MS = 30_000
 /** 版本不对、被顶掉之后，隔这么久再连 */
 const LONG_WAIT_MS = 5 * 60_000
 const REPEAT_LOG_MS = 10 * 60_000
-/** 正常关闭时最多等中心这么久 */
+/** 说了要关闭之后，最多等中心这么久，不管是哪一头先说的 */
 const CLOSE_MS = 2000
 
 /** 中心用这个关闭代码说明：又有一个程序用这台机器的凭证连上来，把这条顶掉了 */
@@ -58,7 +58,7 @@ export interface Connection {
   /** 在这之前 `send` 收下的都写出去了，或者断了 */
   drained(): Promise<void>
   start(events: LinkEvents): void
-  /** 正常关闭，之后不再重连 */
+  /** 正常关闭，之后不再重连，`start` 也不起作用。不管叫几次，都等到关了才返回 */
   stop(): Promise<void>
 }
 
@@ -70,18 +70,32 @@ interface Ending {
 
 const lost = (problem: string): Ending => ({ state: 'connecting', problem })
 
+/** 连不上时怎么办，看第一个对得上的 */
+const HINTS: [RegExp, string][] = [
+  [/^ECONNREFUSED$/, 'is the center running, and is serverUrl right?'],
+  [/^(ENOTFOUND|EAI_AGAIN)$/, 'is the host name in serverUrl right?'],
+  [/^(EPROTO|ERR_SSL_.*)$/, 'does the center use https?'],
+  [
+    /^CERT_(HAS_EXPIRED|NOT_YET_VALID)$/,
+    'its certificate has expired or is not valid yet; is the clock of this machine right?',
+  ],
+  [
+    /^ERR_TLS_CERT_ALTNAME_INVALID$/,
+    'its certificate is for another host name; is the one in serverUrl right?',
+  ],
+  [
+    /CERT|SIGNATURE/,
+    'its certificate is not trusted; name your own authority in NODE_EXTRA_CA_CERTS',
+  ],
+  [/^/, 'does the center run at the address in serverUrl?'],
+]
+
 /** 说明里只有我们自己的话、主机名和代号。原来的报错里可能有对方的原话 */
 function failure(host: string, { code = 'no code' }: NodeJS.ErrnoException): Ending {
   if (code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH') {
     return lost(`${host} sent a message of more than 4 MiB`)
   }
-  let hint = 'does the center run at the address in serverUrl?'
-  if (code === 'ECONNREFUSED') hint = 'is the center running, and is serverUrl right?'
-  if (/^(ENOTFOUND|EAI_AGAIN)$/.test(code)) hint = 'is the host name in serverUrl right?'
-  if (/^(EPROTO|ERR_SSL_)/.test(code)) hint = 'does the center use https?'
-  if (/CERT|SIGNATURE/.test(code)) {
-    hint = 'its certificate is not trusted; name your own authority in NODE_EXTRA_CA_CERTS'
-  }
+  const [, hint] = HINTS.find(([codes]) => codes.test(code))!
   return lost(`the connection to ${host} failed (${code}): ${hint}`)
 }
 
@@ -128,6 +142,11 @@ function rejection({ reason, requiredProtocolVersion }: HelloRejected): Ending {
   }
 }
 
+/** `@types/ws` 还不认识 `closeTimeout` */
+interface Options extends WebSocket.ClientOptions {
+  closeTimeout: number
+}
+
 interface LineEvents {
   accepted(): void
   message(m: CenterToEdge): void
@@ -152,19 +171,25 @@ class Line {
     private readonly events: LineEvents,
   ) {
     this.host = new URL(url).host
-    this.socket = new WebSocket(url, {
+    const options: Options = {
       followRedirects: false,
       perMessageDeflate: false,
       maxPayload: MAX_MESSAGE_BYTES,
-    })
+      // `close` 要等 TCP 断了才来。等得太久，会先被当成没有动静，对方说的原因就丢了
+      closeTimeout: CLOSE_MS,
+    }
+    this.socket = new WebSocket(url, options)
     this.cancelTimer = clock.after(HANDSHAKE_MS, () =>
       this.end(lost(`no answer from ${this.host} within 20 seconds`)),
     )
     this.socket.on('upgrade', ({ socket }) => {
-      // 按字节算，不按消息：一条长消息在慢的线路上可以走好几分钟
-      socket.on('data', () => (this.heardAt = clock.monotonic()))
+      this.socket.on('open', () => {
+        // 按字节算，不按消息：一条长消息在慢的线路上可以走好几分钟。
+        // 不能早于 `open`：一有人听数据就开始流，和应答一起到的那几个字节 `ws` 就收不到了
+        socket.prependListener('data', () => (this.heardAt = clock.monotonic()))
+        this.socket.send(JSON.stringify(hello))
+      })
     })
-    this.socket.on('open', () => this.socket.send(JSON.stringify(hello)))
     this.socket.on('message', (data, isBinary) => {
       const m = this.read(data, isBinary)
       if (m) this.received(m)
@@ -188,9 +213,10 @@ class Line {
     return this.socket.bufferedAmount
   }
 
-  /** 已经交出去的先写完，再正常关闭。返回时已经关了 */
+  /** 已经交出去的先写完，再正常关闭。返回时已经关了，自己先断的也一样 */
   async close(): Promise<void> {
     this.release()
+    if (this.socket.readyState === WebSocket.CLOSED) return
     const closed = new Promise((resolve) => this.socket.once('close', resolve))
     const cancel = this.clock.after(CLOSE_MS, () => this.socket.terminate())
     this.socket.close(CLOSE_NORMAL)
@@ -266,6 +292,8 @@ export function createConnection(cfg: {
   let state: LinkState = 'connecting'
   let problem: string | undefined
   let line: Line | undefined
+  /** 最近的一条，断了也还在：它的 TCP 可能还没关完 */
+  let last: Line | undefined
   /** 从什么时候起在线。`online` 说过了、`offline` 还没说，才有 */
   let onlineSince: number | undefined
   let cancelRetry = () => {}
@@ -333,19 +361,21 @@ export function createConnection(cfg: {
         sayOffline()
       },
     })
-    line = mine
+    line = last = mine
   }
 
-  async function stop(): Promise<void> {
+  function stop(): Promise<void> {
+    if (stopping) return stopping
     cancelRetry()
-    const closed = line?.close()
+    // 先记下：下面叫到的函数里可能又来停一次
+    stopping = last?.close() ?? Promise.resolve()
     line = undefined
     if (state === 'online') {
       log.info('disconnected from the center')
       enter('connecting')
     }
     sayOffline()
-    await closed
+    return stopping
   }
 
   return {
@@ -361,9 +391,10 @@ export function createConnection(cfg: {
     },
     drained: () => line?.written ?? Promise.resolve(),
     start(handlers) {
+      if (stopping) return
       events = handlers
       connect()
     },
-    stop: () => (stopping ??= stop()),
+    stop,
   }
 }

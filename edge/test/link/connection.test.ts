@@ -1,4 +1,5 @@
-import type { Socket } from 'node:net'
+import { Socket } from 'node:net'
+import tls from 'node:tls'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PROTOCOL_VERSION, type CenterToEdge, type EdgeToCenter } from '@nerveagents/protocol'
 import type { EdgeConfig } from '../../src/config/config.js'
@@ -41,7 +42,7 @@ const title = (text: string): EdgeToCenter => ({
   title: text,
 })
 
-function start(over: Partial<EdgeConfig> = {}, handlers: Partial<LinkEvents> = {}) {
+function create(over: Partial<EdgeConfig> = {}, handlers: Partial<LinkEvents> = {}) {
   const clock = manualClock()
   const { log, lines } = memoryLog()
   const connection = createConnection({
@@ -63,26 +64,27 @@ function start(over: Partial<EdgeConfig> = {}, handlers: Partial<LinkEvents> = {
   /** 交出来的一切，按先后 */
   const events: unknown[] = []
   const problems: (string | undefined)[] = []
-  connection.start({
-    online() {
-      events.push('online')
-      handlers.online?.()
-    },
-    message(m) {
-      events.push(m)
-      handlers.message?.(m)
-    },
-    offline() {
-      events.push('offline')
-      problems.push(connection.problem)
-      handlers.offline?.()
-    },
-    state(state) {
-      events.push(`state ${state}`)
-      problems.push(connection.problem)
-      handlers.state?.(state)
-    },
-  })
+  const begin = () =>
+    connection.start({
+      online() {
+        events.push('online')
+        handlers.online?.()
+      },
+      message(m) {
+        events.push(m)
+        handlers.message?.(m)
+      },
+      offline() {
+        events.push('offline')
+        problems.push(connection.problem)
+        handlers.offline?.()
+      },
+      state(state) {
+        events.push(`state ${state}`)
+        problems.push(connection.problem)
+        handlers.state?.(state)
+      },
+    })
   started.push({
     said: [lines, problems],
     stop() {
@@ -95,6 +97,7 @@ function start(over: Partial<EdgeConfig> = {}, handlers: Partial<LinkEvents> = {
   const messages = () => events.filter((event) => typeof event === 'object')
   return {
     connection,
+    begin,
     clock,
     lines,
     events,
@@ -113,6 +116,12 @@ function start(over: Partial<EdgeConfig> = {}, handlers: Partial<LinkEvents> = {
       return peer
     },
   }
+}
+
+function start(...args: Parameters<typeof create>) {
+  const created = create(...args)
+  created.begin()
+  return created
 }
 
 /** 返回的函数等到边缘从现在起又读到了 `bytes` 个字节 */
@@ -166,6 +175,16 @@ describe('the handshake', () => {
     expect(connection.send(title('first'))).toBe(true)
     expect(await peer.heard('session_info')).toEqual(title('first'))
     expect(peer.received).toHaveLength(2)
+  })
+
+  it('takes a message that comes in one packet with the upgrade', async () => {
+    const { events, until } = start()
+    const call = await center.next()
+    call.socket.cork()
+    call.upgrade().send({ type: 'hello_ok', serverVersion: '1.2.3' })
+    call.socket.uncork()
+    await until('online')
+    expect(events).toEqual(['state online', 'online'])
   })
 
   it('protocol mismatch: needs an upgrade, and asks again every 5 minutes', async () => {
@@ -251,6 +270,24 @@ describe('the handshake', () => {
   ])('%s: says so, and tries again', async (_, serverUrl, problem) => {
     const { connection, waiting } = start({ serverUrl: serverUrl() })
     await waiting(500)
+    expect(connection.problem).toMatch(problem)
+  })
+
+  it.each([
+    ['DEPTH_ZERO_SELF_SIGNED_CERT', /not trusted.*NODE_EXTRA_CA_CERTS/],
+    ['UNABLE_TO_VERIFY_LEAF_SIGNATURE', /not trusted.*NODE_EXTRA_CA_CERTS/],
+    ['CERT_HAS_EXPIRED', /has expired.*clock/],
+    ['CERT_NOT_YET_VALID', /not valid yet.*clock/],
+    ['ERR_TLS_CERT_ALTNAME_INVALID', /another host name.*serverUrl/],
+  ])('a certificate that is refused with %s: says what helps', async (code, problem) => {
+    vi.spyOn(tls, 'connect').mockImplementation(() => {
+      const socket = new tls.TLSSocket(new Socket())
+      setImmediate(() => socket.destroy(Object.assign(new Error(WORDS), { code })))
+      return socket
+    })
+    const { connection, waiting } = start({ serverUrl: 'https://center.example' })
+    await waiting(500)
+    expect(connection.problem).toContain(`center.example failed (${code})`)
     expect(connection.problem).toMatch(problem)
   })
 
@@ -382,6 +419,19 @@ describe('replaced by another program', () => {
       'state online',
       'online',
     ])
+  })
+})
+
+describe('a center that closes and then hangs', () => {
+  it('is believed after 2 seconds: the reason is not lost', async () => {
+    const { connection, until } = start()
+    const peer = await center.online()
+    await until('online')
+    // 不读对方的回应，也就不会断开下面的 TCP
+    peer.socket.pause()
+    peer.socket.write(Buffer.from([0x88, 0x02, 0x0f, 0xa1]))
+    await until('offline')
+    expect(connection.state).toBe('replaced')
   })
 })
 
@@ -544,6 +594,15 @@ describe('stop', () => {
     expect(connection.send(title('late'))).toBe(false)
   }
 
+  it('before start: does not connect any more', async () => {
+    const s = create()
+    await s.connection.stop()
+    s.begin()
+    expect(sockets.all).toEqual([])
+    await expectStopped(s)
+    expect(s.events).toEqual([])
+  })
+
   it('while connecting', async () => {
     const s = start()
     await center.next()
@@ -594,6 +653,39 @@ describe('stop', () => {
     s.clock.advance(1)
     await stopping
     await expectStopped(s)
+  })
+
+  it.each(['state', 'offline'] as const)(
+    'again from within %s: settles only when the socket is closed',
+    async (event) => {
+      const settled: number[] = []
+      const again = () => {
+        if (s.connection.state === 'online') return
+        void s.connection.stop().then(() => settled.push(sockets.open().length))
+      }
+      const s = start({}, { [event]: again })
+      const peer = await s.goOnline()
+      peer.socket.pause()
+      const stopped = s.connection.stop()
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(settled).toEqual([])
+      s.clock.advance(2000)
+      await stopped
+      await expectStopped(s)
+      expect(settled).toEqual([0])
+      expect(s.events).toEqual(['state online', 'online', 'state connecting', 'offline'])
+    },
+  )
+
+  it('when this side has just given up the line: waits until its socket is closed', async () => {
+    const order: string[] = []
+    const offline = () => void s.connection.stop().then(() => order.push('stopped'))
+    const s = start({}, { offline })
+    await s.goOnline()
+    sockets.all[0]!.once('close', () => order.push('closed'))
+    s.clock.advance(30_000)
+    await expectStopped(s)
+    expect(order).toEqual(['closed', 'stopped'])
   })
 
   it.each(['online', 'offline', 'state'] as const)('from within %s', async (event) => {
