@@ -1,0 +1,307 @@
+// 中心来的指令：每条只做一次，同一个会话按到达的先后开始，结果写进本机才发。
+// 重连后和中心对账，答复里的每一条都要是真的：说了没见过的，以后也不会做
+import type {
+  Command,
+  ErrorCode,
+  ListOptionsParams,
+  ListOptionsResult,
+  OptionId,
+  SeenCommand,
+} from '@nerveagents/protocol'
+import type { Clock } from '../clock.js'
+import { codeOf, EdgeError } from '../errors.js'
+import type { Logger } from '../log.js'
+import type { SessionManager, SessionManagerDeps } from '../session/session-manager.js'
+import { RETRY_MS } from '../session/turn.js'
+import type { CommandStore, StoredResult } from '../store/commands.js'
+import { isId, keyedQueue } from '../store/files.js'
+import { toStates } from './batches.js'
+import type { Uplink } from './uplink.js'
+
+/** 连接直接调这些，都不能抛出错误 */
+export interface CommandHandler {
+  received(c: Command): void
+  /** 连上之后中心问的第一句。答完之前，这条连接上不发结果 */
+  pending(ids: string[]): void
+  acked(commandId: string): void
+  gone(sessionId: string): void
+  watch(sessionId: string, on: boolean): void
+  /** 给上行的 `rewatch` 用：中心还在看这个会话才重报 */
+  rewatch(sessionId: string): void
+  offline(): void
+  /** 之后收到的都不理。返回时已经开始的都有了结果 */
+  stop(): Promise<void>
+}
+
+/** 磁盘写不进去也要做：用户靠它们让事情停下来 */
+const ALWAYS: Command['kind'][] = ['cancel', 'answer_approval', 'close_session']
+
+/** 收到了、结果还没有写进本机的一条 */
+interface Active {
+  readonly command: Command
+  /** 开始记下了。在这之前断线就作废 */
+  begun: boolean
+  /** 写不进去的结果，已经可以发了。之后隔一会儿再写 */
+  result?: StoredResult
+  stopRetry(): void
+}
+
+const failure = (code: ErrorCode, message: string, option?: OptionId): StoredResult => ({
+  ok: false,
+  error: { code, message, ...(option && { option }) },
+})
+
+const failureOf = (error: unknown): StoredResult =>
+  error instanceof EdgeError
+    ? failure(error.code, error.message, error.option)
+    : // 原来的说明里什么都可能有
+      failure('internal', 'the edge program has failed to do this')
+
+const UNKNOWN = failure(
+  'command_result_unknown',
+  'the edge program cannot tell whether this was carried out',
+)
+
+export function createCommandHandler(deps: {
+  uplink: Pick<Uplink, 'send' | 'gone' | 'drop' | 'reportInfo'>
+  store: CommandStore
+  sessions: SessionManager
+  checkDir: SessionManagerDeps['checkDir']
+  clock: Clock
+  log: Logger
+}): CommandHandler {
+  const { uplink, store, sessions, checkDir, clock, log } = deps
+  const inOrder = keyedQueue()
+  /** 写进本机的结果不在这里，在 `store` 里 */
+  const active = new Map<string, Active>()
+  /** 中心说已经删除、本机还没清干净的会话。值是取消下一次重试的办法 */
+  const leaving = new Map<string, () => void>()
+  const watched = new Set<string>()
+  /** 正在做的，`stop` 要等 */
+  const busy = new Set<Promise<void>>()
+  /** 这条连接上答过中心了。中心要先知道哪些还在做，才能正确理解别的结果 */
+  let answered = false
+  let stopped = false
+  let stopping: Promise<void> | undefined
+
+  function track(work: Promise<void>): void {
+    const done: Promise<void> = work
+      .catch((error: unknown) => log.error('a step has failed', { code: codeOf(error) }))
+      .finally(() => busy.delete(done))
+    busy.add(done)
+  }
+
+  /** 没见过的是 undefined。结果正在写的也算 'running'，写好了会发 */
+  function stateOf(commandId: string): StoredResult | 'running' | undefined {
+    const mine = active.get(commandId)
+    if (mine) return mine.result ?? 'running'
+    if (!isId(commandId)) return undefined
+    const stored = store.get(commandId)
+    if (stored?.state === 'done') return stored.result
+    // 以前的程序留下的，做没做、做成没有都不知道
+    return stored || store.damaged.includes(commandId) ? UNKNOWN : undefined
+  }
+
+  /** 现在发不出去就算了：不管写没写成，下次对账都会带上 */
+  function say(commandId: string, result: StoredResult): void {
+    if (answered) uplink.send({ type: 'command_result', commandId, ...result })
+  }
+
+  // ---- 一条指令，从记下到有结果 ----
+
+  /** 记下，然后开始做。返回之后才轮到同一个会话的下一条，不等它做完 */
+  async function begin(mine: Active): Promise<void> {
+    const { command } = mine
+    const { commandId, kind } = command
+    // 排队的时候断线了，或者停了
+    if (active.get(commandId) !== mine) return
+    mine.begun = true
+    try {
+      // 重启之后靠回合编号认出已经开始了的消息，所以别的指令不能带
+      await store.begin(commandId, command.kind === 'prompt' ? command.params.turnId : undefined)
+    } catch (error) {
+      log.warn('command not noted', { commandId, kind, code: codeOf(error) })
+      if (!ALWAYS.includes(kind)) return track(finish(mine, failureOf(error)))
+    }
+    track(carryOut(mine))
+  }
+
+  async function carryOut(mine: Active): Promise<void> {
+    let result: StoredResult
+    try {
+      const value = await perform(mine.command)
+      result = { ok: true, ...(value && { result: { ...value } }) }
+    } catch (error) {
+      result = failureOf(error)
+    }
+    await finish(mine, result)
+  }
+
+  /** 一调用就要交给会话管理，次序才对：前面不能有 await */
+  function perform(command: Command): Promise<object | void> {
+    switch (command.kind) {
+      case 'check_dir':
+        return checkDir(command.params.path)
+      case 'list_options':
+        return listOptions(command.params)
+      case 'prompt':
+        return sessions.prompt(command.params)
+      case 'set_option':
+        return sessions.setOption(command.params)
+      case 'cancel':
+        return sessions.cancel(command.params.sessionId, command.params.turnId)
+      case 'answer_approval': {
+        const { sessionId, approvalId, optionId } = command.params
+        return sessions.answerApproval(sessionId, approvalId, optionId)
+      }
+      case 'close_session':
+        return forget(command.params.sessionId)
+    }
+  }
+
+  async function listOptions({ agent, cwd }: ListOptionsParams): Promise<ListOptionsResult> {
+    const { resolvedPath } = await checkDir(cwd)
+    return sessions.listOptions({ agent, cwd: resolvedPath })
+  }
+
+  async function finish(mine: Active, result: StoredResult): Promise<void> {
+    const { commandId, kind } = mine.command
+    log.info('command finished', { commandId, kind, code: result.error?.code })
+    await keep(mine, result)
+    say(commandId, result)
+  }
+
+  /** 写进本机。写不成就留在内存里，隔一会儿再写，直到写成或者中心确认了 */
+  async function keep(mine: Active, result: StoredResult): Promise<void> {
+    const { commandId } = mine.command
+    try {
+      await store.finish(commandId, result)
+      active.delete(commandId)
+    } catch (error) {
+      // 写的时候中心确认了
+      if (active.get(commandId) !== mine) return
+      // 重试期间不反复记
+      if (!mine.result) log.warn('result not stored', { commandId, code: codeOf(error) })
+      mine.result = result
+      if (!stopped) mine.stopRetry = clock.after(RETRY_MS, () => track(keep(mine, result)))
+    }
+  }
+
+  // ---- 删除了的会话 ----
+
+  async function forget(sessionId: string): Promise<void> {
+    watched.delete(sessionId)
+    uplink.gone(sessionId)
+    await sessions.closeSession(sessionId)
+    await uplink.drop(sessionId)
+  }
+
+  /** 清不掉就隔一会儿再试：这不是指令，没有人等着听结果 */
+  async function leave(sessionId: string, again = false): Promise<void> {
+    try {
+      await forget(sessionId)
+      leaving.delete(sessionId)
+    } catch (error) {
+      const code = codeOf(error)
+      if (!again) log.warn('deleted session not cleared', { sessionId, code })
+      if (code !== 'storage_error' || stopped) return void leaving.delete(sessionId)
+      const retry = clock.after(RETRY_MS, () => track(leave(sessionId, true)))
+      leaving.set(sessionId, retry)
+    }
+  }
+
+  function dropWaiting(): void {
+    for (const [commandId, { begun }] of active) if (!begun) active.delete(commandId)
+  }
+
+  return {
+    received(command) {
+      if (stopped) return
+      const { commandId, params } = command
+      const known = stateOf(commandId)
+      if (known === 'running') return
+      if (known) return say(commandId, known)
+      const mine: Active = { command, begun: false, stopRetry() {} }
+      active.set(commandId, mine)
+      const start = () => begin(mine)
+      track('sessionId' in params ? inOrder(params.sessionId, start) : start())
+    },
+
+    pending(ids) {
+      if (stopped) return
+      const asked = new Set(ids)
+      const seen: SeenCommand[] = []
+      const running: string[] = []
+      const unseen: string[] = []
+      for (const commandId of asked) {
+        const state = stateOf(commandId)
+        // 在这条连接上收到、还在排队的也算：不断线就一定会做
+        if (state === 'running') running.push(commandId)
+        else if (state) seen.push({ commandId, ...state })
+        else unseen.push(commandId)
+      }
+      for (const m of toStates(seen, running, unseen)) uplink.send(m)
+      answered = true
+      // 没有问到的，中心可能早就有了，只是我们没收到确认。再发一次才等得到
+      for (const { commandId, result } of store.unacked()) {
+        if (!asked.has(commandId)) say(commandId, result)
+      }
+      for (const [commandId, { result }] of active) {
+        if (result && !asked.has(commandId)) say(commandId, result)
+      }
+      uplink.reportInfo()
+    },
+
+    acked(commandId) {
+      if (stopped || !isId(commandId)) return
+      const mine = active.get(commandId)
+      if (mine && !mine.result) return
+      mine?.stopRetry()
+      active.delete(commandId)
+      const cleared = store.ack(commandId).catch((error: unknown) => {
+        // 还在，下次连上会再发一次
+        log.warn('confirmed result not cleared', { commandId, code: codeOf(error) })
+      })
+      track(cleared)
+    },
+
+    gone(sessionId) {
+      if (stopped || leaving.has(sessionId)) return
+      leaving.set(sessionId, () => {})
+      // 前面的指令先交给会话管理，才关得掉
+      track(inOrder(sessionId, async () => (stopped ? undefined : track(leave(sessionId)))))
+    },
+
+    watch(sessionId, on) {
+      if (stopped) return
+      if (on) watched.add(sessionId)
+      else watched.delete(sessionId)
+      sessions.setWatching(sessionId, on)
+    },
+
+    rewatch(sessionId) {
+      if (watched.has(sessionId)) sessions.setWatching(sessionId, true)
+    },
+
+    offline() {
+      answered = false
+      dropWaiting()
+      for (const sessionId of watched) sessions.setWatching(sessionId, false)
+      watched.clear()
+    },
+
+    stop() {
+      stopping ??= (async () => {
+        stopped = true
+        dropWaiting()
+        while (busy.size > 0) await Promise.all(busy)
+        leaving.forEach((stopRetry) => stopRetry())
+        // 没写进去的最后再试一次
+        const unsaved = [...active.values()]
+        unsaved.forEach((mine) => mine.stopRetry())
+        await Promise.all(unsaved.map((mine) => keep(mine, mine.result!)))
+      })()
+      return stopping
+    },
+  }
+}

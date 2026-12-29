@@ -1030,6 +1030,18 @@ describe('a mark on a broken disk', { timeout: 30_000 }, () => {
     expect(s.marks.all()).toHaveLength(still ? 1 : 0)
     expect(s.clock.armed(RETRY_MS)).toBe(0)
   })
+
+  it('is left to the next start when a session is closed after the stop', async () => {
+    const { s, disk } = await withMarks()
+    await s.prompt()
+    disk.broken = true
+    await s.ended()
+    await s.manager.stop()
+    // 不拒绝的话又会开始重试，再也没有人停得了它
+    const closing = s.manager.closeSession('s1')
+    await expect(closing).rejects.toMatchObject({ code: 'command_undelivered' })
+    expect(s.clock.armed(RETRY_MS)).toBe(0)
+  })
 })
 
 describe('closing a session', { timeout: 30_000 }, () => {

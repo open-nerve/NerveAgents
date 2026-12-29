@@ -279,6 +279,7 @@ async function startChat(
   }
   const manager = createSessionManager({
     drivers: { [bench.agent]: bench.driver },
+    checkDir: (path) => Promise.resolve({ resolvedPath: path }),
     records: {
       append(sessionId, record, lastSeq) {
         if (record.kind === 'turn_end') leftAtEnd.set(record.turnId, bench.processes())

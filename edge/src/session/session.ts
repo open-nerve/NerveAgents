@@ -35,6 +35,8 @@ export type InfoSink = {
 
 export interface SessionManagerDeps {
   drivers: Partial<Record<AgentKind, AgentDriver>>
+  /** 目录能不能用，真实路径是什么。会话管理不认识允许范围 */
+  checkDir(path: string): Promise<{ resolvedPath: string }>
   records: RecordSink
   live: LiveSink
   info: InfoSink
@@ -123,6 +125,10 @@ export class Session {
     return this.current?.turnId
   }
 
+  get isOpen(): boolean {
+    return this.adapter !== undefined
+  }
+
   // ---- 外面来的操作 ----
 
   async prompt(p: PromptParams): Promise<PromptResult> {
@@ -136,11 +142,12 @@ export class Session {
     this.current = current
     this.lastTurnId = p.turnId
     try {
-      return await this.enqueue(
-        () =>
-          this.withAdapter({ ...p, operation }, (driver) => this.handOver(driver, p, operation)),
-        operation,
-      )
+      return await this.enqueue(async () => {
+        const checked = await this.checkDir(p, operation.signal)
+        return this.withAdapter({ ...checked, operation }, (driver) =>
+          this.handOver(driver, checked, operation),
+        )
+      }, operation)
     } catch (error) {
       // 取消时已经让出来了，现在占着的可能是下一条消息
       if (this.current === current) this.release()
@@ -184,7 +191,10 @@ export class Session {
       this.reportChange({ options: driver.options })
       return { options: driver.options }
     }
-    return this.enqueue(() => this.withAdapter(input, change), operation)
+    return this.enqueue(
+      async () => this.withAdapter(await this.checkDir(input, operation.signal), change),
+      operation,
+    )
   }
 
   async close(): Promise<void> {
@@ -261,6 +271,13 @@ export class Session {
 
   private stopOperations(reason: unknown): void {
     for (const operation of this.stoppable) operation.abort(reason)
+  }
+
+  /** 换成真实路径。适配器已经开着也要查：目录可能已经不在了，或者现在指到了别处 */
+  private async checkDir<T extends { cwd: string }>(p: T, signal: AbortSignal): Promise<T> {
+    // 被叫停就不等了：它什么也没改，可以留给它自己做完
+    const { resolvedPath } = await unlessAborted(this.deps.checkDir(p.cwd), signal)
+    return { ...p, cwd: resolvedPath }
   }
 
   /** 用适配器做一件事。它刚好已经退出了的话，等它收拾完，重开一次再做 */
