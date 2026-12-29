@@ -1,0 +1,340 @@
+// 设计第 13 节的“同步的正确性”，一行一个测试。后面是表里没有、但两边各测各的时候测不到的
+import { readdir, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { expect, vi } from 'vitest'
+import { gate, NEVER, say } from '../../edge/test/edge-helpers.js'
+import type { Step } from '../../edge/test/fake-agent/scenario.js'
+import { patient } from '../helpers/api.js'
+import { scene, type Stack } from '../helpers/stack.js'
+
+/** 做完一个工具调用。前面那句话到这里才算说完，才有记录 */
+const work = (id: string): Step => ({
+  ...{ do: 'tool', id, kind: 'execute', titles: ['查看文件'], status: 'completed' },
+})
+
+/** 要等 30 秒才放弃的事，和离线久了以后隔得最远的一次重连 */
+const long = { timeout: 45_000, interval: 100 }
+
+/** 等到中心里 agent 说过的话是这些 */
+const shows = (s: Stack, id: string, texts: string[]) =>
+  vi.waitFor(async () => expect(await s.api.texts(id)).toEqual(texts), patient)
+
+/** 等到 agent 自己的历史里有了这句话 */
+const remembers = (s: Stack, text: string) =>
+  vi.waitFor(async () => {
+    const dir = join(s.agent.dir, 'state/sessions')
+    const files = (await readdir(dir)).filter((name) => name.endsWith('.json'))
+    const all = await Promise.all(files.map((name) => readFile(join(dir, name), 'utf8')))
+    expect(all.some((history) => history.includes(text))).toBe(true)
+  }, patient)
+
+/** 用户看到的这条指令的状态，按先后 */
+const statuses = (s: Stack, commandId: string) =>
+  s.api.pushes.flatMap((p) => (p.type === 'command' && p.command.id === commandId ? p.command : []))
+
+/** 等到这条指令有了结局 */
+const settled = async (s: Stack, commandId: string, limit = patient) =>
+  vi.waitFor(() => {
+    const last = statuses(s, commandId).at(-1)
+    expect(last?.status).toMatch(/^(done|failed|undelivered)$/)
+    return last!
+  }, limit)
+
+const talkative = {
+  turns: [
+    [
+      say('m1', '断线之前说的'),
+      work('t1'),
+      gate('go'),
+      say('m2', '后来说的'),
+      work('t2'),
+      say('m3', '最后说的'),
+    ],
+  ],
+}
+const ALL = ['断线之前说的', '后来说的', '最后说的']
+
+scene('断线期间 agent 产生了若干条记录', { scenario: talkative }, async (s) => {
+  const { id } = await s.newSession()
+  const { turnId } = await s.api.prompt(id, '开始干活')
+  await shows(s, id, ALL.slice(0, 1))
+  s.link.cut()
+  await s.open('go')
+  await s.logged('turn ended')
+  expect((await s.api.session(id)).currentTurn).toMatchObject({ id: turnId, status: 'running' })
+  expect(await s.api.texts(id)).toEqual(ALL.slice(0, 1))
+
+  s.link.restore()
+  expect((await s.api.ended(id, turnId)).reason).toBe('completed')
+  expect(await s.api.texts(id)).toEqual(ALL)
+})
+
+scene('中心已入库但确认消息没送到边缘，边缘重发', { scenario: talkative }, async (s) => {
+  const { id } = await s.newSession()
+  const cut = s.link.cutBefore('center', 'records_ack')
+  const { turnId } = await s.api.prompt(id, '开始干活')
+  await cut
+  expect(await s.api.texts(id)).toEqual(ALL.slice(0, 1))
+  const [first] = s.link.passed('edge', 'records')
+
+  s.link.restore()
+  await vi.waitFor(() => expect(s.link.passed('edge', 'records')).toHaveLength(2), patient)
+  expect(s.link.passed('edge', 'records')[1]).toEqual(first)
+  await s.open('go')
+  await s.api.ended(id, turnId)
+  expect(await s.api.texts(id)).toEqual(ALL)
+})
+
+scene('边缘在“已暂存、未发送”时重启', { scenario: talkative }, async (s) => {
+  const { id } = await s.newSession()
+  await s.open('go')
+  const cut = s.link.cutBefore('edge', 'records')
+  const { turnId } = await s.api.prompt(id, '开始干活')
+  await cut
+  await s.logged('turn ended')
+  expect(await s.api.texts(id)).toEqual([])
+
+  await s.killEdge()
+  s.link.restore()
+  await s.startEdge()
+  expect((await s.api.ended(id, turnId)).reason).toBe('completed')
+  expect(await s.api.texts(id)).toEqual(ALL)
+})
+
+scene(
+  '边缘在回合进行中重启',
+  { scenario: { turns: [[...talkative.turns[0]!, work('t3'), NEVER]] } },
+  async (s) => {
+    const { id } = await s.newSession()
+    const { turnId } = await s.api.prompt(id, '开始干活')
+    await shows(s, id, ALL.slice(0, 1))
+    // 边缘程序停住，agent 接着说：它来不及知道的，只有重放里有
+    s.edge.child.kill('SIGSTOP')
+    await s.open('go')
+    await remembers(s, ALL[2]!)
+    await s.killEdge()
+
+    await s.startEdge()
+    expect((await s.api.ended(id, turnId)).reason).toBe('interrupted')
+    expect(await s.api.texts(id)).toEqual(ALL)
+    // 会话还能接着用
+    const next = await s.api.prompt(id, '继续')
+    expect((await s.api.ended(id, next.turnId)).reason).toBe('completed')
+    expect(await s.api.texts(id)).toEqual([...ALL, 'Done.'])
+  },
+)
+
+scene('同一条指令被投递两次', {}, async (s) => {
+  const { id } = await s.newSession()
+  // 紧接着又来一次，那时还在做
+  s.link.repeatNext('center', 'command')
+  const first = await s.api.prompt(id, '第一件事')
+  await s.api.ended(id, first.turnId)
+  // 做完了又来一次
+  s.link.repeatNext('center', 'command', 'command_result')
+  const second = await s.api.prompt(id, '第二件事')
+  await s.api.ended(id, second.turnId)
+
+  const results = () =>
+    s.link.passed('edge', 'command_result').filter((m) => m.commandId === second.commandId)
+  await vi.waitFor(() => expect(results()).toHaveLength(2), patient)
+  expect(results()[0]).toMatchObject({ ok: true })
+  expect(results()[1]).toEqual(results()[0])
+  for (const { commandId } of [first, second]) {
+    expect(await settled(s, commandId)).toMatchObject({ status: 'done' })
+  }
+  expect(await s.api.texts(id)).toEqual(['Done.', 'Done.'])
+})
+
+scene('指令还没到边缘，连接就断开，期限内恢复', {}, async (s) => {
+  const { id } = await s.newSession()
+  const cut = s.link.cutBefore('center', 'command')
+  const { turnId, commandId } = await s.api.prompt(id, '开始干活')
+  await cut
+  await vi.waitFor(() => expect(statuses(s, commandId).at(-1)?.status).toBe('unknown'), patient)
+
+  s.link.restore()
+  expect((await s.api.ended(id, turnId)).reason).toBe('completed')
+  expect(await settled(s, commandId)).toMatchObject({ status: 'done' })
+  const sent = s.link.passed('center', 'command').filter((m) => m.commandId === commandId)
+  expect(sent).toHaveLength(1)
+})
+
+scene('指令还没到边缘，连接就断开，过了期限才恢复', {}, async (s) => {
+  const { id } = await s.newSession()
+  const cut = s.link.cutBefore('center', 'command')
+  const { turnId, commandId } = await s.api.prompt(id, '开始干活')
+  await cut
+  await vi.waitFor(async () => {
+    const query = `SELECT to_json(now() > deadline_at) FROM command WHERE id = '${commandId}'`
+    expect(await s.sql(query)).toEqual([true])
+  }, long)
+
+  s.link.restore()
+  expect(await settled(s, commandId, long)).toMatchObject({
+    ...{ status: 'undelivered', error: { code: 'command_undelivered' } },
+  })
+  expect((await s.api.ended(id, turnId)).reason).toBe('failed')
+  expect((await s.api.recorded(id, 'notice')).body.code).toBe('command_undelivered')
+  expect(await s.agent.log()).not.toContainEqual(
+    expect.objectContaining({ method: 'session/prompt' }),
+  )
+})
+
+scene('指令已被边缘执行，结果没送回，连接断开后恢复', {}, async (s) => {
+  const { id } = await s.newSession()
+  for (const text of ['第一件事', '第二件事']) {
+    const cut = s.link.cutBefore('edge', 'command_result')
+    const { turnId, commandId } = await s.api.prompt(id, text)
+    await cut
+    await vi.waitFor(() => expect(statuses(s, commandId).at(-1)?.status).toBe('unknown'), patient)
+    if (text === '第二件事') {
+      // 做过了什么，重启之后也记得
+      await s.logged('turn ended')
+      await s.killEdge()
+      await s.startEdge()
+    }
+
+    s.link.restore()
+    expect(await settled(s, commandId)).toMatchObject({ status: 'done' })
+    expect((await s.api.ended(id, turnId)).reason).toBe('completed')
+    const answers = s.link.passed('edge', 'commands_state').flatMap((m) => m.seen)
+    expect(answers).toContainEqual(expect.objectContaining({ commandId, ok: true }))
+  }
+  expect(await s.api.texts(id)).toEqual(['Done.', 'Done.'])
+})
+
+scene('中心重启', { scenario: talkative }, async (s) => {
+  const { id } = await s.newSession()
+  const { turnId } = await s.api.prompt(id, '开始干活')
+  await shows(s, id, ALL.slice(0, 1))
+  await s.stopServer()
+  await s.open('go')
+  await s.logged('turn ended')
+
+  await s.startServer()
+  expect((await s.api.ended(id, turnId)).reason).toBe('completed')
+  expect(await s.api.texts(id)).toEqual(ALL)
+})
+
+// ---- 表里没有的 ----
+
+scene('连接没断但不再有动静', { scenario: talkative }, async (s) => {
+  const { id } = await s.newSession()
+  const { turnId } = await s.api.prompt(id, '开始干活')
+  await shows(s, id, ALL.slice(0, 1))
+  const began = performance.now()
+  s.link.freeze()
+  await s.open('go')
+  const edge = vi.waitFor(() => {
+    const problems = s.edge.logs().map((line) => line['problem'])
+    expect(problems).toContainEqual(expect.stringContaining('nothing was heard'))
+    return performance.now() - began
+  }, long)
+  // 代理这时不传断开的消息，中心只能自己发现
+  const center = vi.waitFor(async () => {
+    expect((await s.api.machine(s.machineId)).status).toBe('offline')
+    return performance.now() - began
+  }, long)
+  expect(Math.max(...(await Promise.all([edge, center])))).toBeLessThan(32_000)
+
+  s.link.restore()
+  expect((await s.api.ended(id, turnId)).reason).toBe('completed')
+  expect(await s.api.texts(id)).toEqual(ALL)
+})
+
+const PAGES = Array.from({ length: 24 }, (_, i) => `第 ${i + 1} 页${'字'.repeat(170_000)}`)
+
+scene(
+  '有人看着的会话，重连后要补发很多记录',
+  {
+    scenario: {
+      turns: [
+        [
+          ...[say('m0', '断线之前说的'), work('t0'), gate('go')],
+          ...PAGES.map((page, i) => say(`p${i}`, page)),
+          ...[work('t1'), say('last', '说到一半'), gate('on'), say('last', '，说完了')],
+        ],
+      ],
+    },
+  },
+  async (s) => {
+    const { id } = await s.newSession()
+    const { turnId } = await s.api.prompt(id, '写一本书')
+    await shows(s, id, ['断线之前说的'])
+    s.link.cut()
+    await s.open('go')
+    await remembers(s, PAGES.at(-1)!)
+
+    s.link.restore()
+    // 补发的时候实时内容要让路，补完了从头报一遍
+    const { event } = await s.api.pushed('live', ({ event }) => {
+      return event.kind === 'message_delta' && event.messageId === 'last'
+    })
+    expect(event).toMatchObject({ offset: 0, text: '说到一半' })
+    await shows(s, id, ['断线之前说的', ...PAGES])
+    const trace = s.link.trace()
+    expect(trace.lastIndexOf('watch')).toBeLessThan(trace.lastIndexOf('records\n'))
+
+    // 会话还开着，每次重连都要再报一遍标题和选项
+    const reports = s.link.passed('edge', 'session_info').length
+    s.link.cut()
+    s.link.restore()
+    await vi.waitFor(() => {
+      expect(s.link.passed('edge', 'session_info')).toHaveLength(reports + 1)
+    }, patient)
+    await s.open('on')
+    expect((await s.api.ended(id, turnId)).reason).toBe('completed')
+  },
+)
+
+scene(
+  '边缘被杀时，一条消息正好被工具调用隔成两段',
+  {
+    scenario: {
+      turns: [
+        [say('m1', '前一半'), work('t1'), gate('go'), say('m1', '后一半'), work('t2'), NEVER],
+      ],
+    },
+  },
+  async (s) => {
+    const { id } = await s.newSession()
+    const { turnId } = await s.api.prompt(id, '开始干活')
+    await shows(s, id, ['前一半'])
+    s.edge.child.kill('SIGSTOP')
+    await s.open('go')
+    await remembers(s, '前一半后一半')
+    await s.killEdge()
+
+    await s.startEdge()
+    expect((await s.api.ended(id, turnId)).reason).toBe('interrupted')
+    const messages = (await s.api.records(id)).flatMap((r) =>
+      r.kind === 'agent_message' ? [[r.messageId, r.body.text]] : [],
+    )
+    expect(messages).toEqual([
+      ['m1', '前一半'],
+      ['m1#2', '后一半'],
+    ])
+  },
+)
+
+scene(
+  '回合的结尾发出去了、还没确认时，边缘被杀',
+  { scenario: { turns: [[say('m1', '先说一句'), work('t1'), gate('go')]] } },
+  async (s) => {
+    const { id } = await s.newSession()
+    const { turnId } = await s.api.prompt(id, '开始干活')
+    await shows(s, id, ['先说一句'])
+    await vi.waitFor(() => expect(s.link.passed('center', 'records_ack')).toHaveLength(1), patient)
+    const cut = s.link.cutBefore('center', 'records_ack')
+    await s.open('go')
+    await cut
+    await s.killEdge()
+
+    s.link.restore()
+    await s.startEdge()
+    await vi.waitFor(() => expect(s.link.passed('center', 'records_ack')).toHaveLength(2), patient)
+    expect((await s.api.ended(id, turnId)).reason).toBe('completed')
+    expect(await s.api.texts(id)).toEqual(['先说一句'])
+  },
+)

@@ -8,7 +8,8 @@ import type { CenterToEdge, EdgeToCenter } from '@nerveagents/protocol'
 import { parseCenterToEdge, parseEdgeToCenter } from '@nerveagents/protocol/validate'
 
 export type From = 'edge' | 'center'
-type TypeFrom<F extends From> = (F extends 'edge' ? EdgeToCenter : CenterToEdge)['type']
+type MessageFrom<F extends From> = F extends 'edge' ? EdgeToCenter : CenterToEdge
+type TypeFrom<F extends From> = MessageFrom<F>['type']
 
 export interface Proxy {
   /** 边缘程序的 `serverUrl` */
@@ -22,20 +23,25 @@ export interface Proxy {
   cutBefore<F extends From>(from: F, type: TypeFrom<F>): Promise<void>
   /** 对方收到下一条这种消息之后马上断开 */
   cutAfter<F extends From>(from: F, type: TypeFrom<F>): Promise<void>
-  /** 下一条这种消息送两遍 */
-  repeatNext<F extends From>(from: F, type: TypeFrom<F>): void
-  /** 送到了几条这种消息 */
-  passed<F extends From>(from: F, type: TypeFrom<F>): number
+  /** 下一条这种消息送两遍，紧接着；写了 `before` 就等到对方的这种消息要交出去之前 */
+  repeatNext(from: 'center', type: TypeFrom<'center'>, before?: TypeFrom<'edge'>): void
+  repeatNext(from: 'edge', type: TypeFrom<'edge'>, before?: TypeFrom<'center'>): void
+  /** 交出去了的这种消息，按先后 */
+  passed<F extends From, T extends TypeFrom<F>>(
+    from: F,
+    type: T,
+  ): Extract<MessageFrom<F>, { type: T }>[]
   /** 经过了什么：时间、方向和种类，没有内容 */
   trace(): string
   close(): Promise<void>
 }
 
+/** 等着下一条这种消息。`before` 和 `after` 在它交出去的前后做，`before` 返回 false 就不交了 */
 interface Rule {
   from: From
   type: string
-  act: 'cutBefore' | 'cutAfter' | 'repeat'
-  done(): void
+  before?(to: WebSocket): boolean | void
+  after?(pair: Pair, to: WebSocket, text: string): void
 }
 
 /** 一条连接的两头 */
@@ -47,6 +53,7 @@ interface Pair {
 }
 
 const opposite = { edge: 'center', center: 'edge' } as const
+const arrow = (from: From) => `${from} → ${opposite[from]}`
 const parse = { edge: parseEdgeToCenter, center: parseCenterToEdge }
 /** 我们自己的 ping，不往另一头传 */
 const OURS = 'proxy'
@@ -54,7 +61,7 @@ const OURS = 'proxy'
 /** `fault` 在经过的消息不合定义时叫到 */
 export async function startProxy(centerUrl: string, fault: (error: Error) => void): Promise<Proxy> {
   const lines: string[] = []
-  const counts = new Map<string, number>()
+  const messages: Record<From, (EdgeToCenter | CenterToEdge)[]> = { edge: [], center: [] }
   const rules: Rule[] = []
   const pairs = new Set<Pair>()
   let state: 'open' | 'cut' | 'frozen' = 'open'
@@ -113,40 +120,29 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
   function pass(pair: Pair, from: From, data: RawData): void {
     if (pair.ending) return
     const text = (data as Buffer).toString()
-    let type = 'invalid'
+    let message
     try {
-      type = parse[from](text).type
+      message = parse[from](text)
     } catch (error) {
-      fault(new Error(`a message of the ${from}: ${(error as Error).message}`))
+      return fault(new Error(`a message of the ${from}: ${(error as Error).message}`))
     }
+    const { type } = message
     const at = rules.findIndex((rule) => rule.from === from && rule.type === type)
     const [rule] = at < 0 ? [] : rules.splice(at, 1)
-    const what = `${from} → ${opposite[from]}  ${type}`
-    if (rule?.act === 'cutBefore') {
-      note(`${what}, not delivered`)
-      cut()
-      return rule.done()
-    }
     const to = pair[opposite[from]]
-    for (let times = rule?.act === 'repeat' ? 2 : 1; times > 0; times--) {
-      to.send(text)
-      note(what)
-      counts.set(`${from} ${type}`, (counts.get(`${from} ${type}`) ?? 0) + 1)
-    }
-    if (rule?.act !== 'cutAfter') return
-    // 对方按次序读，答了这个 ping 就是前面的都收到了
-    pair.ending = () => {
-      cut()
-      rule.done()
-    }
-    to.once('close', pair.ending).ping(OURS)
+    if (rule?.before?.(to) === false) return note(`${arrow(from)}  ${type}, not delivered`)
+    note(`${arrow(from)}  ${type}`)
+    messages[from].push(message)
+    to.send(text)
+    rule?.after?.(pair, to, text)
   }
 
   function cut(): void {
     leave('cut')
-    for (const { edge, center } of pairs) {
-      edge.terminate()
-      center.terminate()
+    for (const pair of pairs) {
+      pair.ending ??= () => {}
+      pair.edge.terminate()
+      pair.center.terminate()
     }
     pairs.clear()
   }
@@ -157,9 +153,6 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
     note(`--- ${next}`)
     thaw()
   }
-
-  const on = (from: From, type: string, act: Rule['act']) =>
-    new Promise<void>((done) => rules.push({ from, type, act, done }))
 
   return {
     url: `http://127.0.0.1:${(http.address() as AddressInfo).port}`,
@@ -179,10 +172,42 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
         center.pause()
       }
     },
-    cutBefore: (from, type) => on(from, type, 'cutBefore'),
-    cutAfter: (from, type) => on(from, type, 'cutAfter'),
-    repeatNext: (from, type) => void on(from, type, 'repeat'),
-    passed: (from, type) => counts.get(`${from} ${type}`) ?? 0,
+    cutBefore: (from, type) =>
+      new Promise((done) => {
+        const before = () => {
+          cut()
+          done()
+          return false
+        }
+        rules.push({ from, type, before })
+      }),
+    cutAfter: (from, type) =>
+      new Promise((done) => {
+        // 对方按次序读，答了这个 ping 就是前面的都收到了
+        const after = (pair: Pair, to: WebSocket) => {
+          pair.ending = () => {
+            cut()
+            done()
+          }
+          to.once('close', pair.ending).ping(OURS)
+        }
+        rules.push({ from, type, after })
+      }),
+    repeatNext(from: From, type: string, before?: string) {
+      const again = (to: WebSocket, text: string) => {
+        note(`${arrow(from)}  ${type}, again`)
+        to.send(text)
+      }
+      rules.push({
+        ...{ from, type },
+        after(pair, to, text) {
+          if (before === undefined) return again(to, text)
+          rules.push({ from: opposite[from], type: before, before: () => again(to, text) })
+        },
+      })
+    },
+    passed: <F extends From, T extends TypeFrom<F>>(from: F, type: T) =>
+      messages[from].filter((m): m is Extract<MessageFrom<F>, { type: T }> => m.type === type),
     trace: () => lines.join('\n'),
     async close() {
       cut()

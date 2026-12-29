@@ -1,4 +1,5 @@
 // 每个测试最后都核对的事，不管中间出过什么故障
+import { createHash } from 'node:crypto'
 import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, vi } from 'vitest'
@@ -61,10 +62,16 @@ async function checkTimelines(s: Stack): Promise<string[]> {
       return known ? [{ who: 'user', text: record.body.text }] : []
     })
     const said = native === null ? [] : await historyOf(s, native)
-    expect(joined(shown, said)).toEqual(said)
+    expect(joined(shown, said).map(brief)).toEqual(said.map(brief))
     all.push(...shown.map(({ text }) => text))
   }
   return [...all, ...prompts]
+}
+
+/** 太长的只看开头、长度和哈希，对不上的时候才读得了 */
+function brief({ who, text }: Said): string {
+  const hash = createHash('sha256').update(text).digest('hex').slice(0, 8)
+  return `${who}: ${text.length > 200 ? `${text.slice(0, 50)}… ${text.length} ${hash}` : text}`
 }
 
 /** 每个回合：一条用户的消息，恰好一个结尾，没有还在等的审批 */

@@ -11,6 +11,7 @@ import { promisify } from 'node:util'
 import { inject, test, vi } from 'vitest'
 import type { ChosenOptions, Session } from '@nerveagents/protocol'
 import type { EdgeConfig } from '../../edge/src/config/config.js'
+import type { Fields } from '../../edge/src/log.js'
 import type { Fake } from '../../edge/test/driver/helpers.js'
 import {
   configOf,
@@ -50,6 +51,9 @@ export interface Stack {
   stopEdge(): Promise<void>
   killEdge(): Promise<void>
   startEdge(): Promise<void>
+  stopServer(): Promise<void>
+  /** 地址和原来的一样，浏览器也连上了 */
+  startServer(): Promise<void>
   restartServer(): Promise<void>
   /** 不再启动，程序和浏览器都正常结束 */
   end(): Promise<void>
@@ -57,6 +61,8 @@ export interface Stack {
   newSession(options?: ChosenOptions): Promise<Session>
   /** 让剧本里的 `gate` 过去 */
   open(gate: string): Promise<void>
+  /** 等到最近启动的这个边缘程序记了这样一行日志 */
+  logged(message: string): Promise<Fields>
   /** 只为了读，和把一个时间改到过去 */
   sql<T>(query: string): Promise<T[]>
   /** 两边写到标准错误的全部 */
@@ -220,15 +226,19 @@ export async function startStack({ scenario = {}, config: over }: Options = {}):
         child.kill('SIGKILL')
         await exited
       },
-      async restartServer() {
-        await terminate('the center', centers.at(-1))
+      stopServer: () => terminate('the center', centers.at(-1)),
+      async startServer() {
         await startServer()
         await api.connect()
+      },
+      async restartServer() {
+        await stack.stopServer()
+        await stack.startServer()
       },
       async end() {
         await stack.stopEdge()
         api.close()
-        await terminate('the center', centers.at(-1))
+        await stack.stopServer()
       },
       async newSession(options) {
         projectId ??= (await api.createProject(machineId, agent.dir)).id
@@ -236,6 +246,12 @@ export async function startStack({ scenario = {}, config: over }: Options = {}):
         return api.watch(id)
       },
       open: (gate) => writeFile(join(agent.dir, gate), ''),
+      logged: (message) =>
+        vi.waitFor(() => {
+          const line = stack.edge.logs().find((line) => line.message === message)
+          if (!line) throw new Error(`the edge program has not logged "${message}"`)
+          return line
+        }, patient),
       sql: async <T>(query: string) => (await psql(run, database, query)) as T[],
       logs: () => ({
         center: centers.map((center) => center.stderr()).join(''),
