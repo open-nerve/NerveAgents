@@ -152,7 +152,7 @@ func aims() []*aim {
 				return testutil.Delivered
 			}
 		}},
-		{what: killedCommand, needs: doAsk, set: func(r *round) {
+		{what: commandUnknown, needs: doAsk, set: func(r *round) { // which includes killedCommand
 			r.ambush = onCommand(func() { r.edge.KillAfter(1) }) // which is to note that it has the command
 		}},
 		{what: killedApproval, needs: doAsk, set: func(r *round) {
