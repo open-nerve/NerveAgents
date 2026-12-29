@@ -63,6 +63,8 @@ export function manualClock() {
   return {
     ...clock,
     armed,
+    /** 还有几个定时器 */
+    pending: () => timers.length,
     /** 等到有一个这么长的定时器 */
     untilArmed: (ms: number) => vi.waitFor(() => expect(armed(ms)).toBeGreaterThan(0), slow),
     advance(ms: number) {

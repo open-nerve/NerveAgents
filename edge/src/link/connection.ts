@@ -1,0 +1,369 @@
+// 到中心的连接：连上、握手、发现断了、再连。不懂消息的意思，也不保证送到：
+// `send` 收下的也可能丢在路上，由上一层靠中心的确认补发
+import {
+  PROTOCOL_VERSION,
+  type CenterToEdge,
+  type EdgeToCenter,
+  type Hello,
+  type HelloRejected,
+} from '@nerveagents/protocol'
+import { parseCenterToEdge, ProtocolError } from '@nerveagents/protocol/validate'
+import WebSocket from 'ws'
+import type { Clock } from '../clock.js'
+import type { EdgeConfig } from '../config/config.js'
+import { codeOf } from '../errors.js'
+import type { Logger } from '../log.js'
+import { createBackoff } from './backoff.js'
+
+const PATH = '/api/edge/ws'
+const MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+/** 从开始连到收到 `hello_ok` */
+const HANDSHAKE_MS = 20_000
+/** 中心每 10 秒发一次心跳 */
+const SILENCE_MS = 30_000
+/** 在线这么久才算连稳了，下次断线从 1 秒等起 */
+const STEADY_MS = 30_000
+/** 版本不对、被顶掉之后，隔这么久再连 */
+const LONG_WAIT_MS = 5 * 60_000
+const REPEAT_LOG_MS = 10 * 60_000
+/** 正常关闭时最多等中心这么久 */
+const CLOSE_MS = 2000
+
+/** 中心用这个关闭代码说明：又有一个程序用这台机器的凭证连上来，把这条顶掉了 */
+export const CLOSE_REPLACED = 4001
+const CLOSE_NORMAL = 1000
+/** 没有收到关闭帧就断了 */
+const CLOSE_ABNORMAL = 1006
+
+export type LinkState = 'connecting' | 'online' | 'needs_upgrade' | 'replaced' | 'revoked'
+
+export interface LinkEvents {
+  /** 握手通过，已经可以发 */
+  online(): void
+  /** 握手之后的每一条，按到达的先后 */
+  message(m: CenterToEdge): void
+  /** 和 `online` 成对。之后不再交出旧连接上的任何东西 */
+  offline(): void
+  state(state: LinkState): void
+}
+
+export interface Connection {
+  readonly state: LinkState
+  /** 最近一次连不上的原因，给人看。在线时没有 */
+  readonly problem: string | undefined
+  /** 不在线时返回 false，什么也不做 */
+  send(m: EdgeToCenter): boolean
+  /** 交给了系统、还没写出去的字节 */
+  readonly buffered: number
+  /** 在这之前 `send` 收下的都写出去了，或者断了 */
+  drained(): Promise<void>
+  start(events: LinkEvents): void
+  /** 正常关闭，之后不再重连 */
+  stop(): Promise<void>
+}
+
+/** 一条连接断了之后是什么状态，为什么 */
+interface Ending {
+  state: Exclude<LinkState, 'online'>
+  problem: string
+}
+
+const lost = (problem: string): Ending => ({ state: 'connecting', problem })
+
+/** 说明里只有我们自己的话、主机名和代号。原来的报错里可能有对方的原话 */
+function failure(host: string, { code = 'no code' }: NodeJS.ErrnoException): Ending {
+  if (code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH') {
+    return lost(`${host} sent a message of more than 4 MiB`)
+  }
+  let hint = 'does the center run at the address in serverUrl?'
+  if (code === 'ECONNREFUSED') hint = 'is the center running, and is serverUrl right?'
+  if (/^(ENOTFOUND|EAI_AGAIN)$/.test(code)) hint = 'is the host name in serverUrl right?'
+  if (/^(EPROTO|ERR_SSL_)/.test(code)) hint = 'does the center use https?'
+  if (/CERT|SIGNATURE/.test(code)) {
+    hint = 'its certificate is not trusted; name your own authority in NODE_EXTRA_CA_CERTS'
+  }
+  return lost(`the connection to ${host} failed (${code}): ${hint}`)
+}
+
+function refusal(host: string, status = 0): Ending {
+  let hint = 'is the path in serverUrl right, and does the proxy let WebSockets through?'
+  if (status >= 300 && status < 400)
+    hint = 'redirects are not followed, set serverUrl to the target'
+  if (status >= 500) hint = 'the center is not running or not ready'
+  return lost(`${host} answered with HTTP status ${status}: ${hint}`)
+}
+
+function closing(host: string, code: number, accepted: boolean): Ending {
+  if (code === CLOSE_REPLACED) {
+    return {
+      state: 'replaced',
+      problem:
+        'another program has connected with the credential of this machine: ' +
+        'stop it, or enroll one of the two again',
+    }
+  }
+  if (!accepted) {
+    return lost(
+      `${host} hung up without accepting this machine (${code}): see the log of the center`,
+    )
+  }
+  if (code === CLOSE_ABNORMAL) return lost(`the connection to ${host} was lost`)
+  return lost(`${host} closed the connection (${code})`)
+}
+
+function rejection({ reason, requiredProtocolVersion }: HelloRejected): Ending {
+  if (reason === 'credential_invalid') {
+    return {
+      state: 'revoked',
+      problem:
+        'the center does not accept the credential of this machine: ' +
+        'it has been removed, add the machine again',
+    }
+  }
+  return {
+    state: 'needs_upgrade',
+    problem:
+      `the center requires protocol version ${requiredProtocolVersion ?? 'unknown'}, ` +
+      `this program has ${PROTOCOL_VERSION}: install the edge program that comes with the center`,
+  }
+}
+
+interface LineEvents {
+  accepted(): void
+  message(m: CenterToEdge): void
+  ended(ending: Ending): void
+}
+
+/** 一条连接，从连到断。`ended` 最多一次，它之后、`close` 之后都不再交出任何东西 */
+class Line {
+  private readonly socket: WebSocket
+  private readonly host: string
+  private accepted = false
+  private heardAt = 0
+  private cancelTimer: () => void
+  /** 最近交出去的那条写完了没有。写的次序就是交的次序 */
+  written = Promise.resolve()
+
+  constructor(
+    url: string,
+    hello: Hello,
+    private readonly clock: Clock,
+    private readonly log: Logger,
+    private readonly events: LineEvents,
+  ) {
+    this.host = new URL(url).host
+    this.socket = new WebSocket(url, {
+      followRedirects: false,
+      perMessageDeflate: false,
+      maxPayload: MAX_MESSAGE_BYTES,
+    })
+    this.cancelTimer = clock.after(HANDSHAKE_MS, () =>
+      this.end(lost(`no answer from ${this.host} within 20 seconds`)),
+    )
+    this.socket.on('upgrade', ({ socket }) => {
+      // 按字节算，不按消息：一条长消息在慢的线路上可以走好几分钟
+      socket.on('data', () => (this.heardAt = clock.monotonic()))
+    })
+    this.socket.on('open', () => this.socket.send(JSON.stringify(hello)))
+    this.socket.on('message', (data, isBinary) => {
+      const m = this.read(data, isBinary)
+      if (m) this.received(m)
+    })
+    this.socket.on('unexpected-response', (_, { statusCode }) =>
+      this.end(refusal(this.host, statusCode)),
+    )
+    this.socket.on('error', (error) => this.end(failure(this.host, error)))
+    this.socket.on('close', (code) => this.end(closing(this.host, code, this.accepted)))
+  }
+
+  send(m: EdgeToCenter): boolean {
+    // 对方已经开始关闭时，`close` 事件可能还要等一会儿
+    if (!this.accepted || this.socket.readyState !== WebSocket.OPEN) return false
+    // 写出去之后叫一声，写不出去、断了也叫
+    this.written = new Promise((resolve) => this.socket.send(JSON.stringify(m), () => resolve()))
+    return true
+  }
+
+  get buffered(): number {
+    return this.socket.bufferedAmount
+  }
+
+  /** 已经交出去的先写完，再正常关闭。返回时已经关了 */
+  async close(): Promise<void> {
+    this.release()
+    const closed = new Promise((resolve) => this.socket.once('close', resolve))
+    const cancel = this.clock.after(CLOSE_MS, () => this.socket.terminate())
+    this.socket.close(CLOSE_NORMAL)
+    await closed
+    cancel()
+  }
+
+  private end(ending: Ending): void {
+    this.release()
+    this.socket.terminate()
+    this.events.ended(ending)
+  }
+
+  /** 收回登记过的一切 */
+  private release(): void {
+    this.cancelTimer()
+    this.socket.removeAllListeners()
+    // 断开的途中还会报错，没有人听就成了没接住的错误
+    this.socket.on('error', () => {})
+  }
+
+  private read(data: WebSocket.RawData, isBinary: boolean): CenterToEdge | undefined {
+    let reason = 'binary'
+    try {
+      if (!isBinary) return parseCenterToEdge(data.toString())
+    } catch (error) {
+      reason = error instanceof ProtocolError ? error.message : 'unknown'
+    }
+    this.log.warn('a message of the center cannot be read', { reason })
+    return undefined
+  }
+
+  private received(m: CenterToEdge): void {
+    if (this.accepted) {
+      this.events.message(m)
+    } else if (m.type === 'hello_ok') {
+      this.accepted = true
+      this.cancelTimer()
+      this.watch()
+      this.events.accepted()
+    } else if (m.type === 'hello_rejected') {
+      this.end(rejection(m))
+    } else {
+      this.log.warn('a message before the answer to the hello is ignored', { type: m.type })
+    }
+  }
+
+  /** 到该断的时候看一眼，中间来过东西就接着等 */
+  private watch(): void {
+    const left = SILENCE_MS - (this.clock.monotonic() - this.heardAt)
+    if (left > 0) this.cancelTimer = this.clock.after(left, () => this.watch())
+    else this.end(lost(`nothing was heard from ${this.host} for 30 seconds`))
+  }
+}
+
+export function createConnection(cfg: {
+  config: EdgeConfig
+  edgeVersion: string
+  clock: Clock
+  log: Logger
+}): Connection {
+  const { config, clock, log } = cfg
+  const url = config.serverUrl + PATH
+  const hello: Hello = {
+    type: 'hello',
+    protocolVersion: PROTOCOL_VERSION,
+    edgeVersion: cfg.edgeVersion,
+    machineId: config.machineId,
+    credential: config.credential,
+  }
+  const backoff = createBackoff()
+  let events: LinkEvents
+  let state: LinkState = 'connecting'
+  let problem: string | undefined
+  let line: Line | undefined
+  /** 从什么时候起在线。`online` 说过了、`offline` 还没说，才有 */
+  let onlineSince: number | undefined
+  let cancelRetry = () => {}
+  let stopping: Promise<void> | undefined
+  /** 上次在线以来，每种原因什么时候记的日志，之后又有几次 */
+  const reported = new Map<string, { at: number; times: number }>()
+
+  function tell(event: keyof LinkEvents, run: () => void): void {
+    try {
+      run()
+    } catch (error) {
+      log.error('the handler of a connection event failed', { event, code: codeOf(error) })
+    }
+  }
+
+  function enter(next: LinkState): void {
+    if (state === next) return
+    state = next
+    tell('state', () => events.state(next))
+  }
+
+  function sayOffline(): void {
+    if (onlineSince === undefined) return
+    onlineSince = undefined
+    tell('offline', () => events.offline())
+  }
+
+  function report(ending: Ending): void {
+    const now = clock.monotonic()
+    const before = reported.get(ending.problem)
+    const times = (before?.times ?? 0) + 1
+    if (ending.state === state && before && now - before.at < REPEAT_LOG_MS) {
+      before.times = times
+      return
+    }
+    reported.set(ending.problem, { at: now, times: 0 })
+    log.warn('not connected to the center', { ...ending, times })
+  }
+
+  function connect(): void {
+    const mine = new Line(url, hello, clock, log, {
+      accepted() {
+        problem = undefined
+        reported.clear()
+        log.info('connected to the center', { state: 'online', host: new URL(url).host })
+        enter('online')
+        if (line !== mine) return // 刚才在 `state` 里停下了
+        onlineSince = clock.monotonic()
+        tell('online', () => events.online())
+      },
+      message: (m) => tell('message', () => events.message(m)),
+      ended(ending) {
+        line = undefined
+        if (onlineSince !== undefined && clock.monotonic() - onlineSince >= STEADY_MS) {
+          backoff.reset()
+        }
+        // 先排好下一次，下面的函数里可能会停下
+        if (ending.state !== 'revoked') {
+          const ms = ending.state === 'connecting' ? backoff.next() : LONG_WAIT_MS
+          cancelRetry = clock.after(ms, connect)
+        }
+        problem = ending.problem
+        report(ending)
+        enter(ending.state)
+        sayOffline()
+      },
+    })
+    line = mine
+  }
+
+  async function stop(): Promise<void> {
+    cancelRetry()
+    const closed = line?.close()
+    line = undefined
+    if (state === 'online') {
+      log.info('disconnected from the center')
+      enter('connecting')
+    }
+    sayOffline()
+    await closed
+  }
+
+  return {
+    get state() {
+      return state
+    },
+    get problem() {
+      return problem
+    },
+    send: (m) => line?.send(m) ?? false,
+    get buffered() {
+      return line?.buffered ?? 0
+    },
+    drained: () => line?.written ?? Promise.resolve(),
+    start(handlers) {
+      events = handlers
+      connect()
+    },
+    stop: () => (stopping ??= stop()),
+  }
+}
