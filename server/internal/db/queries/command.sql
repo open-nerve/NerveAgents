@@ -39,6 +39,13 @@ UPDATE command SET status = 'unknown' WHERE id IN (
 -- name: MarkAllCommandsUnknown :many
 UPDATE command SET status = 'unknown' WHERE finished_at IS NULL AND status IN ('pending', 'sent') RETURNING *;
 
+-- The machine has not seen this command. Keep the parameters it will
+-- actually receive, with the options in force at the time of redelivery.
+-- name: RefreshCommandOptions :one
+UPDATE command SET params = jsonb_set(params, '{options}', @options::jsonb)
+WHERE id = @id AND kind IN ('prompt', 'set_option') AND finished_at IS NULL
+RETURNING params;
+
 -- The text of a prompt is in the record of the message too, and is not kept twice.
 -- name: FinishCommand :one
 UPDATE command SET status = @status, result = @result, error = @error, finished_at = @now::timestamptz, params = params - 'text'

@@ -118,7 +118,12 @@ func promptWanted(ctx context.Context, tx *store.Tx, cmd *dbgen.Command) (bool, 
 	if err != nil || cancelled {
 		return false, err
 	}
-	return resendWithOptions(ctx, tx, cmd, &params.Options, &params)
+	// Nobody can change the options during the first prompt. Reports from
+	// a previously opened adapter cannot supersede that first choice.
+	if params.NativeSessionID == nil {
+		return true, nil
+	}
+	return resendWithOptions(ctx, tx, cmd, params.Options)
 }
 
 func hasUserCancelled(ctx context.Context, tx *store.Tx, sessionID, turnID string) (bool, error) {
@@ -213,12 +218,12 @@ func setOptionWanted(ctx context.Context, tx *store.Tx, cmd *dbgen.Command) (boo
 	if changed {
 		return false, nil
 	}
-	return resendWithOptions(ctx, tx, cmd, &params.Options, &params)
+	return resendWithOptions(ctx, tx, cmd, params.Options)
 }
 
 // Only the options change. Keep the same command id, message, turn and
 // requested edit, and never resend a command reported as running or seen.
-func resendWithOptions(ctx context.Context, tx *store.Tx, cmd *dbgen.Command, options *protocol.ChosenOptions, params any) (bool, error) {
+func resendWithOptions(ctx context.Context, tx *store.Tx, cmd *dbgen.Command, options protocol.ChosenOptions) (bool, error) {
 	if cmd.SessionID == nil {
 		return false, errors.New("a command to resend has no session")
 	}
@@ -229,7 +234,7 @@ func resendWithOptions(ctx context.Context, tx *store.Tx, cmd *dbgen.Command, op
 	// The mode change that a prompt relied on may have expired while the
 	// prompt itself is still in time. Never silently fall back to another
 	// permission mode. A later, explicit edit is allowed to change it.
-	if cmd.Kind == string(protocol.CommandKindPrompt) && !sameMode(options.Mode, current.Mode) {
+	if cmd.Kind == string(protocol.CommandKindPrompt) && !sameValue(options.Mode, current.Mode) {
 		if current.Mode == nil {
 			return false, nil
 		}
@@ -243,15 +248,21 @@ func resendWithOptions(ctx context.Context, tx *store.Tx, cmd *dbgen.Command, op
 			return false, nil
 		}
 	}
-	*options = current
-	cmd.Params, err = json.Marshal(params)
+	if sameValue(options.Mode, current.Mode) && sameValue(options.Model, current.Model) && sameValue(options.Effort, current.Effort) {
+		return true, nil
+	}
+	encoded, err := json.Marshal(current)
 	if err != nil {
-		return false, fmt.Errorf("encode a command with current options: %T", err)
+		return false, fmt.Errorf("encode current options: %T", err)
+	}
+	cmd.Params, err = tx.RefreshCommandOptions(ctx, dbgen.RefreshCommandOptionsParams{ID: cmd.ID, Options: encoded})
+	if err != nil {
+		return false, fmt.Errorf("store the options of a command before resending: %w", err)
 	}
 	return true, nil
 }
 
-func sameMode(a, b *string) bool {
+func sameValue(a, b *string) bool {
 	return a == b || a != nil && b != nil && *a == *b
 }
 

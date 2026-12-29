@@ -94,8 +94,8 @@ func (s *Service) OnFinished(kind protocol.CommandKind, fn func(ctx context.Cont
 // BeforeResend has fn asked whether a command of this kind that a machine has
 // not got is still to be sent. If not, it ends as undelivered. fn is called as
 // the one of OnFinished is, and the same rules apply; what it writes is kept,
-// whatever it answers. It may replace c.Params for this delivery only, for
-// example to use choices confirmed since the first attempt.
+// whatever it answers. If it changes the stored parameters, it must also set
+// c.Params to those returned by the update, so the same ones will be sent.
 func (s *Service) BeforeResend(kind protocol.CommandKind, fn func(ctx context.Context, tx *store.Tx, c *dbgen.Command) (send bool, err error)) {
 	s.beforeResend[kind] = fn
 }

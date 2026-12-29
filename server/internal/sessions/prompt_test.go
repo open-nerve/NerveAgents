@@ -407,6 +407,22 @@ func TestOptions_ChangingAnotherOption_CarriesInFlightMode(t *testing.T) {
 	testutil.Receive(t, "the answer", answered)
 }
 
+func TestPrompt_Resent_FirstMessageKeepsTheUsersChoice(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	require.Equal(t, http.StatusOK, s.choose("mode", "ask").Code)
+	resp, original := s.said("only the first choice")
+	require.Nil(t, original.NativeSessionID)
+	s.reconnect()
+	// While the first command has not arrived, a previously opened adapter
+	// can still report its older settings. The user could not edit the mode.
+	previous := options("a", "low", "auto")
+	require.NoError(t, s.info(protocol.SessionInfo{SessionID: s.session, Options: &previous}))
+	s.unseen(resp.CommandID)
+	sent := s.machine.commands(protocol.CommandKindPrompt)
+	require.Len(t, sent, 2)
+	assert.JSONEq(t, encoded(original), string(sent[1].Params))
+}
+
 func TestPrompt_Resent_AppliesCurrentOptions(t *testing.T) {
 	for name, tt := range map[string]struct {
 		change func(*site)
@@ -436,6 +452,7 @@ func TestPrompt_Resent_AppliesCurrentOptions(t *testing.T) {
 			assert.Equal(t, resp.CommandID, sent[1].CommandID)
 			original.Options.Mode = ptr(tt.want)
 			assert.JSONEq(t, encoded(original), string(sent[1].Params))
+			assert.JSONEq(t, string(sent[1].Params), s.Text("SELECT params::text FROM command WHERE id = $1", resp.CommandID))
 		})
 	}
 }
@@ -453,6 +470,7 @@ func TestOptions_Resent_AppliesCurrentOptionsWhenReopeningTheAgent(t *testing.T)
 	assert.Equal(t, id, sent[2].CommandID)
 	original.Options.Mode = ptr("ask")
 	assert.JSONEq(t, encoded(original), string(sent[2].Params))
+	assert.JSONEq(t, string(sent[2].Params), s.Text("SELECT params::text FROM command WHERE id = $1", id))
 	s.done(id, encoded(protocol.SetOptionResult{Options: options("b", "", "ask")}))
 	testutil.Receive(t, "the answer", answered)
 }

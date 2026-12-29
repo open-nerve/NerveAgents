@@ -414,3 +414,23 @@ func (q *Queries) MarkCommandsUnknown(ctx context.Context, arg MarkCommandsUnkno
 	}
 	return items, nil
 }
+
+const refreshCommandOptions = `-- name: RefreshCommandOptions :one
+UPDATE command SET params = jsonb_set(params, '{options}', $1::jsonb)
+WHERE id = $2 AND kind IN ('prompt', 'set_option') AND finished_at IS NULL
+RETURNING params
+`
+
+type RefreshCommandOptionsParams struct {
+	Options json.RawMessage
+	ID      string
+}
+
+// The machine has not seen this command. Keep the parameters it will
+// actually receive, with the options in force at the time of redelivery.
+func (q *Queries) RefreshCommandOptions(ctx context.Context, arg RefreshCommandOptionsParams) (json.RawMessage, error) {
+	row := q.db.QueryRow(ctx, refreshCommandOptions, arg.Options, arg.ID)
+	var params json.RawMessage
+	err := row.Scan(&params)
+	return params, err
+}
