@@ -75,7 +75,9 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 			level = slog.LevelDebug // the client did not wait for the answer, or the server stops
 		}
 		// The pattern of the path, as the path itself is content.
-		slog.Log(r.Context(), level, "a request failed", "method", r.Method, "route", r.Pattern, "error", logsafe.Error(err))
+		if skipped, ok := logsafe.RequestFailure(r.Context(), err); ok {
+			slog.Log(r.Context(), level, "a request failed", "method", r.Method, "route", r.Pattern, "error", logsafe.Error(err), "not_logged", skipped)
+		}
 		forUser = internalError()
 		if unknown {
 			forUser = apierr.OutcomeUnknown()

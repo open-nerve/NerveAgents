@@ -4,14 +4,12 @@ package db
 import (
 	"context"
 	"errors"
-	"fmt"
-	"net"
-	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 )
 
 // maxConns is the size of a pool whose URL does not say pool_max_conns. Deleting a
@@ -34,13 +32,17 @@ func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, errors.New("invalid database URL: check its format, and percent-encode special characters in the password")
 	}
+	cfg.PrepareConn = func(ctx context.Context, _ *pgx.Conn) (bool, error) {
+		logsafe.DatabaseConnected(ctx)
+		return true, nil
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
-		return nil, connectError(err)
+		return nil, logsafe.DatabaseConnection(err)
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, connectError(err)
+		return nil, logsafe.DatabaseConnection(err)
 	}
 	return pool, nil
 }
@@ -64,27 +66,4 @@ func poolConfig(url string) (*pgxpool.Config, error) {
 		cfg.ConnConfig.ConnectTimeout = connectTimeout
 	}
 	return cfg, nil
-}
-
-// connectError describes err by its kind only.
-func connectError(err error) error {
-	var (
-		pgErr  *pgconn.PgError
-		dnsErr *net.DNSError
-		errno  syscall.Errno
-	)
-	switch {
-	case errors.Is(err, context.Canceled):
-		return fmt.Errorf("connect to database: %w", context.Canceled)
-	case errors.As(err, &pgErr):
-		return fmt.Errorf("connect to database: the server refused the connection (SQLSTATE %s)", pgErr.Code)
-	case errors.As(err, &dnsErr):
-		return errors.New("connect to database: cannot resolve the host name")
-	case errors.As(err, &errno):
-		return fmt.Errorf("connect to database: %w", errno)
-	case pgconn.Timeout(err) || errors.Is(err, context.DeadlineExceeded):
-		return fmt.Errorf("connect to database: %w", context.DeadlineExceeded)
-	default:
-		return errors.New("connect to database: failed; check the host, port and TLS settings")
-	}
 }

@@ -251,3 +251,17 @@ func TestBasePath(t *testing.T) {
 		assert.Equal(t, want, config.BasePath(url), "%q", url)
 	}
 }
+
+func TestLoad_ReservesTheRootProbe(t *testing.T) {
+	for _, path := range []string{"/healthz", "/healthz/"} {
+		settings := full()
+		settings["NA_PUBLIC_URL"] += path
+		_, err := config.Load(env(settings))
+		require.ErrorContains(t, err, "/healthz")
+		require.ErrorContains(t, err, "NA_PUBLIC_URL")
+	}
+	settings := full()
+	settings["NA_PUBLIC_URL"] += "/lab/healthz"
+	_, err := config.Load(env(settings))
+	require.NoError(t, err)
+}

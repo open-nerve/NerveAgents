@@ -40,6 +40,7 @@ type Deps struct {
 	Redis     *redis.Client // with ContextTimeoutEnabled; it need not be there
 	Version   string
 	Downloads func(chi.Router) // public edge downloads, if supplied
+	Website   http.HandlerFunc // web build, if supplied
 	Now       func() time.Time
 }
 
@@ -156,6 +157,7 @@ func start(ctx context.Context, d Deps, l limits) (*App, error) {
 	a.handler = newRouter(routing{
 		base:      config.BasePath(d.Config.PublicURL),
 		downloads: d.Downloads,
+		website:   d.Website,
 		around:    a.track,
 		reads:     l.reads,
 		health: httpapi.Health(d.Version,
@@ -209,6 +211,7 @@ func every(ctx context.Context, interval time.Duration, work ...func(context.Con
 type routing struct {
 	base      string // the path of the public URL; everything is below it
 	downloads func(chi.Router)
+	website   http.HandlerFunc
 	around    func(http.Handler) http.Handler
 	reads     time.Duration // see limitReads
 	health    http.HandlerFunc
@@ -246,10 +249,20 @@ func newRouter(to routing) http.Handler {
 	r.NotFound(httpx.NotFound)
 	r.MethodNotAllowed(httpx.MethodNotAllowed)
 
+	read := func(path string, handler http.HandlerFunc) {
+		r.Get(path, handler)
+		r.Head(path, handler)
+	}
 	// Containers are probed without knowing the public URL.
-	r.Get("/healthz", to.health)
+	read("/healthz", to.health)
 	if to.base != "" {
-		r.Get(to.base+"/healthz", to.health)
+		read(to.base+"/healthz", to.health)
+	}
+	if to.website != nil {
+		if to.base != "" && to.base != "/healthz" {
+			read(to.base, to.website)
+		}
+		read(to.base+"/*", to.website)
 	}
 	if to.downloads != nil {
 		r.Route(to.base+"/edge", to.downloads)

@@ -37,6 +37,9 @@ func Health(version string, required, optional map[string]Check) http.HandlerFun
 		}
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Context().Err() != nil {
+			return
+		}
 		body := healthBody{Status: "ok", Version: version, Components: map[string]string{}}
 		status := http.StatusOK
 
@@ -47,6 +50,9 @@ func Health(version string, required, optional map[string]Check) http.HandlerFun
 				wg.Go(func() {
 					err := runCheck(r.Context(), check)
 
+					if r.Context().Err() != nil {
+						return
+					}
 					mu.Lock()
 					defer mu.Unlock()
 					if err == nil {
@@ -67,9 +73,20 @@ func Health(version string, required, optional map[string]Check) http.HandlerFun
 		run(optional, http.StatusOK)
 		wg.Wait()
 
+		if r.Context().Err() != nil {
+			return
+		}
+		if r.Method == http.MethodHead {
+			w = headersOnly{w}
+		}
 		httpx.WriteJSON(w, status, body)
 	}
 }
+
+// HEAD uses the same status and headers as GET, including when a check fails.
+type headersOnly struct{ http.ResponseWriter }
+
+func (headersOnly) Write(p []byte) (int, error) { return len(p), nil }
 
 // runCheck returns after checkTimeout at the latest, even if check ignores its
 // context. Such a check keeps running in the background until it returns.

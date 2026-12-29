@@ -11,6 +11,7 @@ import (
 
 	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/httpx"
+	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/stopping"
 )
@@ -94,6 +95,7 @@ type leaveKey struct{} // of the context of a request, for the function that end
 
 // track has every request end when the server stops, and Close wait for it.
 func (a *App) track(next http.Handler) http.Handler {
+	var databaseFailures logsafe.DatabaseLimits
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !a.requests.begin() {
 			w.Header().Set("Connection", "close")
@@ -103,6 +105,7 @@ func (a *App) track(next http.Handler) http.Handler {
 			return
 		}
 		ctx, done := stopping.With(r.Context(), a.stopped)
+		ctx = logsafe.WithDatabaseLimits(ctx, &databaseFailures)
 		defer done()
 		// The context ends neither the wait for the rest of a body nor that for a client
 		// that does not take its answer.

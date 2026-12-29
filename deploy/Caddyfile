@@ -1,0 +1,8 @@
+{
+	# Clients connecting by IP can omit the server name in the TLS handshake.
+	default_sni {$NA_SERVER_NAME}
+}
+
+https://{$NA_SITE_HOST} {
+	reverse_proxy server:8080
+}

@@ -105,3 +105,46 @@ func TestHealthz_CheckIgnoringDeadline_StillAnswers(t *testing.T) { // 重点检
 		t.Fatal("health check did not answer within 3 seconds")
 	}
 }
+
+func TestHealthz_HeadMatchesGetWithoutABody(t *testing.T) {
+	for name, tc := range map[string]struct {
+		database, redis httpapi.Check
+		status          int
+	}{
+		"healthy":     {ok, ok, 200},
+		"degraded":    {ok, down, 200},
+		"unavailable": {down, ok, 503},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := httpapi.Health("1.2.3", checks{"database": tc.database}, checks{"redis": tc.redis})
+			body := get(h, "/healthz")
+			head := httptest.NewRecorder()
+			h.ServeHTTP(head, httptest.NewRequest(http.MethodHead, "/healthz", nil))
+			assert.Equal(t, tc.status, head.Code)
+			assert.Equal(t, body.Header(), head.Header())
+			assert.Empty(t, head.Body.Bytes())
+		})
+	}
+}
+
+func TestHealthz_ProbeDisconnectIsNotADependencyFailure(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		t.Run(method, func(t *testing.T) {
+			log := testutil.CaptureLog(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			check := func(ctx context.Context) error {
+				cancel()
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			h := httpapi.Health("1.2.3", checks{"database": check}, checks{"redis": check})
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequestWithContext(ctx, method, "/healthz", nil))
+			assert.ErrorIs(t, ctx.Err(), context.Canceled)
+			assert.Empty(t, log.Lines(t, "health check failed"))
+			assert.Empty(t, w.Body.Bytes())
+			assert.NotEqual(t, http.StatusServiceUnavailable, w.Code)
+		})
+	}
+}
