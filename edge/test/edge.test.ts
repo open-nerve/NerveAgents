@@ -20,7 +20,9 @@ import {
 import {
   buildProgram,
   configOf,
+  cleaning,
   CREDENTIAL,
+  doAll,
   endPrograms,
   gate,
   NEVER,
@@ -40,17 +42,29 @@ import { cleanup as removeDirs, fileHandlePrototype, ioError } from './store/hel
 
 vi.mock('../src/checkdir.js', { spy: true })
 
-const edges: { stop(): Promise<void> }[] = []
+type ManualClock = ReturnType<typeof manualClock>
+const edges: { stop(): Promise<void>; clock: ManualClock | undefined }[] = []
 
-afterEach(async () => {
-  await endPrograms()
-  vi.restoreAllMocks()
-  // 先断开，停止就不用等确认
-  await closeCenters()
-  await Promise.all(edges.splice(0).map((edge) => edge.stop()))
-  await endAgents()
-  await removeDirs()
-})
+/** 测试停在半路的话，没有人再拨它的时钟，停止要等的就等不到头 */
+async function stopEdge({ stop, clock }: (typeof edges)[number]): Promise<void> {
+  const seen = watching(stop())
+  await vi.waitFor(() => {
+    clock?.advance(1000)
+    expect(seen.over).toBe(true)
+  }, cleaning)
+}
+
+afterEach(() =>
+  doAll(
+    endPrograms,
+    () => vi.restoreAllMocks(),
+    // 先断开，停止就不用等确认
+    closeCenters,
+    () => Promise.all(edges.splice(0).map(stopEdge)),
+    endAgents,
+    removeDirs,
+  ),
+)
 
 const UNKNOWN = { ok: false, error: { code: 'command_result_unknown' } }
 const REVOKED = { type: 'hello_rejected', reason: 'credential_invalid', message: 'x' } as const
@@ -61,10 +75,10 @@ async function setUp(scenario: Scenario = {}) {
   return { f, desk, config: configOf(f, desk.url) }
 }
 
-async function launch(config: EdgeConfig, clock?: ReturnType<typeof manualClock>) {
+async function launch(config: EdgeConfig, clock?: ManualClock) {
   const { log, lines } = memoryLog()
   const edge = await runEdge(config, { log, ...(clock && { clock }) })
-  edges.push(edge)
+  edges.push({ stop: edge.stop, clock })
   return { ...edge, lines }
 }
 
@@ -575,11 +589,9 @@ describe('nerveagents-edge run', { timeout: 90_000 }, () => {
     expect(text).not.toMatch(/\n\s+at /)
   })
 
-  it.each([
-    ['throw', 'throw new TypeError("a secret\\n    at secret")', 'TypeError'],
-    ['rejection', 'void Promise.reject(new RangeError("a secret"))', 'RangeError'],
-  ])('an uncaught error (%s): only its kind and where', async (_, code, kind) => {
-    const preload = join(top, `${kind}.mjs`)
+  /** 起来以后运行 `code`，在第 4 行 */
+  async function crashes(name: string, code: string) {
+    const preload = join(top, `${name}.mjs`)
     await writeFile(
       preload,
       `const timer = setInterval(() => {
@@ -590,10 +602,26 @@ describe('nerveagents-edge run', { timeout: 90_000 }, () => {
     )
     const program = (await begin()).start(['--import', preload])
     expect(await program.exited).toEqual([1, null])
-    const last = program.logs().at(-1)!
+    expect(program.stderr()).not.toContain('secret')
+    return program.logs()
+  }
+
+  it.each([
+    ['throw', 'throw new TypeError("a secret\\n    at secret")', 'TypeError'],
+    ['rejection', 'void Promise.reject(new RangeError("a secret"))', 'RangeError'],
+  ])('an uncaught error (%s): only its kind and where', async (_, code, kind) => {
+    const last = (await crashes(kind, code)).at(-1)!
     expect(last).toMatchObject({ level: 'error', message: 'uncaught error', error: kind })
     expect(last.stack).toContain(`${kind}.mjs:4`)
-    expect(program.stderr()).not.toContain('secret')
+  })
+
+  it('an uncaught error without a stack, or a log that cannot be written: ends all the same', async () => {
+    const error = 'Object.assign(new EvalError("a secret"), { stack: null })'
+    expect((await crashes('no-stack', `throw ${error}`)).at(-1)).toMatchObject({
+      message: 'uncaught error',
+      error: 'EvalError',
+    })
+    await crashes('no-log', `process.stderr.write = () => { throw ${error} }; throw ${error}`)
   })
 })
 
@@ -607,12 +635,36 @@ describe('the description of an uncaught error', () => {
     }
   })
 
-  it('leaves out the positions if the message cannot be told from them', () => {
-    const changed = new Error('secret\n    at secret (x)')
+  it.each<[string, (error: Error) => unknown]>([
+    ['its message was replaced', (error) => (error.message = 'another')],
+    ['its message was cut to the first line', (error) => (error.message = 'a secret')],
+    ['its message was emptied', (error) => (error.message = '')],
+    ['something was added to its stack', (error) => (error.stack += '\nat secret\nsecret')],
+    ['its name was changed', (error) => (error.name = 'a secret: name')],
+    ['its stack is not a text', (error) => Object.assign(error, { stack: null })],
+    ['its message is not a text', (error) => Object.assign(error, { message: { secret: 1 } })],
+    [
+      'it cannot be read',
+      (error) =>
+        Object.defineProperty(error, 'stack', {
+          get() {
+            throw new Error('a secret')
+          },
+        }),
+    ],
+  ])('has nothing of the message if %s', (_, change) => {
+    const error = new Error('a secret\nsecret\n    at secret (x)')
     // 有人看过以后就定下来了
-    expect(changed.stack).toContain('secret')
-    changed.message = 'another'
-    expect(describeCrash(changed)).toEqual({ error: 'Error', stack: undefined })
+    expect(error.stack).toContain('secret')
+    change(error)
+    expect(JSON.stringify(describeCrash(error))).not.toContain('secret')
+  })
+
+  it('has no positions if they cannot be told from the message', () => {
+    const error = new Error('a\n    at secret (file:///secret.js:1:2)')
+    expect(error.stack).toContain('secret')
+    error.message = 'another'
+    expect(describeCrash(error)).toEqual({ error: 'Error', stack: undefined })
   })
 
   it('has nothing of what is not an error', () => {

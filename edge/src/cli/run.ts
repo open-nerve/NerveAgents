@@ -10,10 +10,13 @@ import { createLogger, type Fields } from '../log.js'
 /** 返回退出码。这时可能还有卡住的目录检查，要用 `process.exit` 才退得出去 */
 export async function run(stderr: (text: string) => void): Promise<number> {
   const log = createLogger(stderr)
-  /** 后台服务会再启动它，没做完的由恢复来收拾 */
+  /** 后台服务会再启动它，没做完的由恢复来收拾。日志写不出去也要退出 */
   function crash(error: unknown): never {
-    log.error('uncaught error', describeCrash(error))
-    process.exit(1)
+    try {
+      log.error('uncaught error', describeCrash(error))
+    } finally {
+      process.exit(1)
+    }
   }
   process.on('uncaughtException', crash)
   const asked = new Promise<void>((resolve) => {
@@ -58,13 +61,27 @@ function whyNotStarted(error: unknown, home: string): string | undefined {
   )
 }
 
-/** 只有错误的种类和出错的位置。说明里什么都可能有 */
+const KIND = /^[A-Za-z_$][\w$]{0,63}$/
+/** 堆栈里的一行位置：哪个文件的第几行第几个字 */
+const POSITION = /^at (.* \()?(file:\/\/|node:|\/).*:\d+:\d+\)?$/
+
+/** 只有错误的种类和出错的位置。说明里什么都可能有。抛出来的可能是任何东西，读它也可能出错 */
 export function describeCrash(error: unknown): Fields {
-  if (!(error instanceof Error)) return { error: typeof error, stack: undefined }
-  const { name, message, stack = '' } = error
-  // 开头是种类和说明，说明可能有好几行。后来改过、对不上的话，分不出哪些是位置，就都不要
-  const start = stack.indexOf(message)
-  if (start < 0) return { error: name, stack: undefined }
-  const [, ...lines] = stack.slice(start + message.length).split('\n')
-  return { error: name, stack: lines.map((line) => line.trim()).join(' | ') }
+  try {
+    if (!(error instanceof Error)) return { error: typeof error, stack: undefined }
+    const { name, message, stack } = error as Record<'name' | 'message' | 'stack', unknown>
+    const kind = typeof name === 'string' && KIND.test(name) ? name : 'Error'
+    if (typeof message !== 'string' || typeof stack !== 'string') {
+      return { error: kind, stack: undefined }
+    }
+    // 开头是种类和说明，说明可能有好几行，也可能长得像位置。错误后来改过的话，这样去不干净，
+    // 所以剩下的也只要真的是位置的
+    const start = stack.indexOf(message)
+    if (start < 0) return { error: kind, stack: undefined }
+    const [, ...lines] = stack.slice(start + message.length).split('\n')
+    const positions = lines.map((line) => line.trim()).filter((line) => POSITION.test(line))
+    return { error: kind, stack: positions.join(' | ') }
+  } catch {
+    return { error: 'unknown', stack: undefined }
+  }
 }

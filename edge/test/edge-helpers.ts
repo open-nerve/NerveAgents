@@ -1,7 +1,7 @@
 // 整个边缘程序的测试共用：打包好的程序，它的本机目录，和一个照规矩接待它的中心
 import { spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
@@ -18,6 +18,22 @@ import type { Step } from './fake-agent/scenario.js'
 import { startCenter, type Peer } from './link/helpers.js'
 
 export const CREDENTIAL = 'credential-nobody-may-see'
+
+/** 收拾用：一步没做成，后面的照样做，都做完了才报错 */
+export async function doAll(...steps: (() => unknown)[]): Promise<void> {
+  const errors: unknown[] = []
+  for (const step of steps) {
+    try {
+      await step()
+    } catch (error) {
+      errors.push(error)
+    }
+  }
+  if (errors.length > 0) throw errors[0]
+}
+
+/** 收拾时的等待：比钩子的 10 秒短，等不到也轮得到后面的几步 */
+export const cleaning = { timeout: 5000, interval: 10 }
 
 /** 起进程的等待：机器忙的时候要好几秒 */
 export const patient = { timeout: 30_000, interval: 10 }
@@ -83,6 +99,7 @@ export const stateDir = ({ home, machineId }: EdgeConfig, ...names: string[]) =>
 
 export interface Program {
   child: ChildProcess
+  home: string
   /** 写到标准错误的全部 */
   stderr(): string
   /** 其中的日志 */
@@ -101,6 +118,7 @@ export function startProgram(cli: string, home: string, nodeArgs: string[] = [])
   child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk))
   const program: Program = {
     child,
+    home,
     stderr: () => stderr,
     logs: () =>
       stderr
@@ -114,11 +132,29 @@ export function startProgram(cli: string, home: string, nodeArgs: string[] = [])
   return program
 }
 
-/** 测试没走到最后的话，它们可能还在 */
+/** 程序起的进程，刚起来、还什么都没做的也算：它们的环境里都有它的 `home` */
+async function startedBy(home: string): Promise<string[]> {
+  const found: string[] = []
+  for (const pid of (await readdir('/proc')).filter((name) => /^\d+$/.test(name))) {
+    // 别的用户的读不到，正在死的是空的
+    const env = await readFile(`/proc/${pid}/environ`, 'utf8').catch(() => '')
+    if (env.split('\0').includes(`NERVEAGENTS_HOME=${home}`)) found.push(pid)
+  }
+  return found
+}
+
+/**
+ * 测试没走到最后的话，它们可能还在。适配器看到输入断了会自己结束，要等它：
+ * 刚起来的那个会在假 agent 的目录删掉以后，又把它建出来
+ */
 export async function endPrograms(): Promise<void> {
-  for (const { child, exited } of programs.splice(0)) {
+  const ended = programs.splice(0)
+  for (const { child, exited } of ended) {
     child.kill('SIGKILL')
     await exited
+  }
+  for (const { home } of ended) {
+    await vi.waitFor(async () => expect(await startedBy(home)).toEqual([]), cleaning)
   }
 }
 
@@ -178,6 +214,14 @@ export async function openDesk() {
       const seen = new Set<string>()
       const all = desk.raw(sessionId)
       expect(all.map(({ seq }) => seq)).toEqual(all.map((_, i) => i + 1))
+      // 恢复时最后一条会再来一次。跳过的和留下的不一样，就是丢了话
+      const texts = new Map<string, string>()
+      for (const record of all) {
+        if (record.kind !== 'agent_message') continue
+        const { nativeId, body } = record
+        expect(texts.get(nativeId) ?? body.text).toBe(body.text)
+        texts.set(nativeId, body.text)
+      }
       return all
         .filter((record) => {
           const { kind, turnId } = record
