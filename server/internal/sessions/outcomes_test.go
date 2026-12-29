@@ -277,6 +277,29 @@ func TestCancel_OvertakesItsPrompt_TheTurnGoesOn(t *testing.T) {
 	}
 }
 
+// The same, but the connection breaks before the server knows that the cancel has found
+// nothing. The machine says both at once.
+func TestCancel_OvertakesItsPrompt_IsHeardOfAfterTheReconnect_TheTurnGoesOn(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn, prompt := s.prompt()
+	cancel := s.cancel(turn)
+	s.reconnect()
+	failed := because(protocol.ErrorCodeNoTurnInProgress)
+	assert.Empty(t, s.pushes(func() {
+		require.NoError(t, s.commands.HandleState(context.Background(), s.machine.id, &protocol.CommandsState{
+			Type:    protocol.CommandsStateTypeCommandsState,
+			Seen:    []protocol.SeenCommand{{CommandID: cancel, OK: false, Error: &failed}},
+			Running: []string{prompt},
+		}))
+	}))
+	assert.Equal(t, "failed", s.commandStatus(cancel))
+	assert.Equal(t, "running", s.turn(turn).Status)
+	s.done(prompt, `{"nativeSessionId":"native"}`)
+	s.report(ended(1, turn, "completed"))
+	assert.Equal(t, []string{"1 turn_end completed"}, s.stored())
+	s.said("the next one")
+}
+
 func TestCancel_AnyOtherOutcome_LeavesTheTurnToTheMachine(t *testing.T) {
 	for name, finish := range map[string]func(s *site, cancel string){
 		"done":        func(s *site, cancel string) { s.done(cancel, `{}`) },

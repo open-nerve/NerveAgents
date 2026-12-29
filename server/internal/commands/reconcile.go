@@ -129,13 +129,15 @@ func (s *Service) look(ctx context.Context, line *line, machineID string) ([]str
 // asked about. An error means that the connection has to be closed, after which
 // everything that is still open is settled anew.
 func (s *Service) HandleState(ctx context.Context, machineID string, m *protocol.CommandsState) error {
+	// First, as what has ended can depend on whether the machine is still busy with
+	// something else: a cancel that has found no turn, on its prompt.
+	if err := s.handleRunning(ctx, machineID, m.Running); err != nil {
+		return err
+	}
 	for _, r := range m.Seen {
 		if err := s.settle(ctx, machineID, r); err != nil {
 			return err
 		}
-	}
-	if err := s.handleRunning(ctx, machineID, m.Running); err != nil {
-		return err
 	}
 	// In the order of their creation, which their ids have: a prompt must not come
 	// after the command that cancels it.
