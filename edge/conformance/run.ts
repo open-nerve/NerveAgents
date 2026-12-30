@@ -13,7 +13,7 @@ import { readCli, VERSION_TIMEOUT_MS } from '../src/driver/version.js'
 import { EdgeError } from '../src/errors.js'
 import pkg from '../package.json' with { type: 'json' }
 import { checks, type Check } from './checks.js'
-import { createBench, settled, within, type Process } from './harness.js'
+import { createBench, settled, within } from './harness.js'
 import { choose, finish, reasonOf, result, versions } from './report.js'
 
 const CHECK_MS = 10 * 60_000
@@ -41,16 +41,6 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
   process.on(signal, () => interrupt.abort(stopped()))
 }
 
-/** 只用在留下来的进程上：都是我们起的 */
-function kill({ pid }: Process): void {
-  if (pid <= 0) return
-  try {
-    process.kill(pid, 'SIGKILL')
-  } catch {
-    // 刚好没了
-  }
-}
-
 /** 做一项，在它自己的目录里。返回没过的原因，过了返回 undefined */
 async function runCheck(
   check: Check,
@@ -76,7 +66,8 @@ async function runCheck(
   )
   const left = bench.processes()
   if (left.length > 0) problems.push('processes were left behind')
-  left.forEach(kill)
+  const untouched = left.filter((target) => !bench.kill(target))
+  if (untouched.length) problems.push('could not verify or stop all remaining processes')
   return problems.length > 0 ? problems.join('; ') : undefined
 }
 

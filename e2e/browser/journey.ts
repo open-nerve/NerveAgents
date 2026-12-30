@@ -10,6 +10,7 @@ import { startCenter } from './center.js'
 import { install } from './install.js'
 
 type Center = Awaited<ReturnType<typeof startCenter>>
+type Edge = Awaited<ReturnType<typeof install>>
 type Agent = Awaited<ReturnType<typeof fakeAgent>>
 const prompt = '请检查项目中的示例文件'
 const progress = '准备核对示例。'
@@ -128,7 +129,7 @@ const uploads = (link: Proxy) => link.passed('edge', 'records').flatMap((m) => m
 const readings = (link: Proxy) =>
   uploads(link).filter((r) => r.kind === 'agent_message' && r.nativeId === 'm2')
 
-async function disconnect(page: Page, agent: Agent, link: Proxy, loseAck: boolean) {
+async function disconnect(page: Page, agent: Agent, link: Proxy, loseAck: boolean, edge: Edge) {
   const cut = loseAck
     ? link.cutBefore('center', 'records_ack')
     : link.cutAfter('center', 'records_ack')
@@ -138,11 +139,14 @@ async function disconnect(page: Page, agent: Agent, link: Proxy, loseAck: boolea
   await visible(page, beforeCut)
   expect(readings(link)).toHaveLength(1)
   await release(agent, 'finish')
+  // 假 agent 记下回复时，边缘还没收到。等边缘在断线期间写完 m3、m4 和回合结尾。
+  // 丢掉 m2 的确认时，它也必须还在暂存里。
   await expect
-    .poll(async () =>
-      (await agent.log()).some((x) => x.kind === 'reply' && x.method === 'session/prompt'),
-    )
-    .toBe(true)
+    .poll(async () => {
+      const state = await edge.status()
+      if (state?.link === 'connecting' && state.runningTurns === 0) return state.waitingRecords
+    })
+    .toBe(loseAck ? 4 : 3)
   expect(uploads(link).some((r) => r.kind === 'turn_end')).toBe(false)
   await expect(page.getByText(conclusion)).toHaveCount(0)
   link.restore()
@@ -156,6 +160,7 @@ async function disconnect(page: Page, agent: Agent, link: Proxy, loseAck: boolea
       )
     })
     .toBe(true)
+  await expect.poll(async () => (await edge.status())?.waitingRecords).toBe(0)
   if (loseAck) {
     expect(readings(link)).toHaveLength(2)
     expect(readings(link)[1]).toEqual(readings(link)[0])
@@ -166,9 +171,30 @@ async function checkHistory(page: Page, center: Center) {
   for (const text of [prompt, progress, beforeCut, duringCut, conclusion]) await visible(page, text)
   await expect(page.getByText('已回答', { exact: false })).toBeVisible()
   const id = new URL(page.url()).pathname.split('/').at(-1)!
-  const response = await page.request.get(center.url + '/api/sessions/' + id + '/records')
-  expect(response.status()).toBe(200)
-  const history = (await response.json()) as RecordPage
+  // Playwright 的请求错误含完整请求头。让页面用自己的登录读取，失败时不带出原文。
+  const history = await page.evaluate(
+    async (url) => {
+      const options = {
+        mode: 'same-origin',
+        credentials: 'same-origin',
+        redirect: 'error',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(15_000),
+      } as const
+      // 测试自己额外发的读取也可能遇到浏览器切换网络，只在同一页面补读一次。
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const response = await fetch(url, options)
+          if (response.status !== 200) return undefined
+          return (await response.json()) as RecordPage
+        } catch (error) {
+          if (attempt || options.signal.aborted || !(error instanceof TypeError)) return undefined
+        }
+      }
+    },
+    center.url + '/api/sessions/' + id + '/records',
+  )
+  if (!history) throw new Error('Cannot read the session history.')
   expect(history.hasMore).toBe(false)
   expect(history.records).toMatchObject([
     { kind: 'user_message', body: { text: prompt } },
@@ -280,7 +306,8 @@ export async function journey(path: string, fault: 'offline' | 'lost-ack') {
       await approve(other, link, agent, loseAck)
       return other
     })
-    await test.step('让机器断网，等任务完成再恢复', () => disconnect(page, agent, link, loseAck))
+    await test.step('让机器断网，等任务完成再恢复', () =>
+      disconnect(page, agent, link, loseAck, edge))
     await test.step('核对两份历史和实际执行次数，停机后重新打开', async () => {
       const before = await checkHistory(page, center)
       expect(await checkHistory(other, center)).toEqual(before)

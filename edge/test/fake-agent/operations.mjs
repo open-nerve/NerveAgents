@@ -11,7 +11,7 @@ const files = new Map([
   ['cancelled', 'cancelled.txt'],
 ])
 export const supported = (action) =>
-  files.has(action) || ['edit', 'sleep', 'shell'].includes(action)
+  files.has(action) || ['edit', 'wrong-added', 'wrong-changed', 'sleep', 'shell'].includes(action)
 
 function check(dir) {
   if (process.cwd() !== dir || realpathSync(dir) !== dir) throw new Error('outside fake work area')
@@ -23,7 +23,7 @@ export function shellCommand() {
   return 'touch running.txt && sleep 120 && echo done'
 }
 
-function edit(dir) {
+function edit(dir, action) {
   const added = join(dir, 'added.txt')
   const changed = join(dir, 'changed.txt')
   const old = lstatSync(changed)
@@ -36,9 +36,13 @@ function edit(dir) {
     tool: { kind: 'edit', titles: ['edit'], diffs },
     run() {
       check(dir)
-      writeFileSync(added, diffs[0].newText, { flag: 'wx' })
+      writeFileSync(added, action === 'wrong-added' ? 'different' : diffs[0].newText, {
+        flag: 'wx',
+      })
       const stage = join(dir, 'change.tmp')
-      writeFileSync(stage, diffs[1].newText, { flag: 'wx' })
+      writeFileSync(stage, action === 'wrong-changed' ? 'different' : diffs[1].newText, {
+        flag: 'wx',
+      })
       renameSync(stage, changed)
     },
   }
@@ -48,7 +52,8 @@ export function operation(root, cwd, action) {
   const dir = join(root, 'work')
   if (cwd !== dir || !supported(action)) throw new Error('unexpected test operation')
   check(dir)
-  if (action === 'edit') return edit(dir)
+  if (action === 'edit' || action === 'wrong-added' || action === 'wrong-changed')
+    return edit(dir, action)
   const file = files.get(action)
   const shell = action === 'shell'
   const command = file ? 'touch ' + file : shell ? shellCommand() : 'sleep 120'

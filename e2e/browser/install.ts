@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { readStatus } from '../../edge/src/service/status.js'
 
 interface Input {
   home: string
@@ -126,7 +127,7 @@ async function start(input: Input, env: Awaited<ReturnType<typeof environment>>)
   })
 }
 
-export async function install(input: Input): Promise<{ stop(): Promise<void> }> {
+export async function install(input: Input) {
   let installer: ReturnType<typeof launch> | undefined
   let edge: ReturnType<typeof launch> | undefined
   let step = 'prepare the private test environment'
@@ -149,7 +150,7 @@ export async function install(input: Input): Promise<{ stop(): Promise<void> }> 
       sleep(20000, false, { ref: false }),
     ])
     if (!ready || edge.done()) throw new Error()
-    return { stop: edge.stop }
+    return { stop: edge.stop, status: () => readStatus(env.NERVEAGENTS_HOME) }
   } catch {
     await Promise.allSettled([installer?.force(), edge?.stop()])
     throw new Error('Could not ' + step + '.')

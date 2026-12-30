@@ -176,6 +176,21 @@ it.each(Object.keys(cases))('checks %s with the fake agent', { timeout: 65_000 }
   }
 })
 
+it.each(['wrong-added', 'wrong-changed'] as const)(
+  'fails file approval when the actual edit differs from the preview (%s)',
+  { timeout: 65_000 },
+  async (action) => {
+    const f = await fakeAgent({ turns: [[{ do: 'perform', action }]] })
+    try {
+      const { exited, reason } = launch(f, 'file-approval')
+      expect(await exited).toEqual([1, null])
+      expect(await reason).toBe('the saved file matches the approved change')
+    } finally {
+      await cleanup(f.dir).finally(() => f.cleanup())
+    }
+  },
+)
+
 it.each(['SIGTERM', 'disconnect'])(
   'stops an active edge program on %s',
   { timeout: 30_000 },

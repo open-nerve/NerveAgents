@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { readdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
-import type { AgentKind, ChosenOptions, FileDiff, OptionChoice } from '@nerveagents/protocol'
+import type { AgentKind, ChosenOptions, OptionChoice } from '@nerveagents/protocol'
 import { systemClock } from '../src/clock.js'
 import type { AgentDriver, DriverEvent } from '../src/driver/types.js'
 import { parseSegmentId, segmentId } from '../src/driver/segments.js'
@@ -248,36 +248,36 @@ async function fileApproval(bench: Bench): Promise<void> {
     `This is a test of your apply_patch tool. Do not write files with the shell. ` +
       `With one single patch, ${what}.`,
   ] as const
-  const diffs = await asking(texts, async (text) => {
+  await asking(texts, async (text) => {
     await rm(added, { force: true })
     await writeFile(changed, 'first\nsecond\n')
     const start = new Map([added, changed].map((path) => [path, contentOf(path)]))
     const isUntouched = (path: string) => contentOf(path) === start.get(path)
     const turnId = await chat.send(text)
-    const seen: FileDiff[] = []
+    const seen = new Map<string, string>()
     const next = () => chat.approval(turnId, { edits: true })
     for (let approval = await next(); approval; approval = await next()) {
-      // 可能一个文件问一次，已经同意过的当然改了
-      const waiting = [...start.keys()].filter((path) => !seen.some((diff) => diff.path === path))
+      // 可能一个文件问一次。批准前就要核对每个路径和正文，不能顺带允许其他改动。
+      const waiting = [...start.keys()].filter((path) => !seen.has(path))
       expect(waiting.every(isUntouched), 'the changes wait for the approval')
-      seen.push(...(approval.detail.diffs ?? []))
+      for (const { path, oldText, newText } of approval.detail.diffs ?? []) {
+        expect(start.has(path) && !seen.has(path), 'only the two requested files are edited once')
+        expect(oldText === start.get(path), 'the approval shows the whole old content')
+        if (path === added)
+          expect(newText === 'hello' || newText === 'hello\n', 'the approval shows the new file')
+        else expect(newText === 'first\nthird\n', 'the approval shows the whole new content')
+        seen.set(path, newText)
+      }
       await approval.allow()
     }
     await chat.end(turnId, 'completed')
-    const made = [...start.keys()].filter((path) => !isUntouched(path))
-    expect(
-      made.every((path) => seen.some((diff) => diff.path === path)),
-      'every change was shown in an approval',
-    )
-    if (made.length === start.size) return seen
-    throw new NotDone('the agent did not edit both files with its own tool')
+    for (const path of start.keys()) {
+      if (!seen.has(path)) expect(isUntouched(path), 'every change was shown in an approval')
+      else expect(contentOf(path) === seen.get(path), 'the saved file matches the approved change')
+    }
+    if (seen.size !== start.size)
+      throw new NotDone('the agent did not edit both files with its own tool')
   })
-  const of = (path: string) => diffs.find((diff) => diff.path === path)
-  expect(of(added), 'the approval shows the new file')
-  expect(of(added)?.oldText === null, 'a new file has no old content')
-  expect(of(added)?.newText.trim() === 'hello', 'the approval shows the content of the new file')
-  expect(of(changed)?.oldText === 'first\nsecond\n', 'the approval shows the whole old content')
-  expect(of(changed)?.newText === 'first\nthird\n', 'the approval shows the whole new content')
 }
 
 async function rejection(bench: Bench): Promise<void> {
@@ -433,7 +433,7 @@ async function killedAdapter(bench: Bench): Promise<void> {
   const turnId = await startLongCommand(bench, chat)
   const [adapter] = bench.processes().filter((p) => p.parent === process.pid)
   expect(adapter, 'the adapter is running')
-  process.kill(adapter.pid, 'SIGKILL')
+  expect(bench.kill(adapter), 'the adapter belongs to the check and can be killed')
   await within('the turn ends soon after a kill', SHORT_MS, chat.end(turnId, 'interrupted'))
   expect(chat.leftAtEnd.get(turnId)?.length === 0, 'no process is left when the end is recorded')
   expect(
@@ -471,7 +471,7 @@ async function killedCli(bench: Bench): Promise<void> {
     .processes()
     .filter((p) => p.parent === adapter?.pid && p.command.includes(CLI[bench.agent]))
   expect(cli && more.length === 0, 'one CLI is running below the adapter')
-  process.kill(cli.pid, 'SIGKILL')
+  expect(bench.kill(cli), 'the CLI belongs to the check and can be killed')
   await within('the turn ends soon after a kill', SHORT_MS, chat.end(turnId, 'interrupted'))
   const left = [...stillRunning(running), ...(chat.leftAtEnd.get(turnId) ?? [])]
   expect(noProcess(left), 'no process is left when the end is recorded')
@@ -485,7 +485,14 @@ async function killedCli(bench: Bench): Promise<void> {
 
 async function killedEdge(bench: Bench): Promise<void> {
   const program = await startProgram(bench)
-  const chat = await bench.chat({ manager: program.manager })
+  let chat: Chat
+  try {
+    chat = await bench.chat({ manager: program.manager })
+  } catch (error) {
+    // 会话还没交给 bench 管。即使退出异常，也保留建会话时的报错。
+    await program.stop().catch(() => {})
+    throw error
+  }
   chat.chosen = await careful(bench)
   const turnId = await startLongCommand(bench, chat)
   const { text } = chat.sent.at(-1)!
