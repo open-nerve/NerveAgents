@@ -170,7 +170,7 @@ type ApprovalDetail struct {
 	// 也会碰到、但 diffs 里没有或者没有给全的路径
 	Paths []string `json:"paths,omitempty,omitzero"`
 
-	// 内容超过单条上限，已截断
+	// 审批内容未显示全，可能因长度限制被截断或因无法保存而清理
 	Truncated *bool `json:"truncated,omitempty,omitzero"`
 }
 

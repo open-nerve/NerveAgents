@@ -28,5 +28,6 @@
   "current": "Current options",
   "loadingHistory": "Loading session history…",
   "restricted": "History is still available. Check Codex on this machine before sending more messages.",
-  "checkChoices": "Some choices are no longer available. Review them before continuing."
+  "checkChoices": "Some choices are no longer available. Review them before continuing.",
+  "draftHint": "You can draft your next message now and send it after this turn ends."
 }

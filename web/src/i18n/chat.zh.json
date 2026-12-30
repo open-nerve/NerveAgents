@@ -28,5 +28,6 @@
   "current": "当前选项",
   "loadingHistory": "正在读取会话记录…",
   "restricted": "可查看历史。请先修复机器上的 Codex，再继续发送。",
-  "checkChoices": "部分选择已不可用，请核对并重新选择。"
+  "checkChoices": "部分选择已不可用，请核对并重新选择。",
+  "draftHint": "可以先写下一条消息，本回合结束后再发送。"
 }

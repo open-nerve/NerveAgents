@@ -276,7 +276,12 @@ function Chat({
         {resourceError ? (
           <Feedback error={resourceError} onRetry={retry} />
         ) : (
-          <ActivityLine view={view} offline={offline} connected={connected} />
+          <ActivityLine
+            view={view}
+            offline={offline}
+            connected={connected}
+            canSend={canSend && !invalid && !actions.sending && !actions.changing}
+          />
         )}
         {view.error && <Feedback error={view.error} onRetry={() => void view.refresh()} />}
         {blocked && connected && !offline && <Feedback error={new ApiError(blocked, 409)} />}

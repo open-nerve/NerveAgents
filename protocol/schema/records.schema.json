@@ -113,7 +113,7 @@
           "minLength": 1
         },
         "truncated": {
-          "description": "内容超过单条上限，已截断",
+          "description": "审批内容未显示全，可能因长度限制被截断或因无法保存而清理",
           "type": "boolean",
           "const": true
         }

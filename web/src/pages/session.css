@@ -203,7 +203,7 @@
   .edit-line .btn {
     padding-inline: 10px;
   }
-  .send-hint {
+  .send-hint:not(.draft-hint) {
     display: none;
   }
 }

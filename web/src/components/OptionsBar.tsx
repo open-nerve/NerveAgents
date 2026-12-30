@@ -14,11 +14,15 @@ export function selected(options: SessionOptions, chosenOptions: ChosenOptions):
 }
 
 export function available(options: SessionOptions, chosenOptions: ChosenOptions) {
-  return fields.every((id) => {
+  return unavailable(options, chosenOptions) === undefined
+}
+
+export function unavailable(options: SessionOptions, chosenOptions: ChosenOptions) {
+  return fields.find((id) => {
     const group = options[id]
     return (
-      !group ||
-      group.choices.some((choice) => choice.value === (chosenOptions[id] ?? group.current))
+      group &&
+      !group.choices.some((choice) => choice.value === (chosenOptions[id] ?? group.current))
     )
   })
 }

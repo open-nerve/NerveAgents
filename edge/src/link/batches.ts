@@ -1,20 +1,13 @@
 // 把一条放不下的分成几条消息。中心不收更大的，也不收列表项更多的
 import type { CommandsState, DurableRecord, SeenCommand } from '@nerveagents/protocol'
+import { countItems, MAX_LIST_ITEMS } from '../list-items.js'
 
 const MAX_BYTES = 4 * 1024 * 1024
 export const MAX_RECORDS = 500
-const MAX_ITEMS = 10_000
 /** 消息里除了要放的还有这些。会话编号最长 64 个字符。`commands_state` 的比它短 */
 const ENVELOPE_BYTES = Buffer.byteLength(
   JSON.stringify({ type: 'records', sessionId: 'x'.repeat(64), records: [] }),
 )
-
-/** 和中心一样数：不管嵌套在哪一层，每个列表的每一项都算 */
-function countItems(value: unknown): number {
-  if (typeof value !== 'object' || value === null) return 0
-  const own = Array.isArray(value) ? value.length : 0
-  return Object.values(value).reduce<number>((sum, item) => sum + countItems(item), own)
-}
 
 /** 次序不变，每批尽量多放。一件就超过上限的单独成一批，正常的到不了 */
 function pack<T>(parts: T[], most: number): T[][] {
@@ -28,7 +21,7 @@ function pack<T>(parts: T[], most: number): T[][] {
     bytes += size
     items += count
     const batch = batches.at(-1)
-    if (batch && batch.length < most && bytes <= MAX_BYTES && items <= MAX_ITEMS) {
+    if (batch && batch.length < most && bytes <= MAX_BYTES && items <= MAX_LIST_ITEMS) {
       batch.push(part)
     } else {
       batches.push([part])

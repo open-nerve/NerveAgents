@@ -223,6 +223,10 @@ export class Turn {
     const approval = this.approvals.add(approvalNativeId)
     const { approvalId } = approval
     const body = limitApproval({ approvalId, toolKind, title, detail, options })
+    if (!body) {
+      this.approvals.settle(approval)
+      return this.refuseApproval()
+    }
     const record = this.record({ kind: 'approval_requested', body })
     this.queue(async () => {
       approval.recorded = await this.store(record)

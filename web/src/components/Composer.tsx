@@ -35,7 +35,17 @@ export function OperationFeedback({
         </div>
       )}
       {actions.failures.map((failure) => (
-        <div key={failure.id} className="operation-error">
+        <div key={typeof failure.id + '-' + failure.id} className="operation-error">
+          {failure.dismiss && (
+            <button
+              type="button"
+              aria-label={t('chat.dismiss')}
+              className="icon-button"
+              onClick={failure.dismiss}
+            >
+              <X size={16} />
+            </button>
+          )}
           <strong>{t(`chat.${failure.action}`)}</strong>
           <Feedback
             error={
@@ -177,7 +187,13 @@ export function Composer({
           {t('chat.tooLarge')}
         </p>
       ) : (
-        <div className="send-hint">{t('chat.hint')}</div>
+        canSend &&
+        !sending &&
+        !invalid && (
+          <div className={running ? 'send-hint draft-hint' : 'send-hint'}>
+            {t(running ? 'chat.draftHint' : 'chat.hint')}
+          </div>
+        )
       )}
     </div>
   )
