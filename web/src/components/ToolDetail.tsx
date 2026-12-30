@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Copy, FileText, LoaderCircle, RefreshCw } from 'lucide-react'
 import type { ToolDetail as Detail, ToolReadFailure, ToolContentBlock } from '@nerveagents/protocol'
@@ -7,9 +7,11 @@ import { Dialog } from './Dialog.js'
 import './ToolDetail.css'
 
 export function DetailButton({
+  label,
   reason,
   open,
 }: {
+  label: string
   reason: ToolReadFailure | undefined
   open: (button: HTMLElement) => void
 }) {
@@ -19,6 +21,7 @@ export function DetailButton({
     <button
       type="button"
       className="na-detail-open"
+      aria-label={t('detail.open') + ' · ' + label}
       aria-haspopup="dialog"
       onClick={(event) => open(event.currentTarget)}
     >
@@ -70,6 +73,7 @@ function Content({ detail }: { detail: Detail }) {
     '\n\n',
   )
   async function copy() {
+    if (status === 'copying') return
     set('copying')
     try {
       await navigator.clipboard.writeText(text)
@@ -113,7 +117,7 @@ function Content({ detail }: { detail: Detail }) {
       <button
         type="button"
         className="na-message-tool"
-        disabled={status === 'copying'}
+        aria-disabled={status === 'copying'}
         onClick={() => void copy()}
       >
         <Copy size={15} aria-hidden />
@@ -150,27 +154,50 @@ export function ToolDetail({
     !finished &&
     reason &&
     ['timeout', 'busy', 'unavailable', 'cancelled', 'not_found', 'stale'].includes(reason)
+  const canRefresh = !reason || retry
+  const status = useRef<HTMLParagraphElement>(null)
+  const statusId = useId()
+  const reading = useRef(false)
+  useLayoutEffect(() => {
+    if (!canRefresh && reading.current && document.activeElement === document.body)
+      status.current?.focus()
+    reading.current = !!loading
+  }, [loading, canRefresh])
   return (
     <Dialog title={t('detail.title')} onClose={close}>
       <div className="na-detail">
-        {loading && (
-          <p className="na-detail-reading" role="status">
-            <LoaderCircle size={16} className="spin" aria-hidden />
-            {t('detail.loading')}
-          </p>
-        )}
+        <p
+          className={
+            loading ? 'na-detail-reading' : reason ? 'na-detail-warning' : 'na-detail-read'
+          }
+          role="status"
+          id={statusId}
+          aria-atomic="true"
+          ref={status}
+          tabIndex={-1}
+        >
+          {loading && <LoaderCircle size={16} className="spin" aria-hidden />}
+          {loading
+            ? t('detail.loading')
+            : reason
+              ? t(`detail.reason.${reason}`)
+              : t('detail.loaded')}
+        </p>
         {finished && reason !== 'finished' && (
           <p role="status">{t(detail ? 'detail.finished' : 'detail.ended')}</p>
         )}
         {!finished && detail?.source === 'runtime' && <p>{t('detail.working')}</p>}
-        {reason && (
-          <p className="na-detail-warning" role="status">
-            {t(`detail.reason.${reason}`)}
-          </p>
-        )}
         {detail && <Content detail={detail} />}
-        {!loading && (!reason || retry) && (
-          <button className="btn na-detail-refresh" type="button" onClick={refresh}>
+        {canRefresh && (
+          <button
+            className="btn na-detail-refresh"
+            type="button"
+            aria-disabled={!!loading}
+            aria-describedby={statusId}
+            onClick={() => {
+              if (!loading) refresh()
+            }}
+          >
             <RefreshCw size={15} aria-hidden />
             {t(retry ? 'common.retry' : finished ? 'detail.result' : 'detail.refresh')}
           </button>

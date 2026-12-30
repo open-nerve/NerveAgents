@@ -21,6 +21,8 @@ interface Center {
   password: string
   cert: string
   link: Proxy
+  hasInDump(markers: string[]): boolean[]
+  memory(): number
   close(): Promise<void>
 }
 
@@ -163,7 +165,20 @@ export async function startCenter(path: string, fault: (error: Error) => void): 
     const link = await startProxy(`http://${host}:${backend}`, fault)
     undo.push(() => link.close())
     const proxyUrl = (await entrance(dir, () => Number(new URL(link.url).port), undo)) + path
-    return { url, proxyUrl, password, cert, link, close }
+    return {
+      url,
+      proxyUrl,
+      password,
+      cert,
+      link,
+      close,
+      hasInDump: db.hasInDump,
+      memory: () => {
+        const hwm = /VmHWM:\s+(\d+)/.exec(readFileSync(`/proc/${server.pid}/status`, 'utf8'))
+        if (!hwm) throw new Error('Missing peak memory')
+        return Number(hwm[1])
+      },
+    }
   } catch (error) {
     await close()
     throw error

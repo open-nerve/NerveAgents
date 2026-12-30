@@ -250,7 +250,11 @@ export function useReadingPosition(view: SessionView) {
     if (mark.focus && document.activeElement === document.body)
       rows.find((r) => r.dataset.rowKey === mark.focus)?.focus({ preventScroll: true })
   }, [view])
-  const empty = !view.records.length && !view.messages.length
+  const empty =
+    !view.records.length &&
+    !view.messages.length &&
+    !view.pending.length &&
+    !view.pendingPreview.size
   useLayoutEffect(() => {
     if (typeof ResizeObserver === 'undefined') return
     const el = pane.current!
@@ -266,6 +270,7 @@ export function useReadingPosition(view: SessionView) {
     view.messages,
     view.members,
     view.pending,
+    view.pendingPreview,
     view.loading,
     view.loadingOlder,
     view.session?.currentTurn?.id,

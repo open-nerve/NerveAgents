@@ -373,7 +373,10 @@ class AcpSession implements DriverSession {
       if (isRecord(update) && kind === 'tool_call_update') this.emit(this.translator.late(update))
       return
     }
-    if (this.execution && !this.execution.locator.accept(update)) return
+    if (this.execution && !this.execution.locator.accept(update)) {
+      if (kind === 'tool_call') this.emit(this.translator.toolGap(update))
+      return
+    }
     // 只看开始的这一条：后面的更新可能是之前的回合特意留在后台的
     if (kind === 'tool_call' && isRecord(update)) this.noteToolCall(update)
     // 只收到更新也可能有留下的服务，下一回合开始前要记下进程号。

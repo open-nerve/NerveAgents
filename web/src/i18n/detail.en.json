@@ -2,6 +2,7 @@
   "title": "Tool details",
   "open": "View details",
   "loading": "Reading details…",
+  "loaded": "Details updated",
   "refresh": "Refresh",
   "history": "Native history",
   "runtime": "Runtime snapshot",

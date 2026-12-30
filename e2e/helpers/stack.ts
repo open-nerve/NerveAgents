@@ -2,7 +2,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { randomInt, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import process from 'node:process'
@@ -15,6 +15,7 @@ import type {
   ChosenOptions,
   CommandState,
   Session,
+  TimelineRecord,
   UserMessageTimelineRecord,
 } from '@nerveagents/protocol'
 import type { EdgeConfig } from '../../edge/src/config/config.js'
@@ -47,6 +48,7 @@ export const work = (id: string): Step => ({
 
 export interface Options {
   toolCut?: string
+  nativeReader?: boolean
   scenario?: Scenario
   /** 边缘程序的配置里和平时不同的几项 */
   config?: Partial<EdgeConfig>
@@ -82,8 +84,14 @@ export interface Stack {
   restartServer(): Promise<void>
   /** 在中心运行时做数据库快照。调用返回的函数会停中心、清空并恢复本场景的库，再启动中心。 */
   backup(): Promise<() => Promise<void>>
-  /** 备份之后才创建，重启边缘时只补回结尾。核对原生历史时仍要找到原来的提问。 */
-  afterBackup?: { sessionId: string; prompt: UserMessageTimelineRecord }
+  /** 只有刻意重复同一句话的剧本才指定实际送达顺序和未送达的回合。 */
+  sameText?: { delivered: string[]; unsent: string }
+  /** 备份后才开始的回合，重启后只补到结尾，或只收到一条无法归位的迟到补正。 */
+  afterBackup?: {
+    sessionId: string
+    prompt: UserMessageTimelineRecord
+    correctionOnly?: { before: TimelineRecord[]; boundary: number }
+  }
   /** 不再启动，程序和浏览器都正常结束 */
   end(): Promise<void>
   /** 在假 agent 的目录里新建一个会话，浏览器看着它 */
@@ -242,6 +250,11 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
     // 真实的适配器也不会马上退出：边缘程序不等它的话，最后就看得到
     const agent = await fakeAgent({ linger: 300, ...scenario })
     undo.push(() => agent.cleanup())
+    if (options.nativeReader)
+      await writeFile(
+        agent.cliPath,
+        await readFile(new URL('./native-reader.mjs', import.meta.url)),
+      )
     const config = { ...configOf(agent, proxy.url), machineId, credential, ...over }
     secrets.add(agent.dir)
     secrets.add(config.home)

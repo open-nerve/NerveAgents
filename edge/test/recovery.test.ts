@@ -2328,4 +2328,60 @@ describe('工具恢复', () => {
       END,
     ])
   })
+
+  it('重号缺口已确认后中断，保留已知结果，后续调用和待审批只收尾一次', async () => {
+    const s = await interrupted('delivered', [started, activity('a'), activity('b')])
+    const failed = body('a', 'failed')
+    await s.add(enabled)
+    await s.add({ kind: 'tool_call', body: failed })
+    await s.add({
+      kind: 'tool_update',
+      body: { ...failed, ref: { ...failed.ref!, state: 'conflict', bindingVersion: 2 } },
+    })
+    await s.add({ kind: 'tool_tracking', body: { mode: 'incomplete' } })
+    await s.spool.applyAck({ type: 'records_ack', sessionId: 's1', ackedSeq: 4 }, [1, 2, 3, 4])
+    await s.add(calls('b'))
+    await s.runningTurns.addApproval('s1', 'card')
+    await s.add({
+      kind: 'approval_requested',
+      callKey: 'b',
+      body: {
+        approvalId: 'card',
+        toolKind: 'execute',
+        title: 'Run',
+        detail: {},
+        options: [{ optionId: 'yes', kind: 'allow_once', label: 'allow' }],
+      },
+    })
+
+    // 失效已落盘，结尾未写入，重启后仍要认出已确认清队的缺口。
+    const spool = await openSpool(s.spoolDir)
+    await recover({
+      ...s.deps,
+      spool: {
+        ...spool,
+        append: async (...args: Parameters<typeof spool.append>) => {
+          if (args[1].kind === 'turn_end') throw refused('storage_error')
+          return spool.append(...args)
+        },
+      },
+    })
+    expect(s.runningTurns.all()).toHaveLength(1)
+    const before = spool.pending('s1')
+    expect(before).toMatchObject([
+      { seq: 5, ...calls('b') },
+      { seq: 6, kind: 'approval_requested', callKey: 'b', body: { approvalId: 'card' } },
+      {
+        seq: 7,
+        kind: 'tool_update',
+        body: { callKey: 'b', summary: { status: 'unknown' }, ref: { state: 'unavailable' } },
+      },
+      { seq: 8, kind: 'approval_resolved', body: { approvalId: 'card', outcome: 'expired' } },
+    ])
+    const reopened = await openSpool(s.spoolDir)
+    await recover({ ...s.deps, spool: reopened })
+    expect(s.open).not.toHaveBeenCalled()
+    expect(reopened.pending('s1')).toEqual([...before, expect.objectContaining({ seq: 9, ...END })])
+    expect(s.runningTurns.all()).toEqual([])
+  })
 })

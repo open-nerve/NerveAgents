@@ -16,6 +16,7 @@ import { adaptersOf } from '../../edge/test/driver/helpers.js'
 import { gate, NEVER, say, stateDir } from '../../edge/test/edge-helpers.js'
 import type { LogEntry, Step } from '../../edge/test/fake-agent/scenario.js'
 import { patient, refusal } from './api.js'
+import { checkTools, snapshot } from './tool-check.js'
 import { historyOf } from './check.js'
 import { work, type Stack } from './stack.js'
 
@@ -38,6 +39,8 @@ function choices(seed: number) {
 
 type Ending = 'complete' | 'fail' | 'exit' | 'cancel' | 'yes' | 'no' | 'kill' | 'stop' | 'delete'
 type Part = {
+  total: number
+  parallel?: 'command' | 'integration'
   n: number
   text: string
   ending: Ending
@@ -81,6 +84,7 @@ function permission(n: number): Step[] {
 /** 忙着的会话里，有的等审批，有的等工具返回，还有的会在断线时说完。 */
 export function draw(seed: number) {
   const { pick, shuffle } = choices(seed)
+  const tools = choices(seed ^ 0x12345678)
   const fault = pick(
     'before-result',
     'before-command',
@@ -124,7 +128,38 @@ export function draw(seed: number) {
     }
     if (ending === 'fail') steps.push({ do: 'fail', message: `失败（${n}）` })
     if (ending === 'exit') steps.push({ do: 'exit', code: 1 })
-    return { n, text, ending, approval, prefix }
+    const parallel =
+      !again && ['complete', 'fail', 'exit'].includes(ending)
+        ? tools.pick('command', 'integration')
+        : undefined
+    if (parallel) {
+      // 先开两个同名工具，下一条结论以后再报告这次失败。
+      const id = 'parallel-' + n
+      const command = parallel === 'command'
+      steps.splice(3, 0, {
+        do: 'tool',
+        kind: 'execute',
+        id,
+        titles: ['查看文件'],
+        wire: {
+          rawInput: command ? { command: 'fixture-check' } : { server: 'fixture', tool: 'check' },
+        },
+      })
+      const tail = steps.findIndex((step) => step.do === 'gate' && step.file === 'tail-' + n)
+      steps.splice(tail, 0, {
+        do: 'tool',
+        kind: 'execute',
+        id,
+        titles: [],
+        wire: {
+          status: 'failed',
+          rawOutput: command ? { exit_code: 7 } : { error: { message: 'fixture-failure' } },
+        },
+      })
+    }
+    const total =
+      prefix.length + (again ? 0 : parallel ? 2 : ending === 'yes' || ending === 'kill' ? 1 : 0)
+    return { n, text, ending, approval, prefix, total, ...(parallel && { parallel }) }
   }
 
   const sources = Array.from({ length: pick(1, 2) }, () => part(pick('complete', 'fail', 'exit')))
@@ -191,7 +226,11 @@ type Order = {
   result?: object
 }
 
-type Saved = { title: string; values: Record<string, string>; history: { messageId: string }[] }
+type Saved = {
+  title: string
+  values: Record<string, string>
+  history: { messageId: string; toolCallId?: string }[]
+}
 
 /** 错误里只说哪处对不上，不显示两边的原文。 */
 function same(actual: unknown, expected: unknown, what: string) {
@@ -542,7 +581,11 @@ async function interrupt(plan: Plan, s: Stack, held: Turn[], steps: string[]) {
       await vi.waitFor(async () => {
         for (const t of held) {
           const last = `m-${t.n}-${t.prefix.length}`
-          expect((await saved(s, t)).history.some((m) => m.messageId === last)).toBe(true)
+          const { history } = await saved(s, t)
+          expect(history.some((m) => m.messageId === last)).toBe(true)
+          expect(history.some((m) => m.toolCallId === 't-' + t.n + '-' + t.prefix.length)).toBe(
+            true,
+          )
         }
       }, patient)
     } finally {
@@ -723,6 +766,8 @@ export async function play(plan: Plan, s: Stack, steps: string[]) {
   if (plan.sources.some((p) => p.ending === 'exit'))
     s.warnings.push('adapter exited: adapter exited (code 1)')
   for (const p of plan.parts) turns.push(await start(s, p, steps, orders))
+  steps.push('check initial tool positions and pending links')
+  const before = await snapshot(s, turns)
   await network(plan, s, turns, orders, steps)
   const removed = turns.find((t) => t.ending === 'delete')
   if (removed) await remove(s, removed, orders, steps)
@@ -748,4 +793,10 @@ export async function play(plan: Plan, s: Stack, steps: string[]) {
     orders.filter((o) => o.kind === 'close_session' || o.params.sessionId !== removed?.id),
   )
   await checkAgent(s, turns)
+  steps.push('check tool identities, positions, counts and receipts')
+  await confirmed(
+    s,
+    turns.filter((t) => t.ending !== 'delete'),
+  )
+  await checkTools(s, turns, before)
 }

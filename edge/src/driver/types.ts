@@ -26,6 +26,8 @@ export type ToolActivity = {
   scope?: ToolScopeBody
   replayed?: true
   late?: true
+  /** 收到互斥的结束证据，原回合可能漏记另一次执行。 */
+  countUncertain?: true
 }
 
 export type ReadTarget = {
@@ -97,6 +99,8 @@ export type DriverEvent =
   | { type: 'message_delta'; messageId: string; text: string; replayed?: true }
   | { type: 'message_done'; messageId: string; replayed?: true }
   | ToolActivity
+  /** 有工具开始通知不能唯一归属。仅标记该次执行的记录不完整，其他调用继续。 */
+  | { type: 'tool_gap'; executionId: string }
   | {
       type: 'approval_requested'
       approvalNativeId: string

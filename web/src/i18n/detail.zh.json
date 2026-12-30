@@ -2,6 +2,7 @@
   "title": "工具调用详情",
   "open": "查看详情",
   "loading": "正在读取详情…",
+  "loaded": "详情已更新",
   "refresh": "刷新",
   "history": "原生历史",
   "runtime": "运行片段",

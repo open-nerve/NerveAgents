@@ -26,12 +26,13 @@ type SimStep string
 
 // What an agent can do.
 const (
-	SimSays     SimStep = "says"      // a message
-	SimWorks    SimStep = "works"     // with a tool, recorded only for tracked prompts
-	SimCounts   SimStep = "counts"    // its tokens, only seen live
-	SimNotices  SimStep = "notices"   // a notice
-	SimAsks     SimStep = "asks"      // for an approval, and waits for the answer
-	SimAsksBoth SimStep = "asks both" // for two at the same time
+	SimSays        SimStep = "says"      // a message
+	SimWorks       SimStep = "works"     // with a tool, recorded only for tracked prompts
+	SimLinkedTools SimStep = "linked"    // two calls, a message, then approvals for the second
+	SimCounts      SimStep = "counts"    // its tokens, only seen live
+	SimNotices     SimStep = "notices"   // a notice
+	SimAsks        SimStep = "asks"      // for an approval, and waits for the answer
+	SimAsksBoth    SimStep = "asks both" // for two at the same time
 )
 
 // PlanTurn returns the behaviour of an agent for this text, which depends on nothing
@@ -115,6 +116,8 @@ func (t *simTurn) run() {
 			t.say()
 		case SimWorks:
 			t.work()
+		case SimLinkedTools:
+			t.linkedTools()
 		case SimCounts:
 			t.do(func() {
 				t.usage = &protocol.UsageEvent{Kind: protocol.UsageEventKindUsage, Used: 10, Size: 100}
@@ -123,9 +126,9 @@ func (t *simTurn) run() {
 		case SimNotices:
 			t.do(func() { t.notice(protocol.ErrorCodeSpoolFull) })
 		case SimAsks:
-			t.ask(1)
+			t.ask(1, "")
 		case SimAsksBoth:
-			t.ask(2)
+			t.ask(2, "")
 		}
 	}
 	t.p.sleep(pause)
@@ -173,12 +176,37 @@ func (t *simTurn) work() {
 	})
 }
 
+// Two simultaneous identical commands have separate outcomes. Their updates
+// and the two cards belong to different segments. A crash can split any pair.
+func (t *simTurn) linkedTools() {
+	first, second := protocol.ToolIdentifier(ids.New()), protocol.ToolIdentifier(ids.New())
+	report := func(kind string, key protocol.ToolIdentifier, status protocol.ToolStatus) {
+		t.do(func() {
+			t.p.record(t.session.id, t.mark.turnID, kind, "", protocol.ToolCallBody{
+				CallKey: key, Summary: protocol.ToolSummary{Action: "run_command", Status: status, Runtime: "unsupported", History: "unsupported"},
+			})
+		})
+	}
+	report("tool_call", first, "running")
+	report("tool_call", second, "pending")
+	t.say()
+	report("tool_update", first, "failed")
+	t.ask(2, second)
+	if t.isCancelled() {
+		report("tool_update", second, "cancelled")
+		return
+	}
+	report("tool_update", second, "running")
+	t.p.sleep(pause)
+	report("tool_update", second, "succeeded")
+}
+
 func (t *simTurn) notice(code protocol.ErrorCode) {
 	t.p.record(t.session.id, t.mark.turnID, "notice", "", protocol.NoticeBody{Code: code, Message: "a secret notice"})
 }
 
 // ask asks for approvals and waits until each is answered, or the turn is cancelled.
-func (t *simTurn) ask(n int) {
+func (t *simTurn) ask(n int, key protocol.ToolIdentifier) {
 	var answers []chan struct{}
 	t.do(func() {
 		for range n {
@@ -193,6 +221,9 @@ func (t *simTurn) ask(n int) {
 					{OptionID: "no", Kind: protocol.ApprovalOptionKindRejectOnce, Label: "No"},
 				},
 			})
+			if key != "" {
+				t.p.record(t.session.id, t.mark.turnID, "approval_link", "", protocol.ApprovalLinkBody{CallKey: key, ApprovalID: id})
+			}
 			t.asked[id] = answered
 			answers = append(answers, answered)
 		}

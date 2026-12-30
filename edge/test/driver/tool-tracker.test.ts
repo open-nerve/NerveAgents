@@ -20,10 +20,13 @@ const update = (extra: object = {}, toolCallId = 'call') => ({
   toolCallId,
   ...extra,
 })
+const terminal = (exit_code: number | null, terminal_id = 'call') => ({
+  _meta: { terminal_exit: { terminal_id, exit_code, signal: null } },
+})
 const exit = (exit_code: number | null, terminal_id = 'call') =>
   update({
     status: exit_code === 0 ? 'completed' : 'failed',
-    _meta: { terminal_exit: { terminal_id, exit_code, signal: null } },
+    ...terminal(exit_code, terminal_id),
   })
 const calls = (events: DriverEvent[]) => events.filter((e) => e.type === 'activity')
 const current = (events: DriverEvent[]) => calls(events).at(-1)!
@@ -78,11 +81,76 @@ describe('调用归并', () => {
           summary: { status: 'failed' },
           ref: { state: 'conflict' },
         },
+        { type: 'tool_gap' },
       ])
       expect(t.update(exit(code))).toEqual([])
       expect(t.boundary()).toEqual([])
     },
   )
+
+  it.each([
+    [
+      update({ ...terminal(0), status: 'completed', rawInput: { command: 'previous' } }),
+      command,
+      exit(7),
+    ],
+    [
+      update({ status: 'completed', rawOutput: { exit_code: 0 }, rawInput: { command: ['a'] } }),
+      start({ rawInput: { command: ['b'] } }),
+      update({ status: 'failed', rawOutput: { exit_code: 7 } }),
+    ],
+    [
+      update({ status: 'completed', rawInput: { server: 's', tool: 'a', arguments: {} } }),
+      start({ rawInput: { server: 's', tool: 'b', arguments: {} } }),
+      update({ status: 'failed', rawOutput: { error: {} } }),
+    ],
+  ])('独立结束首报有明确输入，随后同号异输入另起一行并停用双方引用 %#', (end, next, result) => {
+    const t = new Translator()
+    const first = current(t.update(end))
+    expect(first.summary.status).toBe('succeeded')
+    const rows = t.update(next)
+    expect(rows).toMatchObject([
+      {
+        first: false,
+        callKey: first.callKey,
+        summary: { status: 'succeeded' },
+        ref: { state: 'conflict' },
+      },
+      { first: true, summary: { status: 'running' }, ref: { state: 'conflict' } },
+    ])
+    const retry = current(rows)
+    expect(retry.callKey).not.toBe(first.callKey)
+    expect(current(t.update(result))).toMatchObject({
+      callKey: retry.callKey,
+      summary: { status: 'failed' },
+      ref: { state: 'conflict' },
+    })
+  })
+
+  it.each([
+    exit(0),
+    update({ ...terminal(0), status: 'completed', rawInput: { command: 'INPUT_MARK' } }),
+    update({ ...terminal(0), status: 'completed', rawInput: { cwd: '/work' } }),
+    update({ ...terminal(-1), status: 'failed', rawInput: { command: 'previous' } }),
+  ])('结束首报后无法证明两次独立执行，只撤销原行并标记缺口 %#', (end) => {
+    const t = new Translator()
+    const first = current(t.update(end))
+    expect(t.update(command)).toMatchObject([
+      { first: false, callKey: first.callKey, ref: { state: 'conflict' } },
+      { type: 'tool_gap' },
+    ])
+    expect(t.update(exit(7))).toEqual([])
+  })
+
+  it('MCP 独立结束首报省略参数时，不把缺字段当作空参数来区分两次执行', () => {
+    const t = new Translator()
+    const tool = { server: 's', tool: 'a' }
+    const first = current(t.update(update({ status: 'completed', rawInput: tool })))
+    expect(t.update(start({ rawInput: { ...tool, arguments: { value: 1 } } }))).toMatchObject([
+      { first: false, callKey: first.callKey, ref: { state: 'conflict' } },
+      { type: 'tool_gap' },
+    ])
+  })
 
   it('缺少开始、进度、一次以上重试和重复到达的早期状态', () => {
     const t = new Translator()
@@ -247,6 +315,7 @@ describe('调用归并', () => {
     t.update(update({ kind: 'edit', status: 'completed' }))
     expect(t.update(edit('b'))).toMatchObject([
       { first: false, callKey: first.callKey, ref: { state: 'conflict' } },
+      { type: 'tool_gap' },
     ])
   })
 
@@ -853,4 +922,102 @@ it('迟到结果不仅要核对编号，还要核对已知调用类型', () => {
     ),
   ).toEqual([])
   expect(current(t.late(exit(7)))).toMatchObject({ late: true, summary: { status: 'failed' } })
+})
+const rawExit = (exit_code: number) =>
+  update({ status: exit_code === 0 ? 'completed' : 'failed', rawOutput: { exit_code } })
+
+describe('重号命令只收到一次开始和两个结束', () => {
+  it.each([
+    [update(terminal(0)), rawExit(7), 'succeeded'],
+    [update(terminal(7)), update({ rawOutput: { exit_code: 7 } }), 'failed'],
+    [exit(7), rawExit(0), 'failed'],
+    [exit(0), rawExit(7), 'succeeded'],
+    [exit(0), rawExit(0), 'succeeded'],
+    [exit(0), update({ rawOutput: { exit_code: 0 } }), 'succeeded'],
+    [rawExit(0), update({ rawOutput: { exit_code: 0 } }), 'succeeded'],
+    [exit(7), update({ rawOutput: { exit_code: 0 } }), 'failed'],
+    [rawExit(7), exit(7), 'failed'],
+    [exit(7), exit(8), 'failed'],
+    [rawExit(8), rawExit(7), 'failed'],
+    [exit(-1), rawExit(7), 'cancelled'],
+    [exit(-1), update({ rawOutput: { exit_code: 7 } }), 'cancelled'],
+    [exit(7), exit(-1), 'failed'],
+  ] as const)('保留首次结论，只撤销一次且标记缺口 %#', (first, next, status) => {
+    const t = new Translator()
+    t.begin(active)
+    t.update(command)
+    t.cancelling()
+    const before = current(t.update(first))
+    expect(t.update(first)).toEqual([])
+    expect(t.update(next)).toMatchObject([
+      {
+        callKey: before.callKey,
+        first: false,
+        summary: { status },
+        ref: { state: 'conflict', bindingVersion: before.ref.bindingVersion + 1 },
+      },
+      { type: 'tool_gap', executionId: active.executionId },
+    ])
+    expect(t.update(next)).toEqual([])
+    expect(t.boundary()).toEqual([])
+  })
+
+  it('首次读取只有失败状态，分开发来的退出码也要用于核对后续同号终端', () => {
+    const t = new Translator()
+    t.begin(active)
+    t.update(start({ kind: 'read', status: 'failed' }))
+    const result = update({ rawOutput: { exit_code: 7 } })
+    const before = current(t.update(result))
+    expect(before.summary.status).toBe('failed')
+    expect(t.update(result)).toEqual([])
+    expect(t.update(exit(7))).toMatchObject([
+      { callKey: before.callKey, summary: { status: 'failed' }, ref: { state: 'conflict' } },
+      { type: 'tool_gap', executionId: active.executionId },
+    ])
+  })
+
+  it('首次终端退出省略状态，回合结束后仍须撤销与之冲突的引用', () => {
+    const t = new Translator()
+    t.update(command)
+    const before = current(t.update(update(terminal(0))))
+    t.boundary()
+    expect(current(t.late(rawExit(7)))).toMatchObject({
+      callKey: before.callKey,
+      summary: { status: 'succeeded' },
+      ref: { state: 'conflict' },
+    })
+  })
+
+  it.each([true, false])('迟到冲突也要撤销历史查询，已关闭回合 %s', (closed) => {
+    const t = new Translator()
+    t.update(command)
+    const before = current(t.update(exit(7)))
+    if (closed) t.boundary()
+    expect(t.late(exit(7))).toEqual([])
+    expect(t.late(rawExit(0))).toMatchObject([
+      {
+        countUncertain: true,
+        callKey: before.callKey,
+        summary: { status: 'failed' },
+        ref: { state: 'conflict' },
+      },
+    ])
+    expect(t.late(rawExit(0))).toEqual([])
+  })
+
+  it('不把缺少本次终端证据的信号或未确认的退出当作第二次执行', () => {
+    const t = new Translator()
+    t.update(command)
+    t.update(exit(7))
+    for (const note of [
+      exit(0, 'other'),
+      exit(null),
+      update({ rawOutput: { exit_code: null } }),
+      update({
+        status: 'failed',
+        _meta: { terminal_exit: { terminal_id: 'call', signal: 'SIGKILL', exit_code: 9 } },
+      }),
+    ])
+      expect(t.update(note)).toEqual([])
+  })
 })

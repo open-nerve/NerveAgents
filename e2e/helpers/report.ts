@@ -17,8 +17,30 @@ export function keepText(secrets: Set<string>, value?: string | null): void {
 /** 断线期间程序可能已经写了日志，网页却还没收到任何推送。 */
 export function keepScenario(secrets: Set<string>, scenario: Scenario): void {
   const hide = (value?: string) => keepText(secrets, value)
+  // 原始事件中的输入、输出和错误也可能出现在测试断言里，不只保护工具标题。
+  const privateFields = new Set([
+    'rawInput',
+    'rawOutput',
+    'content',
+    'text',
+    'command',
+    'cwd',
+    'title',
+    'oldText',
+    'newText',
+    'path',
+  ])
+  function wire(value: unknown, privateValue = false): void {
+    if (typeof value === 'string' && privateValue) hide(value)
+    else if (value && typeof value === 'object') {
+      for (const [key, part] of Object.entries(value))
+        wire(part, privateValue || privateFields.has(key))
+    }
+  }
   function remember(steps: Step[]) {
     for (const step of steps) {
+      if ('wire' in step) wire(step.wire)
+      if ('wireAround' in step) wire(step.wireAround)
       if (step.do === 'message') {
         step.parts.forEach(hide)
         hide(step.parts.join(''))
@@ -26,6 +48,7 @@ export function keepScenario(secrets: Set<string>, scenario: Scenario): void {
         step.titles.forEach(hide)
         hide(step.command?.command)
         hide(step.command?.cwd)
+        wire(step.diffs)
       } else if (step.do === 'fail') {
         hide(step.message)
         hide(step.details)

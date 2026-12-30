@@ -307,6 +307,8 @@ func (c *change) take(ctx context.Context, t *turn, r protocol.DurableRecord, re
 	switch r.Kind {
 	case kindApprovalResolved:
 		return c.resolveApproval(ctx, t, row, r.EventID, restored)
+	case "tool_tracking":
+		return c.applyTracking(ctx, t, r, restored)
 	case "tool_update", "tool_scope", "approval_link":
 		if t == nil {
 			if restored && r.Kind != "tool_scope" {
@@ -315,7 +317,7 @@ func (c *change) take(ctx context.Context, t *turn, r protocol.DurableRecord, re
 			return ErrRecordConflict
 		}
 		return c.applyToolRecord(ctx, t, r, restored)
-	case "tool_tracking", "tool_call", kindApprovalRequested, kindTurnEnd, kindNotice, "agent_message":
+	case "tool_call", kindApprovalRequested, kindTurnEnd, kindNotice, "agent_message":
 	default:
 		return ErrRecordConflict
 	}
@@ -330,14 +332,9 @@ func (c *change) take(ctx context.Context, t *turn, r protocol.DurableRecord, re
 		if t, err = c.addTurn(ctx, r.TurnID); err != nil {
 			return err
 		}
-		if r.Kind == "tool_tracking" {
-			if err := c.setToolMode(ctx, t, "pending"); err != nil {
-				return err
-			}
-		}
 	}
 	switch r.Kind {
-	case "tool_tracking", "tool_call":
+	case "tool_call":
 		return c.applyToolRecord(ctx, t, r, restored)
 	case kindApprovalRequested:
 		return c.requestApproval(ctx, t, row, r.CallKey)
@@ -359,6 +356,12 @@ func (c *change) take(ctx context.Context, t *turn, r protocol.DurableRecord, re
 // Use a server-authored notice, never the rejected payload. A correction
 // whose owner disappeared must not leave a phantom turn in progress.
 func (c *change) markGap(ctx context.Context, id string) error {
+	return c.markIncomplete(ctx, id, true)
+}
+
+// Tool evidence can be ambiguous even when the machine is healthy. The driver
+// reports actual storage failures separately with the original notice code.
+func (c *change) markIncomplete(ctx context.Context, id string, storageNotice bool) error {
 	t, err := c.turn(ctx, id)
 	if err != nil {
 		return err
@@ -381,7 +384,7 @@ func (c *change) markGap(ctx context.Context, id string) error {
 	t.ToolIncomplete, t.coverage = true, true
 	// Late delivery evidence changes the coverage of the original turn.
 	// The legacy timeline must still end with turn_end.
-	if t.hasEnd {
+	if t.hasEnd || !storageNotice {
 		return nil
 	}
 	row, err := c.written(kindNotice, protocol.NoticeBody{Code: protocol.ErrorCodeStorageError, Message: "Some records are missing from this session."})

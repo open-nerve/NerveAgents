@@ -38,6 +38,8 @@ export interface HistoryView {
   usage: UsageEvent | undefined
   cards: ReadonlyMap<string, ApprovalRow>
   pending: ApprovalRow[]
+  // 慢网下的新卡和暂时消失的旧卡只供定位，核对完成前不能据此答复。
+  pendingPreview: ReadonlyMap<string, ApprovalRow>
   pendingRead: number
   pendingIssued: number
   currentPendingIssued(): number
@@ -69,6 +71,7 @@ const empty = () => ({
   turns: new Map(),
   cards: new Map(),
   pending: [],
+  pendingPreview: new Map(),
   messages: [],
   usage: undefined,
   confirmed: undefined,
@@ -101,7 +104,7 @@ interface Scope {
   pending?: Promise<void>
   recheck?: boolean
   force?: boolean
-  jobs: Map<string, Promise<void>>
+  jobs: Map<string, { task: Promise<void>; seeking: boolean }>
 }
 
 export class History {
@@ -190,6 +193,7 @@ export class History {
     this.publish({
       subscribed: false,
       pendingRevision: undefined,
+      pendingPreview: new Map(),
       generation: this.view.generation + 1,
       members: new Map(
         [...this.view.members].map(([id, window]) => [id, { ...window, loading: false }]),
@@ -255,6 +259,7 @@ export class History {
         [...this.view.members].map(([id, window]) => [id, { ...window, revision: undefined }]),
       ),
       cards: new Map(),
+      pendingPreview: new Map(),
       generation: this.view.generation + 1,
       confirmed: undefined,
       loading: true,
@@ -380,6 +385,13 @@ export class History {
     }
   }
 
+  // 整页还在追赶，但已答、失效或占用是单卡的限制性证据。
+  // 只合并这些变化。迟到的空闲状态不能释放已知占用。
+  private restrict(rows: ApprovalRow[]) {
+    const changes = rows.filter((r) => r.body.state.status !== 'pending' || r.answerCommandId)
+    if (changes.length) this.cards(changes)
+  }
+
   // 返回这次变旧的成员窗口，供主同步和上翻读取分别发起刷新。
   private merge(rows: TimelineChange[], snapshot = false) {
     const records = new Map(this.view.records.map((r) => [r.recordId, r]))
@@ -437,14 +449,35 @@ export class History {
           if (this.scope !== scope) return
           this.observe(scope)
           // 上一页的空闲卡可能已被另一页面占用，不能把跨过已知更新的旧页当成本次核对结果。
-          if (newer(scope.target, page.revision)) continue
+          if (newer(scope.target, page.revision)) {
+            this.restrict(page.records)
+            const verified = new Set(this.view.pending.map((row) => row.body.approvalId))
+            const seen = new Set(page.records.map((row) => row.body.approvalId))
+            const pendingPreview = new Map<string, ApprovalRow>()
+            // 消失只说明需要核对，不能自行推断答复结果或释放本页的在途操作。
+            for (const row of this.view.pending) {
+              const id = row.body.approvalId
+              if (!seen.has(id) || this.view.pendingPreview.has(id)) pendingPreview.set(id, row)
+            }
+            for (const row of page.records) {
+              const id = row.body.approvalId
+              if (!this.view.pendingRevision || !verified.has(id)) pendingPreview.set(id, row)
+            }
+            this.publish({ pendingPreview })
+            continue
+          }
           this.cards(page.records, page.records)
-          this.publish({ pendingRead, pendingRevision: page.revision, pendingError: undefined })
+          this.publish({
+            pendingRead,
+            pendingRevision: page.revision,
+            pendingError: undefined,
+            pendingPreview: new Map(),
+          })
           if (!scope.recheck) return
         }
       } catch (cause) {
         this.fail(scope, cause, (pendingError) =>
-          this.publish({ pendingError, pendingRevision: undefined }),
+          this.publish({ pendingError, pendingRevision: undefined, pendingPreview: new Map() }),
         )
       } finally {
         delete scope.pending
@@ -640,14 +673,15 @@ export class History {
     if (!scope || !decimal(id) || !this.view.confirmed) return
     const running = scope.jobs.get(id)
     if (running) {
-      await running
+      if (typeof move === 'object') running.seeking = true
+      await running.task
       if (this.scope === scope && typeof move === 'object') return this.members(id, move)
       return
     }
     const segment = () =>
       this.view.records.find((row) => row.kind === 'segment' && row.recordId === id)
     if (!segment()) return
-    const old = this.view.members.get(id) ?? {
+    let old = this.view.members.get(id) ?? {
       records: [],
       hasBefore: false,
       hasAfter: false,
@@ -657,39 +691,47 @@ export class History {
     }
     if (!move && old.revision && !old.error) return
     // 定位窗口可能先离开再回来。同代同段的上次请求也不得覆盖或删除新窗口。
-    const currentJob = (): boolean => this.scope === scope && scope.jobs.get(id) === task
-    const task: Promise<void> = (async () => {
+    const job = { task: Promise.resolve(), seeking: false }
+    const currentJob = (): boolean => this.scope === scope && scope.jobs.get(id) === job
+    job.task = (async () => {
+      let follow = false
       this.setMembers(id, { ...old, loading: true, error: undefined })
       try {
         for (;;) {
           const floor = scope.pages.seen
-          const { segment: summary, ...next } = await scope.pages.members(
-            id,
-            old,
-            move ?? 'refresh',
-          )
+          const {
+            segment: summary,
+            snapshot,
+            ...next
+          } = await scope.pages.members(id, old, move ?? 'refresh')
           if (!currentJob()) return
           const current = segment()
           if (!current) return
           check(summary.turnId === current.turnId)
-          if (newer(current.revision, summary.revision)) {
-            check(newer(current.revision, floor))
+          const checking = newer(current.revision, summary.revision)
+          const cards = next.records.filter((row) => row.kind === 'approval')
+          if (checking) check(newer(current.revision, floor))
+          else this.merge([summary])
+          // 主表可能也没追上推送。多页读取以首个快照为准，不能凭后页的新版本解锁旧卡。
+          if (checking || newer(scope.pages.seen, snapshot)) this.restrict(cards)
+          else if (cards.length) this.cards(cards)
+          next.records = next.records.map((row) =>
+            row.kind === 'approval' ? (this.view.cards.get(row.body.approvalId) ?? row) : row,
+          )
+          old = { ...next, revision: summary.revision, loading: checking, error: undefined }
+          this.setMembers(id, old)
+          if (checking) {
+            // 先展示完整读回的窗口，继续追赶主表。未核对完的页不能启用详情、
+            // 改写统计或解除审批占用，下一轮仍须覆盖这次已经展示的范围。
+            // 下一次读取优先响应定位。核对位置只需稳定编号，操作仍要等到追上当前版本。
+            if (job.seeking) return
+            if (typeof move === 'object') {
+              follow = true
+              return
+            }
+            move = 'refresh'
             continue
           }
-          this.merge([summary])
-          const cards = next.records.filter((row) => row.kind === 'approval')
-          if (cards.length) {
-            this.cards(cards)
-            next.records = next.records.map((row) =>
-              row.kind === 'approval' ? this.view.cards.get(row.body.approvalId)! : row,
-            )
-          }
-          this.setMembers(id, {
-            ...next,
-            revision: summary.revision,
-            error: undefined,
-            loading: false,
-          })
           this.observe(scope)
           return
         }
@@ -699,11 +741,14 @@ export class History {
           this.setMembers(id, { ...this.view.members.get(id)!, loading: false, error }),
         )
       } finally {
-        if (currentJob()) scope.jobs.delete(id)
+        if (currentJob()) {
+          scope.jobs.delete(id)
+          if (follow) void this.members(id, 'refresh')
+        }
       }
     })()
-    scope.jobs.set(id, task)
-    return task
+    scope.jobs.set(id, job)
+    return job.task
   }
 
   private async locate(recordId: string, segmentId?: string) {

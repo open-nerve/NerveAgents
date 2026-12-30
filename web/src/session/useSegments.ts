@@ -8,7 +8,7 @@ import type {
   ToolRow,
 } from '@nerveagents/protocol'
 import type { HistoryView } from './history.js'
-import { compare } from './history-pages.js'
+import { compare, newer } from './history-pages.js'
 
 export type SegmentView = Pick<
   HistoryView,
@@ -16,6 +16,7 @@ export type SegmentView = Pick<
   | 'members'
   | 'cards'
   | 'pending'
+  | 'pendingPreview'
   | 'confirmed'
   | 'epoch'
   | 'generation'
@@ -81,6 +82,15 @@ function merge(
     if (last && page.hasAfter) after.set(last.recordId, row.recordId)
   }
   for (const card of view?.pending ?? []) add(card)
+  for (const [id, row] of view?.pendingPreview ?? []) {
+    const known = view?.cards.get(id) ?? cards.get(id)
+    if (known && known.body.state.status !== 'pending') continue
+    // 未核实的空闲预览不能遮掉已经确认的占用。
+    cards.set(
+      id,
+      known && (known.answerCommandId || !newer(row.revision, known.revision)) ? known : row,
+    )
+  }
   for (const card of cards.values()) rows.push(card)
   rows.sort((a, b) => compare(a, b) || (a.kind === 'segment' ? -1 : b.kind === 'segment' ? 1 : 0))
   return { rows, open, after }

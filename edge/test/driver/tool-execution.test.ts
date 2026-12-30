@@ -237,3 +237,77 @@ it('迟到终态冲突使用最新绑定版本，马上关闭旧查询', async (
   })
   expect(await s.detail(row)).toEqual({ ok: false, reason: 'stale' })
 }, 15000)
+
+it('单次开始、两种结束的同号命令撤销在途详情，不再查询仅剩的一份结果', async () => {
+  const s = await fixture([
+    {
+      do: 'tool',
+      id: 'tool',
+      kind: 'execute',
+      titles: ['start'],
+      wire: {
+        rawInput: { command: 'sample' },
+        _meta: { terminal_info: { terminal_id: 'tool' } },
+      },
+    },
+    {
+      do: 'tool',
+      id: 'end',
+      kind: 'execute',
+      titles: ['first'],
+      wire: {
+        toolCallId: 'tool',
+        sessionUpdate: 'tool_call_update',
+        status: 'failed',
+        _meta: { terminal_exit: { terminal_id: 'tool', exit_code: 7, signal: null } },
+      },
+    },
+    { do: 'gate', file: 'continue' },
+    {
+      do: 'tool',
+      id: 'other',
+      kind: 'execute',
+      titles: ['second'],
+      wire: {
+        toolCallId: 'tool',
+        sessionUpdate: 'tool_call_update',
+        status: 'completed',
+        rawOutput: { exit_code: 0 },
+      },
+    },
+  ])
+  await s.go()
+  let first: ToolActivity
+  for (;;) {
+    first = (await s.source.until('activity')).at(-1) as ToolActivity
+    if (first.ref.state === 'confirmed' && first.summary.status === 'failed') break
+  }
+  const started = gate(),
+    release = gate()
+  const fetch = s.item.getMockImplementation()!
+  s.item.mockImplementationOnce(async (...args) => {
+    started.open()
+    await release.opened
+    return fetch(...args)
+  })
+  const pending = s.detail(first)
+  try {
+    await started.opened
+    await writeFile(join(s.f.dir, 'continue'), '')
+    const after = await s.source.until('turn_end')
+    expect(after.filter((e) => e.type === 'activity')).toMatchObject([
+      {
+        callKey: first.callKey,
+        first: false,
+        summary: { status: 'failed' },
+        ref: { state: 'conflict' },
+      },
+    ])
+    expect(after.filter((e) => e.type === 'tool_gap')).toHaveLength(1)
+  } finally {
+    release.open()
+  }
+  expect(await pending).toEqual({ ok: false, reason: 'stale' })
+  expect(await s.detail(first)).toEqual({ ok: false, reason: 'stale' })
+  expect(s.item).toHaveBeenCalledTimes(1)
+}, 15000)

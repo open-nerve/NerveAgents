@@ -1032,10 +1032,87 @@ func TestToolHistory_SameMissingOwnerAcrossBatches(t *testing.T) {
 	assert.Zero(t, s.Number("SELECT count(*) FROM tool_scope"))
 }
 
+func TestToolHistory_LateGapAfterRestore(t *testing.T) {
+	for _, delivery := range []string{"together", "split", "marker only"} {
+		t.Run(delivery, func(t *testing.T) {
+			s := newSite(t, sessions.Options{})
+			id := ids.New()
+			prefix := 3
+			revoke := update(4, id, "missing", "failed")
+			gap := tracked(record(5, id, "tool_tracking", protocol.ToolTrackingBody{Mode: "incomplete"}))
+			batch := &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix}
+			switch delivery {
+			case "together":
+				batch.Records = []protocol.DurableRecord{revoke, gap}
+			case "split":
+				batch.Records = []protocol.DurableRecord{revoke}
+			case "marker only":
+				prefix = 4
+				batch.Records = []protocol.DurableRecord{gap}
+			}
+			for range 2 {
+				reply, err := s.recordBatch(s.machine.id, batch)
+				require.NoError(t, err)
+				ack := reply.(*protocol.RecordsAck)
+				if delivery == "marker only" {
+					require.Empty(t, ack.Rejected)
+				} else {
+					require.Equal(t, []protocol.RecordRejection{{Seq: 4, Reason: "invalid_record"}}, ack.Rejected)
+				}
+				if delivery == "split" {
+					s.report(gap)
+				}
+				require.Equal(t, 5, s.lastSeq())
+				require.Nil(t, s.get().CurrentTurn)
+				require.True(t, s.turn(id).ToolIncomplete)
+				require.Equal(t, "interrupted", s.turn(id).Status)
+				require.Equal(t, 1, s.Number("SELECT count(*) FROM record WHERE kind='notice'"))
+				require.Zero(t, s.Number("SELECT count(*) FROM tool_call"))
+			}
+			_, err := s.records(s.machine.id, s.session, track(6, id))
+			require.ErrorIs(t, err, sessions.ErrRecordConflict)
+			require.Equal(t, 5, s.lastSeq())
+		})
+	}
+}
+
+func TestToolHistory_UnprovenGapCannotStartATurn(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := ids.New()
+	gap := tracked(record(1, id, "tool_tracking", protocol.ToolTrackingBody{Mode: "incomplete"}))
+	_, err := s.records(s.machine.id, s.session, gap)
+	require.ErrorIs(t, err, sessions.ErrRecordConflict)
+	require.Zero(t, s.Number("SELECT count(*) FROM turn"))
+	require.Zero(t, s.lastSeq())
+}
+
+func TestToolHistory_LateGapAfterRestoredEnd(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := ids.New()
+	prefix := 2
+	batch := &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix, Records: []protocol.DurableRecord{tracked(ended(3, id, "completed"))}}
+	_, err := s.recordBatch(s.machine.id, batch)
+	require.NoError(t, err)
+	open := s.startTurn()
+	before := s.stored()
+	gap := tracked(record(5, id, "tool_tracking", protocol.ToolTrackingBody{Mode: "incomplete"}))
+	s.rejected([]protocol.RecordRejection{{Seq: 4, Reason: "invalid_record"}}, update(4, id, "missing", "failed"), gap)
+	require.Equal(t, "completed", s.turn(id).Status)
+	require.True(t, s.turn(id).ToolIncomplete)
+	require.Equal(t, before, s.stored())
+	require.Equal(t, "running", s.turn(open).Status)
+	require.False(t, s.turn(open).ToolIncomplete)
+	_, err = s.records(s.machine.id, s.session, tracked(record(6, open, "tool_tracking", protocol.ToolTrackingBody{Mode: "incomplete"})))
+	require.ErrorIs(t, err, sessions.ErrRecordConflict)
+	require.Equal(t, 5, s.lastSeq())
+}
+
 func TestToolHistory_PartialTrackingAloneIsNotEvidenceOfLostPrefix(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	id := s.tracking()
 	s.report(tracked(record(2, id, "tool_tracking", protocol.ToolTrackingBody{Mode: "incomplete"})))
+	assert.True(t, s.turn(id).ToolIncomplete)
+	assert.Zero(t, s.Number("SELECT count(*) FROM record WHERE kind='notice'"))
 	for _, r := range []protocol.DurableRecord{linked(3, id, "missing", "call"), update(3, id, "missing", "failed")} {
 		_, err := s.records(s.machine.id, s.session, r)
 		assert.ErrorIs(t, err, sessions.ErrRecordConflict)

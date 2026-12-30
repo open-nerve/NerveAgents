@@ -43,6 +43,11 @@ const (
 	pageHalf          = "a request of a page was cut in two"
 	requestNoAnswer   = "a request had no answer, and was repeated until there was one"
 	requestFailed     = "a request was answered with a 500, as the server was stopping or had lost the database"
+	databaseTools     = "the server lost its connection while storing a tool"
+	databaseLinks     = "the server lost its connection while linking an approval"
+	databaseTotals    = "the server lost its connection while counting segment members"
+	replayedTools     = "a tool batch was lost and sent again"
+	crossSegment      = "a linked card and its call survived in separate segments"
 	databaseRecords   = "the server lost its connection to the database while it stored records"
 	databaseResult    = "the server lost its connection to the database while it stored a result"
 	databaseCommand   = "the server lost its connection to the database while it stored a command"
@@ -63,6 +68,7 @@ var mustHappen = []string{
 	edgeLostRecords, edgeLostResult, edgeLostCommand, edgeLostApproval, killedRecords, killedCommand, killedTurn, killedApproval,
 	halfToEdge, halfFromEdge, commandSlow, commandTwice, commandLate, commandUnknown, optionLate,
 	crashed, crashedInTx, crashedNotSent, crashedNoResult, crashedApproval, stopped, stoppedWaiting,
+	databaseTools, databaseLinks, databaseTotals, replayedTools, crossSegment,
 	databaseRecords, databaseResult, databaseCommand, databaseAnswer, databaseCommit, databaseOption, databaseGone, databaseBroken,
 	pageLost, pageLostAnswer, pageHalf, requestNoAnswer, requestUnknown,
 	refusedFaster, refusedOffline, deletedDuringTurn, deletedWhileAway,
@@ -218,6 +224,22 @@ func aims() []*aim {
 			}
 		}},
 		{what: optionLate, needs: doOption, times: often, set: func(*round) {}}, // see answers
+		{what: databaseTools, needs: doAsk, set: func(r *round) { r.breakAt(1, trap{named: "StoreToolCall"}) }},
+		{what: databaseLinks, needs: doAsk, set: func(r *round) { r.breakAt(1, trap{named: "LinkApproval"}) }},
+		{what: databaseTotals, needs: doAsk, set: func(r *round) { r.breakAt(1, trap{named: "AddToSegment"}) }},
+		{what: replayedTools, needs: doAsk, set: func(r *round) {
+			r.ambush = func(m protocol.CenterToEdge) testutil.SimDelivery {
+				if _, ok := m.(*protocol.RecordsAck); ok {
+					r.mu.Lock()
+					tools := len(r.confirmations) > 0 && r.confirmations[len(r.confirmations)-1].tools
+					r.mu.Unlock()
+					if tools {
+						return testutil.Lost
+					}
+				}
+				return testutil.Delivered
+			}
+		}},
 	}
 }
 
@@ -421,6 +443,12 @@ func (r *round) databaseBroke(t trap) {
 		r.happened(databaseCommit)
 	}
 	switch t.named {
+	case "StoreToolCall":
+		r.happened(databaseTools)
+	case "LinkApproval":
+		r.happened(databaseLinks)
+	case "AddToSegment":
+		r.happened(databaseTotals)
 	case "SetLastSeq":
 		r.happened(databaseRecords)
 	case "FinishCommand":

@@ -50,6 +50,7 @@ async function show(
   records: TimelineRecord[],
   lang: 'zh' | 'en' = 'zh',
   outcome: TurnOutcome = { coverage: 'complete' },
+  currentTurn: string | null = null,
 ) {
   const i18n = await createI18n(lang)
   const tree = (
@@ -58,6 +59,7 @@ async function show(
   ) => (
     <I18nextProvider i18n={i18n}>
       <Timeline
+        currentTurn={currentTurn}
         records={rows.map(
           (row) => ({ ...row, recordId: String(row.id), revision: '1' }) satisfies HistoryRecord,
         )}
@@ -496,4 +498,17 @@ it('shows a missing-record warning only for the covered turn', async () => {
   )
   expect(byId(306).getByText('此回合的工具调用记录不完整。')).toBeVisible()
   expect(byId(307).queryByText(/记录不完整/)).toBeNull()
+})
+
+it('shows uncertain coverage immediately, then once with the ending even before the session refresh', async () => {
+  const { rerender, tree, byId } = await show(
+    [agent(1, '继续')],
+    'zh',
+    { coverage: 'incomplete' },
+    't',
+  )
+  expect(screen.getByRole('status')).toHaveTextContent('此回合的工具调用记录不完整。')
+  rerender(tree([agent(1, '继续'), end(2, 'completed')]))
+  expect(screen.getAllByText('此回合的工具调用记录不完整。')).toHaveLength(1)
+  expect(byId(2).getByText('此回合的工具调用记录不完整。')).toBeVisible()
 })

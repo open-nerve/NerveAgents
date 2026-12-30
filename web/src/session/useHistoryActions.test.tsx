@@ -40,6 +40,7 @@ type Target = Pick<
   | 'generation'
   | 'pending'
   | 'pendingRevision'
+  | 'pendingPreview'
   | 'pendingRead'
   | 'pendingIssued'
   | 'currentPendingIssued'
@@ -54,6 +55,7 @@ function view(records = rows()): Target {
     subscribed: true,
     mismatch: false,
     pending: records.filter((row) => row.body.state.status === 'pending'),
+    pendingPreview: new Map(),
     pendingRevision: records.at(-1)!.revision,
     cards: new Map(records.map((row) => [row.body.approvalId, row])),
     pendingRead: 1,

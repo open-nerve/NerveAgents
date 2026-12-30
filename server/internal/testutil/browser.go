@@ -67,11 +67,22 @@ func (b *Browser) Connect() *WebClient {
 // TryConnect is Connect for when the server may not be there, or refuse it.
 func (b *Browser) TryConnect() (*WebClient, error) {
 	b.t.Helper()
+	return b.tryConnect("/ws")
+}
+
+// TryConnectV2 connects the current view over the browser's own network.
+func (b *Browser) TryConnectV2() (*WebClient, error) {
+	b.t.Helper()
+	return b.tryConnect("/ws?view=2")
+}
+
+func (b *Browser) tryConnect(path string) (*WebClient, error) {
+	b.t.Helper()
 	api := b.api()
 	if api == "" {
 		return nil, http.ErrServerClosed
 	}
-	c, _, err := tryDialWeb(b.t, b.client, api+"/ws", b.Header()) //nolint:bodyclose // see dial
+	c, _, err := tryDialWeb(b.t, b.client, api+path, b.Header()) //nolint:bodyclose // see dial
 	return c, err
 }
 

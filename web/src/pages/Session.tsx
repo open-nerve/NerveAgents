@@ -172,8 +172,9 @@ function History({
         <Timeline
           records={view.records}
           turns={view.turns}
-          detail={(row) => (
+          detail={(row, label) => (
             <DetailButton
+              label={label}
               reason={detail.reason(row)}
               open={(button) => {
                 origin.current = { button, segment: row.segmentId, generation: view.generation }

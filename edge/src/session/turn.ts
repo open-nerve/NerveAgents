@@ -94,6 +94,8 @@ export class Turn {
   /** 不再接收新事件。已经入队的前缀仍须写完，随后持久化缺口。 */
   private halted = false
   private incomplete = false
+  private gapQueued = false
+  private gapRecorded = false
   /** 前一条写完才写下一条 */
   private writes: Promise<void> = Promise.resolve()
   private settle: () => void = () => {}
@@ -138,6 +140,8 @@ export class Turn {
         if (message) this.writeMessage(message)
         return
       }
+      case 'tool_gap':
+        return this.queueGap(event.executionId)
       case 'activity':
         return this.recordActivity(event)
       case 'approval_requested':
@@ -281,6 +285,7 @@ export class Turn {
           : change,
       )
       this.queue(() => this.saveChange(change, record), record)
+      if (event.countUncertain && 'row' in change) this.queueGap(event.executionId)
     }
   }
 
@@ -438,11 +443,25 @@ export class Turn {
     return !failure
   }
 
+  private queueGap(executionId: string) {
+    if (executionId !== this.tracking?.executionId || this.gapQueued) return
+    this.gapQueued = true
+    this.queue(() => this.recordGap())
+  }
+
+  /** 撤销冲突行后再写缺口。编号有歧义时仍接收其他调用，真正写盘失败仍须停下。 */
+  private async recordGap() {
+    if (this.gapRecorded || this.abandoned) return
+    this.gapRecorded = await this.storeTracked(
+      this.record({ kind: 'tool_tracking', body: { mode: 'incomplete' } }),
+    )
+  }
+
   private async markIncomplete(reason: Failure) {
     if (this.incomplete || this.abandoned) return
     this.incomplete = this.halted = true
     this.cancel()
-    await this.storeTracked(this.record({ kind: 'tool_tracking', body: { mode: 'incomplete' } }))
+    await this.recordGap()
     if (!this.abandoned) await this.tell(reason)
   }
 

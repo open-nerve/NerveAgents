@@ -145,6 +145,11 @@ export function databases(slot: number) {
   url.password = password
   run('docker', ['exec', db, 'createdb', '-U', 'postgres', name])
   return {
+    // 备份仅在内存里按标记检查，不落文件，失败时不传递原文或参数。
+    hasInDump(markers: string[]) {
+      const dump = run('docker', ['exec', db, 'pg_dump', '-U', 'postgres', '--data-only', name])
+      return markers.map((m) => dump.includes(m))
+    },
     env: { NA_DATABASE_URL: url.href, NA_REDIS_URL: `redis://${host}:${redis}/${slot}` },
     async close() {
       run('docker', ['exec', db, 'dropdb', '-U', 'postgres', '--force', name])

@@ -68,7 +68,7 @@ async function enroll(page: Page, center: Center, agent: Agent, home: string) {
   })
 }
 
-async function startSession(page: Page, project: string) {
+export async function startSession(page: Page, project: string) {
   await visible(page, '机器已接入')
   await button(page, '完成').click()
   await visible(page, '在线')
@@ -109,6 +109,27 @@ async function checkApproval(page: Page, project: string) {
   expect(await shown(project), 'the approval shows the working directory').toBe(true)
 }
 
+export async function raceAnswer(first: Page, other: Page) {
+  // 两页都先点击，验证同一张卡只有一个决定下发给 Edge。
+  const answer = '**/approvals/*/answer*'
+  const clicks = [first, other]
+  let releaseBoth!: () => void
+  const both = new Promise<void>((ready) => (releaseBoth = ready))
+  let count = 0
+  for (const tab of clicks)
+    await tab.route(answer, async (route) => {
+      if (++count === 2) releaseBoth()
+      await both
+      await route.continue()
+    })
+  const responses = Promise.all(clicks.map((tab) => tab.waitForResponse(answer)))
+  await Promise.all(clicks.map((tab) => tab.getByRole('button', { name: /允许一次/ }).click()))
+  const codes = (await responses).map((r) => r.status())
+  expect(codes.filter((code) => code >= 200 && code < 300)).toHaveLength(1)
+  expect(codes).toContain(409)
+  expect(count).toBe(2)
+}
+
 async function approve(
   first: Page,
   other: Page,
@@ -120,10 +141,9 @@ async function approve(
   await visible(other, progress)
   await expect(other.locator('.na-tool-status')).toHaveText('运行中')
   await expect(other.locator('.activity')).not.toContainText(tool)
-  expect(link.passed('edge', 'hello')[0]).toMatchObject({
-    protocolVersion: 2,
-    edgeVersion: '0.1.1',
-  })
+  const hello = link.passed('edge', 'hello')[0]
+  expect(hello?.protocolVersion).toBe(2)
+  expect(hello?.edgeVersion).toBe('0.1.1')
   await release(agent, 'ask')
   const allow = other.getByRole('button', { name: /允许一次/ })
   await expect(allow).toBeEnabled()
@@ -137,24 +157,7 @@ async function approve(
   }
   await checkApproval(other, project)
   if (loseAck) {
-    // 两页都先点击，验证同一张卡只有一个决定下发给 Edge。
-    const answer = '**/approvals/*/answer*'
-    const clicks = [first, other]
-    let releaseBoth!: () => void
-    const both = new Promise<void>((ready) => (releaseBoth = ready))
-    let count = 0
-    for (const tab of clicks)
-      await tab.route(answer, async (route) => {
-        if (++count === 2) releaseBoth()
-        await both
-        await route.continue()
-      })
-    const responses = Promise.all(clicks.map((tab) => tab.waitForResponse(answer)))
-    await Promise.all(clicks.map((tab) => tab.getByRole('button', { name: /允许一次/ }).click()))
-    const codes = (await responses).map((r) => r.status())
-    expect(codes.filter((code) => code >= 200 && code < 300)).toHaveLength(1)
-    expect(codes).toContain(409)
-    expect(count).toBe(2)
+    await raceAnswer(first, other)
   } else await allow.click()
   await expect(other.getByRole('heading', { name: '已回答', exact: true })).toBeVisible()
   await expect(allow).toHaveCount(0)
@@ -309,8 +312,23 @@ async function checkAgent(agent: Agent, project: string) {
   ).toEqual([{ outcome: { outcome: 'selected', optionId: 'yes' } }])
 }
 
-export async function journey(path: string, fault: 'offline' | 'lost-ack') {
-  const loseAck = fault === 'lost-ack'
+interface Workbench {
+  page: Page
+  center: Center
+  agent: Agent
+  edge: Edge
+  link: Proxy
+  login(): Promise<Page>
+  stop(): Promise<void>
+  project: string
+  home: string
+}
+
+export async function workbench(
+  path: string,
+  scenario: (project: string) => Record<string, Step[]>,
+  use: (w: Workbench) => Promise<void>,
+) {
   const clean: (() => Promise<void>)[] = []
   const issues: unknown[] = []
   // 浏览器运行器被终止时不会等待异步清理。只清理本例新建的两个目录。
@@ -332,7 +350,7 @@ export async function journey(path: string, fault: 'offline' | 'lost-ack') {
     const home = await mkdtemp(join(tmpdir(), 'nerveagents-browser-'))
     const project = join(home, '测试 项目')
     privateDir(home, () => rm(home, { recursive: true, force: true }))
-    const agent = await fakeAgent({ byPrompt: { [prompt]: steps(project) } })
+    const agent = await fakeAgent({ byPrompt: scenario(project) })
     privateDir(agent.dir, agent.cleanup)
     async function login() {
       // Docker 变更网卡时 Chromium 可能在首个 GET 收到响应前转到内部错误页。
@@ -365,46 +383,19 @@ export async function journey(path: string, fault: 'offline' | 'lost-ack') {
       await edge.stop()
     }
     clean.push(stop)
-    await test.step('创建项目、选模型和强度、派活', async () => {
-      await startSession(page, project)
-      const input = page.getByRole('textbox', { name: '消息', exact: true })
-      await input.fill(prompt)
-      if (loseAck) link.repeatPrompt()
-      await input.press('Enter')
-      await visible(page, progress)
-    })
-    const other = await test.step('第二台电脑独立登录、观察和审批', async () => {
-      const other = await login()
-      await other.goto(page.url())
-      await approve(page, other, link, agent, loseAck, project)
-      return other
-    })
-    await test.step('让机器断网，等任务完成再恢复', () =>
-      disconnect(page, agent, link, loseAck, edge))
-    await test.step('核对两份历史和实际执行次数，停机后重新打开', async () => {
-      const before = await checkHistory(page, center, project)
-      expect(await checkHistory(other, center, project)).toEqual(before)
-      await stop()
-      clean.splice(clean.indexOf(stop), 1)
-      await visible(page, '机器离线，状态未知')
-      // 机器离线时也能从中心读历史。首个历史请求在浏览器端遇到一次断网。
-      let failedRead = false
-      if (loseAck)
-        await other.route(
-          '**/api/sessions/*/records?view=2*',
-          async (route) => {
-            failedRead = true
-            await route.abort('internetdisconnected')
-          },
-          { times: 1 },
-        )
-      await other.reload()
-      await visible(other, '机器离线，状态未知')
-      expect(await checkHistory(other, center, project)).toEqual(before)
-      expect(failedRead).toBe(loseAck)
-      await checkAgent(agent, project)
-      expect(link.waiting()).toEqual([])
-      expect(link.ends).toEqual([])
+    await use({
+      center,
+      page,
+      login,
+      link,
+      agent,
+      home,
+      project,
+      stop: async () => {
+        await stop()
+        clean.splice(clean.indexOf(stop), 1)
+      },
+      edge,
     })
   } catch (error) {
     issues.unshift(error)
@@ -413,4 +404,54 @@ export async function journey(path: string, fault: 'offline' | 'lost-ack') {
   }
   if (issues.length === 1) throw issues[0]
   if (issues.length) throw new AggregateError(issues, 'browser, proxy or cleanup failed')
+}
+
+export async function journey(path: string, fault: 'offline' | 'lost-ack') {
+  const loseAck = fault === 'lost-ack'
+  await workbench(
+    path,
+    (project) => ({ [prompt]: steps(project) }),
+    async ({ center, page, login, link, agent, project, stop, edge }) => {
+      await test.step('创建项目、选模型和强度、派活', async () => {
+        await startSession(page, project)
+        const input = page.getByRole('textbox', { name: '消息', exact: true })
+        await input.fill(prompt)
+        if (loseAck) link.repeatPrompt()
+        await input.press('Enter')
+        await visible(page, progress)
+      })
+      const other = await test.step('第二台电脑独立登录、观察和审批', async () => {
+        const other = await login()
+        await other.goto(page.url())
+        await approve(page, other, link, agent, loseAck, project)
+        return other
+      })
+      await test.step('让机器断网，等任务完成再恢复', () =>
+        disconnect(page, agent, link, loseAck, edge))
+      await test.step('核对两份历史和实际执行次数，停机后重新打开', async () => {
+        const before = await checkHistory(page, center, project)
+        expect(await checkHistory(other, center, project)).toEqual(before)
+        await stop()
+        await visible(page, '机器离线，状态未知')
+        // 机器离线时也能从中心读历史。首个历史请求在浏览器端遇到一次断网。
+        let failedRead = false
+        if (loseAck)
+          await other.route(
+            '**/api/sessions/*/records?view=2*',
+            async (route) => {
+              failedRead = true
+              await route.abort('internetdisconnected')
+            },
+            { times: 1 },
+          )
+        await other.reload()
+        await visible(other, '机器离线，状态未知')
+        expect(await checkHistory(other, center, project)).toEqual(before)
+        expect(failedRead).toBe(loseAck)
+        await checkAgent(agent, project)
+        expect(link.waiting()).toEqual([])
+        expect(link.ends).toEqual([])
+      })
+    },
+  )
 }

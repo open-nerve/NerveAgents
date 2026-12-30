@@ -126,7 +126,7 @@ it('只有发起页点击后才读取，不预取、不保存，机器离线后�
     const socket = connections.at(-1)!
     act(() => socket.push({ ...version, type: 'subscribed', session }))
     fireEvent.click(await page.findByRole('button', { name: '1 次工具调用' }))
-    const button = await page.findByRole('button', { name: '查看详情' })
+    const button = await page.findByRole('button', { name: /^查看详情.*执行命令.*成功/ })
     fireEvent.mouseOver(button)
     return { page, button, socket }
   }
@@ -149,7 +149,7 @@ it('只有发起页点击后才读取，不预取、不保存，机器离线后�
   expect(a.page.queryByText('EXCLUSIVE_IN_MEMORY')).toBeNull()
   await a.page.findByText(/机器离线，恢复连接/)
   act(() => a.socket.push({ type: 'machine', machine }))
-  await a.page.findByRole('button', { name: '查看详情' })
+  await a.page.findByRole('button', { name: /^查看详情.*执行命令.*成功/ })
   expect(requests).toHaveLength(2)
   expect(location.href).not.toContain('EXCLUSIVE_IN_MEMORY')
   for (const spy of [storage, errors, log])

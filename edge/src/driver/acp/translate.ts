@@ -6,6 +6,7 @@ import { RequestError } from '@agentclientprotocol/sdk'
 import type { ApprovalDetail, ApprovalOption, Usage } from '@nerveagents/protocol'
 import { segmentId } from '../segments.js'
 import type { DriverEvent, ToolActivity } from '../types.js'
+import { systemEvent } from './tool-summary.js'
 import { ToolTracker, type ToolScope } from './tool-tracker.js'
 import { isRecord } from './wire.js'
 export { isRecord } from './wire.js'
@@ -424,13 +425,31 @@ export class Translator {
     return [{ type: 'message_done', messageId: id }]
   }
 
+  private uncertainExecution?: string
+
+  /** 丢失阶段边界也可能挡住真实开始通知。只报一次，不切开正在写的正文。 */
+  toolGap(update: unknown): DriverEvent[] {
+    const { executionId, replayed } = this.scope
+    if (
+      replayed ||
+      this.uncertainExecution === executionId ||
+      !isRecord(update) ||
+      typeof update.toolCallId !== 'string' ||
+      systemEvent(update.toolCallId, update)
+    )
+      return []
+    this.uncertainExecution = executionId
+    return [{ type: 'tool_gap', executionId }]
+  }
+
   private tool(update: Record<string, unknown>): DriverEvent[] {
     const toolCallId = text(update.toolCallId)
     if (!toolCallId) return []
-    const { events, approval } = this.tracker.observe(this.scope, update)
+    const { events, approval, uncertain } = this.tracker.observe(this.scope, update)
     if (approval === 'keep') this.tools.set(toolCallId, merge(this.tools.get(toolCallId), update))
     if (approval === 'keep' && !events.length) this.progress?.(update)
     if (approval === 'drop') this.tools.delete(toolCallId)
+    if (uncertain) return [...events, ...this.toolGap(update)]
     return events.some((e) => e.first) ? [...this.endMessage(), ...events] : events
   }
 }

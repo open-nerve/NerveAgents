@@ -93,6 +93,7 @@
     "incomplete": "Some tool calls are missing from this turn.",
     "legacy": "Tool calls were not recorded for this turn.",
     "loading": "Loading tool calls…",
+    "checking": "Checking approval status…",
     "more": "Show more approval links"
   }
 }

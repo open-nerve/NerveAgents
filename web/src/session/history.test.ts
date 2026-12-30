@@ -616,6 +616,212 @@ it.each(['同号换库', '同代断线', '修订倒退'])(
   },
 )
 
+it('同一段持续追加时，慢网先展示已读成员和只读待办，不用旧页解锁或倒退统计', async () => {
+  const { center, read } = harness()
+  const waves = Array.from({ length: 4 }, () => ({ hold: gate(), reads: 0 }))
+  center.intercept = async (url, value) => {
+    const { view, epoch, revision } = value as HistoryPage
+    const head = { view, epoch, revision }
+    const index = Number(revision) - 8
+    const wave = waves[index]!
+    const card: ApprovalRow = {
+      ...cards(8)[1]!,
+      ...(index === 3 && { revision, answerCommandId: 'busy' }),
+    }
+    const items: SegmentMember[] = [
+      tool(10, 'running', 8),
+      card,
+      ...Array.from({ length: index }, (_, i) => tool(14 + i, 'succeeded', 8)),
+    ]
+    const section = segment(10)
+    section.revision = revision
+    section.body = {
+      ...section.body,
+      lastRecordId: items.at(-1)!.recordId,
+      calls: index + 1,
+      succeeded: index,
+      approvals: 1,
+      pending: 1,
+      unknown: 0,
+      cancelled: 0,
+      refused: 0,
+    }
+    if (url.pathname.endsWith('/changes')) return { ...head, upper: revision, changes: [section] }
+    if (url.pathname.endsWith('/pending') || url.pathname.includes('/segments/10/')) {
+      wave.reads++
+      await wave.hold.wait
+      return url.pathname.endsWith('/pending')
+        ? { ...head, ...page([card]) }
+        : { ...head, ...page(items), segment: section }
+    }
+    return { ...head, ...page([section]), segments: [], turns: coverage(8) }
+  }
+  center.subscribe()
+  await until(() => read().confirmed === '8')
+  const open = read().loadMembers('10')
+  for (let n = 0; n < waves.length - 1; n++) {
+    await until(() => waves[n]!.reads === 2)
+    center.revision++
+    center.hint()
+    await until(() => read().confirmed === String(center.revision))
+    waves[n]!.hold.release()
+    await until(() => waves[n + 1]!.reads === 2)
+    expect(summary(read(), '10').body.calls).toBe(n + 2)
+    expect(read().members.get('10')?.records).toHaveLength(n + 2)
+    expect(read().members.get('10')).toMatchObject({ loading: true, revision: String(n + 8) })
+    expect(read().pendingPreview.get('first')?.recordId).toBe('13')
+    expect(read().pendingRevision).toBeUndefined()
+    expect(read().pending).toEqual([])
+  }
+  waves.at(-1)!.hold.release()
+  await open
+  await until(() => read().pendingRevision === '11')
+  expect(read().pendingPreview.size).toBe(0)
+  expect(read().pending[0]?.answerCommandId).toBe('busy')
+  expect(read().members.get('10')).toMatchObject({ loading: false, revision: '11' })
+  expect(read().members.get('10')?.records[1]).toBe(read().pending[0])
+})
+
+it.each(['占用', '失效', '移出待办', '释放', '主表迟到时释放'])(
+  '慢网追赶时收到较新卡片的%s证据，旧窗口不能让用户重复答复',
+  async (state) => {
+    const { center, read, socket } = harness()
+    const slow = gate(),
+      fresh = gate()
+    const release = state.endsWith('释放')
+    const expanded = state === '失效' || release
+    const gone = state === '失效' || state === '移出待办'
+    center.intercept = async (url, value) => {
+      const { view, epoch, revision } = value as HistoryPage
+      const n = Number(revision)
+      const head = { view, epoch, revision }
+      const section = segment(10, n)
+      if (url.pathname.endsWith('/changes')) {
+        if (n === 10 && state === '主表迟到时释放') await fresh.wait
+        return { ...head, upper: revision, changes: [section] }
+      }
+      const [, first, target] = cards(8)
+      const changed: ApprovalRow = {
+        ...first!,
+        revision: n === 8 ? '8' : '9',
+        ...((n === 8 ? release : state === '占用') && { answerCommandId: 'busy' }),
+        ...(gone && n > 8 && { body: { ...first!.body, state: { status: 'expired' } } }),
+      }
+      if (n === 9) await slow.wait
+      if (n === 10) await fresh.wait
+      if (url.pathname.endsWith('/pending'))
+        return { ...head, ...page(gone && n > 8 ? [target!] : [changed, target!]) }
+      if (url.pathname.includes('/segments/10/')) {
+        const entries = members(10, 8).map((r) => (r.recordId === changed.recordId ? changed : r))
+        return { ...head, ...page(entries), segment: section }
+      }
+      return value
+    }
+    center.subscribe()
+    await until(() => read().confirmed === '8' && read().pendingRevision === '8')
+    if (expanded) await read().loadMembers('10')
+    for (const rev of [9, 10]) {
+      center.revision = rev
+      center.hint()
+      if (rev !== 10 || state !== '主表迟到时释放')
+        await until(() => read().confirmed === String(rev))
+    }
+    slow.release()
+    await until(
+      () => read().pendingIssued === 3 && (!expanded || read().members.get('10')?.revision === '9'),
+    )
+    const { result, rerender, unmount } = renderHook(() =>
+      useActions({
+        history: read(),
+        online: true,
+        session,
+        socket,
+        refresh: read().refresh,
+        applyOptions: read().applyOptions,
+      }),
+    )
+    expect(result.current.canAnswer('target')).toBe(true)
+    expect(result.current.canAnswer('first')).toBe(false)
+    await act(async () => result.current.answer('first', 'yes'))
+    expect(vi.mocked(api.request).mock.calls.some(([method]) => method === 'POST')).toBe(false)
+    expect(read().pendingRevision).toBe('8')
+    if (state === '失效') expect(read().cards.get('first')?.body.state.status).toBe('expired')
+    else if (state === '移出待办') expect(read().pendingPreview.has('first')).toBe(true)
+    else expect(read().cards.get('first')?.answerCommandId).toBe('busy')
+    fresh.release()
+    await until(() => read().pendingRevision === '10')
+    rerender()
+    expect(result.current.canAnswer('first')).toBe(release)
+    expect(read().pendingPreview.size).toBe(0)
+    unmount()
+  },
+)
+
+it('成员不断追新时，页外定位在下一次读取优先取目标，首个可靠窗口到达即可聚焦', async () => {
+  const { center, read } = harness()
+  const reads: (string | null)[] = []
+  const waits = [gate(), gate(), gate()]
+  center.intercept = async (url, value) => {
+    const { revision } = value as HistoryPage
+    const section = { ...segment(10), revision }
+    if (url.pathname.endsWith('/changes'))
+      return { view: 2, epoch: center.epoch, revision, upper: revision, changes: [section] }
+    if (url.pathname.endsWith('/pending') && Number(revision) > 8) {
+      const result = value as PendingPage
+      const card = result.records.find((r) => r.recordId === '13')
+      if (card) {
+        card.answerCommandId = 'busy'
+        card.revision = '9'
+      }
+    }
+    if (!url.pathname.includes('/segments/')) return value
+    const around = url.searchParams.get('around')
+    const wait = waits[reads.length]!
+    reads.push(around)
+    await wait.wait
+    const rows = members(10, 8)
+    const window = around
+      ? page(
+          rows.filter((r) => Number(r.recordId) >= 250),
+          true,
+        )
+      : page(rows.slice(0, 200), false, true)
+    return { ...(value as SegmentPage), ...window, segment: section }
+  }
+  center.subscribe()
+  await until(() => read().confirmed === '8')
+  const open = read().loadMembers('10')
+  await until(() => reads.length === 1)
+  let focused = false
+  const locate = read()
+    .locate('250', '10')
+    .then(() => (focused = true))
+  for (let n = 0; n < 2; n++) {
+    center.revision++
+    center.hint()
+    await until(
+      () =>
+        read().confirmed === String(center.revision) && read().pendingRevision === read().confirmed,
+    )
+    waits[n]!.release()
+    await until(() => reads.length === n + 2)
+    expect(reads[n + 1]).toBe('250')
+    if (n === 0) {
+      const row = read()
+        .members.get('10')
+        ?.records.find((r) => r.recordId === '13')
+      expect(row).toMatchObject({ answerCommandId: 'busy', revision: '9' })
+    }
+  }
+  expect(focused).toBe(true)
+  expect(read().members.get('10')?.records[0]?.recordId).toBe('250')
+  expect(read().members.get('10')?.loading).toBe(true)
+  waits[2]!.release()
+  await Promise.all([open, locate])
+  await until(() => read().members.get('10')?.revision === '10')
+  expect(read().members.get('10')?.loading).toBe(false)
+})
+
 it('待办第 2 页失败时保留原集合，主动刷新要等新发出的读取完成', async () => {
   const { center, read } = harness()
   center.subscribe()

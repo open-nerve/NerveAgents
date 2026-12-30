@@ -40,6 +40,10 @@ async function point(from, to) {
     const { state } = JSON.parse(await fs.readFile(from, 'utf8'))
     if (state.work?.adding) {
       if (state.work.adding.kind === 'turn_end') {
+        if (cut === 'full') {
+          writeFileSync(join(home, '.full'), 'turn_end')
+          throw Object.assign(new Error('test capacity reached'), { code: 'ENOSPC' })
+        }
         ending = state.work.adding.seq
         reached('end', 'before')
       }

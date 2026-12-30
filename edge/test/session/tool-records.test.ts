@@ -431,6 +431,55 @@ describe('tracking failures', () => {
     expect(attempts[1]).toEqual(attempts[0])
   })
 
+  it('retains the first 128 full calls but never exposes a late approval across a write gap', async () => {
+    const release = gate()
+    const { turn, driver, records } = await setup((r) =>
+      r.kind === 'tool_call' ? release.opened : undefined,
+    )
+    for (let i = 0; i < 128; i++) {
+      turn.handle(call('pair' + i))
+      turn.handle(call('pair' + i, 'succeeded'))
+    }
+    expect(driver.cancel).not.toHaveBeenCalled()
+    turn.handle(call('overflow'))
+    turn.handle(ask('late', 'overflow'))
+    turn.handle({ type: 'turn_end', reason: 'cancelled' })
+    release.open()
+    await turn.settled
+    expect(driver.cancel).toHaveBeenCalledTimes(1)
+    expect(driver.answerApproval).not.toHaveBeenCalled()
+    const rows = records()
+    expect(rows.slice(0, 256).map((r) => r.kind)).toEqual(
+      Array.from({ length: 128 }, () => ['tool_call', 'tool_update']).flat(),
+    )
+    expect(rows.slice(256)).toMatchObject([
+      { kind: 'tool_tracking', body: { mode: 'incomplete' } },
+      { kind: 'notice' },
+      { kind: 'turn_end', body: { reason: 'cancelled' } },
+    ])
+  })
+
+  it('a count gap is scoped, does not stop work, and never masks a subsequent storage failure', async () => {
+    const { turn, records, driver } = await setup()
+    turn.handle({ type: 'tool_gap', executionId: 'older' })
+    turn.handle(call('one'))
+    turn.handle({ type: 'tool_gap', executionId: 'execution' })
+    turn.handle({ type: 'tool_gap', executionId: 'execution' })
+    turn.handle(call('one', 'succeeded'))
+    expect(driver.cancel).not.toHaveBeenCalled()
+    turn.recordingFailed()
+    expect(driver.cancel).toHaveBeenCalledTimes(1)
+    turn.handle({ type: 'turn_end', reason: 'cancelled' })
+    await turn.settled
+    expect(records().map((r) => r.kind)).toEqual([
+      'tool_call',
+      'tool_tracking',
+      'tool_update',
+      'notice',
+      'turn_end',
+    ])
+  })
+
   it('bounds the write backlog and emits one durable gap before the ending', async () => {
     const release = gate()
     const { turn, driver, records } = await setup((r) =>

@@ -1,3 +1,14 @@
+.na-detail > .na-detail-read {
+  position: absolute;
+  clip-path: inset(50%);
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+}
+.na-detail button[aria-disabled='true'] {
+  opacity: 0.6;
+  cursor: wait;
+}
 .na-detail-open,
 .na-detail-refresh,
 .na-detail-reading {

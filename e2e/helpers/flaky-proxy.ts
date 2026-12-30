@@ -1,4 +1,5 @@
 // 夹在边缘程序和中心之间：照原样转发，记下经过了什么，在指定的消息那里断开
+import { createHash } from 'node:crypto'
 import { createServer, type IncomingMessage } from 'node:http'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
@@ -12,7 +13,57 @@ type MessageFrom<F extends From> = F extends 'edge' ? EdgeToCenter : CenterToEdg
 type TypeFrom<F extends From> = MessageFrom<F>['type']
 type Upload = Extract<EdgeToCenter, { type: 'records' | 'command_result' | 'commands_state' }>
 
+// 回看详情和原始引用都不能进代理的历史。只有转发和指定故障回调临时接触原包。
+type Stored<T> = T extends {
+  type: 'tool_detail_read' | 'tool_detail_result' | 'tool_detail_cancel'
+}
+  ? Pick<T, Extract<keyof T, 'type' | 'requestId' | 'ok' | 'reason'>> & { bytes: number }
+  : T extends { type: 'hello' }
+    ? {
+        type: 'hello'
+        protocolVersion: number
+        edgeVersion: string
+        machineId: string
+        matches(value: string): boolean
+      }
+    : T
+
+// 即使整个握手断言失败也不能把凭证带到错误报告。只在内存中比较摘要。
+const digest = (value: string) => createHash('sha256').update(value).digest()
+const compare = (hash: Buffer) => (value: string) => hash.equals(digest(value))
+
+type Log = Stored<CenterToEdge | EdgeToCenter>
+function entry(message: CenterToEdge | EdgeToCenter, text: string): Log {
+  const { type } = message
+  if (type === 'hello') {
+    const { machineId, protocolVersion, edgeVersion } = message
+    return {
+      type,
+      machineId,
+      protocolVersion,
+      edgeVersion,
+      matches: compare(digest(message.credential)),
+    }
+  }
+  if (type === 'tool_detail_read' || type === 'tool_detail_cancel')
+    return { type, requestId: message.requestId, bytes: Buffer.byteLength(text) }
+  if (type === 'tool_detail_result') {
+    const { requestId, ok, reason } = message
+    return { type, requestId, ok, ...(reason && { reason }), bytes: Buffer.byteLength(text) }
+  }
+  return message
+}
+
+type Transfer = {
+  line: number
+  sessionId: string
+  type: 'records' | 'records_ack'
+  through: number
+}
+
 export interface Proxy {
+  /** 仅记每条物理连接上的批尾与确认，断线前未确认的批次不挪到下一条连接。 */
+  readonly transfers: readonly Transfer[]
   /** 边缘程序的 `serverUrl` */
   url: string
   /** 断开，之后也连不上，直到 `restore` */
@@ -29,6 +80,12 @@ export interface Proxy {
   repeatNext(from: 'edge', type: TypeFrom<'edge'>, before?: TypeFrom<'center'>): void
   /** 下一次派活的结果即将发往中心时，把这条派活指令再发一次 */
   repeatPrompt(): void
+  /** 旧连接的回执迟到，在新连接的同类回执前补送。 */
+  replayBeforeNext(
+    message: Extract<EdgeToCenter | CenterToEdge, { type: 'records_ack' | 'command_result' }>,
+  ): void
+  /** 损坏下一批的首条后立刻补送余下的高序号记录，返回被损坏的物理连接编号。 */
+  damageNextBatch(): Promise<number>
   /** 下一条这种消息改过再送 */
   changeNext<F extends From, T extends TypeFrom<F>>(
     from: F,
@@ -36,10 +93,7 @@ export interface Proxy {
     change: (message: Extract<MessageFrom<F>, { type: T }>) => object,
   ): void
   /** 交出去了的这种消息，按先后 */
-  passed<F extends From, T extends TypeFrom<F>>(
-    from: F,
-    type: T,
-  ): Extract<MessageFrom<F>, { type: T }>[]
+  passed<F extends From, T extends TypeFrom<F>>(from: F, type: T): Extract<Log, { type: T }>[]
   /** 记录、指令结果和对账的先后，不含握手 */
   readonly uploads: readonly Upload[]
   /** 这一边要停了：到 `back` 之前，断开是应该的。停的是中心的话，连不上也是 */
@@ -59,7 +113,7 @@ interface Rule {
   from: From
   type: string
   match?(message: CenterToEdge | EdgeToCenter): boolean
-  before?(to: WebSocket): boolean | void
+  before?(to: WebSocket, message: CenterToEdge | EdgeToCenter, line: number): boolean | void
   after?(pair: Pair, to: WebSocket, text: string, message: CenterToEdge | EdgeToCenter): void
   /** 真正送出去的 */
   change?(message: object): object
@@ -67,6 +121,7 @@ interface Rule {
 
 /** 一条连接的两头 */
 interface Pair {
+  line: number
   edge: WebSocket
   center: WebSocket
   /** 正要断开：后面的都不再传，对方答了我们的 ping 就叫它 */
@@ -97,8 +152,10 @@ function soon(what: string, start: (done: () => void) => void): Promise<void> {
 
 /** `fault` 在经过的消息不合定义时叫到 */
 export async function startProxy(centerUrl: string, fault: (error: Error) => void): Promise<Proxy> {
+  const transfers: Transfer[] = []
+  let line = 0
   const lines: string[] = []
-  const messages: Record<From, (EdgeToCenter | CenterToEdge)[]> = { edge: [], center: [] }
+  const messages: Record<From, Log[]> = { edge: [], center: [] }
   const rules: Rule[] = []
   const pairs = new Set<Pair>()
   const ends: string[] = []
@@ -136,7 +193,7 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
     center.on('open', () => {
       if (state === 'cut') return void socket.destroy()
       sockets.handleUpgrade(request, socket, head, (edge) =>
-        join({ edge, center, excused: away.size > 0 ? 'new' : false }),
+        join({ line: ++line, edge, center, excused: away.size > 0 ? 'new' : false }),
       )
     })
   }
@@ -186,9 +243,17 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
     )
     const [rule] = at < 0 ? [] : rules.splice(at, 1)
     const to = pair[opposite[from]]
-    if (rule?.before?.(to) === false) return note(`${arrow(from)}  ${type}, not delivered`)
+    if (rule?.before?.(to, message, pair.line) === false)
+      return note(`${arrow(from)}  ${type}, not delivered`)
     note(`${arrow(from)}  ${type}`)
-    messages[from].push(message)
+    if (type === 'records' || type === 'records_ack')
+      transfers.push({
+        line: pair.line,
+        type,
+        sessionId: message.sessionId,
+        through: type === 'records' ? message.records.at(-1)!.seq : message.ackedSeq,
+      })
+    messages[from].push(entry(message, text))
     to.send(rule?.change ? JSON.stringify(rule.change(message)) : text)
     rule?.after?.(pair, to, text, message)
   }
@@ -262,6 +327,18 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
         },
       })
     },
+    replayBeforeNext(message) {
+      const type = message.type
+      const from = type === 'records_ack' ? 'center' : 'edge'
+      rules.push({
+        from,
+        type,
+        before(to) {
+          note(`${arrow(from)}  ${type}, delayed`)
+          to.send(JSON.stringify(message))
+        },
+      })
+    },
     repeatPrompt() {
       rules.push({
         from: 'center',
@@ -281,10 +358,30 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
         },
       })
     },
+    async damageNextBatch() {
+      let damaged = 0
+      await soon('records from the edge', (done) =>
+        rules.push({
+          from: 'edge',
+          type: 'records',
+          before(to, message, line) {
+            if (message.type !== 'records' || message.records.length < 2)
+              return fault(new Error('expected multiple records after the cut'))
+            damaged = line
+            to.send(JSON.stringify({ ...message, records: [{ seq: message.records[0]!.seq }] }))
+            to.send(JSON.stringify({ ...message, records: message.records.slice(1) }))
+            note('bad first record, then the rest')
+            done()
+            return false
+          },
+        }),
+      )
+      return damaged
+    },
     changeNext: (from, type, change) =>
       void rules.push({ from, type, change: change as (message: object) => object }),
     passed: <F extends From, T extends TypeFrom<F>>(from: F, type: T) =>
-      messages[from].filter((m): m is Extract<MessageFrom<F>, { type: T }> => m.type === type),
+      messages[from].filter((m): m is Extract<Log, { type: T }> => m.type === type),
     get uploads() {
       return messages.edge.filter(
         (m): m is Upload =>
@@ -311,6 +408,7 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
         }
       }
     },
+    transfers,
     ends,
     waiting: () => rules.map(({ from, type }) => `${type} from the ${from}`),
     trace: () => lines.join('\n'),

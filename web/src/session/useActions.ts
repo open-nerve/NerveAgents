@@ -14,6 +14,7 @@ type ActionHistory = Pick<
   | 'subscribed'
   | 'mismatch'
   | 'pendingRevision'
+  | 'pendingPreview'
   | 'currentPendingIssued'
   | 'pendingRead'
   | 'cards'
@@ -88,6 +89,7 @@ function canAnswer(ctx: Context, snapshot: Snapshot, id: string) {
   return (
     !!row &&
     !!h.pendingRevision &&
+    !h.pendingPreview.has(id) &&
     new Set(row.body.options.map((o) => o.optionId)).size === row.body.options.length &&
     !row.answerCommandId &&
     row.body.state.status === 'pending' &&

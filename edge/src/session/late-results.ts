@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto'
-import type { ToolUpdateRecord } from '@nerveagents/protocol'
+import type { ToolTrackingRecord, ToolUpdateRecord } from '@nerveagents/protocol'
 import type { ToolActivity } from '../driver/types.js'
 import type { Clock } from '../clock.js'
 import { codeOf } from '../errors.js'
 import type { Logger } from '../log.js'
 import { RETRY_MS, type RecordSink } from './turn.js'
 
-type Previous = Pick<ToolActivity, 'summary' | 'executionId' | 'ref'> & { turnId: string }
-type Update = Omit<ToolUpdateRecord, 'seq'>
+type Previous = Pick<ToolActivity, 'summary' | 'executionId' | 'ref'> & {
+  turnId: string
+  gapQueued?: true
+}
+type Update = Omit<ToolUpdateRecord, 'seq'> | Omit<ToolTrackingRecord, 'seq'>
 const LIMIT = 1024
 const terminal = (s: string) => s === 'succeeded' || s === 'failed' || s === 'cancelled'
 
@@ -65,6 +68,17 @@ export class LateResults {
       eventId: randomUUID(),
       body: { callKey, ref: old.ref, summary: old.summary },
     })
+    if (conflict && event.countUncertain && !old.gapQueued) {
+      // 同回合余下的引用共用一个缺口。跟随迟到窗口淘汰，不另存回合清单。
+      for (const row of this.rows.values()) if (row.turnId === old.turnId) row.gapQueued = true
+      this.queue.push({
+        kind: 'tool_tracking',
+        turnId: old.turnId,
+        at: new Date(this.deps.clock.now()).toISOString(),
+        eventId: randomUUID(),
+        body: { mode: 'incomplete' },
+      })
+    }
     this.drain()
   }
 

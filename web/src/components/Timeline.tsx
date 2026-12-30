@@ -25,7 +25,7 @@ interface TimelineProps {
   history?: SegmentView
   online?: boolean
   canAnswer?(id: string): boolean
-  detail?(row: ToolRow): React.ReactNode
+  detail?(row: ToolRow, label: string): React.ReactNode
   messages: { turnId: string; messageId: string; text: string }[]
   currentTurn?: string | null
   disabled: boolean
@@ -242,8 +242,8 @@ export function Timeline({
           online={online}
           ended={ended.has(row.turnId)}
           jump={(loc) => void jump(loc)}
+          detail={(label) => detail?.(row, label)}
         >
-          {detail?.(row)}
           {origin && (
             <button type="button" className="na-tool-link" onClick={() => void jump(origin)}>
               {t('timeline.tools.back')}
@@ -259,13 +259,16 @@ export function Timeline({
         : undefined
       const call = row.call
       const pending = row.body.state.status === 'pending'
+      const checking = pending && history?.pendingPreview.has(approvalId)
       return (
         <div>
+          {checking && <small role="status">{t('timeline.tools.checking')}</small>}
           <ApprovalCard
             body={row.body}
             onAnswer={onAnswer}
             disabled={
               disabled ||
+              checking ||
               (currentTurn !== undefined && row.turnId !== currentTurn) ||
               canAnswer?.(approvalId) === false
             }
@@ -376,6 +379,13 @@ export function Timeline({
           )
         })}
       </ol>
+      {currentTurn &&
+        turns.get(currentTurn)?.body.coverage === 'incomplete' &&
+        !rows.some((row) => row.turnId === currentTurn && row.kind === 'turn_end') && (
+          <p className="na-coverage incomplete" role="status">
+            {t('timeline.tools.incomplete')}
+          </p>
+        )}
     </>
   )
 }

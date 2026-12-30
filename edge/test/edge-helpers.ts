@@ -169,10 +169,18 @@ export function startProgram(
 /** 程序起的进程，刚起来、还什么都没做的也算：它们的环境里都有它的 `home` */
 export async function startedBy(home: string): Promise<string[]> {
   const found: string[] = []
-  for (const pid of (await readdir('/proc')).filter((name) => /^\d+$/.test(name))) {
-    // 别的用户的读不到，正在死的是空的
-    const env = await readFile(`/proc/${pid}/environ`, 'utf8').catch(() => '')
-    if (env.split('\0').includes(`NERVEAGENTS_HOME=${home}`)) found.push(pid)
+  // 多轮并发时，逐个等待数百次 /proc 读取会占满整个清理期限。
+  // 分批读取并立即丢弃环境，只留下本次程序的进程号。
+  const pids = (await readdir('/proc')).filter((name) => /^\d+$/.test(name))
+  const batch = 16
+  for (let i = 0; i < pids.length; i += batch) {
+    const matches = await Promise.all(
+      pids.slice(i, i + batch).map(async (pid) => {
+        const env = await readFile(`/proc/${pid}/environ`, 'utf8').catch(() => '')
+        return env.split('\0').includes(`NERVEAGENTS_HOME=${home}`) ? pid : undefined
+      }),
+    )
+    for (const pid of matches) if (pid) found.push(pid)
   }
   return found
 }
@@ -186,7 +194,7 @@ export async function endPrograms(ended = programs.splice(0)): Promise<void> {
     child.kill('SIGKILL')
     await exited
   }
-  for (const { home } of ended) {
+  for (const home of new Set(ended.map((program) => program.home))) {
     await vi.waitFor(async () => expect(await startedBy(home)).toEqual([]), cleaning)
   }
 }

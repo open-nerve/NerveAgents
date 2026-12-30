@@ -17,6 +17,7 @@ export function ActivityLine({
     | 'refreshing'
     | 'error'
     | 'records'
+    | 'turns'
     | 'hasMore'
     | 'gapBefore'
     | 'pending'
@@ -49,10 +50,11 @@ export function ActivityLine({
   // 选项失效、正在提交或 Codex 不可用时，旁边已有原因，不能同时说可以发送。
   if (subscribed && !offline && !turn && !canSend) return null
   const busy = !!turn && !waiting && !offline && subscribed
-  // 上一页可能还有跨段运行的调用。取得本回合起点后才显示总数。
+  // 读到回合起点只能排除漏页，还须确认本回合的调用记录没有已知缺口。
   const complete =
     turn &&
     view.confirmed &&
+    view.turns.get(turn.id)?.body.coverage === 'complete' &&
     !view.gapBefore &&
     (!view.hasMore || view.records.some((r) => r.turnId === turn.id && r.kind === 'user_message'))
   const running =

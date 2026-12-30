@@ -35,7 +35,7 @@ export class ToolRecords {
   private readonly scopes = new Set<string>()
   private readonly awaiting = new Map<string, string[]>()
 
-  constructor(private readonly executionId: string) {}
+  constructor(readonly executionId: string) {}
 
   /** 审批可以先于调用，也可以先答完。只预留关系，不能单凭这张卡创建调用。 */
   associate(approvalId: string, key: string): string | undefined {

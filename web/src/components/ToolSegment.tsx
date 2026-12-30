@@ -91,12 +91,14 @@ export function ToolLine({
   row,
   online,
   jump,
+  detail,
   children,
   ended,
 }: {
   row: ToolRow
   online: boolean
   jump(loc: ApprovalLocation): void
+  detail?(label: string): React.ReactNode
   children?: React.ReactNode
   ended?: boolean
 }) {
@@ -106,24 +108,31 @@ export function ToolLine({
   const active = summary.status === 'pending' || summary.status === 'running'
   const status = active && ended ? 'unknown' : active && !online ? 'stale' : summary.status
   const Icon = icons[status]
+  const action = t(`timeline.tools.action.${summary.action}`)
+  const outcome =
+    (status === 'stale' ? t(`timeline.tools.status.${summary.status}`) + ' · ' : '') +
+    t(`timeline.tools.status.${status}`)
+  const target = summary.path
+    ? visibleText(summary.path)
+    : summary.fileCount !== undefined
+      ? t('timeline.tools.fileCount', { n: summary.fileCount })
+      : undefined
   return (
     <div className="na-tool">
       <div className="na-tool-main">
         <span className={'na-tool-status ' + status}>
           <Icon size={15} aria-hidden className={status === 'running' ? 'spin' : undefined} />
-          {status === 'stale' && t(`timeline.tools.status.${summary.status}`) + ' · '}
-          {t(`timeline.tools.status.${status}`)}
+          {outcome}
         </span>
-        <span>{t(`timeline.tools.action.${summary.action}`)}</span>
+        <span>{action}</span>
         {summary.path ? (
           <bdi>
-            <code>{visibleText(summary.path)}</code>
+            <code>{target}</code>
           </bdi>
         ) : (
-          summary.fileCount !== undefined && (
-            <span>{t('timeline.tools.fileCount', { n: summary.fileCount })}</span>
-          )
+          target && <span>{target}</span>
         )}
+        {detail?.([action, target, outcome].filter(Boolean).join(' · '))}
         {children}
       </div>
       {approvals.length > 0 && (

@@ -49,6 +49,10 @@ type SimEdgeOptions struct {
 	// Plan says how the agent behaves in the turn of a prompt, in place of PlanTurn.
 	Plan func(text string) SimPlan
 
+	// ObserveAck pairs an acknowledgement with the next batch for that
+	// session on this connection, before Receive can lose the answer.
+	ObserveAck func(*protocol.Records, *protocol.RecordsAck)
+
 	// Receive is asked about every message of the server before it is handled. It can wait.
 	Receive func(protocol.CenterToEdge) SimDelivery
 

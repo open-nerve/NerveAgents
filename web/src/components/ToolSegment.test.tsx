@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react'
-import type { SegmentRow, ToolRow, ToolStatus } from '@nerveagents/protocol'
+import type { ApprovalRow, SegmentRow, ToolRow, ToolStatus } from '@nerveagents/protocol'
 import { I18nextProvider } from 'react-i18next'
 import { expect, it, vi } from 'vitest'
 import { createI18n } from '../i18n/index.js'
@@ -157,6 +157,7 @@ it('folds once on a saved conclusion, preserving manual expansion, notifications
           loading: false,
           members: new Map([['10', window]]),
           pending: [],
+          pendingPreview: new Map(),
           cards: new Map(),
           subscribed: true,
           confirmed: revision,
@@ -230,4 +231,66 @@ it('folds once on a saved conclusion, preserving manual expansion, notifications
   })
   fireEvent.click(screen.getByRole('button', { name: '加载后续调用' }))
   expect(loadMembers).toHaveBeenCalledWith('10', 'after')
+})
+
+it('只读待办可以在收起段外定位，核对完成前按钮不可用，已知终态优先', async () => {
+  const i18n = await createI18n('zh')
+  const locate = vi.fn()
+  const card: ApprovalRow = {
+    ...base,
+    recordId: '13',
+    segmentId: '10',
+    kind: 'approval',
+    body: {
+      approvalId: 'card',
+      title: '检查操作',
+      toolKind: 'run',
+      detail: {},
+      options: [{ kind: 'allow_once', label: '', optionId: 'yes' }],
+      state: { status: 'pending' },
+    },
+  }
+  const ended: ApprovalRow = {
+    ...card,
+    revision: '9',
+    body: { ...card.body, state: { status: 'expired' } },
+  }
+  const tree = (known?: ApprovalRow) => (
+    <I18nextProvider i18n={i18n}>
+      <Timeline
+        history={{
+          loading: false,
+          members: new Map(),
+          pending: [],
+          pendingPreview: new Map([['card', card]]),
+          cards: known ? new Map([['card', known]]) : new Map(),
+          subscribed: true,
+          confirmed: '9',
+          generation: 1,
+          epoch: 'one',
+          gapBefore: undefined,
+          loadMembers: vi.fn(),
+          loadOlder: vi.fn(),
+          locate,
+        }}
+        records={[segment]}
+        turns={new Map()}
+        messages={[]}
+        waiting={new Set()}
+        onAnswer={vi.fn()}
+        disabled={false}
+      />
+    </I18nextProvider>
+  )
+  const { rerender } = render(tree())
+  expect(screen.getByText('正在核对审批状态…')).toBeVisible()
+  expect(screen.getByRole('button', { name: /允许一次/ })).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: '定位原记录' }))
+  expect(locate).toHaveBeenCalledWith('13', '10')
+  rerender(tree({ ...card, revision: '7', answerCommandId: 'busy' }))
+  expect(screen.getByText('正在等待机器确认…')).toBeVisible()
+  expect(screen.getByRole('button', { name: /允许一次/ })).toBeDisabled()
+  rerender(tree(ended))
+  expect(screen.queryByText('正在核对审批状态…')).toBeNull()
+  expect(screen.queryByRole('button', { name: /允许一次/ })).toBeNull()
 })

@@ -47,6 +47,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     return output({id,result:{...(how==='wrongPage'&&{threadId:'other'}),data,nextCursor,itemsRevision}})
   }
   if(method==='thread/items/read'&&how==='hangItem')return
+  if(method==='thread/items/read'&&how==='forks')
+    return output({id,result:JSON.parse(fs.readFileSync(root+'/items','utf8'))})
   if(method==='thread/items/read')return output({id,result:{data:[{turnId:params.turnId,item:{id:params.itemIds[0],type:'commandExecution',command:'sample',status:'completed',aggregatedOutput:'ok',cwd:'/project'}}]}})
   process.exit(3)
 })
@@ -246,6 +248,48 @@ it('历史查询只读当前引用，先后复查访问权，不用用户当前�
     ).ok,
   ).toBe(false)
   expect((await requests()).filter((x) => x.method === 'thread/items/read')).toHaveLength(2)
+})
+it('S24 分支复用原回合与调用编号，旧引用不能借当前分支的结果', async () => {
+  const { access, requests, root } = await setup('forks')
+  const read = async (response: object) => {
+    await writeFile(join(root, 'items'), JSON.stringify(response))
+    return access.read(bound, context, Date.now() + 2000, AbortSignal.timeout(2000))
+  }
+  const output = (text: string) => ({
+    turnId: 'turn_12',
+    item: {
+      id: 'call_2',
+      type: 'commandExecution',
+      status: 'completed',
+      command: 'sample',
+      cwd: '/project',
+      aggregatedOutput: text,
+    },
+  })
+  const before = output('original result')
+  expect((await read({ data: [before] })).detail?.blocks[1]?.text).toBe('original result')
+
+  // Codex 格式 1 没有分支依据。即使后来只剩一个同号候选，仍然无法证明归属。
+  const original = { ...before, branchId: 'original' }
+  const current = { ...output('current result'), branchId: 'current' }
+  const replies = [
+    { data: [original, current] },
+    { data: [current, original] },
+    { data: [original] },
+    { data: [current] },
+    { branchId: 'current', data: [output('current result')] },
+    { data: [{ turnId: 'turn_12', item: { ...current.item, branchId: 'current' } }] },
+  ]
+  for (const reply of replies)
+    expect(await read(reply)).toStrictEqual({ ok: false, reason: 'ambiguous' })
+  const calls = (await requests()).filter((r) => r.method === 'thread/items/read')
+  expect(calls).toHaveLength(1 + replies.length)
+  for (const call of calls)
+    expect(call.params).toMatchObject({
+      threadId: 'thread',
+      turnId: 'turn_12',
+      itemIds: ['call_2'],
+    })
 })
 it('冲突取消原调用的在途读取，此后不发送请求', async () => {
   const { access, requests } = await setup('hangItem')

@@ -93,13 +93,64 @@ export function independentEnd(id: string, u: Note, op: Operation) {
   )
 }
 
-// 重放无终端命令时，适配器只在首报给出 failed，下一条仅有退出码。
-export type ExitContext = 'terminal' | 'failedRead'
-export function exitContext(u: Note, earlier?: ExitContext): ExitContext | undefined {
+// 只在驱动内存中核对结束通知，不把命令、输出或退出码放入概览。
+// 同号命令重叠时 ACP 可能只报一次开始，但先后给出终端与非终端两份结束。
+// 即使两次都成功也无法确认原生历史保留了哪一份。
+export type ExitContext = {
+  source?: 'terminal' | 'failedRead'
+  result?: { terminal: boolean; code: number; explicit: boolean }
+  conflict?: true
+}
+export function exitContext(
+  u: Note,
+  earlier?: ExitContext,
+  settled = false,
+): ExitContext | undefined {
   const meta = object(u._meta)
-  if (meta.terminal_info !== undefined || meta.terminal_exit !== undefined) return 'terminal'
-  if (earlier || u.sessionUpdate !== 'tool_call' || u.status !== 'failed') return earlier
-  if ((u.kind === 'read' && u.name !== 'view_image') || u.kind === 'search') return 'failedRead'
+  const terminal = meta.terminal_exit
+  const hasTerminal = terminal !== undefined
+  let context = earlier
+  if (meta.terminal_info !== undefined || hasTerminal) {
+    if (earlier?.source !== 'terminal') context = { ...earlier, source: 'terminal' }
+  } else if (
+    !earlier &&
+    u.sessionUpdate === 'tool_call' &&
+    u.status === 'failed' &&
+    ((u.kind === 'read' && u.name !== 'view_image') || u.kind === 'search')
+  ) {
+    // 重放无终端读取时，适配器只在首报给出 failed，下一条仅有退出码。
+    context = { source: 'failedRead' }
+  }
+  if (
+    hasTerminal &&
+    (!isRecord(terminal) || terminal.terminal_id !== u.toolCallId || terminal.signal != null)
+  )
+    return context
+  const code = object(hasTerminal ? terminal : u.rawOutput).exit_code
+  if (typeof code !== 'number' || !Number.isSafeInteger(code) || code < -1) return context
+  const result = context?.result
+  const explicit = u.status === 'completed' || u.status === 'failed'
+  // 同号更新会省略未变化的 status。首次也可能不带状态，此时只记能独立
+  // 判定的退出。两次都无状态且证据相同，仍按原通知重发处理。
+  const repeated =
+    settled && result && u.sessionUpdate === 'tool_call_update' && u.status === undefined
+  if (!explicit && !repeated) {
+    const status = hasTerminal ? exited(code, u.status) : failedReadExit(u, context, code)
+    if (!status) return context
+  }
+  if (!result) return { ...context, result: { terminal: hasTerminal, code, explicit } }
+  if ((repeated && result.explicit) || result.terminal !== hasTerminal || result.code !== code)
+    return { ...context, conflict: true }
+  return context
+}
+
+function failedReadExit(u: Note, context: ExitContext | undefined, code: unknown) {
+  if (
+    context?.source === 'failedRead' &&
+    u.status === undefined &&
+    u.sessionUpdate === 'tool_call_update'
+  )
+    return exited(code, 'failed')
 }
 
 export function statusOf(
@@ -121,14 +172,9 @@ export function statusOf(
     if (terminal.exit_code === -1 && cancelling && u.status === 'failed') return 'cancelled'
     return exited(terminal.exit_code, u.status)
   } else if (kind === 'commandExecution' && Object.hasOwn(output, 'exit_code')) {
-    if (context === 'terminal') return
+    if (context?.source === 'terminal') return
     if (u.status === 'completed' || u.status === 'failed') return exited(output.exit_code, u.status)
-    if (
-      context === 'failedRead' &&
-      u.status === undefined &&
-      u.sessionUpdate === 'tool_call_update'
-    )
-      return exited(output.exit_code, 'failed')
+    return failedReadExit(u, context, output.exit_code)
   }
   switch (u.status) {
     case 'pending':

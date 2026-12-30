@@ -35,8 +35,10 @@ async function sameMachine(s: Stack, before: number) {
   await s.api.until(s.machineId, 'online')
   const greetings = s.link.passed('edge', 'hello').slice(before)
   expect(greetings.length).toBeGreaterThan(0)
+  expect(JSON.stringify(greetings).includes(s.config.credential)).toBe(false)
+  expect(greetings.some((h) => 'credential' in h)).toBe(false)
   expect(
-    greetings.every((h) => h.machineId === s.machineId && h.credential === s.config.credential),
+    greetings.every((h) => h.machineId === s.machineId && h.matches(s.config.credential)),
   ).toBe(true)
   expect(s.homes.size).toBe(1)
   expect(s.edge.home === s.config.home).toBe(true)

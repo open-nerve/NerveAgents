@@ -206,6 +206,47 @@ func (c *change) missingParent(ctx context.Context, t *turn, restored bool, kind
 	return skipped("the original call or approval was lost")
 }
 
+func (c *change) applyTracking(ctx context.Context, t *turn, r protocol.DurableRecord, restored bool) error {
+	var body protocol.ToolTrackingBody
+	if r.EventID == nil || json.Unmarshal(r.Body, &body) != nil {
+		return ErrRecordConflict
+	}
+	if body.Mode == "incomplete" {
+		if t != nil && t.ToolMode != "legacy" {
+			return c.markIncomplete(ctx, t.ID, false)
+		}
+		// A late revocation can be followed by this marker, even in another
+		// batch. Preserve an already marked ending or interrupted placeholder.
+		// Never start a running turn or change an ordinary legacy turn.
+		if t != nil && (!t.ToolIncomplete || t.EndedAt == nil) {
+			return ErrRecordConflict
+		}
+		if !restored {
+			gap, err := c.tx.HasRestoredPrefix(ctx, c.sessionID)
+			if err != nil {
+				return fmt.Errorf("check for a restored prefix: %w", err)
+			}
+			if !gap {
+				return ErrRecordConflict
+			}
+		}
+		return c.markGap(ctx, r.TurnID)
+	}
+	if body.Mode != "enabled" || t != nil && t.ToolMode == "legacy" {
+		return ErrRecordConflict
+	}
+	if t == nil {
+		var err error
+		if t, err = c.addTurn(ctx, r.TurnID); err != nil {
+			return err
+		}
+	}
+	if t.ToolMode == "enabled" {
+		return nil
+	}
+	return c.setToolMode(ctx, t, "enabled")
+}
+
 func (c *change) applyToolRecord(ctx context.Context, t *turn, r protocol.DurableRecord, restored bool) error {
 	if r.EventID == nil {
 		return ErrRecordConflict
@@ -216,19 +257,6 @@ func (c *change) applyToolRecord(ctx context.Context, t *turn, r protocol.Durabl
 		}
 
 		return ErrRecordConflict
-	}
-	if r.Kind == "tool_tracking" {
-		var body protocol.ToolTrackingBody
-		if json.Unmarshal(r.Body, &body) != nil {
-			return ErrRecordConflict
-		}
-		if body.Mode == "incomplete" {
-			return c.markGap(ctx, t.ID)
-		}
-		if t.ToolMode == "enabled" {
-			return nil
-		}
-		return c.setToolMode(ctx, t, "enabled")
 	}
 	if t.ToolMode != "enabled" {
 		if restored && r.Kind != "tool_scope" {

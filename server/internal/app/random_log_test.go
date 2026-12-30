@@ -49,6 +49,21 @@ func captureRounds(t *testing.T) *roundsLog {
 
 var labelled = regexp.MustCompile(`^goroutine \d+ [^\n]*\{life: "?([\d.]+)"?\}`)
 
+func TestRandomLogDetectsToolLeaksWithoutEchoingThem(t *testing.T) {
+	l := captureRounds(t)
+	for _, field := range []string{"title", "input", "output", "error", "approval"} {
+		marker := "synthetic-" + field + "-marker"
+		l.keepSecret(t, marker)
+		slog.Info("checking redaction", field, marker)
+		lines := l.take("")
+		if !assert.Len(t, lines, 1) {
+			continue
+		}
+		assert.True(t, lines[0].secret)
+		assert.Equal(t, "[redacted]", lines[0].text)
+	}
+}
+
 // Write is called for each line, by the goroutine that logs it.
 func (l *roundsLog) Write(line []byte) (int, error) {
 	var fields struct {
@@ -77,7 +92,7 @@ func (l *roundsLog) Write(line []byte) (int, error) {
 		found.secret = found.secret || strings.Contains(string(line), s)
 	}
 	if found.secret {
-		found.text = string(line)
+		found.text = "[redacted]" // fail the round without copying the leak into diagnostics
 	}
 	if found.level < slog.LevelWarn && !found.secret {
 		return len(line), nil

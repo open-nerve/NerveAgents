@@ -156,7 +156,12 @@ export class HistoryPages {
       last = old.records.at(-1)?.recordId
     if (typeof move === 'object') {
       const result = await this.page(id, move)
-      return { ...result.page, records: result.records, segment: result.segment }
+      return {
+        ...result.page,
+        records: result.records,
+        segment: result.segment,
+        snapshot: result.revision,
+      }
     }
     // 普通翻页只读相邻一页。版本改变才需要重建原窗口，避免长段每多翻一页都从头读。
     if (move === 'after' && last && old.hasAfter) {
@@ -164,6 +169,7 @@ export class HistoryPages {
       if (next.segment.revision === old.revision)
         return {
           segment: next.segment,
+          snapshot: next.revision,
           records: [...old.records, ...next.records],
           hasBefore: old.hasBefore,
           hasAfter: next.page.hasAfter,
@@ -174,6 +180,7 @@ export class HistoryPages {
       if (next.segment.revision === old.revision)
         return {
           segment: next.segment,
+          snapshot: next.revision,
           records: [...next.records, ...old.records],
           hasBefore: next.page.hasBefore,
           hasAfter: old.hasAfter,
@@ -207,9 +214,15 @@ export class HistoryPages {
     if (move === 'before' && first && hasBefore && records[0]?.recordId === first) {
       const earlier = await this.page(id, { before: first })
       records.unshift(...earlier.records)
-      return { segment: head.segment, records, hasBefore: earlier.page.hasBefore, hasAfter }
+      return {
+        segment: head.segment,
+        snapshot: head.revision,
+        records,
+        hasBefore: earlier.page.hasBefore,
+        hasAfter,
+      }
     }
-    return { segment: head.segment, records, hasBefore, hasAfter }
+    return { segment: head.segment, snapshot: head.revision, records, hasBefore, hasAfter }
   }
 
   // 失败重试仍用同一上界及完整游标。保留已读页，但不提前发布或确认。

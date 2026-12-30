@@ -445,6 +445,11 @@ scene('核对：重连快照中的非终态指令不能算作结果', {}, async 
   await expect(s.api.settled(id, { timeout: 50, interval: 10 })).rejects.toThrow(
     'no final command status was pushed',
   )
+  // 故意拒收了整份重连快照。重新建立一次完整订阅，否则中途的机器探测没有基线。
+  const rejected = s.api.closed()
+  s.api.close()
+  await rejected
+  await s.api.connect()
 })
 
 scene('核对：正常重启不能用快照替代已收到的指令终态，也不接受终态倒退', {}, async (s) => {

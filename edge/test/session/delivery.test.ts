@@ -523,3 +523,36 @@ it('同步答复要等原卡的已答记录真正落盘，才能回报指令成�
   s.events.push(end)
   await s.ended()
 })
+
+it('原回合结束后才发现重号，只给原回合标一次缺口，不改变新回合', async () => {
+  const s = await tracked()
+  await s.run()
+  const first = s.row('first', 'succeeded')
+  const second = s.row('second', 'failed')
+  second.ref.itemId = 'another'
+  s.events.push(first)
+  s.events.push(second)
+  s.events.push(end)
+  await s.ended()
+  await s.run('t2')
+  const count = s.records().length
+  for (const row of [first, first, second]) {
+    s.events.push({
+      ...row,
+      first: false,
+      late: true,
+      countUncertain: true,
+      ref: { ...row.ref, bindingVersion: 3, state: 'conflict' },
+    })
+  }
+  await vi.waitFor(() => expect(s.records().length).toBeGreaterThanOrEqual(count + 2))
+  s.events.push(end)
+  await s.ended('t2')
+  await s.manager.stop()
+  expect(s.records('t1').slice(-3)).toMatchObject([
+    { kind: 'tool_update', body: { callKey: 'first', ref: { state: 'conflict' } } },
+    { kind: 'tool_tracking', body: { mode: 'incomplete' } },
+    { kind: 'tool_update', body: { callKey: 'second', ref: { state: 'conflict' } } },
+  ])
+  expect(s.records('t2').map((r) => r.kind)).toEqual(['tool_tracking', 'turn_end'])
+})

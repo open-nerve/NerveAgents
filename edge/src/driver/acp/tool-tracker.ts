@@ -57,6 +57,7 @@ type Entry = {
   target?: Pick<ToolSummary, 'fileCount' | 'path'>
 }
 type Observation = {
+  uncertain?: true
   events: ToolActivity[]
   /** 与审批合并的内容只保留至该调用结束，绝不借给另一行。 */
   approval?: 'keep' | 'drop'
@@ -121,6 +122,21 @@ function editsOf(note: Note) {
     edits.add(edit)
   }
   if (edits.size) return signature([...edits].sort())
+}
+
+// 结束通知中的位置、目录和输出可能只是片段。与新开始只比较两边都有的
+// 命令或 MCP 输入，不拿缺少的辅助字段证明重试。
+function comparableInput(note: Note) {
+  const input = note.rawInput
+  if (!isRecord(input)) return
+  const { server, tool, arguments: args, command } = input
+  if (typeof server === 'string' && server && typeof tool === 'string' && tool)
+    return isRecord(args) ? signature(['mcp', server, tool, args]) : undefined
+  if (
+    (typeof command === 'string' && command) ||
+    (Array.isArray(command) && command.length && command.every((part) => typeof part === 'string'))
+  )
+    return signature(['command', command])
 }
 
 export function evidence(id: string, note: Note) {
@@ -261,23 +277,26 @@ export class ToolTracker {
       return { events }
 
     let colliding = false
-    if (entry && start && entry.started) {
+    if (entry && start && (entry.started || entry.finished)) {
+      const currentInput = entry.started ? input : comparableInput(note)
       const different =
-        (!!input && !!entry.input && input !== entry.input) ||
+        (!!currentInput && !!entry.input && currentInput !== entry.input) ||
         (!!edits && !!entry.edits && edits !== entry.edits)
       if (entry.finished || different) {
         events.push(...changed(entry, entry.row.summary, conflict(entry.row.ref)))
-        if (entry.finished && different && !scope.replayed) {
+        const ended = entry.started ? entry.finished : known(entry.row.summary.status)
+        if (ended && different && !scope.replayed) {
           colliding = true
           entry = undefined
         } else {
           entry.ambiguous = true
-          return { events, approval: 'drop' }
+          return { events, approval: 'drop', uncertain: true }
         }
       }
     }
 
     if (!entry) {
+      if (!start) observed.input = comparableInput(note)
       entry = this.create(scope, note, observed, colliding)
       this.merge(entry, note, statusOf(id, note, entry.row.ref.itemType, false, entry.exit), op)
       events.push({ ...entry.row, first: true })
@@ -293,7 +312,7 @@ export class ToolTracker {
       ) {
         delete entry.target
       }
-      entry.exit = exitContext(note, entry.exit)
+      entry.exit = exitContext(note, entry.exit, known(entry.row.summary.status))
       const reported = statusOf(
         id,
         note,
@@ -302,6 +321,7 @@ export class ToolTracker {
         entry.exit,
       )
       events.push(...this.merge(entry, note, reported, op))
+      if (entry.ambiguous) return { events, approval: 'drop', uncertain: true }
     }
     return { events, approval: entry.finished || entry.ambiguous ? 'drop' : 'keep' }
   }
@@ -373,7 +393,10 @@ export class ToolTracker {
   ) {
     const { summary, ref } = entry.row
     if (entry.ambiguous) return []
-    if (ref.itemType && op.itemType && ref.itemType !== op.itemType) {
+    if (
+      (ref.itemType === 'commandExecution' && entry.exit?.conflict) ||
+      (ref.itemType && op.itemType && ref.itemType !== op.itemType)
+    ) {
       entry.ambiguous = true
       return changed(entry, summary, conflict(ref))
     }
@@ -403,7 +426,7 @@ export class ToolTracker {
     // 回合应答已到、还在等目标核实，仍可为现有行补结果。
     const current = this.current.get(id)
     if (current) {
-      current.exit = exitContext(note, current.exit)
+      current.exit = exitContext(note, current.exit, known(current.row.summary.status))
       const status = statusOf(
         id,
         note,
@@ -411,7 +434,9 @@ export class ToolTracker {
         !!current.cancelling,
         current.exit,
       )
-      return status && known(status) ? this.merge(current, note, status, operation(note)) : []
+      if ((!status || !known(status)) && !current.exit?.conflict) return []
+      const changes = this.merge(current, note, status, operation(note))
+      return current.ambiguous ? changes.map((row) => ({ ...row, countUncertain: true })) : changes
     }
     const earlier = this.recent.get(id)
     if (!earlier || earlier.until < performance.now()) return []
@@ -419,7 +444,17 @@ export class ToolTracker {
     if (row.ref.state === 'conflict') return []
     const { itemType } = operation(note)
     if (itemType && row.ref.itemType !== itemType) return []
-    earlier.exit = exitContext(note, earlier.exit)
+    earlier.exit = exitContext(note, earlier.exit, known(earlier.row.summary.status))
+    if (row.ref.itemType === 'commandExecution' && earlier.exit?.conflict) {
+      earlier.row = {
+        ...row,
+        first: false,
+        late: true,
+        countUncertain: true,
+        ref: conflict(row.ref),
+      }
+      return [earlier.row]
+    }
     const status = statusOf(id, note, row.ref.itemType, false, earlier.exit)
     if (!status || !known(status) || status === row.summary.status) return []
     const change = known(row.summary.status)
