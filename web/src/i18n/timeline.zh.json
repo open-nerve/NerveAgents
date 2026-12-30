@@ -36,15 +36,15 @@
   "wrap": "代码自动换行",
   "tools": {
     "action": {
-      "read_file": "读取",
-      "change_file": "修改",
+      "read_file": "读取文件",
+      "change_file": "修改文件",
       "run_command": "执行命令",
       "run_test": "执行测试",
-      "git_status": "查看版本状态",
-      "search": "搜索代码",
+      "git_status": "查看 Git 状态",
+      "search": "搜索",
       "external": "调用外部工具",
       "delegate": "委派任务",
-      "wait": "等待",
+      "wait": "等待任务",
       "other": "使用工具"
     },
     "status": {
@@ -94,6 +94,13 @@
     "legacy": "此回合未记录工具概览。",
     "loading": "正在读取工具记录…",
     "checking": "正在核对审批状态…",
-    "more": "查看更多审批位置"
+    "more": "查看更多审批位置",
+    "hint": {
+      "view_image": "查看图片",
+      "ls_files": "列出文件",
+      "web_search": "搜索网页",
+      "short": "简短格式",
+      "search": "搜索代码"
+    }
   }
 }

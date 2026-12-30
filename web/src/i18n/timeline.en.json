@@ -36,15 +36,15 @@
   "wrap": "Wrap code",
   "tools": {
     "action": {
-      "read_file": "Read",
-      "change_file": "Edit",
+      "read_file": "Read file",
+      "change_file": "Edit file",
       "run_command": "Run command",
       "run_test": "Run tests",
       "git_status": "Check Git status",
-      "search": "Search code",
+      "search": "Search",
       "external": "Call integration",
       "delegate": "Delegate",
-      "wait": "Wait",
+      "wait": "Wait for task",
       "other": "Use tool"
     },
     "status": {
@@ -94,6 +94,13 @@
     "legacy": "Tool calls were not recorded for this turn.",
     "loading": "Loading tool calls…",
     "checking": "Checking approval status…",
-    "more": "Show more approval links"
+    "more": "Show more approval links",
+    "hint": {
+      "view_image": "View image",
+      "ls_files": "List files",
+      "web_search": "Search the web",
+      "short": "Short format",
+      "search": "Search code"
+    }
   }
 }

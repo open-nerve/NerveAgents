@@ -30,17 +30,15 @@ const detail: Detail = {
 }
 async function show(pane: Pane, language: 'zh' | 'en' = 'zh') {
   const i18n = await createI18n(language)
-  const refresh = vi.fn(),
-    close = vi.fn()
+  const refresh = vi.fn()
   const tree = (value: Pane) => (
     <I18nextProvider i18n={i18n}>
-      <ToolDetail pane={value} refresh={refresh} close={close} />
+      <ToolDetail pane={value} refresh={refresh} />
     </I18nextProvider>
   )
   const view = render(tree(pane))
   return {
     refresh,
-    close,
     container: view.container,
     update: (next: Pane) => view.rerender(tree(next)),
   }
@@ -49,7 +47,7 @@ it('仅按普通文本展示当前调用，区分原生缺口、展示裁剪、�
   const writeText = vi.fn().mockResolvedValue(undefined)
   vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } })
   const { container } = await show({ detail })
-  expect(screen.getByRole('dialog', { name: '工具调用详情' })).toBeVisible()
+  expect(screen.getByRole('region', { name: '工具调用详情' })).toBeVisible()
   expect(container.querySelector('img,a,iframe,script')).toBeNull()
   expect(container.querySelector('time')).toHaveAttribute('datetime', detail.capturedAt)
   const body = container.textContent!
@@ -89,7 +87,7 @@ it('只有运行输入时明确暂未收到输出，结束后主动查看，不�
     nativeCoverage: 'unknown',
     blocks: [{ kind: 'command', state: 'present', text: 'read' }],
   }
-  const { refresh, update, close } = await show({ detail: current })
+  const { refresh, update } = await show({ detail: current })
   expect(screen.getByText('暂未收到输出')).toBeVisible()
   fireEvent.click(screen.getByRole('button', { name: '刷新' }))
   expect(refresh).toHaveBeenCalledOnce()
@@ -98,8 +96,7 @@ it('只有运行输入时明确暂未收到输出，结束后主动查看，不�
   expect(refresh).toHaveBeenCalledOnce()
   fireEvent.click(screen.getByRole('button', { name: '查看结果' }))
   expect(refresh).toHaveBeenCalledTimes(2)
-  fireEvent.click(screen.getByRole('button', { name: '关闭' }))
-  expect(close).toHaveBeenCalledOnce()
+  expect(screen.queryByRole('button', { name: '关闭' })).toBeNull()
 })
 it('刷新时保留键盘焦点，不重复请求，读屏能听到完成或失败', async () => {
   const { refresh, update } = await show({ detail })
@@ -126,7 +123,7 @@ it('刷新时保留键盘焦点，不重复请求，读屏能听到完成或失�
 })
 it('renders English labels and text safely without disclosing a call identifier', async () => {
   const { container } = await show({ detail }, 'en')
-  expect(screen.getByRole('dialog', { name: 'Tool details' })).toBeVisible()
+  expect(screen.getByRole('region', { name: 'Tool details' })).toBeVisible()
   expect(screen.getByRole('button', { name: 'Copy details' })).toBeVisible()
   for (const word of [
     'Native history',

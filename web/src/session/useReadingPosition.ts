@@ -21,7 +21,10 @@ function readingAt(pane: HTMLElement) {
     if (rows[mid]!.getBoundingClientRect().bottom <= top) low = mid + 1
     else high = mid
   }
-  const row = rows[low] as HTMLElement
+  return atRow(pane, rows[low] as HTMLElement)
+}
+
+function atRow(pane: HTMLElement, row: HTMLElement) {
   const body = content(row)
   return {
     body,
@@ -56,9 +59,10 @@ export function useReadingPosition(view: SessionView) {
     | undefined
   >(undefined)
   const epoch = useRef(view.epoch)
-  const focused = useRef<{ node: HTMLElement; id: string; turn: string | undefined } | undefined>(
-    undefined,
-  )
+  const focused = useRef<
+    | { node: HTMLElement; id: string; turn: string | undefined; trigger: HTMLButtonElement | null }
+    | undefined
+  >(undefined)
   useLayoutEffect(() => {
     const el = pane.current!
     const focus = (event: FocusEvent) => {
@@ -67,7 +71,12 @@ export function useReadingPosition(view: SessionView) {
       const row = node.closest<HTMLElement>('[data-segment]')
       focused.current =
         row?.dataset.segment && el.contains(row)
-          ? { node, id: row.dataset.segment, turn: row.dataset.turn }
+          ? {
+              node,
+              id: row.dataset.segment,
+              turn: row.dataset.turn,
+              trigger: row.querySelector<HTMLButtonElement>('.na-tool-main'),
+            }
           : undefined
     }
     const cancel = () => {
@@ -100,8 +109,8 @@ export function useReadingPosition(view: SessionView) {
   }, [])
 
   const restore = useCallback(() => {
-    if (bookmark.current) return
-    const el = pane.current!
+    const el = pane.current
+    if (!el || bookmark.current) return
     const saved = anchor.current
     const approval = el.querySelector<HTMLElement>('[data-pending]')
     const heading = (id: string, turn: string | undefined) => {
@@ -112,9 +121,11 @@ export function useReadingPosition(view: SessionView) {
     // 正式结论保存会移走一段控件，不能把焦点落在页面开头。
     const last = focused.current
     if (last && !last.node.isConnected && document.activeElement === document.body) {
-      const button = heading(last.id, last.turn)?.querySelector('button')
+      const trigger = last.trigger?.isConnected ? last.trigger : undefined
+      const button = trigger ?? heading(last.id, last.turn)?.querySelector('button')
       focused.current = undefined
       button?.focus({ preventScroll: true })
+      if (trigger) trigger.scrollIntoView?.({ block: 'nearest' })
     }
     if (saved && !el.contains(saved.body)) {
       const replacement = Array.from(el.querySelectorAll<HTMLElement>('[data-row-key]')).find(
@@ -278,6 +289,7 @@ export function useReadingPosition(view: SessionView) {
 
   return {
     pane,
+    restore,
     away,
     review,
     scroll() {
@@ -285,9 +297,25 @@ export function useReadingPosition(view: SessionView) {
       if (pane.current!.scrollTop !== restored.current) measure()
       restored.current = null
     },
-    remember() {
+    remember(control?: Element) {
       bookmark.current = undefined
-      anchor.current = readingAt(pane.current!)
+      const el = pane.current!
+      const row = control?.closest<HTMLElement>('li[data-record-id]')
+      if (!control?.matches('.na-tool-main') || !row) {
+        anchor.current = readingAt(el)
+        return
+      }
+      // 切换详情时，上一条长输出会消失。以本次点击行为准，并给下方的详情留出阅读空间。
+      const saved = atRow(el, row)
+      if (control.getAttribute('aria-expanded') === 'false') {
+        const position = Math.max(
+          6,
+          Math.min(saved.offset, el.clientHeight - Math.min(180, el.clientHeight * 0.65)),
+        )
+        saved.top += position - saved.offset
+      }
+      anchor.current = saved
+      restored.current = el.scrollTop
     },
     latest() {
       bookmark.current = undefined

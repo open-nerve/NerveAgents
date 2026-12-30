@@ -1,35 +1,9 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Copy, FileText, LoaderCircle, RefreshCw } from 'lucide-react'
-import type { ToolDetail as Detail, ToolReadFailure, ToolContentBlock } from '@nerveagents/protocol'
+import { Copy, LoaderCircle, RefreshCw } from 'lucide-react'
+import type { ToolDetail as Detail, ToolContentBlock } from '@nerveagents/protocol'
 import type { Pane } from '../session/useToolDetail.js'
-import { Dialog } from './Dialog.js'
 import './ToolDetail.css'
-
-export function DetailButton({
-  label,
-  reason,
-  open,
-}: {
-  label: string
-  reason: ToolReadFailure | undefined
-  open: (button: HTMLElement) => void
-}) {
-  const { t } = useTranslation()
-  if (reason) return <small className="na-detail-reason">{t(`detail.reason.${reason}`)}</small>
-  return (
-    <button
-      type="button"
-      className="na-detail-open"
-      aria-label={t('detail.open') + ' · ' + label}
-      aria-haspopup="dialog"
-      onClick={(event) => open(event.currentTarget)}
-    >
-      <FileText size={14} aria-hidden />
-      {t('detail.open')}
-    </button>
-  )
-}
 
 function plain(text: string) {
   return text.replace(/[\p{Cc}\p{Cs}\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu, (c) =>
@@ -142,11 +116,13 @@ function Content({ detail }: { detail: Detail }) {
 export function ToolDetail({
   pane,
   refresh,
-  close,
+  id,
+  label,
 }: {
   pane: Pane
-  refresh(): void
-  close(): void
+  refresh?: (() => void) | undefined
+  id?: string
+  label?: string
 }) {
   const { t } = useTranslation()
   const { reason, loading, detail, finished } = pane
@@ -154,7 +130,7 @@ export function ToolDetail({
     !finished &&
     reason &&
     ['timeout', 'busy', 'unavailable', 'cancelled', 'not_found', 'stale'].includes(reason)
-  const canRefresh = !reason || retry
+  const canRefresh = !!refresh && (!reason || retry)
   const status = useRef<HTMLParagraphElement>(null)
   const statusId = useId()
   const reading = useRef(false)
@@ -164,30 +140,13 @@ export function ToolDetail({
     reading.current = !!loading
   }, [loading, canRefresh])
   return (
-    <Dialog title={t('detail.title')} onClose={close}>
-      <div className="na-detail">
-        <p
-          className={
-            loading ? 'na-detail-reading' : reason ? 'na-detail-warning' : 'na-detail-read'
-          }
-          role="status"
-          id={statusId}
-          aria-atomic="true"
-          ref={status}
-          tabIndex={-1}
-        >
-          {loading && <LoaderCircle size={16} className="spin" aria-hidden />}
-          {loading
-            ? t('detail.loading')
-            : reason
-              ? t(`detail.reason.${reason}`)
-              : t('detail.loaded')}
-        </p>
-        {finished && reason !== 'finished' && (
-          <p role="status">{t(detail ? 'detail.finished' : 'detail.ended')}</p>
+    <section id={id} className="na-detail" aria-label={t('detail.title')}>
+      <div className="na-detail-head">
+        {label && (
+          <h3 className="na-detail-title">
+            <bdi>{label}</bdi>
+          </h3>
         )}
-        {!finished && detail?.source === 'runtime' && <p>{t('detail.working')}</p>}
-        {detail && <Content detail={detail} />}
         {canRefresh && (
           <button
             className="btn na-detail-refresh"
@@ -195,7 +154,7 @@ export function ToolDetail({
             aria-disabled={!!loading}
             aria-describedby={statusId}
             onClick={() => {
-              if (!loading) refresh()
+              if (!loading) refresh?.()
             }}
           >
             <RefreshCw size={15} aria-hidden />
@@ -203,6 +162,22 @@ export function ToolDetail({
           </button>
         )}
       </div>
-    </Dialog>
+      <p
+        className={loading ? 'na-detail-reading' : reason ? 'na-detail-warning' : 'na-detail-read'}
+        role="status"
+        id={statusId}
+        aria-atomic="true"
+        ref={status}
+        tabIndex={-1}
+      >
+        {loading && <LoaderCircle size={16} className="spin" aria-hidden />}
+        {loading ? t('detail.loading') : reason ? t(`detail.reason.${reason}`) : t('detail.loaded')}
+      </p>
+      {finished && reason !== 'finished' && (
+        <p role="status">{t(detail ? 'detail.finished' : 'detail.ended')}</p>
+      )}
+      {!finished && detail?.source === 'runtime' && <p>{t('detail.working')}</p>}
+      {detail && <Content detail={detail} />}
+    </section>
   )
 }

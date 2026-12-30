@@ -108,12 +108,12 @@ WHERE s.session_id=@session_id AND (s.segment_id=ANY(@ids::bigint[]) OR (
 ))
 ORDER BY s.segment_id;
 
--- Only the public summary and the state of the binding. The database
--- identifiers of the native tool and its thread never cross this boundary.
+-- Only the public summary (including the optional first-report hint in
+-- the tool record) and binding state. Never project native identifiers.
 -- name: HistoryTools :many
-SELECT t.record_id,t.turn_id,t.segment_id,t.revision,r.at,t.call_key,
+SELECT t.record_id,t.turn_id,t.segment_id,t.revision,r.at,r.body,t.call_key,
     t.action,t.status,t.path,t.file_count,t.runtime,t.history,t.ref_state,t.item_type,t.format
-FROM tool_call t JOIN record r ON r.id=t.record_id
+FROM tool_call t JOIN record r ON r.id=t.record_id AND r.kind='tool_call'
 WHERE t.session_id=@session_id AND t.record_id=ANY(@ids::bigint[]);
 
 -- name: HistoryLocations :many

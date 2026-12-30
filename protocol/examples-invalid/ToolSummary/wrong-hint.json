@@ -1,0 +1,10 @@
+{
+  "expect": { "keyword": "not", "path": "" },
+  "value": {
+    "action": "read_file",
+    "hint": "git_log",
+    "status": "running",
+    "runtime": "unknown",
+    "history": "unknown"
+  }
+}

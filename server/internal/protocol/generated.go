@@ -2077,6 +2077,53 @@ type ToolDetailSource string
 const ToolDetailSourceHistory ToolDetailSource = "history"
 const ToolDetailSourceRuntime ToolDetailSource = "runtime"
 
+type ToolHint string
+
+const ToolHintCargoTest ToolHint = "cargo_test"
+const ToolHintGitAdd ToolHint = "git_add"
+const ToolHintGitBranch ToolHint = "git_branch"
+const ToolHintGitCheckout ToolHint = "git_checkout"
+const ToolHintGitCommit ToolHint = "git_commit"
+const ToolHintGitDiff ToolHint = "git_diff"
+const ToolHintGitFetch ToolHint = "git_fetch"
+const ToolHintGitLog ToolHint = "git_log"
+const ToolHintGitLsFiles ToolHint = "git_ls_files"
+const ToolHintGitRevParse ToolHint = "git_rev_parse"
+const ToolHintGitShow ToolHint = "git_show"
+const ToolHintGitStatusShort ToolHint = "git_status_short"
+const ToolHintGitSwitch ToolHint = "git_switch"
+const ToolHintGithubFetchFile ToolHint = "github_fetch_file"
+const ToolHintGithubGetFileContents ToolHint = "github_get_file_contents"
+const ToolHintGithubGetIssue ToolHint = "github_get_issue"
+const ToolHintGithubGetPullRequest ToolHint = "github_get_pull_request"
+const ToolHintGithubListIssues ToolHint = "github_list_issues"
+const ToolHintGithubSearchCode ToolHint = "github_search_code"
+const ToolHintGoBuild ToolHint = "go_build"
+const ToolHintGoFmt ToolHint = "go_fmt"
+const ToolHintGoTest ToolHint = "go_test"
+const ToolHintGoVet ToolHint = "go_vet"
+const ToolHintGrepSearch ToolHint = "grep_search"
+const ToolHintLsFiles ToolHint = "ls_files"
+const ToolHintMakeBuild ToolHint = "make_build"
+const ToolHintMakeCheck ToolHint = "make_check"
+const ToolHintMakeTest ToolHint = "make_test"
+const ToolHintNpmBuild ToolHint = "npm_build"
+const ToolHintNpmTest ToolHint = "npm_test"
+const ToolHintPlaywrightClick ToolHint = "playwright_click"
+const ToolHintPlaywrightNavigate ToolHint = "playwright_navigate"
+const ToolHintPlaywrightScreenshot ToolHint = "playwright_screenshot"
+const ToolHintPlaywrightSnapshot ToolHint = "playwright_snapshot"
+const ToolHintPnpmBuild ToolHint = "pnpm_build"
+const ToolHintPnpmLint ToolHint = "pnpm_lint"
+const ToolHintPnpmTest ToolHint = "pnpm_test"
+const ToolHintPnpmTypecheck ToolHint = "pnpm_typecheck"
+const ToolHintPytest ToolHint = "pytest"
+const ToolHintRgFiles ToolHint = "rg_files"
+const ToolHintRgSearch ToolHint = "rg_search"
+const ToolHintViewImage ToolHint = "view_image"
+const ToolHintVitestRun ToolHint = "vitest_run"
+const ToolHintWebSearch ToolHint = "web_search"
+
 // 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
 type ToolIdentifier string
 
@@ -2304,6 +2351,9 @@ type ToolSummary struct {
 
 	// FileCount corresponds to the JSON schema field "fileCount".
 	FileCount *int `json:"fileCount,omitempty,omitzero"`
+
+	// Hint corresponds to the JSON schema field "hint".
+	Hint *ToolHint `json:"hint,omitempty,omitzero"`
 
 	// History corresponds to the JSON schema field "history".
 	History ToolCapability `json:"history"`

@@ -526,6 +526,56 @@
         "other"
       ]
     },
+    "ToolHint": {
+      "description": "固定操作分类，不含工具原名、用户输入或参数",
+      "type": "string",
+      "enum": [
+        "git_log",
+        "git_diff",
+        "git_show",
+        "git_branch",
+        "git_add",
+        "git_commit",
+        "git_fetch",
+        "git_checkout",
+        "git_switch",
+        "git_ls_files",
+        "git_rev_parse",
+        "make_check",
+        "make_build",
+        "pnpm_build",
+        "npm_build",
+        "pnpm_lint",
+        "pnpm_typecheck",
+        "go_build",
+        "go_vet",
+        "go_fmt",
+        "ls_files",
+        "rg_files",
+        "git_status_short",
+        "go_test",
+        "pnpm_test",
+        "npm_test",
+        "cargo_test",
+        "pytest",
+        "make_test",
+        "vitest_run",
+        "rg_search",
+        "grep_search",
+        "web_search",
+        "github_fetch_file",
+        "github_search_code",
+        "github_get_issue",
+        "github_list_issues",
+        "github_get_pull_request",
+        "github_get_file_contents",
+        "playwright_navigate",
+        "playwright_snapshot",
+        "playwright_click",
+        "playwright_screenshot",
+        "view_image"
+      ]
+    },
     "ToolStatus": {
       "type": "string",
       "enum": ["pending", "running", "succeeded", "failed", "cancelled", "unknown"]
@@ -562,6 +612,9 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 9007199254740991
+        },
+        "hint": {
+          "$ref": "#/$defs/ToolHint"
         }
       },
       "not": {
@@ -594,6 +647,126 @@
               }
             }
           ]
+        },
+        "if": {
+          "required": ["hint"],
+          "properties": {
+            "hint": {}
+          }
+        },
+        "then": {
+          "anyOf": [
+            {
+              "properties": {
+                "action": {
+                  "enum": ["run_command"]
+                },
+                "hint": {
+                  "enum": [
+                    "git_log",
+                    "git_diff",
+                    "git_show",
+                    "git_branch",
+                    "git_add",
+                    "git_commit",
+                    "git_fetch",
+                    "git_checkout",
+                    "git_switch",
+                    "git_ls_files",
+                    "git_rev_parse",
+                    "make_check",
+                    "make_build",
+                    "pnpm_build",
+                    "npm_build",
+                    "pnpm_lint",
+                    "pnpm_typecheck",
+                    "go_build",
+                    "go_vet",
+                    "go_fmt",
+                    "ls_files",
+                    "rg_files"
+                  ]
+                }
+              }
+            },
+            {
+              "properties": {
+                "action": {
+                  "enum": ["git_status"]
+                },
+                "hint": {
+                  "enum": ["git_status_short"]
+                }
+              }
+            },
+            {
+              "properties": {
+                "action": {
+                  "enum": ["run_test"]
+                },
+                "hint": {
+                  "enum": [
+                    "go_test",
+                    "pnpm_test",
+                    "npm_test",
+                    "cargo_test",
+                    "pytest",
+                    "make_test",
+                    "vitest_run"
+                  ]
+                }
+              }
+            },
+            {
+              "properties": {
+                "action": {
+                  "enum": ["search"]
+                },
+                "hint": {
+                  "enum": ["rg_search", "grep_search", "web_search"]
+                }
+              }
+            },
+            {
+              "properties": {
+                "action": {
+                  "enum": ["external"]
+                },
+                "hint": {
+                  "enum": [
+                    "github_fetch_file",
+                    "github_search_code",
+                    "github_get_issue",
+                    "github_list_issues",
+                    "github_get_pull_request",
+                    "github_get_file_contents",
+                    "playwright_navigate",
+                    "playwright_snapshot",
+                    "playwright_click",
+                    "playwright_screenshot"
+                  ]
+                }
+              }
+            },
+            {
+              "properties": {
+                "action": {
+                  "enum": ["other"]
+                },
+                "hint": {
+                  "enum": ["view_image"]
+                }
+              }
+            }
+          ]
+        }
+      },
+      "then": {
+        "not": {
+          "required": ["hint"],
+          "properties": {
+            "hint": {}
+          }
         }
       }
     },
