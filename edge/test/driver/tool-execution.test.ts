@@ -2,6 +2,7 @@ import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { it, afterEach, expect, vi } from 'vitest'
 import { HistoryReader, ReadError } from '../../src/driver/acp/history-reader.js'
+import { ToolExecution } from '../../src/driver/acp/tool-execution.js'
 import type { ToolActivity } from '../../src/driver/types.js'
 import type { Step } from '../fake-agent/scenario.js'
 import { gate } from '../store/helpers.js'
@@ -202,8 +203,8 @@ it('同一阶段第二个工具结束后可查，无须等整个回合', async (
   await s.source.until('turn_end')
 }, 15000)
 
-it('迟到终态冲突使用最新绑定版本，马上关闭旧查询', async () => {
-  const s = await fixture([
+function lateExit() {
+  return fixture([
     read,
     {
       do: 'after_turn',
@@ -225,6 +226,43 @@ it('迟到终态冲突使用最新绑定版本，马上关闭旧查询', async (
       ],
     },
   ])
+}
+
+it('最终目录核对中收到冲突退出，回合内撤销并标缺口，目录不能重新确认', async () => {
+  const s = await lateExit()
+  const checking = gate()
+  const release = gate()
+  const end = ToolExecution.prototype.end
+  vi.spyOn(ToolExecution.prototype, 'end').mockImplementation(function (this: ToolExecution) {
+    s.directory.mockImplementation(async () => {
+      checking.open()
+      await release.opened
+      return { turns: ['first'], complete: true }
+    })
+    return end.call(this)
+  })
+  s.turns()
+  await s.go()
+  await checking.opened
+  await writeFile(join(s.f.dir, 'late'), '')
+  const events = await s.source.until('title_changed')
+  release.open()
+  const rows = events.concat(await s.source.until('turn_end')).filter((e) => e.type === 'activity')
+  const first = rows[0]!
+  expect(first.ref.state).toBe('pending')
+  expect(rows.at(-1)).toMatchObject({
+    callKey: first.callKey,
+    countUncertain: true,
+    ref: { state: 'conflict', bindingVersion: first.ref.bindingVersion + 1 },
+  })
+  expect(rows.at(-1)?.late).toBeUndefined()
+  expect(rows.some((row) => row.ref.state === 'confirmed')).toBe(false)
+  expect(await s.detail(first)).toEqual({ ok: false, reason: 'stale' })
+  expect(s.item).not.toHaveBeenCalled()
+}, 15000)
+
+it('迟到终态冲突使用最新绑定版本，马上关闭旧查询', async () => {
+  const s = await lateExit()
   await s.go()
   const row = (await s.source.until('turn_end')).filter((e) => e.type === 'activity').at(-1)!
   expect(row.ref.state).toBe('confirmed')

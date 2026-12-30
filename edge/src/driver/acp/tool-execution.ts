@@ -102,7 +102,14 @@ export class ToolExecution {
     }
   }
   observe(row: ToolActivity, note?: Record<string, unknown>) {
-    if (row.late || row.replayed || row.executionId !== this.ctx.executionId) return row
+    if (row.replayed || row.executionId !== this.ctx.executionId) return row
+    // ACP 已经应答，但本次执行还在核对目录，turn_end 尚未送出。
+    // 让同一次调用的退出和目录共用一条版本链，避免确认覆盖了先到的撤销。
+    if (row.late) {
+      if (!this.locator.owns(row)) return row
+      row = { ...row }
+      delete row.late
+    }
     const projected = this.decorate(this.locator.observe(row), note)
     // 目录查询按阶段合并。首报只记证据，复核后才能在本轮结束前查看。
     const first = !this.started

@@ -189,6 +189,13 @@ export class ToolLocator {
     return true
   }
 
+  owns(row: ToolActivity): boolean {
+    return (
+      row.executionId === this.input.executionId &&
+      this.phases.get(row.ref.scopeId)?.rows.has(row.callKey) === true
+    )
+  }
+
   observe(row: ToolActivity): ToolActivity {
     const phase = this.phases.get(row.ref.scopeId)
     // 迟到的上一轮事件交还原执行，不放入这一轮。
