@@ -33,6 +33,9 @@ func (s *Service) Routes(r chi.Router, once func(http.Handler) http.Handler) {
 	r.Patch("/sessions/{id}", session(http.StatusOK, s.handleRename))
 	r.Delete("/sessions/{id}", session(http.StatusNoContent, s.handleRemove))
 	r.Get("/sessions/{id}/records", session(http.StatusOK, s.handleRecords))
+	r.Get("/sessions/{id}/segments/{segmentId}/records", session(http.StatusOK, s.historyHandler(historyMembers)))
+	r.Get("/sessions/{id}/approvals/pending", session(http.StatusOK, s.historyHandler(historyPending)))
+	r.Get("/sessions/{id}/timeline/changes", session(http.StatusOK, s.historyHandler(historyChanges)))
 
 	r = r.With(idempotency.OfSession, once)
 	r.Post("/sessions/{id}/prompt", session(http.StatusAccepted, s.handlePrompt))
@@ -69,9 +72,12 @@ func (s *Service) handleRemove(_ http.ResponseWriter, r *http.Request, id string
 	return nil, s.Remove(r.Context(), id)
 }
 
-func (s *Service) handleRecords(_ http.ResponseWriter, r *http.Request, id string) (any, error) {
+func (s *Service) handleRecords(w http.ResponseWriter, r *http.Request, id string) (any, error) {
 	view, ok := push.RequestedView(r.URL.RawQuery)
-	if !ok || view != push.Legacy {
+	if ok && view == push.Timeline {
+		return s.historyHandler(historyMain)(w, r, id)
+	}
+	if !ok || r.URL.Query().Has("epoch") || r.URL.Query().Has("around") {
 		// Never fall back to numeric ids when a page requested the new format.
 		return nil, apierr.New(protocol.ErrorCodeInvalidRequest, "unsupported timeline view")
 	}

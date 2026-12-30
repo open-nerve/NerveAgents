@@ -1395,6 +1395,10 @@ export interface ToolOverview {
     | 'ambiguous'
     | 'deleted'
   /**
+   * 只在定位列表未全部返回时给出原调用关联的审批总数。各张审批卡仍可从原段独立读取。
+   */
+  approvalCount?: number
+  /**
    * @maxItems 10000
    */
   approvals: ApprovalLocation[]

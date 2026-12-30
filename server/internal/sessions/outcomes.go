@@ -93,8 +93,14 @@ func (c *change) promptEnded(ctx context.Context, cmd dbgen.Command, o commands.
 	}
 	t.unstarted = o.Status == protocol.CommandStatusUndelivered || o.Err.Code != protocol.ErrorCodeCommandResultUnknown
 	if t.hasEnd {
-		if t.ToolMode == "pending" && !t.unstarted {
-			return c.markGap(ctx, t.ID)
+		if t.ToolMode == "pending" {
+			if !t.unstarted {
+				return c.markGap(ctx, t.ID)
+			}
+			// The end was visible while its prompt was unsettled. We
+			// can now distinguish unstarted from pending, even though
+			// neither the end nor the legacy turn status changed.
+			t.coverage = t.coverage || !t.ToolIncomplete
 		}
 		return nil
 	}

@@ -49,7 +49,7 @@ func invalidMessage(at, rule string) *Error {
 // Validate checks data against the definition of that name. An invalid message
 // is reported as an *Error; any other error means there is no such definition.
 func Validate(definition string, data []byte) error {
-	value, err := parse(data)
+	value, err := parseAs(definition, data)
 	if err != nil {
 		return err
 	}
@@ -67,7 +67,7 @@ func Decode[T any](definition string, data []byte) (T, error) {
 	if def, ok := set[definition]; ok && len(def.members) > 0 {
 		return none, fmt.Errorf("protocol: cannot decode %q, which is a union", definition)
 	}
-	value, err := parse(data)
+	value, err := parseAs(definition, data)
 	if err != nil {
 		return none, err
 	}
@@ -81,11 +81,13 @@ func Decode[T any](definition string, data []byte) (T, error) {
 }
 
 // parse preserves strings and the spelling of numbers until validation.
-func parse(data []byte) (any, error) {
+func parse(data []byte) (any, error) { return parseAs("", data) }
+
+func parseAs(definition string, data []byte) (any, error) {
 	// encoding/json would silently replace invalid bytes.
 	if utf8.Valid(data) {
 		if value, err := jsonschema.UnmarshalJSON(bytes.NewReader(data)); err == nil {
-			if rule := exceededLimit(value); rule != "" {
+			if rule := exceededLimit(definition, value); rule != "" {
 				return nil, invalidMessage("", rule)
 			}
 			return value, nil
@@ -175,12 +177,24 @@ func withoutNUL(value any) any {
 const (
 	maxNumberLength   = 64
 	maxExponentDigits = 3
-	maxListItems      = 10_000 // of all lists of a message together
+	// MaxListItems is the combined limit on array items in one message.
+	MaxListItems = 10_000
 )
 
 // exceededLimit returns the name of the limit that value is beyond, or "".
-func exceededLimit(value any) string {
-	l := limits{}
+func exceededLimit(definition string, value any) string {
+	l := limits{maxItems: MaxListItems}
+	// A legal single approval can already fill its entire records frame.
+	// Allow the enclosing HTTP view to add exactly its one turn summary.
+	// Incoming frames and all other definitions retain the original cap.
+	if definition == "HistoryPage" {
+		page, _ := value.(map[string]any)
+		rows, _ := page["records"].([]any)
+		turns, _ := page["turns"].([]any)
+		if len(rows) == 1 && len(turns) == 1 {
+			l.maxItems++
+		}
+	}
 	switch {
 	case !l.walk(value):
 		return "items"
@@ -191,6 +205,7 @@ func exceededLimit(value any) string {
 }
 
 type limits struct {
+	maxItems       int
 	items          int
 	outsizedNumber bool
 }
@@ -209,7 +224,7 @@ func (l *limits) walk(value any) bool {
 			l.outsizedNumber = true
 		}
 	case []any:
-		if l.items += len(v); l.items > maxListItems {
+		if l.items += len(v); l.items > l.maxItems {
 			return false
 		}
 		for _, item := range v {

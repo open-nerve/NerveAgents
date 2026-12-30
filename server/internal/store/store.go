@@ -319,3 +319,11 @@ func IsContentError(err error) bool {
 			"54", // program limit exceeded
 		}, refused.Code[:2])
 }
+
+// Snapshot gives fn a single read-only view across multiple queries. It
+// doesn't take a session lock. The caller must bound its work and must not
+// hold the connection while writing to the user.
+func (s *Store) Snapshot(ctx context.Context, fn func(*dbgen.Queries) error) error {
+	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+	return pgx.BeginTxFunc(ctx, s.pool, opts, func(tx pgx.Tx) error { return fn(dbgen.New(tx)) })
+}

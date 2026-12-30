@@ -319,6 +319,7 @@ func TestLegacyView_MissingApprovalStateNeverReturnsRawBody(t *testing.T) {
 func TestLegacyView_NeverAnswersViewTwoWithAnOldPage(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	response := s.Send("GET", s.path("/records?view=2"), "")
-	testutil.RequireError(t, response, http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
+	require.Equal(t, http.StatusOK, response.Code)
+	assert.NoError(t, protocol.Validate("HistoryPage", response.Body.Bytes()))
 	assert.Error(t, protocol.Validate("RecordPage", response.Body.Bytes()))
 }

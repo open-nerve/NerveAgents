@@ -31,6 +31,9 @@ type Options struct {
 	// For deleting the data of a removed session, 10 minutes: with a long history it
 	// takes long.
 	DeleteTimeout time.Duration
+	// Upper bounds for view 2. A single large item still gets its own page.
+	HistoryRecords int // at most 200
+	HistoryBytes   int // at most 8 MiB
 }
 
 // Service is the sessions.

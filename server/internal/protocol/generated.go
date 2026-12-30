@@ -2118,6 +2118,9 @@ type ToolLocation struct {
 
 // 仅含网页可见的概览、当前阶段的可读性和已核实的审批位置。
 type ToolOverview struct {
+	// 只在定位列表未全部返回时给出原调用关联的审批总数。各张审批卡仍可从原段独立读取。
+	ApprovalCount *int `json:"approvalCount,omitempty,omitzero"`
+
 	// Approvals corresponds to the JSON schema field "approvals".
 	Approvals []ApprovalLocation `json:"approvals"`
 

@@ -68,6 +68,9 @@ var answers = []struct {
 	{route(`PATCH /sessions/[^/]+`), http.StatusOK, "Session"},
 	{route(`DELETE /sessions/[^/]+`), http.StatusNoContent, ""},
 	{route(`GET /sessions/[^/]+/records(\?.*)?`), http.StatusOK, "RecordPage"},
+	{route(`GET /sessions/[^/]+/segments/[^/]+/records\?.*`), http.StatusOK, "SegmentPage"},
+	{route(`GET /sessions/[^/]+/approvals/pending\?.*`), http.StatusOK, "PendingPage"},
+	{route(`GET /sessions/[^/]+/timeline/changes\?.*`), http.StatusOK, "ChangesPage"},
 	{route(`POST /sessions/[^/]+/prompt`), http.StatusAccepted, "PromptResponse"},
 	{route(`POST /sessions/[^/]+/cancel`), http.StatusAccepted, "CommandAccepted"},
 	{route(`POST /sessions/[^/]+/approvals/[^/]+/answer`), http.StatusAccepted, "CommandAccepted"},
@@ -96,6 +99,9 @@ func (p *Page) Send(method, path, body string, options ...RequestOption) *httpte
 			if a.route.MatchString(method + " " + path) {
 				assert.Equal(p.t, a.status, res.Code, "%s %s", method, path)
 				definition = a.definition
+				if definition == "RecordPage" && r.URL.Query().Get("view") == "2" {
+					definition = "HistoryPage"
+				}
 			}
 		}
 	}

@@ -1210,11 +1210,31 @@
             "deleted"
           ]
         },
+        "approvalCount": {
+          "description": "只在定位列表未全部返回时给出原调用关联的审批总数。各张审批卡仍可从原段独立读取。",
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 9007199254740991
+        },
         "approvals": {
           "type": "array",
           "maxItems": 10000,
           "items": {
             "$ref": "#/$defs/ApprovalLocation"
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "approvalCount": true
+        },
+        "required": ["approvalCount"]
+      },
+      "then": {
+        "properties": {
+          "approvals": {
+            "type": "array",
+            "minItems": 1
           }
         }
       }
