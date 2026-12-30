@@ -36,6 +36,14 @@ const message = (id: number): TimelineRecord => ({
   at,
   body: { text: 'hello' },
 })
+const reply = (id: number): TimelineRecord => ({
+  id,
+  at,
+  turnId: 'turn',
+  kind: 'agent_message',
+  messageId: 'm' + id,
+  body: { text: 'response' },
+})
 const approval = (
   id: number,
   status: 'pending' | 'expired' | 'answered' = 'pending',
@@ -348,9 +356,61 @@ it('includes record one without ever asking for after=0', async () => {
   await app.settled()
   app.ack()
   await app.settled()
-  expect(app.searches).toEqual(['', '?before=2', '?after=1'])
+  expect(app.searches).toEqual(['', '?after=1', '?before=2'])
   expect(app.view.records[0]).toEqual(approval(1, 'answered'))
   expect(app.ids).toEqual([1, 22])
+})
+
+it.each([2, 37])(
+  'keeps the first prompt when records 1 and %i appear during empty-session recovery',
+  async (last) => {
+    let created = false
+    const app = open((q) => {
+      // 两条记录都在查询后续记录时写入，推送还没送到就再次断线。
+      if (q === '?after=1') {
+        created = true
+        return page([{ ...end, id: last }])
+      }
+      if (q === '?before=2' && created) return page([message(1)])
+      return page()
+    })
+    app.ack({ ...session, currentTurn: null })
+    await app.settled()
+    expect(app.ids).toEqual([])
+    for (let i = 0; i < 2; i++) {
+      app.status('reconnecting')
+      app.status('online')
+      app.ack({ ...session, currentTurn: null })
+      await app.settled()
+    }
+    expect(app.ids).toEqual([1, last])
+    expect(app.view.hasMore).toBe(false)
+    expect(app.searches).toEqual(['', '?after=1', '?before=2', '?after=' + last])
+  },
+)
+
+it('does not confirm later records until the check for record one has finished', async () => {
+  const stale = gate()
+  let checks = 0
+  const app = open(async (q) => {
+    if (q === '?after=1') return page([reply(8)])
+    if (q === '?before=2') {
+      if (++checks === 1) await stale.hold
+      return page([message(1)])
+    }
+    return page()
+  })
+  app.ack()
+  await app.settled()
+  app.ack()
+  await waitFor(() => expect(checks).toBe(1))
+  app.status('reconnecting')
+  stale.release()
+  app.status('online')
+  app.ack()
+  await app.settled()
+  expect(app.ids).toEqual([1, 8])
+  expect(checks).toBe(2)
 })
 
 it('fills the interval after an initially empty session even with more than one page', async () => {
@@ -362,6 +422,9 @@ it('fills the interval after an initially empty session even with more than one 
   app.ack()
   await app.settled()
   expect(app.ids).toEqual([3, 9])
+  app.ack()
+  await app.settled()
+  expect(app.searches).toEqual(['', '?after=1', '?before=2', '?after=3', '?after=9'])
 })
 
 it('never moves past a gap if a pushed record arrives during recovery, even after a second disconnect', async () => {
@@ -576,6 +639,9 @@ it('does not skip the first record if several reconnects saw a completely empty 
   app.ack()
   await app.settled()
   expect(app.ids).toEqual([1])
+  app.ack()
+  await app.settled()
+  expect(app.searches).toEqual(['', '?after=1', '?before=2', '?after=1', '?before=2', '?after=1'])
 })
 
 it('does not revive a completed turn after a session snapshot shows that no turn is active', async () => {
@@ -674,4 +740,131 @@ it('rejects a non-advancing continuation instead of looping', async () => {
   await app.settled()
   expect(app.view.error?.code).toBe('internal')
   expect(app.searches).toEqual(['', '?after=4'])
+})
+
+it('reconnects across an interrupted first page without treating a pushed prompt as complete history', async () => {
+  const initial = gate()
+  const started = gate()
+  let first = true
+  const app = open(async (q) => {
+    if (first) {
+      first = false
+      started.release()
+      await initial.hold
+      return page()
+    }
+    if (!q) return page([reply(80)], true)
+    if (q === '?before=80') return page([approval(70)], true)
+    if (q === '?before=70') return page([message(5)], true)
+    return page([{ ...message(1), turnId: 'previous' }])
+  })
+  app.ack({ ...session, currentTurn: null })
+  await started.hold
+  app.emit(
+    { type: 'record', sessionId: 's', record: message(5) },
+    { type: 'turn', sessionId: 's', turn },
+  )
+  app.status('reconnecting')
+  initial.release()
+  app.status('online')
+  app.ack({ ...session, currentTurn: { ...turn, status: 'awaiting_approval' } })
+  await app.settled()
+  expect(app.ids).toEqual([5, 70, 80])
+  expect(app.view.records[1]).toEqual(approval(70))
+  expect(app.view.hasMore).toBe(true)
+  await act(async () => app.view.loadOlder())
+  expect(app.searches).toEqual(['', '', '?before=80', '?before=70', '?before=5'])
+  expect(app.ids).toEqual([1, 5, 70, 80])
+})
+
+it('rechecks a stale pushed approval when the first read failed and the turn already ended', async () => {
+  let fail = true
+  const app = open((q) => {
+    if (fail) return HttpResponse.json({ error: { code: 'internal' } }, { status: 503 })
+    if (!q) return page([reply(90), end], true)
+    if (q === '?before=90') return page([reply(60)], true)
+    return page([message(1), approval(4, 'answered'), reply(20)])
+  })
+  server.use(
+    http.get('*/api/sessions/s', () => HttpResponse.json({ ...session, currentTurn: null })),
+  )
+  app.ack()
+  app.emit({ type: 'record', sessionId: 's', record: approval(4) })
+  await app.settled()
+  expect(app.view.error?.code).toBe('internal')
+  fail = false
+  await act(async () => app.view.refresh())
+  expect(app.ids).toEqual([1, 4, 20, 60, 90, 99])
+  expect(app.view.records[1]).toEqual(approval(4, 'answered'))
+  expect(app.view.session?.currentTurn).toBeNull()
+  expect(app.view.error).toBeUndefined()
+})
+
+it('still fills a gap below the latest page if a second disconnect interrupts the backfill', async () => {
+  const stale = gate()
+  let first = true
+  let previous = 0
+  const app = open(async (q) => {
+    if (first) return HttpResponse.json({ error: { code: 'internal' } }, { status: 503 })
+    if (!q) return page([reply(80)], true)
+    if (q === '?after=80') return page([reply(90), end])
+    if (q === '?before=80') {
+      if (++previous === 1) await stale.hold
+      return page([reply(50)], true)
+    }
+    return page([message(1), reply(8)])
+  })
+  app.ack()
+  app.emit({ type: 'record', sessionId: 's', record: reply(8) })
+  await app.settled()
+  first = false
+  app.ack()
+  await waitFor(() => expect(previous).toBe(1))
+  app.status('reconnecting')
+  stale.release()
+  app.status('online')
+  app.ack({ ...session, currentTurn: null })
+  await app.settled()
+  expect(app.ids).toEqual([1, 8, 50, 80, 90, 99])
+  expect(app.searches.slice(-3)).toEqual(['?after=80', '?before=80', '?before=50'])
+  expect(app.view.hasMore).toBe(false)
+})
+
+it('remembers completed tool calls across reconnects of the same turn without displaying stale progress', async () => {
+  const app = open((q) => (q ? page() : page([message(1)])))
+  app.ack()
+  await app.settled()
+  const done: LivePush = {
+    ...activity,
+    event: {
+      kind: 'activity',
+      toolCallId: 'tool',
+      toolKind: 'run',
+      title: 'check',
+      status: 'completed',
+    },
+  }
+  const other: LivePush = {
+    ...activity,
+    event: {
+      kind: 'activity',
+      toolCallId: 'other',
+      toolKind: 'run',
+      title: 'other',
+      status: 'pending',
+    },
+  }
+  app.emit(activity, done, other, delta, { ...delta, event: { kind: 'usage', used: 2, size: 7 } })
+  app.status('reconnecting')
+  expect(app.view.activities).toEqual([])
+  expect(app.view.messages).toEqual([])
+  expect(app.view.usage).toBeUndefined()
+  app.status('online')
+  app.ack()
+  await app.settled()
+  app.emit(activity, other)
+  expect(app.view.activities).toEqual([other.event])
+  const next = { ...turn, id: 'next', index: 2 }
+  app.emit({ type: 'turn', sessionId: 's', turn: next }, { ...activity, turnId: 'next' })
+  expect(app.view.activities).toEqual([activity.event])
 })

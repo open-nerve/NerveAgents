@@ -55,6 +55,13 @@ export class LiveTurn {
     this.messages = messages
   }
 
+  // 断开后不沿用实时状态。同一回合重连时，还要认得已经说完的消息和做完的工具调用。
+  clearLive() {
+    this.messages = []
+    this.activities = []
+    this.usage = undefined
+  }
+
   record(row: TimelineRecord) {
     if (this.ended || row.turnId !== this.turnId) return
     if (row.kind === 'agent_message') {
@@ -63,9 +70,7 @@ export class LiveTurn {
     }
     if (row.kind === 'turn_end') {
       this.ended = true
-      this.messages = []
-      this.activities = []
-      this.usage = undefined
+      this.clearLive()
     }
   }
 }
