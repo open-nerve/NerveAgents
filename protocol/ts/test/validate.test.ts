@@ -126,7 +126,7 @@ it.each(positionCases)('locates the fault in $name', ({ name, direction, message
 describe('constants', () => {
   it('match the definitions', () => {
     const file = readFileSync(join(protocolDir, 'PROTOCOL_VERSION'), 'utf8')
-    expect(PROTOCOL_VERSION).toBe(2)
+    expect(PROTOCOL_VERSION).toBe(3)
     expect(PROTOCOL_VERSION).toBe(Number(file))
     expect(ERROR_CODES).toEqual(enumOf('ErrorCode'))
   })

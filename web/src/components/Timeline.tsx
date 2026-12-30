@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react'
+import { memo, useLayoutEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { HistoryRecord, TurnCoverage, TurnEndBody, ToolRow } from '@nerveagents/protocol'
 import {
@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { errorText } from '../api/errors.js'
 import { SegmentHeading, ToolLine } from './ToolSegment.js'
+import type { useToolDetail } from '../session/useToolDetail.js'
 import { useSegments, type SegmentView } from '../session/useSegments.js'
 import { Feedback, Loading } from './Feedback.js'
 import { ApprovalCard } from './ApprovalCard.js'
@@ -25,7 +26,8 @@ interface TimelineProps {
   history?: SegmentView
   online?: boolean
   canAnswer?(id: string): boolean
-  detail?(row: ToolRow, label: string): React.ReactNode
+  detail?: ReturnType<typeof useToolDetail>
+  onDetailLayout?(): void
   messages: { turnId: string; messageId: string; text: string }[]
   currentTurn?: string | null
   disabled: boolean
@@ -168,9 +170,22 @@ export function Timeline({
   online = true,
   canAnswer,
   detail,
+  onDetailLayout,
 }: TimelineProps) {
   const { t, i18n } = useTranslation()
   const { list, rows, open, toggle, after, jump, back, lost } = useSegments(records, history)
+  // 不可读的行只展开本地说明，绝不借用上一次的详情，也不在恢复在线时自动发起读取。
+  const [explanation, explain] = useState<ToolRow>()
+  const current = detail?.selected
+  useLayoutEffect(() => {
+    if (current && !open.has(current.segmentId)) detail?.close()
+  }, [current, detail, open])
+  // 等高的详情或离线说明互换时，列表总高不变，ResizeObserver 不会通知。
+  useLayoutEffect(() => {
+    onDetailLayout?.()
+  }, [current?.body.callKey, explanation, onDetailLayout])
+  if (explanation && (!rows.includes(explanation) || !detail?.reason(explanation)))
+    explain(undefined)
   const ended = useMemo(
     () => new Set(records.filter((row) => row.kind === 'turn_end').map((r) => r.turnId)),
     [records],
@@ -235,6 +250,13 @@ export function Timeline({
       )
     }
     if (row.kind === 'tool_call') {
+      const selected =
+        current?.body.callKey === row.body.callKey &&
+        current.recordId === row.recordId &&
+        current.turnId === row.turnId &&
+        current.segmentId === row.segmentId
+      const reason = detail?.reason(row)
+      const pane = selected ? detail?.pane : explanation === row && reason ? { reason } : undefined
       const origin = back?.target.recordId === row.recordId && back.from
       return (
         <ToolLine
@@ -242,7 +264,19 @@ export function Timeline({
           online={online}
           ended={ended.has(row.turnId)}
           jump={(loc) => void jump(loc)}
-          detail={(label) => detail?.(row, label)}
+          pane={pane}
+          reason={reason}
+          refresh={selected ? detail?.refresh : undefined}
+          toggle={() => {
+            if (!detail) return
+            if (pane || reason) {
+              detail.close()
+              explain(pane ? undefined : row)
+              return
+            }
+            explain(undefined)
+            detail.open(row)
+          }}
         >
           {origin && (
             <button type="button" className="na-tool-link" onClick={() => void jump(origin)}>
@@ -339,6 +373,13 @@ export function Timeline({
                 : row.kind + ':' + id
           const first = id && (!index || rows[index - 1]?.recordId !== id)
           const next = !segment && id ? after.get(id) : undefined
+          const following = rows[index + 1]
+          const connected =
+            row.kind === 'tool_call' &&
+            following?.kind === 'tool_call' &&
+            row.segmentId === following.segmentId &&
+            !next &&
+            !days.has(following.recordId)
           const within = segment
             ? id
             : row.kind === 'tool_call' || row.kind === 'approval'
@@ -348,6 +389,7 @@ export function Timeline({
             <li
               key={key}
               data-row-key={key}
+              data-connected={connected || undefined}
               data-record-id={segment ? undefined : id}
               data-segment={within}
               data-heading={segment ? id : undefined}

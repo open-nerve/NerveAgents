@@ -1,6 +1,6 @@
 {
   "title": "Tool details",
-  "open": "View details",
+  "open": "Expand details",
   "loading": "Reading details…",
   "loaded": "Details updated",
   "refresh": "Refresh",
@@ -54,5 +54,6 @@
     "change": "No file changes yet",
     "result": "No result yet",
     "error": "No error message yet"
-  }
+  },
+  "collapse": "Collapse details"
 }

@@ -1,0 +1,7 @@
+{
+  "action": "run_command",
+  "hint": "git_log",
+  "status": "succeeded",
+  "runtime": "input",
+  "history": "input_output"
+}

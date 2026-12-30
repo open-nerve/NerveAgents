@@ -394,9 +394,9 @@ func (q *Queries) HistorySizes(ctx context.Context, arg HistorySizesParams) ([]H
 }
 
 const historyTools = `-- name: HistoryTools :many
-SELECT t.record_id,t.turn_id,t.segment_id,t.revision,r.at,t.call_key,
+SELECT t.record_id,t.turn_id,t.segment_id,t.revision,r.at,r.body,t.call_key,
     t.action,t.status,t.path,t.file_count,t.runtime,t.history,t.ref_state,t.item_type,t.format
-FROM tool_call t JOIN record r ON r.id=t.record_id
+FROM tool_call t JOIN record r ON r.id=t.record_id AND r.kind='tool_call'
 WHERE t.session_id=$1 AND t.record_id=ANY($2::bigint[])
 `
 
@@ -411,6 +411,7 @@ type HistoryToolsRow struct {
 	SegmentID int64
 	Revision  int64
 	At        time.Time
+	Body      json.RawMessage
 	CallKey   string
 	Action    string
 	Status    string
@@ -423,8 +424,8 @@ type HistoryToolsRow struct {
 	Format    *int32
 }
 
-// Only the public summary and the state of the binding. The database
-// identifiers of the native tool and its thread never cross this boundary.
+// Only the public summary (including the optional first-report hint in
+// the tool record) and binding state. Never project native identifiers.
 func (q *Queries) HistoryTools(ctx context.Context, arg HistoryToolsParams) ([]HistoryToolsRow, error) {
 	rows, err := q.db.Query(ctx, historyTools, arg.SessionID, arg.IDs)
 	if err != nil {
@@ -440,6 +441,7 @@ func (q *Queries) HistoryTools(ctx context.Context, arg HistoryToolsParams) ([]H
 			&i.SegmentID,
 			&i.Revision,
 			&i.At,
+			&i.Body,
 			&i.CallKey,
 			&i.Action,
 			&i.Status,

@@ -490,7 +490,7 @@ async function exercise(root: string, undo: Cleanup) {
       await segment.click()
       await expect(tab.locator('.approval-card.answered')).toHaveCount(2)
       await expect(tab.locator('.na-tool')).toHaveCount(1)
-      await tab.locator('.na-detail-open').click()
+      await tab.locator('button.na-tool-main').click()
       await expect(tab.locator('.na-detail-fields')).toContainText('fixture-history-output-native3')
       await tab.keyboard.press('Escape')
     }
@@ -521,7 +521,7 @@ async function exercise(root: string, undo: Cleanup) {
     const openEarlier = async () => {
       const firstGroup = old.locator('.na-segment-toggle').first()
       if ((await firstGroup.getAttribute('aria-expanded')) === 'false') await firstGroup.click()
-      await old.locator('.na-detail-open').first().click()
+      await old.locator('button.na-tool-main').first().click()
       await expect(old.locator('.na-detail-fields')).toContainText('fixture-history-output-native3')
     }
     await openEarlier()

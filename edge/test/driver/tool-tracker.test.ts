@@ -454,18 +454,23 @@ describe('动作和结果只用结构化证据', () => {
     [start({ kind: 'search', rawInput: { query: 'QUERY_MARK' } }), 'search'],
     [start({ kind: 'execute', rawInput: { arguments: { command: 'git status' } } }), 'other'],
     [start({ kind: 'other', title: 'git status' }), 'other'],
-    [start({ kind: 'read', name: 'view_image', locations: [{ path: '/work/cat' }] }), 'other'],
+    [
+      start({ kind: 'read', name: 'view_image', locations: [{ path: '/work/cat' }] }),
+      'other',
+      'view_image',
+    ],
     [start({ kind: 'read', title: 'Read file !' }), 'run_command'],
     [start({ rawInput: { command: ['git', 'status'] } }), 'git_status'],
-    [start({ rawInput: { command: ['pnpm', 'test'] } }), 'run_test'],
+    [start({ rawInput: { command: ['pnpm', 'test'] } }), 'run_test', 'pnpm_test'],
     [start({ rawInput: { command: 'git status | tee x' } }), 'run_command'],
     [start({ rawInput: { command: ['sh', '-c', 'pnpm test && true'] } }), 'run_command'],
     [start({ rawInput: { command: 'cat a' }, locations: [{ path: 'a' }] }), 'run_command'],
     [start({ kind: 'future' }), 'other'],
-  ] as const)('动作 %s', (note, action) => {
+  ] as const)('动作 %s', (note, action, hint?: string) => {
     const row = current(new Translator().update(note))
     expect(row.summary).toStrictEqual({
       action,
+      ...(hint && { hint }),
       status: 'running',
       history: 'unknown',
       runtime: 'unknown',

@@ -135,6 +135,60 @@ func TestToolHistory(t *testing.T) {
 	assert.Equal(t, 2, s.Number("SELECT count(*) FROM tool_call WHERE revision=7"))
 }
 
+func TestToolHistory_HeaderHint(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := s.tracking()
+	first := bound(2, id, "A", "phase", "private-thread", "", 1, "running")
+	var call protocol.ToolCallBody
+	require.NoError(t, json.Unmarshal(first.Body, &call))
+	call.Summary.Hint = ptr(protocol.ToolHint("git_log"))
+	first.Body = json.RawMessage(encoded(call))
+	s.report(first, tool(3, id, "B", "running"))
+	assert.JSONEq(t, `{"action":"run_command","hint":"git_log"}`, s.Text("SELECT body::text FROM record WHERE seq=2"))
+	assert.JSONEq(t, `{}`, s.Text("SELECT body::text FROM record WHERE seq=3"))
+
+	path := "/segments/" + s.Text("SELECT segment_id::text FROM tool_segment") + "/records"
+	epoch := s.history().Epoch
+	check := func(hint *protocol.ToolHint, status protocol.ToolStatus) {
+		t.Helper()
+		page := historyGet[protocol.SegmentPage](s, epoch, path, "")
+		require.Len(t, page.Records, 2)
+		assert.NotContains(t, encoded(page), "private-thread")
+		assert.NotContains(t, encoded(page), "private-extra")
+		var a, b protocol.ToolOverview
+		require.NoError(t, json.Unmarshal(page.Records[0].Body, &a))
+		require.NoError(t, json.Unmarshal(page.Records[1].Body, &b))
+		assert.Equal(t, hint, a.Summary.Hint)
+		assert.Equal(t, status, a.Summary.Status)
+		assert.Nil(t, b.Summary.Hint)
+	}
+	check(call.Summary.Hint, "running")
+	// A status-only update preserves the first hint. An older call never
+	// acquires a hint from a later update or from a different call.
+	call.CallKey, call.Ref, call.Summary.Status = "B", nil, "succeeded"
+	s.report(update(4, id, "A", "succeeded"), tracked(record(5, id, "tool_update", call)))
+	check(call.Summary.Hint, "succeeded")
+	assert.JSONEq(t, `{}`, s.Text("SELECT body::text FROM record WHERE seq=3"))
+	firstHint := call.Summary.Hint
+	call.CallKey, call.Summary.Hint = "A", ptr(protocol.ToolHint("git_diff"))
+	s.report(tracked(record(6, id, "tool_update", call)))
+	check(firstHint, "succeeded")
+
+	// The writer may learn a different action later. Never pair an old
+	// hint with a new action, even if both are individually valid.
+	call.Summary.Action, call.Summary.Hint = "search", nil
+	s.report(tracked(record(7, id, "tool_update", call)))
+	assert.Equal(t, "search", s.Text("SELECT action FROM tool_call WHERE call_key='A'"))
+	check(nil, "succeeded")
+
+	// A foreign or damaged body must not send untrusted text to the page.
+	s.Execute(`UPDATE record SET body='{"action":"search","hint":"rg_search","extra":"private-extra"}' WHERE seq=2`)
+	s.Execute(`UPDATE record SET body='{"action":"run_command","hint":"rg_search","note":"private-extra"}' WHERE seq=3`)
+	check(ptr(protocol.ToolHint("rg_search")), "succeeded")
+	s.Execute(`UPDATE record SET body='{"action":"search","hint":"private-extra"}' WHERE seq=2`)
+	check(nil, "succeeded")
+}
+
 func TestToolHistory_SegmentsAndApprovals(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	id := s.tracking()

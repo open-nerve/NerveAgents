@@ -216,6 +216,13 @@ func toolOverview(row dbgen.HistoryToolsRow, locations []protocol.ApprovalLocati
 		Action: protocol.ToolAction(row.Action), Status: protocol.ToolStatus(row.Status), Path: (*protocol.ToolPath)(row.Path),
 		Runtime: protocol.ToolCapability(row.Runtime), History: protocol.ToolCapability(row.History),
 	}
+	// Older rows have an empty object. Never forward the record body itself.
+	if len(row.Body) > 2 {
+		var header toolHeader
+		if json.Unmarshal(row.Body, &header) == nil && header.Action == summary.Action && header.valid() {
+			summary.Hint = &header.Hint
+		}
+	}
 	if row.FileCount != nil {
 		summary.FileCount = new(int(*row.FileCount))
 	}

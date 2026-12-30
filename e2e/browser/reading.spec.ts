@@ -492,8 +492,12 @@ test('窄屏长段按卡定位，卡片增高后原行偏移及焦点保留，�
   await expect(find(108)).toHaveCount(0)
   await find(109).getByRole('button', { name: '定位工具调用' }).click()
   await expect(find(108)).toBeFocused()
+  const headerButton = find(108).locator('button.na-tool-main')
+  await expect(headerButton).toHaveAttribute('aria-expanded', 'false')
+  await expect(headerButton.getByRole('button')).toHaveCount(0)
   await find(108).getByRole('button', { name: '返回待审批' }).click()
   await expect(find(109)).toBeFocused()
+  await expect(headerButton).toHaveAttribute('aria-expanded', 'false')
   await expect(find(13)).not.toBeFocused()
   await expect(find(200)).toHaveCount(1)
   await expect(find(151)).toBeAttached()
@@ -719,9 +723,128 @@ for (const target of [150, 250, '换号', '待办定位', '离线收起'] as con
     }
   })
 
+test('窄屏长路径只占一行，整行可点，无法回看时只在行内说明原因', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 })
+  const section = largeSegment()
+  const row = section.members.find((r) => r.recordId === '151')
+  if (row?.kind !== 'tool_call') throw new Error('missing call')
+  row.body.availability = 'unsupported'
+  row.body.summary.history = 'unsupported'
+  const path = row.body.summary.path!
+  let reads = 0
+  page.on('request', (req) => {
+    if (req.url().endsWith('/detail')) reads++
+  })
+  const { pane } = await open(page, [reply(301)], [], undefined, section)
+  const group = pane.locator('.na-segment-toggle')
+  await group.click()
+  const item = pane.locator('[data-record-id="151"] .na-tool')
+  const button = item.locator('button.na-tool-main')
+  await expect(button).toHaveAccessibleName(new RegExp('读取.*' + path + '.*成功'))
+  await expect(button).toHaveAttribute('aria-expanded', 'false')
+  await expect(item.getByRole('button')).toHaveCount(1)
+  await expect(item).not.toContainText('不支持')
+  const short = pane.locator('[data-record-id="150"] button.na-tool-main')
+  const height = await short.evaluate((el) => el.clientHeight)
+  const box = await button.evaluate((el) => ({
+    width: el.clientWidth,
+    height: el.clientHeight,
+  }))
+  const clipped = await button
+    .locator('*')
+    .evaluateAll((nodes) =>
+      nodes.some(
+        (node) =>
+          node.ownerDocument.defaultView!.getComputedStyle(node).textOverflow === 'ellipsis' &&
+          node.scrollWidth > node.clientWidth,
+      ),
+    )
+  expect(box.height).toBe(height)
+  expect(clipped).toBe(true)
+  const position = { x: box.width - 4, y: Math.floor(box.height / 2) }
+  await button.click({ position })
+  await expect(button).toHaveAttribute('aria-expanded', 'true')
+  await expect(item.locator('.na-detail')).toContainText('不支持')
+  await expect(item.getByRole('button')).toHaveCount(1)
+  expect(await pane.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+  await button.click({ position })
+  await expect(button).toHaveAttribute('aria-expanded', 'false')
+  await expect(item.locator('.na-detail')).toHaveCount(0)
+  expect(reads).toBe(0)
+})
+
+test('两条同高的不可读说明直接切换，当前行仍在视野内', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 })
+  const section = largeSegment()
+  for (const row of section.members) {
+    if (row.kind === 'tool_call') row.body.availability = 'unsupported'
+  }
+  const { pane } = await open(page, [reply(301)], [], undefined, section)
+  await pane.locator('.na-segment-toggle').click()
+  const first = pane.locator('[data-record-id="163"]')
+  const next = pane.locator('[data-record-id="164"]')
+  await first.locator('.na-tool-main').click()
+  await expect(first.locator('.na-detail')).toContainText('不支持')
+  const button = next.locator('.na-tool-main')
+  await button.evaluate((el) => el.scrollIntoView({ block: 'start' }))
+  await button.click()
+  await expect(first.locator('.na-detail')).toHaveCount(0)
+  await expect(next.locator('.na-detail')).toContainText('不支持')
+  await expect(button).toBeFocused()
+  await expect(button).toBeInViewport({ ratio: 0.95, timeout: 2000 })
+})
+
+test('长详情切换后当前行留在视野内，刷新保留可见焦点，Esc 回到当前行', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 })
+  const { pane } = await open(page, rows(301), [], undefined, largeSegment())
+  await pane.locator('.na-segment-toggle').click()
+  let reads = 0
+  await page.route('**/tools/*/detail', (route) => {
+    const callKey = route.request().url().split('/').at(-2)
+    // 比视野更高的旧详情收起后，新行和刷新键都可能移到屏幕外。
+    const text = ++reads === 3 ? '更新结果' : '一行输出\n'.repeat(100)
+    return route.fulfill({
+      json: {
+        view: 2,
+        epoch: 'first',
+        sessionId: 's',
+        callKey,
+        ok: true,
+        detail: {
+          source: 'history',
+          capturedAt: at,
+          nativeCoverage: 'complete',
+          truncated: false,
+          blocks: [{ kind: 'output', state: 'present', text }],
+        },
+      },
+    })
+  })
+  const first = pane.locator('[data-record-id="150"]')
+  const next = pane.locator('[data-record-id="152"]')
+  const header = next.locator('.na-tool-main')
+  await first.locator('.na-tool-main').click()
+  await expect(first.locator('pre')).toContainText('一行输出')
+  await header.click()
+  await expect(next.locator('pre')).toContainText('一行输出')
+  await expect(first.locator('.na-detail')).toHaveCount(0)
+  await expect(header).toBeFocused()
+  await expect(header).toBeInViewport({ timeout: 2000 })
+  const refresh = next.getByRole('button', { name: '刷新' })
+  await refresh.press('Enter')
+  await expect(next.locator('pre')).toHaveText('更新结果')
+  await expect(refresh).toBeFocused()
+  await expect(refresh).toBeInViewport({ timeout: 2000 })
+  await page.keyboard.press('Escape')
+  await expect(next.locator('.na-detail')).toHaveCount(0)
+  await expect(header).toBeFocused()
+  await expect(header).toBeInViewport()
+  expect(reads).toBe(3)
+})
+
 test('窄屏详情只在点击时读取，刷新和退出都清空，键盘回到原行', async ({ page, context }) => {
   const calls: string[] = []
-  const marker = 'fixture-visible-in-one-dialog'
+  const marker = 'fixture-visible-in-one-row'
   const other = await context.newPage()
   for (const tab of [page, other]) {
     await tab.setViewportSize({ width: 390, height: 620 })
@@ -731,7 +854,7 @@ test('窄屏详情只在点击时读取，刷新和退出都清空，键盘回�
     })
     const { pane } = await open(tab, rows(301), [], undefined, largeSegment())
     await pane.getByRole('button', { name: /287 次工具调用/ }).click()
-    await pane.locator('[data-record-id="151"] .na-detail-open').hover()
+    await pane.locator('[data-record-id="151"] button.na-tool-main').hover()
   }
   expect(calls).toEqual([])
   const next = gate()
@@ -770,17 +893,21 @@ test('窄屏详情只在点击时读取，刷新和退出都清空，键盘回�
       },
     })
   })
-  const button = page.locator('[data-record-id="151"] .na-detail-open')
+  const item = page.locator('[data-record-id="151"] .na-tool')
+  const button = item.locator('button.na-tool-main')
   await button.press('Enter')
-  const modal = page.getByRole('dialog', { name: '工具调用详情' })
-  const pre = modal.locator('pre')
+  const detail = item.locator('.na-detail')
+  const pre = detail.locator('pre')
   await expect(pre).toContainText(marker + '1')
+  await expect(button).toHaveAttribute('aria-expanded', 'true')
+  await expect(button).toBeInViewport()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(pre).toContainText('\\u001b[')
   await expect(pre).toContainText('〔此处已省略〕')
-  await expect(modal.locator('img')).toHaveCount(0)
+  await expect(detail.locator('img')).toHaveCount(0)
   expect(await pre.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true)
   expect(
-    await modal.evaluate(
+    await detail.evaluate(
       (el) =>
         el.scrollWidth <= el.clientWidth &&
         el.ownerDocument.documentElement.scrollWidth <=
@@ -789,21 +916,33 @@ test('窄屏详情只在点击时读取，刷新和退出都清空，键盘回�
   ).toBe(true)
   await expect(other.locator('body')).not.toContainText(marker)
   expect(calls).toEqual([url])
-  const refresh = modal.getByRole('button', { name: '刷新' })
+  const refresh = detail.getByRole('button', { name: '刷新' })
   await refresh.press('Enter')
-  await expect(modal).toContainText('正在读取详情')
+  await expect(detail).toContainText('正在读取详情')
   await expect(refresh).toBeFocused()
   await expect(refresh).toBeDisabled()
   await page.keyboard.press('Enter')
-  await expect(modal).not.toContainText(marker)
+  await expect(detail).not.toContainText(marker)
   next.release()
   await expect(pre).toContainText(marker + '2')
   await expect(refresh).toBeFocused()
-  await expect(modal.getByText('详情已更新')).toHaveAttribute('role', 'status')
+  await expect(detail.getByText('详情已更新')).toHaveAttribute('role', 'status')
   await page.keyboard.press('Escape')
-  await expect(modal).toHaveCount(0)
+  await expect(detail).toHaveCount(0)
+  await expect(button).toHaveAttribute('aria-expanded', 'false')
   await expect(button).toBeFocused()
+  await expect(button).toBeInViewport()
   expect(calls).toEqual([url, url])
+  // 收起整段也要销毁展开内容。再次展开段落不自动恢复这份详情。
+  await button.click()
+  await expect(pre).toContainText(marker + '3')
+  const group = page.locator('.na-segment-toggle')
+  await group.click()
+  await expect(item).toHaveCount(0)
+  await group.click()
+  await expect(button).toHaveAttribute('aria-expanded', 'false')
+  await expect(detail).toHaveCount(0)
+  expect(calls).toEqual([url, url, url])
   for (const tab of [page, other]) {
     await expect(tab.locator('body')).not.toContainText(marker)
     expect(tab.url()).not.toContain(marker)

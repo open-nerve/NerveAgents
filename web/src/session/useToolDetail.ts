@@ -366,6 +366,7 @@ export function useToolDetail(
   const changing =
     selected && page && (page.loading || page.revision !== scope.segments.get(selected.segmentId))
   return {
+    selected,
     pane: changing ? { loading: true } : pane,
     reason: scope.reason,
     open: reader.open,

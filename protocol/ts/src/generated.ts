@@ -1,6 +1,6 @@
 // 由 make gen 生成，不要手改。
 
-export const PROTOCOL_VERSION = 2
+export const PROTOCOL_VERSION = 3
 
 export const ERROR_CODES: readonly ErrorCode[] = [
   'machine_offline',
@@ -439,6 +439,54 @@ export interface ToolSummary {
    */
   path?: string
   fileCount?: number
+  /**
+   * 固定操作分类，不含工具原名、用户输入或参数
+   */
+  hint?:
+    | 'git_log'
+    | 'git_diff'
+    | 'git_show'
+    | 'git_branch'
+    | 'git_add'
+    | 'git_commit'
+    | 'git_fetch'
+    | 'git_checkout'
+    | 'git_switch'
+    | 'git_ls_files'
+    | 'git_rev_parse'
+    | 'make_check'
+    | 'make_build'
+    | 'pnpm_build'
+    | 'npm_build'
+    | 'pnpm_lint'
+    | 'pnpm_typecheck'
+    | 'go_build'
+    | 'go_vet'
+    | 'go_fmt'
+    | 'ls_files'
+    | 'rg_files'
+    | 'git_status_short'
+    | 'go_test'
+    | 'pnpm_test'
+    | 'npm_test'
+    | 'cargo_test'
+    | 'pytest'
+    | 'make_test'
+    | 'vitest_run'
+    | 'rg_search'
+    | 'grep_search'
+    | 'web_search'
+    | 'github_fetch_file'
+    | 'github_search_code'
+    | 'github_get_issue'
+    | 'github_list_issues'
+    | 'github_get_pull_request'
+    | 'github_get_file_contents'
+    | 'playwright_navigate'
+    | 'playwright_snapshot'
+    | 'playwright_click'
+    | 'playwright_screenshot'
+    | 'view_image'
 }
 export interface ToolRef {
   driver: 'codex'
@@ -2022,6 +2070,53 @@ export type ToolAction =
   | 'delegate'
   | 'wait'
   | 'other'
+
+/** 固定操作分类，不含工具原名、用户输入或参数 */
+export type ToolHint =
+  | 'git_log'
+  | 'git_diff'
+  | 'git_show'
+  | 'git_branch'
+  | 'git_add'
+  | 'git_commit'
+  | 'git_fetch'
+  | 'git_checkout'
+  | 'git_switch'
+  | 'git_ls_files'
+  | 'git_rev_parse'
+  | 'make_check'
+  | 'make_build'
+  | 'pnpm_build'
+  | 'npm_build'
+  | 'pnpm_lint'
+  | 'pnpm_typecheck'
+  | 'go_build'
+  | 'go_vet'
+  | 'go_fmt'
+  | 'ls_files'
+  | 'rg_files'
+  | 'git_status_short'
+  | 'go_test'
+  | 'pnpm_test'
+  | 'npm_test'
+  | 'cargo_test'
+  | 'pytest'
+  | 'make_test'
+  | 'vitest_run'
+  | 'rg_search'
+  | 'grep_search'
+  | 'web_search'
+  | 'github_fetch_file'
+  | 'github_search_code'
+  | 'github_get_issue'
+  | 'github_list_issues'
+  | 'github_get_pull_request'
+  | 'github_get_file_contents'
+  | 'playwright_navigate'
+  | 'playwright_snapshot'
+  | 'playwright_click'
+  | 'playwright_screenshot'
+  | 'view_image'
 
 export type ToolStatus =
   | 'pending'

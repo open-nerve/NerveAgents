@@ -1,6 +1,4 @@
-import { useLayoutEffect, useRef } from 'react'
 import { useToolDetail } from '../session/useToolDetail.js'
-import { DetailButton, ToolDetail } from '../components/ToolDetail.js'
 import { useReadingPosition } from '../session/useReadingPosition.js'
 import { Link, useParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
@@ -124,22 +122,9 @@ function History({
   online: boolean
 }) {
   const { t } = useTranslation()
-  const { pane, scroll, away, review, latest, inspect, remember } = useReadingPosition(view)
   const detail = useToolDetail(view, machine, online, useLiveSocket())
-  const origin = useRef<{ button: HTMLElement; segment: string; generation: number } | undefined>(
-    undefined,
-  )
-  useLayoutEffect(() => {
-    const saved = origin.current
-    if (!saved || detail.pane) return
-    origin.current = undefined
-    if (saved.generation !== view.generation) return
-    const heading = pane.current?.querySelector<HTMLElement>(
-      `[data-heading="${saved.segment}"] button`,
-    )
-    const target = saved.button.isConnected ? saved.button : (heading ?? pane.current)
-    target?.focus({ preventScroll: true })
-  }, [detail.pane, pane, view.generation])
+  const { pane, scroll, away, review, latest, inspect, remember, restore } =
+    useReadingPosition(view)
   function older() {
     remember()
     void view.loadOlder()
@@ -151,8 +136,9 @@ function History({
         className="history-pane"
         onScroll={scroll}
         onClickCapture={(event) => {
-          if (event.target instanceof Element && event.target.closest('button[data-layout]'))
-            remember()
+          if (!(event.target instanceof Element)) return
+          const control = event.target.closest('button[data-layout]')
+          if (control) remember(control)
         }}
         role="region"
         aria-label={t('timeline.history')}
@@ -172,16 +158,8 @@ function History({
         <Timeline
           records={view.records}
           turns={view.turns}
-          detail={(row, label) => (
-            <DetailButton
-              label={label}
-              reason={detail.reason(row)}
-              open={(button) => {
-                origin.current = { button, segment: row.segmentId, generation: view.generation }
-                detail.open(row)
-              }}
-            />
-          )}
+          detail={detail}
+          onDetailLayout={restore}
           history={view}
           online={online}
           canAnswer={actions.canAnswer}
@@ -192,9 +170,6 @@ function History({
           waiting={actions.waiting}
         />
       </div>
-      {detail.pane && (
-        <ToolDetail pane={detail.pane} refresh={detail.refresh} close={detail.close} />
-      )}
       {(away || review) && (
         <div className="history-nav">
           {review && (

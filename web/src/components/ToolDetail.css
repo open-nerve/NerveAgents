@@ -9,45 +9,54 @@
   opacity: 0.6;
   cursor: wait;
 }
-.na-detail-open,
 .na-detail-refresh,
 .na-detail-reading {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
-.na-detail-open {
-  margin-inline-start: auto;
-  min-height: 32px;
-  padding: 4px 8px;
-  border-radius: 6px;
-  color: var(--accent-strong);
-  font-size: 0.85rem;
-}
-.na-detail-open:hover {
-  background: var(--weak);
-}
-.na-detail-reason {
-  color: var(--muted);
-  overflow-wrap: anywhere;
-  font-size: 0.82rem;
-}
-.dialog:has(.na-detail) {
-  width: min(780px, calc(100vw - 32px));
-  max-height: 90dvh;
-  overflow-y: auto;
-}
 .na-detail {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 10px 12px;
+  margin: 6px 4px 8px 30px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  line-height: 1.55;
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+.na-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.na-detail-title {
+  min-width: 0;
+  font-size: inherit;
+  line-height: 1.5;
+  letter-spacing: normal;
+  font-weight: 600;
+  white-space: pre-wrap;
+}
+@container (max-width:470px) {
+  .na-detail {
+    margin-inline: 20px 0;
+    padding: 10px;
+  }
 }
 .na-detail > :not(button) {
   width: 100%;
   min-width: 0;
 }
-.na-detail > .na-detail-refresh {
+.na-detail-refresh {
+  flex: none;
+  min-height: 32px;
+  padding: 4px 8px;
+  font-size: 0.85rem;
   margin-inline-start: auto;
 }
 .na-detail-meta {
@@ -81,9 +90,9 @@
   margin-top: 5px;
   padding: 12px 14px;
   overflow: auto;
-  border-radius: 10px;
-  background: #172e31;
-  color: #eef9f6;
+  border-radius: 6px;
+  background: #f6f8f8;
+  color: var(--text);
   font-size: 0.86rem;
   line-height: 1.6;
   tab-size: 4;

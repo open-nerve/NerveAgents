@@ -57,7 +57,7 @@ func TestProtocolUpgrade_OnlyAuthenticatedMismatchesBlockThatMachine(t *testing.
 	old.disconnect()
 	rejected := old.legacyHello(old.credential)
 	require.Equal(t, protocol.HelloRejectedReasonProtocolMismatch, rejected.Reason)
-	assert.Equal(t, ptr(2), rejected.RequiredProtocolVersion)
+	assert.Equal(t, ptr(protocol.Version), rejected.RequiredProtocolVersion)
 	assert.Equal(t, protocol.MachineStateNeedsUpgrade, state(old).Status)
 	assert.Equal(t, ptr("0.1.0"), state(old).EdgeVersion)
 	assert.Equal(t, before, history())

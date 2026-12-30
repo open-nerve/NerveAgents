@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { ToolItemType, ToolRef, ToolSummary, ToolStatus } from '@nerveagents/protocol'
 import type { ToolActivity } from '../types.js'
+import { initialAction } from './tool-hint.js'
 import {
   exitContext,
   type ExitContext,
@@ -347,7 +348,7 @@ export class ToolTracker {
       ...(op.itemType && { itemType: op.itemType }),
     }
     const summary: ToolSummary = restored?.summary ?? {
-      action: op.action,
+      ...initialAction(note, op.action),
       status: 'pending',
       runtime: 'unknown',
       history: 'unknown',
@@ -412,11 +413,9 @@ export class ToolTracker {
     if (known(status) || note.status === 'failed' || note.status === 'completed')
       entry.finished = true
     const target = entry.finished && entry.target
-    return changed(
-      entry,
-      { ...summary, action, status, ...target },
-      inconsistent ? conflict(nextRef) : nextRef,
-    )
+    const next = { ...summary, action, status, ...target }
+    if (summary.action !== action) delete next.hint
+    return changed(entry, next, inconsistent ? conflict(nextRef) : nextRef)
   }
 
   /** 无关会话和回合的通知在 ACP 入口过滤。这里只认已登记且仍唯一的那一行。 */

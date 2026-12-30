@@ -1,6 +1,6 @@
 {
   "type": "hello",
-  "protocolVersion": 2,
+  "protocolVersion": 3,
   "edgeVersion": "0.1.1",
   "machineId": "m1",
   "credential": "example-credential"

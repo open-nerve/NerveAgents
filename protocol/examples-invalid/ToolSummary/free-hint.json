@@ -1,0 +1,10 @@
+{
+  "expect": { "keyword": "enum", "path": "/hint" },
+  "value": {
+    "action": "run_command",
+    "hint": "git log --oneline",
+    "status": "running",
+    "runtime": "unknown",
+    "history": "unknown"
+  }
+}

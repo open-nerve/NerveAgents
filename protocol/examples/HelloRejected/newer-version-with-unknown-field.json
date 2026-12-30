@@ -1,7 +1,7 @@
 {
   "type": "hello_rejected",
   "reason": "protocol_mismatch",
-  "requiredProtocolVersion": 3,
+  "requiredProtocolVersion": 4,
   "message": "upgrade required",
   "downloadUrl": "https://example.com/edge"
 }
