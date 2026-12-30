@@ -1479,3 +1479,36 @@ describe('stopping', () => {
     },
   )
 })
+
+it('新模式续用会话也保存原派活指令号和启用记录', async () => {
+  const s = await online()
+  const id = s.send('prompt', {
+    sessionId: 's1',
+    turnId: 't1',
+    cwd: '/work',
+    text: TEXT,
+    agent: 'codex',
+    nativeSessionId: 'native-1',
+    options: {},
+    lastSeq: 3,
+    trackTools: true,
+  })
+  expect(await s.result(id)).toMatchObject({ ok: true })
+  expect(s.marks.all()[0]?.tracking).toMatchObject({ commandId: id, delivery: 'delivered' })
+  expect(s.spool.pending('s1')[0]).toMatchObject({
+    seq: 4,
+    kind: 'tool_tracking',
+    body: { mode: 'enabled' },
+  })
+  const approvalId = await s.approval()
+  const answer = s.send('answer_approval', { sessionId: 's1', approvalId, optionId: 'yes' })
+  expect(await s.result(answer)).toEqual(OK)
+  await vi.waitFor(
+    () =>
+      expect(s.spool.pending('s1')).toContainEqual(
+        expect.objectContaining({ kind: 'approval_resolved', eventId: answer }),
+      ),
+    soon,
+  )
+  s.end()
+})

@@ -1,4 +1,8 @@
 // 一个会话：打开和关掉它的适配器，把回合、改选项一件一件做完。这里不认识 ACP
+import { randomUUID } from 'node:crypto'
+import { Delivery } from './delivery.js'
+import { LateResults } from './late-results.js'
+import type { ToolActivity } from '../driver/types.js'
 import type {
   AgentKind,
   ChosenOptions,
@@ -108,6 +112,11 @@ export class Session {
     { turnId: string; operation: AbortController; deferClear?: DeferClear } | undefined
   /** 交出去了、结尾还没写成的回合 */
   private turn: Turn | undefined
+  private delivery: Delivery | undefined
+  private readonly late: LateResults
+  private readonly afterEnd: ToolActivity[] = []
+  private execution: string | undefined
+  private stopping = false
   private operations: Promise<unknown> = Promise.resolve()
   private waiting = 0
   /** 还能叫停的操作：在排队的，和正在做的。消息交出去以后就归 `turn` 管 */
@@ -129,7 +138,9 @@ export class Session {
     private readonly deps: SessionManagerDeps,
     /** 没人用它了。忘掉的只是最近一次用量 */
     private readonly forget: () => void,
-  ) {}
+  ) {
+    this.late = new LateResults(id, deps, () => this.forgetIfUnused())
+  }
 
   get runningTurnId(): string | undefined {
     return this.current?.turnId
@@ -141,13 +152,21 @@ export class Session {
 
   // ---- 外面来的操作 ----
 
-  async prompt(p: PromptParams, deferClear?: DeferClear): Promise<PromptResult> {
+  async prompt(
+    p: PromptParams,
+    deferClear?: DeferClear,
+    commandId?: string,
+  ): Promise<PromptResult> {
     if (this.current) {
       throw this.turn?.stuck
         ? notRecorded()
         : new EdgeError('turn_in_progress', 'a turn is running')
     }
-    if (p.trackTools) this.deps.records.assertReady?.(this.id)
+    if (this.late.stalled) throw notRecorded()
+    if (p.trackTools) {
+      if (!commandId) throw new EdgeError('invalid_request', 'missing command identity')
+      this.deps.records.assertReady?.(this.id)
+    }
     const operation = new AbortController()
     const current = { turnId: p.turnId, operation, ...(deferClear && { deferClear }) }
     this.current = current
@@ -156,7 +175,7 @@ export class Session {
       return await this.enqueue(async () => {
         const checked = await this.checkDir(p, operation.signal)
         return this.withAdapter({ ...checked, operation }, (driver) =>
-          this.handOver(driver, checked, operation),
+          this.handOver(driver, checked, operation, commandId),
         )
       }, operation)
     } catch (error) {
@@ -170,6 +189,7 @@ export class Session {
     if (this.current?.turnId !== turnId) {
       throw new EdgeError('no_turn_in_progress', 'this turn is not running')
     }
+    if (this.delivery) return this.delivery.cancel()
     if (this.turn?.turnId === turnId) {
       // 磁盘一出错就已经在取消了，再取消一次什么也改变不了
       if (this.turn.stuck) throw notRecorded()
@@ -186,9 +206,9 @@ export class Session {
     if (this.turn?.turnId === turnId) this.turn.rejectApproval(approvalId)
   }
 
-  answer(approvalId: string, optionId: string): void {
+  answer(approvalId: string, optionId: string, commandId?: string): void | Promise<void> {
     if (!this.turn) throw new EdgeError('approval_not_pending', 'the approval is not pending')
-    this.turn.answer(approvalId, optionId)
+    return this.turn.answer(approvalId, optionId, commandId)
   }
 
   async setOption(p: SetOptionParams): Promise<SetOptionResult> {
@@ -213,6 +233,7 @@ export class Session {
   }
 
   async close(): Promise<void> {
+    this.stopping = true
     const { turn } = this
     turn?.abandon()
     this.current?.operation.abort(new EdgeError('no_turn_in_progress', 'the session was closed'))
@@ -223,6 +244,7 @@ export class Session {
     await this.enqueue(async () => {
       await this.closeAdapter()
       await turn?.settled
+      await this.late.close()
       this.turn = undefined
       await this.clearing
       this.stopRetry()
@@ -232,13 +254,17 @@ export class Session {
   }
 
   async stop(reason: unknown): Promise<void> {
+    this.stopping = true
+    this.delivery?.cancel()
     this.turn?.forceEnd('interrupted')
     this.turn?.hurry()
     this.stopOperations(reason)
     void this.closeAdapter()
     await this.enqueue(async () => {
       await this.closeAdapter()
+      this.turn?.hurry()
       await this.turn?.settled
+      await this.late.close()
       await this.clearing
       if (!this.clearing) return
       // 最后再试一次，还不行就把标记留给下次启动
@@ -371,6 +397,7 @@ export class Session {
     driver: DriverSession,
     p: PromptParams,
     operation: AbortController,
+    commandId?: string,
   ): Promise<PromptResult> {
     const { signal } = operation
     // 刚打开的已经设好了；本来就开着的，这条消息带的选项可能不一样
@@ -390,6 +417,7 @@ export class Session {
     if (previous && (previous.tracking || previous.legacy || p.trackTools)) throw notRecorded()
     // 拒绝接活时保留原回合的重试，只有准备写新标记才停止。
     this.stopRetry()
+    if (p.trackTools && commandId) return this.track(driver, p, operation, commandId)
     // 旧模式允许用下一轮覆盖已结束的标记。万一写不成，仍需重试上轮的清理。
     let clearTurn = previous?.turnId ?? turnId
     try {
@@ -410,23 +438,121 @@ export class Session {
     return { nativeSessionId }
   }
 
-  private newTurn(driver: DriverSession, p: PromptParams): Turn {
+  private async track(
+    driver: DriverSession,
+    p: PromptParams,
+    operation: AbortController,
+    commandId: string,
+  ): Promise<PromptResult> {
+    const { turnId, agent, cwd, options, lastSeq } = p
+    const { nativeSessionId } = driver
+    const { runningTurns, records, clock } = this.deps
+    const executionId = randomUUID()
+    const { signal } = operation
+    try {
+      const before = driver.prepareTools ? await driver.prepareTools(executionId, signal) : null
+      signal.throwIfAborted()
+      await runningTurns.mark(this.id, {
+        turnId,
+        agent,
+        cwd,
+        options,
+        lastSeq,
+        nativeSessionId,
+        promptHash: hashPrompt(p.text),
+        tracking: {
+          commandId,
+          executionId,
+          delivery: 'prepared',
+          ...(before !== undefined && { before }),
+        },
+      })
+      signal.throwIfAborted()
+      await runningTurns.advance(this.id, turnId, 'attempting')
+      signal.throwIfAborted()
+    } catch (error) {
+      // 丢弃本次为驱动准备的执行实例，不能串到下一次派活。
+      void this.closeAdapter()
+      await this.clearMark(false, turnId)
+      throw error
+    }
+    const pending = new Delivery(driver, executionId)
+    this.delivery = pending
+    this.stoppable.delete(operation)
+    try {
+      driver.prompt(p.text)
+    } catch {
+      this.delivery = undefined
+      void this.closeAdapter()
+      // 可能已发出，withAdapter 不能自动再来一次。
+      throw new EdgeError('command_result_unknown', 'prompt delivery is uncertain')
+    }
+    try {
+      await runningTurns.advance(this.id, turnId, 'delivered')
+      await records.append(
+        this.id,
+        {
+          kind: 'tool_tracking',
+          eventId: randomUUID(),
+          turnId,
+          at: new Date(clock.now()).toISOString(),
+          body: { mode: 'enabled' },
+        },
+        lastSeq,
+      )
+    } catch (error) {
+      // 接收已知。写失败后停止原执行，保留最后可证实的标记。恢复过程按原指令对账。
+      this.delivery = undefined
+      pending.cancel()
+      void this.closeAdapter()
+      this.log('turn delivery not stored', { turnId, code: codeOf(error) })
+      this.release()
+      return { nativeSessionId }
+    }
+    this.delivery = undefined
+    if (signal.aborted) return { nativeSessionId }
+    const turn = this.newTurn(driver, p, executionId)
+    this.turn = turn
+    this.execution = executionId
+    this.clearing = undefined
+    this.deps.log.info('turn started', { sessionId: this.id, turnId })
+    if (pending.cancelled) turn.cancel(true)
+    for (const event of pending.events) {
+      if (pending.overflow && event.type === 'turn_end') continue
+      this.handle(event, driver)
+    }
+    if (pending.overflow) {
+      turn.recordingFailed(pending.cancelled)
+      const last = pending.events.at(-1)
+      if (last?.type === 'turn_end') turn.handle(last)
+    }
+    if (this.stopping) turn.forceEnd('interrupted')
+    if (this.adapter?.driver !== driver) turn.adapterGone(undefined)
+    return { nativeSessionId }
+  }
+
+  private newTurn(driver: DriverSession, p: PromptParams, executionId?: string): Turn {
     const { records, runningTurns, clock, log, cancelGraceMs = CANCEL_GRACE_MS } = this.deps
     return new Turn(
       {
         ...{ records, runningTurns, clock, log, cancelGraceMs },
         live: (event) => this.live(event),
         closeAdapter: () => void this.closeAdapter(),
+        remember: (row: ToolActivity) => this.late.remember(p.turnId, row),
         ended: () => {
+          this.execution = undefined
+          for (const event of this.afterEnd.splice(0)) this.late.receive(event)
           this.turn = undefined
           // 首个回合可能比指令结果写得快。等确认时下一回合可能已经开始，只能清这一个。
-          const clear = () => runningTurns.clear(this.id, p.turnId)
+          const clear = () =>
+            executionId ? this.clearMark(false, p.turnId) : runningTurns.clear(this.id, p.turnId)
           if (!this.current?.deferClear?.(clear)) void this.clearMark(false, p.turnId)
           this.release()
         },
       },
       driver,
       p,
+      executionId,
     )
   }
 
@@ -484,7 +610,13 @@ export class Session {
   }
 
   private forgetIfUnused(): void {
-    const busy = this.adapter || this.current || this.turn || this.waiting > 0 || this.clearing
+    const busy =
+      this.adapter ||
+      this.current ||
+      this.turn ||
+      this.waiting > 0 ||
+      this.clearing ||
+      this.late.busy
     if (!busy && !this.watching) this.forget()
   }
 
@@ -512,6 +644,14 @@ export class Session {
   }
 
   private handle(event: DriverEvent, driver: DriverSession): void {
+    if (event.type === 'activity' && event.late) {
+      if (this.delivery?.executionId === event.executionId) return this.delivery.enqueue(event)
+      if (event.executionId === this.execution && this.afterEnd.length < 2048)
+        this.afterEnd.push(structuredClone(event))
+      else this.late.receive(event)
+      return
+    }
+    if (this.delivery?.driver === driver) return this.delivery.enqueue(event)
     switch (event.type) {
       case 'options_changed':
         // 事件可能是积压下来的，以驱动现在的整套为准

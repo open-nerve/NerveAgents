@@ -211,9 +211,9 @@ class AcpSession implements DriverSession {
     this.withdrawAll()
   }
 
-  async prepareApproval(id: string): Promise<ToolActivity[]> {
+  async prepareApproval(id: string, optionId: string): Promise<ToolActivity[]> {
     const pending = this.approvals.get(id)
-    if (!this.execution || !pending?.plan) return []
+    if (optionId !== 'implement_plan' || !this.execution || !pending?.plan) return []
     const changes = await this.execution.approval()
     if (this.approvals.get(id) !== pending)
       throw new EdgeError('approval_not_pending', 'the approval is not pending')

@@ -458,3 +458,17 @@ describe('limitApproval', () => {
     expect(JSON.stringify(limitApproval(body))).not.toMatch(/\\ud83d/)
   })
 })
+
+describe('approval call association', () => {
+  it('counts a separately validated call key against the byte budget and preserves options', () => {
+    const key = 'x'.repeat(128)
+    const input = padded(MIB, (command) => approval({ command }))
+    const body = limit(input, key)!
+    expect(body.options).toEqual(input.options)
+    expect(body.detail.truncated).toBe(true)
+    expect(body).not.toHaveProperty('callKey')
+    expect(sizeOf({ ...body, callKey: key })).toBe(MIB)
+    for (const invalid of ['', 'a/b', 'a\0b', 'x'.repeat(129)])
+      expect(limit(input, invalid)).toBeUndefined()
+  })
+})

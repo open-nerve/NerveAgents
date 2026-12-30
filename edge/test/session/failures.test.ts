@@ -1177,7 +1177,9 @@ it('上一轮标记未清掉时拒绝接活，但保留原定重试并核对原�
   await s.prompt()
   await s.ended()
   await s.clock.untilArmed(RETRY_MS)
-  await expect(s.manager.prompt({ ...s.params(), trackTools: true })).rejects.toMatchObject({
+  await expect(
+    s.manager.prompt({ ...s.params(), trackTools: true }, undefined, 'cmd_t2'),
+  ).rejects.toMatchObject({
     code: 'storage_error',
   })
   expect(s.clock.armed(RETRY_MS)).toBe(1)

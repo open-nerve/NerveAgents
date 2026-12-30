@@ -8,13 +8,19 @@ export interface Approval {
   readonly nativeId: string
   /** 请求已经写进记录。没写进去的，也不能写它的结果 */
   recorded: boolean
+  readonly plan: boolean
+  answering: boolean
 }
 
 export class PendingApprovals {
   private readonly pending = new Map<string, Approval>()
 
-  add(nativeId: string): Approval {
-    const approval = { approvalId: randomUUID(), nativeId, recorded: false }
+  get size(): number {
+    return this.pending.size
+  }
+
+  add(nativeId: string, plan = false): Approval {
+    const approval = { approvalId: randomUUID(), nativeId, recorded: false, plan, answering: false }
     this.pending.set(approval.approvalId, approval)
     return approval
   }

@@ -72,10 +72,10 @@ export interface DriverSession {
   /** 派活前核实旧边界。只有确定的新会话能从空目录开始。 */
   prepareTools?(executionId: string, signal: AbortSignal): Promise<string | null | undefined>
   /** 计划审批调用者须先将返回的范围及更新可靠落盘，再答复原卡。 */
-  prepareApproval?(approvalNativeId: string): Promise<ToolActivity[]>
+  prepareApproval?(approvalNativeId: string, optionId: string): Promise<ToolActivity[]>
   prompt(text: string): void
   cancel(): void
-  answerApproval(approvalNativeId: string, optionId: string): void
+  answerApproval(approvalNativeId: string, optionId: string): void | Promise<void>
   setOption(id: OptionId, value: string): Promise<SessionOptions>
   /** 只能有一个消费者；close 或 error 之后结束 */
   readonly events: AsyncIterable<DriverEvent>

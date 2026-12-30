@@ -99,7 +99,11 @@ function project(record: DurableRecord): Progress {
 export function reserveBytes(record: DurableRecord) {
   if (record.kind === 'turn_end') return 0
   if (record.kind === 'tool_tracking' && record.body.mode === 'incomplete') return 8 * 1024
-  if (record.kind === 'approval_resolved' && record.body.outcome === 'expired') return 16 * 1024
+  if (
+    record.kind === 'approval_resolved' &&
+    (record.body.outcome === 'expired' || Buffer.byteLength(JSON.stringify(record)) <= 1536)
+  )
+    return 16 * 1024
   return RESERVE_BYTES
 }
 
@@ -343,7 +347,9 @@ export class ToolJournal {
       )
     }
     const extra = Buffer.byteLength(JSON.stringify(project(record))) + 1
-    const reserve = reserveBytes(record)
+    // 进度只保存答复状态和编号，与选项长度无关。回合结束前不能压缩，
+    // 为最多 256 张已送达的卡预留结算空间。队列中的超长选项则等确认腾出容量。
+    const reserve = record.kind === 'approval_resolved' ? 16 * 1024 : reserveBytes(record)
     if (
       !begins(record) &&
       ((this.state.log?.size ?? 0) + extra > PROGRESS_BYTES - reserve ||

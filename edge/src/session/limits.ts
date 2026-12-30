@@ -214,9 +214,12 @@ function cleanApproval(body: ApprovalRequestedBody): ApprovalRequestedBody {
  * 标题和附带的 `paths`、`notes`、`otherInput` 只有自己的上限，不因为命令长而变少：
  * 不然一条很长的命令就能把跟着它的权限挤掉，用户看不到
  */
-function shrinkApproval(whole: ApprovalRequestedBody): ApprovalRequestedBody | undefined {
+function shrinkApproval(
+  whole: ApprovalRequestedBody,
+  budget: number,
+): ApprovalRequestedBody | undefined {
   const { diffs = [], paths = [] } = whole.detail
-  const excessOf = (body: ApprovalRequestedBody) => sizeOf(body) - MAX_BODY_BYTES
+  const excessOf = (body: ApprovalRequestedBody) => sizeOf(body) - budget
   if (diffs.length <= MAX_FILES && excessOf(whole) <= 0) return whole
 
   const withFiles = (kept: number) => {
@@ -240,10 +243,16 @@ function shrinkApproval(whole: ApprovalRequestedBody): ApprovalRequestedBody | u
 }
 
 /** 无法安全显示或单独成批也传不出去的审批，在写入回合标记之前拒绝。 */
-export function limitApproval(input: ApprovalRequestedBody): ApprovalRequestedBody | undefined {
+export function limitApproval(
+  input: ApprovalRequestedBody,
+  callKey?: string,
+): ApprovalRequestedBody | undefined {
+  // 关联在正文外独立传输。原编号不能清洗、截短或挪进审批内容。
+  if (callKey !== undefined && !/^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$/.test(callKey)) return
+  const budget = MAX_BODY_BYTES - (callKey ? sizeOf({ callKey }) - 1 : 0)
   const whole = cleanApproval(input)
   if (whole.detail.diffs?.some((diff) => !diff.path)) return
-  const body = shrinkApproval(whole)
+  const body = shrinkApproval(whole, budget)
   // 记录本身也是 records 数组的一项。同批的其他记录由打包时另算。
   if (body && countItems(body) + 1 <= MAX_LIST_ITEMS) return body
 }

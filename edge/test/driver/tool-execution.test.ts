@@ -95,7 +95,7 @@ it('计划批准先固定边界，第二阶段重号也分别可查，不预取�
   const card = before.at(-1)!
   if (card.type !== 'approval_requested') throw Error()
   expect(card.plan).toBe(true)
-  const changes = await s.session.prepareApproval!(card.approvalNativeId)
+  const changes = await s.session.prepareApproval!(card.approvalNativeId, 'implement_plan')
   const first = before
     .concat(changes)
     .filter((e) => e.type === 'activity')
