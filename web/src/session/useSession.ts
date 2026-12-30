@@ -1,7 +1,6 @@
 import { useMemo, useSyncExternalStore } from 'react'
 import type {
   ActivityEvent,
-  CenterToWeb,
   RecordPage,
   Session,
   TimelineRecord,
@@ -9,7 +8,7 @@ import type {
   UsageEvent,
 } from '@nerveagents/protocol'
 import { api, ApiError } from '../api/client.js'
-import type { LiveSocket } from '../api/ws.js'
+import type { LiveEvent, LiveSocket } from '../api/ws.js'
 import { useLiveSocket } from '../app/live.js'
 import { LiveTurn, type PartialMessage } from './live.js'
 import { Timeline } from './timeline.js'
@@ -211,7 +210,7 @@ class Reader {
     }
   }
 
-  private event = (event: CenterToWeb) => {
+  private event = (event: LiveEvent) => {
     if (this.view.removed) return
     if (event.type === 'session_removed' && event.sessionId === this.id) return this.remove()
     if (event.type === 'subscribed' && event.session.id === this.id) {

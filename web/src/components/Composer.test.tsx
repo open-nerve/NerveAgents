@@ -30,6 +30,7 @@ const controls: ReturnType<typeof useActions> = {
   send: vi.fn(),
   cancel: vi.fn(),
   answer: vi.fn(),
+  canAnswer: vi.fn(),
   dismiss: vi.fn(),
   setDraft: vi.fn(),
   choose: vi.fn(),

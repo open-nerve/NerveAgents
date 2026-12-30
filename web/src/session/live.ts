@@ -1,5 +1,6 @@
 import type {
   ActivityEvent,
+  HistoryRecord,
   LivePush,
   MessageDeltaEvent,
   TimelineRecord,
@@ -62,7 +63,7 @@ export class LiveTurn {
     this.usage = undefined
   }
 
-  record(row: TimelineRecord) {
+  record(row: TimelineRecord | HistoryRecord) {
     if (this.ended || row.turnId !== this.turnId) return
     if (row.kind === 'agent_message') {
       this.finished.add(row.messageId)

@@ -32,6 +32,7 @@ it('keeps HTTPS and the port for secure sockets', () => {
   deploy(url.href)
   vi.stubGlobal('location', url)
   expect(wsUrl()).toBe('wss://center.example:9443/lab/api/ws')
+  expect(wsUrl(2)).toBe('wss://center.example:9443/lab/api/ws?view=2')
 })
 
 it('refuses a base pointing at a different origin', () => {

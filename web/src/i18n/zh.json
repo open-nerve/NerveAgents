@@ -24,6 +24,7 @@
     "settings": "设置",
     "online": "已连接",
     "connecting": "正在连接",
+    "mismatch": "网页与中心版本不匹配，请保留草稿后刷新",
     "reconnecting": "连接中断，正在重连",
     "language": "切换为英文",
     "switch": "English",

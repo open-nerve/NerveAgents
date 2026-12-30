@@ -331,3 +331,22 @@ it('does not repeat a session read after cancellation or a change of login', asy
   await expect(other).rejects.toMatchObject({ name: 'AbortError' })
   expect(fetch).toHaveBeenCalledTimes(2)
 })
+
+it('keeps a request identity without repeating an uncertain approval', async () => {
+  const seen: (string | null)[] = []
+  server.use(
+    http.post('/api/sessions/s1/approvals/a/answer', ({ request }) => {
+      seen.push(request.headers.get('Idempotency-Key'))
+      return HttpResponse.error()
+    }),
+  )
+  await expect(
+    api.request(
+      'POST',
+      '/sessions/s1/approvals/a/answer?view=2',
+      { view: 2 },
+      { idempotent: true, retry: false },
+    ),
+  ).rejects.toMatchObject({ code: 'command_result_unknown' })
+  expect(seen).toEqual([expect.stringMatching(/^[a-f0-9]{32}$/)])
+})

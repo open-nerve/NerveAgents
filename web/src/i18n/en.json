@@ -24,6 +24,7 @@
     "settings": "Settings",
     "online": "Connected",
     "connecting": "Connecting",
+    "mismatch": "Page and server versions differ. Save your draft before reloading.",
     "reconnecting": "Connection lost. Reconnecting…",
     "language": "Switch to Chinese",
     "switch": "中文",

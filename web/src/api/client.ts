@@ -25,6 +25,7 @@ export function onUnauthorized(fn: () => void): () => void {
 
 interface Options {
   idempotent?: boolean
+  retry?: boolean
   signal?: AbortSignal
 }
 
@@ -37,7 +38,8 @@ function key(): string {
 function timeoutMs(method: string, url: URL): number {
   if (method === 'DELETE') return 660_000
   // 一页记录可能有 8 MiB，网速 50 KiB/s 时要传近 3 分钟。
-  if (method === 'GET' && url.pathname.endsWith('/records')) return 200_000
+  if (method === 'GET' && /\/(records|approvals\/pending|timeline\/changes)$/.test(url.pathname))
+    return 200_000
   if (method === 'GET' && !url.pathname.endsWith('/options')) return 30_000
   return 100_000
 }
@@ -89,7 +91,7 @@ async function request<T>(
   method: string,
   path: string,
   body?: unknown,
-  { idempotent = false, signal }: Options = {},
+  { idempotent = false, retry: allowRetry = true, signal }: Options = {},
 ): Promise<T> {
   signal?.throwIfAborted()
   method = method.toUpperCase()
@@ -131,7 +133,7 @@ async function request<T>(
     !endpoint.endsWith('/options')
   // 有编号的操作，只有网络没有应答、中心答复 500 时才重试一次。
   // 编号、路径和正文在循环外定格，避免期间的编辑改变请求。
-  for (let retry = retryable || read; ; retry = false) {
+  for (let retry = allowRetry && (retryable || read); ; retry = false) {
     let answer
     try {
       answer = await send(url, init, signal)
