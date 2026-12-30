@@ -9,14 +9,14 @@ import type {
 } from '@nerveagents/protocol'
 import { EdgeError } from '../errors.js'
 import { checkId } from '../store/files.js'
-import { driverFor, Session, type SessionManagerDeps } from './session.js'
+import { driverFor, Session, type DeferClear, type SessionManagerDeps } from './session.js'
 
 export type { InfoSink, LiveSink, SessionManagerDeps } from './session.js'
 export type { RecordSink } from './turn.js'
 
 export interface SessionManager {
   /** 消息交给 agent 之后就返回，不等回合结束 */
-  prompt(p: PromptParams): Promise<PromptResult>
+  prompt(p: PromptParams, deferClear?: DeferClear): Promise<PromptResult>
   cancel(sessionId: string, turnId: string): Promise<void>
   answerApproval(sessionId: string, approvalId: string, optionId: string): Promise<void>
   setOption(p: SetOptionParams): Promise<SetOptionResult>
@@ -61,11 +61,11 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
 
   // 都写成 async：抛出的错误一律从返回的 Promise 里出来
   return {
-    async prompt(p) {
+    async prompt(p, deferClear) {
       signal.throwIfAborted()
       checkId(p.sessionId)
       refuseBlocked(p.text, driverFor(deps, p.agent).blockedCommands)
-      return sessionOf(p.sessionId).prompt(p)
+      return sessionOf(p.sessionId).prompt(p, deferClear)
     },
 
     async cancel(sessionId, turnId) {

@@ -152,6 +152,20 @@ describe('the handshake', () => {
     expect(JSON.stringify([request.url, request.rawHeaders])).not.toContain(CREDENTIAL)
   })
 
+  it('reconnects without leaking the hello if the first send throws', async () => {
+    const { clock, waiting, goOnline, events } = start()
+    const call = await center.next()
+    vi.spyOn(WebSocket.prototype, 'send').mockImplementationOnce(() => {
+      throw new Error(WORDS)
+    })
+    const peer = call.upgrade()
+    await waiting(500)
+    expect(await peer.ended()).toBe(1006)
+    expect(events).toEqual([])
+    clock.advance(500)
+    await goOnline()
+  })
+
   it('begins with the hello, and is over with the answer', async () => {
     const { connection, events, until } = start()
     expect(connection.state).toBe('connecting')

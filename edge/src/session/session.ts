@@ -98,10 +98,14 @@ export async function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): P
   }
 }
 
+/** 指令的结果还没有存好时，接手清标记的工作，返回 true */
+export type DeferClear = (clear: () => Promise<void>) => boolean
+
 export class Session {
   private adapter: Adapter | undefined
   /** 占着会话的回合：从收到消息起，到结尾写成（或者没能开始）为止 */
-  private current: { turnId: string; operation: AbortController } | undefined
+  private current:
+    { turnId: string; operation: AbortController; deferClear?: DeferClear } | undefined
   /** 交出去了、结尾还没写成的回合 */
   private turn: Turn | undefined
   private operations: Promise<unknown> = Promise.resolve()
@@ -136,14 +140,14 @@ export class Session {
 
   // ---- 外面来的操作 ----
 
-  async prompt(p: PromptParams): Promise<PromptResult> {
+  async prompt(p: PromptParams, deferClear?: DeferClear): Promise<PromptResult> {
     if (this.current) {
       throw this.turn?.stuck
         ? notRecorded()
         : new EdgeError('turn_in_progress', 'a turn is running')
     }
     const operation = new AbortController()
-    const current = { turnId: p.turnId, operation }
+    const current = { turnId: p.turnId, operation, ...(deferClear && { deferClear }) }
     this.current = current
     this.lastTurnId = p.turnId
     try {
@@ -403,7 +407,9 @@ export class Session {
         closeAdapter: () => void this.closeAdapter(),
         ended: () => {
           this.turn = undefined
-          void this.clearMark()
+          // 首个回合可能比指令结果写得快。等确认时下一回合可能已经开始，只能清这一个。
+          const clear = () => runningTurns.clear(this.id, p.turnId)
+          if (!this.current?.deferClear?.(clear)) void this.clearMark()
           this.release()
         },
       },

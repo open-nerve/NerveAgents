@@ -389,6 +389,42 @@ describe('the result of a command', () => {
     expect(JSON.stringify(s.lines)).toContain('internal')
   })
 
+  it.each(['retry', 'ack', 'new turn'])(
+    'protects the first native id until the result is safe (%s)',
+    async (how) => {
+      let fail = true
+      const s = await online({
+        store: (real) => ({
+          finish: (id, result) => (fail ? Promise.reject(storageError()) : real.finish(id, result)),
+        }),
+      })
+      const commandId = s.prompt()
+      expect(await s.result(commandId)).toEqual({
+        ok: true,
+        result: { nativeSessionId: 'native-1' },
+      })
+      const clear = vi.spyOn(s.marks, 'clear')
+      s.end()
+      await vi.waitFor(() => expect(s.manager.runningTurns()).toEqual([]), soon)
+      expect(clear).not.toHaveBeenCalled()
+      expect(s.marks.all()).toMatchObject([{ turnId: 't1', nativeSessionId: 'native-1' }])
+      fail = false
+      if (how === 'new turn') {
+        // 中心已存好结果，确认比下一条消息来得晚
+        const next = s.send('prompt', {
+          ...{ sessionId: 's1', turnId: 't2', text: TEXT, agent: 'codex', cwd: '/work' },
+          ...{ nativeSessionId: 'native-1', options: {}, lastSeq: 1 },
+        })
+        expect(await s.result(next)).toMatchObject({ ok: true })
+      }
+      if (how === 'retry') s.clock.advance(RETRY_MS)
+      else s.handler.acked(commandId)
+      await s.handler.stop()
+      expect(clear).toHaveBeenCalledOnce()
+      expect(s.marks.all().map((m) => m.turnId)).toEqual(how === 'new turn' ? ['t2'] : [])
+    },
+  )
+
   it('is stored first, then sent', async () => {
     const ready = gate()
     const s = await online(slowFinish(ready.opened))
@@ -856,6 +892,36 @@ describe('the question of the center after a connection', () => {
     await s.handler.stop()
     expect(await order(await start({ dir: s.dir }))).toEqual([first, listing, last])
   })
+
+  it.each(['disk', 'memory'])(
+    'reports earlier option changes from %s before a newer change in the first 1000 asked about',
+    async (where) => {
+      const s = await online({
+        store: (real) => ({
+          async finish(id, result) {
+            if (where === 'memory' && id === 'c1001') throw storageError()
+            await real.finish(id, result)
+          },
+        }),
+      })
+      const first = s.send('set_option', { ...params, option: 'mode', value: 'ask' }, 'c1001')
+      const last = s.send('set_option', { ...params, option: 'mode', value: 'safe' }, 'c1')
+      await s.result(first)
+      await s.result(last)
+      const later = s.send('set_option', { ...params, option: 'mode', value: 'new' }, 'c1002')
+      await s.result(later)
+      s.cut()
+      const next = where === 'disk' ? await start({ dir: s.dir }) : s
+      const asked = Array.from({ length: 1000 }, (_, i) => 'c' + String(i + 1))
+      const state = await next.again(...asked)
+      expect(state.unseen).toEqual(asked.slice(1))
+      const changes = next.sent.flatMap((m) =>
+        m.type === 'commands_state' ? m.seen : m.type === 'command_result' ? [m] : [],
+      )
+      expect(changes.map((c) => c.commandId)).toEqual([first, last, later])
+      expect(changes.at(-1)).toMatchObject({ type: 'command_result', commandId: later })
+    },
+  )
 
   it('reports an unasked option result in memory before a later one on disk', async () => {
     const s = await online({

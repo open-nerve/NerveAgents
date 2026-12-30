@@ -1,6 +1,6 @@
 // 上次的程序没做完的事：先给没有结果的指令一个结果，再给没有结尾的回合补上最后的话和结尾。
 // 做完才连中心，所以这期间没有别的人碰这些会话
-import type { ErrorCode } from '@nerveagents/protocol'
+import type { DurableRecord, ErrorCode } from '@nerveagents/protocol'
 import type { Clock } from './clock.js'
 import type { DriverEvent, DriverSession } from './driver/types.js'
 import { codeOf, EdgeError } from './errors.js'
@@ -23,7 +23,7 @@ const IN_USE_MS = 15_000
 
 type Deps = Pick<SessionManagerDeps, 'drivers' | 'checkDir'> & {
   runningTurns: RunningTurns
-  spool: Pick<Spool, 'append' | 'pending'>
+  spool: Pick<Spool, 'append' | 'pending' | 'lastEndedTurn'>
   commands: CommandStore
   retryResult?: CommandHandler['retryResult']
   clock: Clock
@@ -96,12 +96,16 @@ async function recoverTurn(
   const { sessionId, turnId } = turn
   const at = { sessionId, turnId }
   try {
-    const { messages, missing } = await lastWords(deps, turn, opening)
-    if (signal?.aborted) return
-    const code = await write(deps, turn, messages, missing)
+    // 结尾可能已经写好，只是没来得及清标记，或仍在等首条消息的结果写好。
+    if (deps.spool.lastEndedTurn(sessionId) !== turnId) {
+      const { messages, missing } = await lastWords(deps, turn, opening)
+      if (signal?.aborted) return
+      const pending = deps.spool.pending(sessionId, turn.lastSeq).filter((r) => r.turnId === turnId)
+      const code = await write(deps, turn, pending, messages, missing)
+      log.info('turn recovered', { ...at, messages: messages.length, code })
+    }
     if (unsaved) unsaved.clearMark = () => runningTurns.clear(sessionId, turnId)
     else await runningTurns.clear(sessionId)
-    log.info('turn recovered', { ...at, messages: messages.length, code })
   } catch (error) {
     // 标记还在，下次启动再做。已经写下的会再写一遍，中心去掉重复的
     log.warn('turn not recovered', { ...at, code: codeOf(error) })
@@ -170,6 +174,7 @@ async function pause(clock: Clock, signal: AbortSignal): Promise<boolean> {
 async function write(
   { spool, clock, log }: Deps,
   { sessionId, turnId, lastSeq, pendingApprovals }: RunningTurn,
+  stored: DurableRecord[],
   messages: Message[],
   missing: Reason | undefined,
 ): Promise<ErrorCode | undefined> {
@@ -191,8 +196,8 @@ async function write(
     // 最后一个记下的编号、上次恢复到一半补的话，都可能已经写进暂存。再写会挤掉后面的
     const pending = new Map<string, string>()
     if (messages.length > 0) {
-      for (const record of spool.pending(sessionId)) {
-        if (record.turnId === turnId && record.kind === 'agent_message') {
+      for (const record of stored) {
+        if (record.kind === 'agent_message') {
           pending.set(record.nativeId, record.body.text)
         }
       }
@@ -205,12 +210,21 @@ async function write(
     if (!(error instanceof EdgeError) || error.code !== 'spool_full') throw error
     reason = error
   }
+  const resolved = new Set(
+    stored.flatMap((r) => (r.kind === 'approval_resolved' ? [r.body.approvalId] : [])),
+  )
   for (const approvalId of pendingApprovals) {
+    if (resolved.has(approvalId)) continue
     await append({ kind: 'approval_resolved', body: { approvalId, outcome: 'expired' } })
   }
   if (reason) {
     const message = `the last messages of this turn may be missing: ${clean(reason.message)}`
-    await append({ kind: 'notice', body: { code: reason.code, message } })
+    const { code } = reason
+    if (
+      !stored.some((r) => r.kind === 'notice' && r.body.code === code && r.body.message === message)
+    ) {
+      await append({ kind: 'notice', body: { code, message } })
+    }
   }
   await append({ kind: 'turn_end', body: { reason: 'interrupted' } })
   return reason?.code

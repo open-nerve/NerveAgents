@@ -1,4 +1,5 @@
 // 假 agent 的剧本类型和启动准备。真正演剧本的是同目录的 bin.mjs
+import { readFileSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -158,9 +159,8 @@ export async function fakeAgent(scenario: Scenario): Promise<{
     async cleanup() {
       // 剧本留下的子进程不能活过临时目录；都收拾完了才报剧本的错
       try {
-        for (const { token } of await readLines<Orphan>(join(stateDir, 'orphans.jsonl'))) {
-          await killOrphans(token)
-        }
+        const orphans = await readLines<Orphan>(join(stateDir, 'orphans.jsonl'))
+        if (orphans.length) await killOrphans(stateDir, orphans)
         await throwMistakes(stateDir)
       } finally {
         await rm(dir, { recursive: true, force: true })
@@ -190,24 +190,41 @@ async function throwMistakes(stateDir: string): Promise<void> {
   if (mistakes) throw new Error(`fake-agent: ${mistakes.trim()}`)
 }
 
-/** 命令行里带着这个 token 的都结束，由 shell 带着的有两个。只看进程号的话，可能杀到后来用了同一个号的 */
-async function killOrphans(token: string): Promise<void> {
-  const ours: string[] = []
-  for (const pid of (await readdir('/proc')).filter((name) => /^\d+$/.test(name))) {
-    const command = await readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '')
-    if (command.split('\0').includes(token)) ours.push(pid)
+// 进程号可能复用。等原进程退出即可，不等后来用了同一个号的进程。
+function started(pid: number): string | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'latin1')
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
+    if (fields[0] !== 'Z' && fields[0] !== 'X') return fields[19]
+  } catch {
+    // 已经退出
   }
-  for (const pid of ours) {
+}
+
+/** 一次清理只扫一遍。逐条异步读取全机进程，繁忙时清理会超过整个测试的时限。 */
+async function killOrphans(dir: string, orphans: Orphan[]): Promise<void> {
+  const tokens = new Set(orphans.map(({ token }) => token).filter(Boolean))
+  const ours = new Map<number, string>()
+  const matches = (pid: number) => {
     try {
-      process.kill(Number(pid), 'SIGKILL')
+      const args = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')
+      return args.includes(dir) && args.some((arg) => tokens.has(arg))
     } catch {
-      // 刚好自己没了
+      return false
     }
   }
-  // 正在死的进程先没了命令行，过一会儿才算结束，所以这里看状态
-  const running = async (pid: string) => {
-    const stat = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => undefined)
-    return stat !== undefined && stat[stat.lastIndexOf(')') + 2] !== 'Z'
+  for (const name of await readdir('/proc')) {
+    const pid = Number(name)
+    if (!Number.isSafeInteger(pid) || pid <= 1 || !matches(pid)) continue
+    const start = started(pid)
+    // shell 和它启动的程序都要结束，发信号之前再核对一次归属。
+    if (!start || !matches(pid) || started(pid) !== start) continue
+    try {
+      process.kill(pid, 'SIGKILL')
+      ours.set(pid, start)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+    }
   }
-  for (const pid of ours) while (await running(pid)) await sleep(5)
+  for (const [pid, start] of ours) while (started(pid) === start) await sleep(5)
 }
