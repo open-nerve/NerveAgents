@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "keyword": "uniqueItems",
+    "path": "/turnIds"
+  },
+  "value": {
+    "scopeId": "scope_1",
+    "threadId": "thread_1",
+    "turnIds": ["t1", "t1"]
+  }
+}

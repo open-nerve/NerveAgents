@@ -1,0 +1,11 @@
+{
+  "type": "records_ack",
+  "sessionId": "s1",
+  "ackedSeq": 2,
+  "rejected": [
+    {
+      "seq": 1,
+      "reason": "approval_unavailable"
+    }
+  ]
+}

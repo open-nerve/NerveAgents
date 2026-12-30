@@ -1,0 +1,17 @@
+{
+  "expect": {
+    "keyword": "required",
+    "path": ""
+  },
+  "value": {
+    "seq": 2,
+    "turnId": "t1",
+    "at": "2026-12-30T00:00:00.000Z",
+    "kind": "tool_scope",
+    "body": {
+      "scopeId": "scope_1",
+      "threadId": "thread_1",
+      "turnIds": ["turn_1"]
+    }
+  }
+}

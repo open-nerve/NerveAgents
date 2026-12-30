@@ -114,6 +114,7 @@ export interface Records {
   sessionId: string
   /**
    * @minItems 1
+   * @maxItems 500
    */
   records: (
     | AgentMessageRecord
@@ -121,6 +122,11 @@ export interface Records {
     | ApprovalResolvedRecord
     | TurnEndRecord
     | NoticeRecord
+    | ToolTrackingRecord
+    | ToolCallRecord
+    | ToolUpdateRecord
+    | ToolScopeRecord
+    | ApprovalLinkRecord
   )[]
 }
 export interface AgentMessageRecord {
@@ -139,6 +145,10 @@ export interface AgentMessageRecord {
   nativeId: string
   kind: 'agent_message'
   body: AgentMessageBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId?: string
 }
 export interface AgentMessageBody {
   text: string
@@ -159,6 +169,14 @@ export interface ApprovalRequestedRecord {
   at: string
   kind: 'approval_requested'
   body: ApprovalRequestedBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId?: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  callKey?: string
 }
 export interface ApprovalRequestedBody {
   /**
@@ -223,6 +241,10 @@ export interface ApprovalResolvedRecord {
   at: string
   kind: 'approval_resolved'
   body: ApprovalResolvedBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId?: string
 }
 export interface ApprovalResolvedBody {
   /**
@@ -244,6 +266,10 @@ export interface TurnEndRecord {
   at: string
   kind: 'turn_end'
   body: TurnEndBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId?: string
 }
 export interface TurnEndBody {
   /**
@@ -274,6 +300,10 @@ export interface NoticeRecord {
   at: string
   kind: 'notice'
   body: NoticeBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId?: string
 }
 export interface NoticeBody {
   /**
@@ -325,13 +355,188 @@ export interface NoticeBody {
      */
     'model' | 'effort' | 'mode'
 }
+export interface ToolTrackingRecord {
+  /**
+   * 边缘按会话从 1 递增的编号
+   */
+  seq: number
+  turnId: string
+  /**
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
+   */
+  at: string
+  kind: 'tool_tracking'
+  body: ToolTrackingBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId: string
+}
+export interface ToolTrackingBody {
+  mode: 'enabled' | 'incomplete'
+}
+export interface ToolCallRecord {
+  /**
+   * 边缘按会话从 1 递增的编号
+   */
+  seq: number
+  turnId: string
+  /**
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
+   */
+  at: string
+  kind: 'tool_call'
+  body: ToolCallBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId: string
+}
+export interface ToolCallBody {
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  callKey: string
+  summary: ToolSummary
+  ref?: ToolRef
+}
+export interface ToolSummary {
+  action:
+    | 'read_file'
+    | 'change_file'
+    | 'run_command'
+    | 'run_test'
+    | 'git_status'
+    | 'search'
+    | 'external'
+    | 'delegate'
+    | 'wait'
+    | 'other'
+  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'unknown'
+  runtime: 'unknown' | 'unsupported' | 'input' | 'output' | 'input_output' | 'changes' | 'result'
+  history: 'unknown' | 'unsupported' | 'input' | 'output' | 'input_output' | 'changes' | 'result'
+  /**
+   * 单个项目内文件的相对路径，另核 UTF-8 不超过 512 字节
+   */
+  path?: string
+  fileCount?: number
+}
+export interface ToolRef {
+  driver: 'codex'
+  format: 1
+  bindingVersion: number
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  scopeId: string
+  state: 'pending' | 'confirmed' | 'unavailable' | 'conflict'
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  threadId?: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  nativeTurnId?: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  itemId?: string
+  itemType?: 'commandExecution' | 'fileChange' | 'mcpToolCall'
+}
+export interface ToolUpdateRecord {
+  /**
+   * 边缘按会话从 1 递增的编号
+   */
+  seq: number
+  turnId: string
+  /**
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
+   */
+  at: string
+  kind: 'tool_update'
+  body: ToolCallBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId: string
+}
+export interface ToolScopeRecord {
+  /**
+   * 边缘按会话从 1 递增的编号
+   */
+  seq: number
+  turnId: string
+  /**
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
+   */
+  at: string
+  kind: 'tool_scope'
+  body: ToolScopeBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId: string
+}
+export interface ToolScopeBody {
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  scopeId: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  threadId: string
+  /**
+   * @minItems 1
+   * @maxItems 200
+   *
+   * Items: 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  turnIds: string[]
+}
+export interface ApprovalLinkRecord {
+  /**
+   * 边缘按会话从 1 递增的编号
+   */
+  seq: number
+  turnId: string
+  /**
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
+   */
+  at: string
+  kind: 'approval_link'
+  body: ApprovalLinkBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId: string
+}
+export interface ApprovalLinkBody {
+  approvalId: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  callKey: string
+}
 export interface RecordsAck {
   type: 'records_ack'
   sessionId: string
   /**
-   * 中心已经收到的最大 seq
+   * 该会话连续处理至此，含已明确拒收的项
    */
   ackedSeq: number
+  /**
+   * 逐项按序号严格递增，不得超过本次确认。Edge 持久化处置后才可清队
+   *
+   * @minItems 1
+   * @maxItems 500
+   */
+  rejected?: RecordRejection[]
+}
+export interface RecordRejection {
+  seq: number
+  reason: 'invalid_record' | 'record_too_large' | 'approval_unavailable'
 }
 export interface SessionGone {
   type: 'session_gone'
@@ -426,6 +631,10 @@ export interface PromptParams {
    * 中心处理到的最大 seq，跳过的也算，没有则为 0。边缘给新记录编的号，是本机记得的最大号和它两者中较大的那个加一
    */
   lastSeq: number
+  /**
+   * 由中心按产品回合选择，旧指令缺失时沿用旧模式
+   */
+  trackTools?: boolean
 }
 /**
  * 用户选定的值；没有的项沿用 CLI 自己的当前值
@@ -1015,6 +1224,11 @@ export type ErrorCode =
   | 'origin_mismatch'
   | 'session_in_use'
 
+export type RecordRejectionReason =
+  | 'invalid_record'
+  | 'record_too_large'
+  | 'approval_unavailable'
+
 export type AgentKind = 'codex'
 
 /** 会话上可改的三项：模型、强度、档位 */
@@ -1047,11 +1261,56 @@ export type DurableRecord =
   | ApprovalResolvedRecord
   | TurnEndRecord
   | NoticeRecord
+  | ToolTrackingRecord
+  | ToolCallRecord
+  | ToolUpdateRecord
+  | ToolScopeRecord
+  | ApprovalLinkRecord
 
 export type LiveEvent =
   | MessageDeltaEvent
   | ActivityEvent
   | UsageEvent
+
+/** 产品标识或经过驱动核实的原生标识，不接受路径和任意文字 */
+export type ToolIdentifier = string
+
+/** 单个项目内文件的相对路径，另核 UTF-8 不超过 512 字节 */
+export type ToolPath = string
+
+export type ToolAction =
+  | 'read_file'
+  | 'change_file'
+  | 'run_command'
+  | 'run_test'
+  | 'git_status'
+  | 'search'
+  | 'external'
+  | 'delegate'
+  | 'wait'
+  | 'other'
+
+export type ToolStatus =
+  | 'pending'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+  | 'unknown'
+
+export type ToolCapability =
+  | 'unknown'
+  | 'unsupported'
+  | 'input'
+  | 'output'
+  | 'input_output'
+  | 'changes'
+  | 'result'
+
+export type ToolItemType =
+  | 'commandExecution'
+  | 'fileChange'
+  | 'mcpToolCall'
 
 /** needs_upgrade：边缘的协议版本和中心不一致，升级前不能工作 */
 export type MachineState =

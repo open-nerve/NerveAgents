@@ -58,6 +58,10 @@
           "$ref": "options.schema.json#/$defs/OptionId"
         }
       }
+    },
+    "RecordRejectionReason": {
+      "type": "string",
+      "enum": ["invalid_record", "record_too_large", "approval_unavailable"]
     }
   }
 }

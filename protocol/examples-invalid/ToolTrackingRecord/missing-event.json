@@ -1,0 +1,15 @@
+{
+  "expect": {
+    "keyword": "required",
+    "path": ""
+  },
+  "value": {
+    "seq": 1,
+    "turnId": "t1",
+    "at": "2026-12-30T00:00:00.000Z",
+    "kind": "tool_tracking",
+    "body": {
+      "mode": "enabled"
+    }
+  }
+}

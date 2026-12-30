@@ -18,6 +18,8 @@ type DurableRecord struct {
 	Seq      int             `json:"seq"`
 	TurnID   string          `json:"turnId"`
 	At       string          `json:"at"`
+	EventID  *string         `json:"eventId,omitempty"`
+	CallKey  *string         `json:"callKey,omitempty"`  // only approval_requested has one on the envelope
 	NativeID *string         `json:"nativeId,omitempty"` // only agent_message has one
 	Kind     string          `json:"kind"`
 	Body     json.RawMessage `json:"body"`

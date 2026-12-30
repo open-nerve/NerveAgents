@@ -32,10 +32,20 @@ func TestSubscribe_NoSuchSession(t *testing.T) {
 	s := newSite(t, webws.Options{})
 	s.add("s1", m1).gone = true
 	page := s.page()
-	for _, id := range []string{"s1", "s2", "s2\u0000"} {
+	for _, id := range []string{"s1", "s2"} {
 		page.Subscribe(id)
 		assert.Equal(t, sessionRemoved(id), testutil.Pushed[any](page))
 	}
+	assert.Empty(t, s.watched())
+}
+
+func TestSubscribe_RejectsMalformedIdentityBeforeLookup(t *testing.T) {
+	s := newSite(t, webws.Options{})
+	s.add("s2", m1)
+	page := s.page()
+	page.Subscribe("s2\u0000")
+	assert.Equal(t, websocket.StatusPolicyViolation, page.ExpectClosed())
+	assert.Empty(t, page.Left())
 	assert.Empty(t, s.watched())
 }
 

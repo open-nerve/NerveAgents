@@ -161,14 +161,13 @@ func TestRecords_TextWithRareCharacters_IsShown(t *testing.T) {
 	const text, want = `"\u0000\ud800\u2028\u0001\ufffe\"\\<\ud83d\ude00"`, "\ufffd\u2028\u0001\ufffe\"\\<\U0001f600"
 	r := message(1, turn, "n1")
 	r.Body = json.RawMessage(`{"text":` + text + `}`)
-	r.NativeID = new(string)
-	require.NoError(t, json.Unmarshal([]byte(text), r.NativeID))
+	// 清理仅用于正文，身份字段不能经过有损清理。
 	s.report(r)
 	shown := last[protocol.RecordPush](s).Record
 	var body protocol.AgentMessageBody
 	require.NoError(t, json.Unmarshal(shown.Body, &body))
 	assert.Equal(t, want, body.Text)
-	assert.Equal(t, want, *shown.MessageID)
+	assert.Equal(t, "n1", *shown.MessageID)
 }
 
 func TestRecords_AfterTheEndOfTheTurn_AreStoredAndChangeNothing(t *testing.T) {

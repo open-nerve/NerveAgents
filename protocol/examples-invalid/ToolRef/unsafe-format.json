@@ -1,0 +1,13 @@
+{
+  "expect": {
+    "keyword": "enum",
+    "path": "/format"
+  },
+  "value": {
+    "driver": "codex",
+    "format": 2,
+    "bindingVersion": 1,
+    "state": "pending",
+    "scopeId": "scope_1"
+  }
+}

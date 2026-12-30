@@ -235,7 +235,14 @@ export async function openDesk() {
       return all
         .filter((record) => {
           const { kind, turnId } = record
-          if (kind === 'notice') return true
+          // 新协议的每条变化都得能在测试中看到，不能把同一调用的更新当作重复审批。
+          if (
+            kind !== 'agent_message' &&
+            kind !== 'turn_end' &&
+            kind !== 'approval_requested' &&
+            kind !== 'approval_resolved'
+          )
+            return true
           const key =
             kind === 'agent_message'
               ? record.nativeId

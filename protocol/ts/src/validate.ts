@@ -1,10 +1,16 @@
 // 解析并检查边缘和中心之间的消息。网页不引用这里
-import { Ajv2020, type ErrorObject } from 'ajv/dist/2020.js'
+import { Ajv2020, type ErrorObject, type ValidateFunction } from 'ajv/dist/2020.js'
 import edgeMessages from '../../schema/edge-messages.schema.json' with { type: 'json' }
 import errors from '../../schema/errors.schema.json' with { type: 'json' }
 import options from '../../schema/options.schema.json' with { type: 'json' }
 import records from '../../schema/records.schema.json' with { type: 'json' }
-import type { CenterToEdge, DurableRecord, EdgeToCenter, EnrollResponse } from './generated.js'
+import type {
+  CenterToEdge,
+  DurableRecord,
+  EdgeToCenter,
+  EnrollResponse,
+  RecordsAck,
+} from './generated.js'
 
 export type ProtocolErrorReason = 'invalid_json' | 'unknown_type' | 'invalid_message'
 
@@ -46,6 +52,120 @@ const definitions = new Map(
 
 const refName = (ref: string) => ref.split('/').at(-1)!
 
+const MAX_FRAME_BYTES = 4 * 1024 * 1024
+const MAX_LIST_ITEMS = 10_000
+
+/** 对整帧合计，未知字段也算。使用栈，避免嵌套太深时抛出未处理的异常。 */
+function tooManyItems(value: unknown): boolean {
+  let total = 0
+  const stack = [value]
+  while (stack.length) {
+    const current = stack.pop()
+    if (!current || typeof current !== 'object') continue
+    if (Array.isArray(current)) {
+      total += current.length
+      if (total > MAX_LIST_ITEMS) return true
+    }
+    for (const child of Object.values(current)) {
+      if (child && typeof child === 'object') stack.push(child)
+    }
+  }
+  return false
+}
+
+// 仅在可清理的文字里去掉空字符。位置只拼定义里已有的名字，不能带出未知字段。
+const textFields = new Set([
+  'text',
+  'message',
+  'title',
+  'label',
+  'description',
+  'name',
+  'toolKind',
+  'notes',
+  'command',
+  'otherInput',
+  'oldText',
+  'newText',
+])
+const declaredNames = new Set(
+  Array.from(definitions.values()).flatMap(({ def }) => Object.keys(def.properties ?? {})),
+)
+
+// 只修改解析得到的副本。握手可能携带任意深度的新字段，不能用递归或 JSON.parse 的 reviver 遍历。
+function cleanText(value: unknown, root?: Definition): Fault | undefined {
+  const stack = [{ parent: { value } as Record<string, unknown>, key: 'value', field: '', at: '' }]
+  while (stack.length) {
+    const { parent, key, field, at } = stack.pop()!
+    const current = parent[key]
+    if (typeof current === 'string' && current.includes('\0')) {
+      if (!textFields.has(field)) return { at, keyword: 'nul' }
+      parent[key] = current.replaceAll('\0', '')
+    }
+    if (!current || typeof current !== 'object') continue
+    const list = Array.isArray(current)
+    const keys = Object.keys(current)
+    if (!list) keys.sort()
+    // 逆序入栈，与 Go 一样按字段名和数组下标报告第一处错误。
+    for (const child of keys.reverse()) {
+      if (!list && !declaredNames.has(child)) continue
+      if (!at && root?.properties && !Object.hasOwn(root.properties, child)) continue
+      stack.push({
+        parent: current as Record<string, unknown>,
+        key: child,
+        field: list ? field : child,
+        at: `${at}/${child}`,
+      })
+    }
+  }
+}
+
+function toolPathFault(item: DurableRecord): string | undefined {
+  if (item.kind !== 'tool_call' && item.kind !== 'tool_update') return
+  const path = item.body.summary.path ?? ''
+  // Go 把孤立代理项解码成替换字符，路径的 pattern 会拒绝它。
+  if (/[\ud800-\udfff]/u.test(path)) return 'pattern'
+  if (Buffer.byteLength(path) > 512) return 'bytes'
+}
+
+function requireSchema(ref: string, value: unknown) {
+  const validate = ajv.getSchema(ref)!
+  if (validate(value)) return
+  const fault = faultInUnionField(ref, value as object) ?? firstFault(validate.errors!)
+  throw new ProtocolError('invalid_message', fault.at, fault.keyword)
+}
+
+const unsignedFields = new Set([
+  'seq',
+  'ackedSeq',
+  'lastSeq',
+  'fileCount',
+  'format',
+  'bindingVersion',
+])
+
+function checkIntegerSyntax(ref: string, raw: string) {
+  // 先确认是结构封闭、深度有限的消息，再用 Node 22 的 source 核对数字原文。
+  // 跳过没有小数、指数和负零的帧，时间戳的小数部分不会触发二次解析。
+  if (!/(?:\d[.eE][+-]?\d+|-0)\s*[,}]/.test(raw)) return
+  const parsed = JSON.parse(raw, (key, value: unknown, ctx?: { source?: string }) =>
+    typeof value === 'number' && unsignedFields.has(key) && !/^\d+$/.test(ctx!.source!)
+      ? NaN
+      : value,
+  )
+  // 由原有规则定位写法非法的字段，正文里的数字和被同名字段覆盖的值不参与。
+  requireSchema(ref, parsed)
+}
+
+function checkAck(ack: RecordsAck) {
+  let previous = 0
+  for (const [i, { seq }] of (ack.rejected ?? []).entries()) {
+    if (seq <= previous || seq > ack.ackedSeq)
+      throw new ProtocolError('invalid_message', `/rejected/${i}/seq`, 'order')
+    previous = seq
+  }
+}
+
 /** 联合类型里的全部成员和它们固定的 `type`、`kind`，里层的联合类型（`Command`）也展开 */
 function membersOf(union: string): { ref: string; type?: string; kind?: string }[] {
   const { def, ref } = definitions.get(union)!
@@ -64,6 +184,8 @@ function parser<T>(union: string): (raw: string) => T {
   }
 
   return (raw) => {
+    if (Buffer.byteLength(raw) > MAX_FRAME_BYTES)
+      throw new ProtocolError('invalid_message', '', 'bytes')
     let value: unknown
     try {
       value = JSON.parse(raw)
@@ -71,6 +193,7 @@ function parser<T>(union: string): (raw: string) => T {
       // 原来的报错里带着原文，不能往外传
       throw new ProtocolError('invalid_json')
     }
+    if (tooManyItems(value)) throw new ProtocolError('invalid_message', '', 'items')
     const { type, kind } = (value ?? {}) as { type?: unknown; kind?: unknown }
     const byKind = typeof type === 'string' ? byType.get(type) : undefined
     if (!byKind) throw new ProtocolError('unknown_type')
@@ -78,12 +201,27 @@ function parser<T>(union: string): (raw: string) => T {
     const ref = byKind.get(byKind.has(undefined) ? undefined : (kind as string))
     if (!ref) throw new ProtocolError('invalid_message', '/kind', 'enum')
 
-    const validate = ajv.getSchema(ref)!
-    if (!validate(value)) {
-      // 能否通过只看上面这一次校验，下面只决定报哪个位置
-      const fault = faultInUnionField(ref, value as object) ?? firstFault(validate.errors!)
-      throw new ProtocolError('invalid_message', fault.at, fault.keyword)
+    if (raw.includes('\\u0000')) {
+      const fault = cleanText(value, definitions.get(refName(ref))!.def)
+      if (fault) throw new ProtocolError('invalid_message', fault.at, fault.keyword)
     }
+    requireSchema(ref, value)
+    const message = value as EdgeToCenter | CenterToEdge
+    if (
+      message.type === 'records' ||
+      message.type === 'records_ack' ||
+      (message.type === 'command' && message.kind === 'prompt')
+    ) {
+      checkIntegerSyntax(ref, raw)
+    }
+    if (message.type === 'records') {
+      for (const [i, item] of message.records.entries()) {
+        const fault = toolPathFault(item)
+        if (fault)
+          throw new ProtocolError('invalid_message', `/records/${i}/body/summary/path`, fault)
+      }
+    }
+    if (message.type === 'records_ack') checkAck(message)
     return value as T
   }
 }
@@ -139,10 +277,20 @@ export const parseCenterToEdge = parser<CenterToEdge>('CenterToEdge')
 
 /** 检查单独一条记录，比如从边缘的暂存文件里读回来的 */
 export function isDurableRecord(value: unknown): value is DurableRecord {
-  // ajv 第一次取用时编译，之后用缓存的
-  return ajv.getSchema(`${records.$id}#/$defs/DurableRecord`)!(value) as boolean
+  const validate = ajv.getSchema(
+    `${records.$id}#/$defs/DurableRecord`,
+  ) as ValidateFunction<DurableRecord>
+  if (tooManyItems(value) || !validate(value) || toolPathFault(value)) return false
+  const raw = JSON.stringify(value)
+  if (Buffer.byteLength(raw) > MAX_FRAME_BYTES) return false
+  if (!raw.includes('\\u0000')) return true
+  const copy: unknown = JSON.parse(raw)
+  return !cleanText(copy) && validate(copy)
 }
 
 export function isEnrollResponse(value: unknown): value is EnrollResponse {
-  return ajv.getSchema(`${edgeMessages.$id}#/$defs/EnrollResponse`)!(value) as boolean
+  return (
+    (ajv.getSchema(`${edgeMessages.$id}#/$defs/EnrollResponse`)!(value) as boolean) &&
+    !cleanText(value)
+  )
 }

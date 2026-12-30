@@ -590,11 +590,13 @@ describe('sending', () => {
     await connection.drained()
 
     peer.socket.pause()
-    const large = title('x'.repeat(16 * 1024 * 1024))
-    expect(connection.send(large)).toBe(true)
+    // 每帧不超过 4 MiB。先发一帧，再追加一批，避免系统把同一批写操作合并回调。
+    const large = title('x'.repeat(3 * 1024 * 1024))
+    const batch = 10
+    expect(connection.send(title('x'.repeat(LIMIT - 128)))).toBe(true)
     let written = false
     const drained = connection.drained().then(() => (written = true))
-    expect(connection.send(large)).toBe(true)
+    for (let i = 0; i < batch; i++) expect(connection.send(large)).toBe(true)
     expect(connection.buffered).toBeGreaterThan(16 * 1024 * 1024)
     await new Promise((resolve) => setImmediate(resolve))
     expect(written).toBe(false)
@@ -605,14 +607,15 @@ describe('sending', () => {
     expect(connection.buffered).toBeGreaterThan(0)
     await connection.drained()
     expect(connection.buffered).toBe(0)
-    await vi.waitFor(() => expect(peer.received).toHaveLength(3), soon)
+    await vi.waitFor(() => expect(peer.received).toHaveLength(2 + batch), soon)
   })
 
   it('stops waiting when the connection is lost', async () => {
     const { connection, clock, goOnline } = start()
     const peer = await goOnline()
     peer.socket.pause()
-    connection.send(title('x'.repeat(16 * 1024 * 1024)))
+    const large = title('x'.repeat(3 * 1024 * 1024))
+    for (let i = 0; i < 6; i++) expect(connection.send(large)).toBe(true)
     const drained = connection.drained()
     clock.advance(30_000)
     await drained

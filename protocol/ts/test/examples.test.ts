@@ -61,6 +61,11 @@ const UNIONS: Record<string, string[]> = {
     'ApprovalResolvedRecord',
     'TurnEndRecord',
     'NoticeRecord',
+    'ToolTrackingRecord',
+    'ToolCallRecord',
+    'ToolUpdateRecord',
+    'ToolScopeRecord',
+    'ApprovalLinkRecord',
   ],
   LiveEvent: ['MessageDeltaEvent', 'ActivityEvent', 'UsageEvent'],
   Command: [
@@ -327,6 +332,10 @@ describe('definitions', () => {
     const without = (name: string, ...omit: string[]) => {
       const def = definition(name)
       const properties = def['properties'] as Record<string, unknown>
+      if (name === 'ApprovalRequestedRecord') {
+        expect(def['dependentRequired']).toEqual({ callKey: ['eventId'] })
+        delete def['dependentRequired']
+      }
       return {
         ...def,
         description: undefined,
@@ -350,9 +359,39 @@ describe('definitions', () => {
       expect(definition(name)['required'], name).toContain(field)
     for (const union of ['DurableRecord', 'TimelineRecord']) {
       const [first, ...rest] = branchesOf(union).map((name) =>
-        without(name, 'kind', 'body', ...(own[name] ? [own[name]] : [])),
+        without(name, 'kind', 'body', 'eventId', 'callKey', ...(own[name] ? [own[name]] : [])),
       )
       for (const envelope of rest) expect(envelope, union).toEqual(first)
+    }
+  })
+
+  it('limits the native scope to four pages of distinct turn identifiers', () => {
+    const validate = validatorFor('ToolScopeBody')
+    const scope = {
+      scopeId: 'stage',
+      threadId: 'thread',
+      turnIds: Array.from({ length: 200 }, (_, i) => 'turn_' + i),
+    }
+    expect(validate(scope)).toBe(true)
+    scope.turnIds.push('next')
+    expect(validate(scope)).toBe(false)
+  })
+
+  it('keeps event identities and approval links separate from bodies', () => {
+    const legacy = new Set([
+      'agent_message',
+      'approval_requested',
+      'approval_resolved',
+      'turn_end',
+      'notice',
+    ])
+    for (const name of branchesOf('DurableRecord')) {
+      const def = definition(name)
+      const fields = def['properties'] as Record<string, { enum?: string[] }>
+      const kind = fields['kind']!.enum![0]!
+      expect(fields['eventId'], name).toEqual({ $ref: 'ToolIdentifier' })
+      expect((def['required'] as string[]).includes('eventId'), name).toBe(!legacy.has(kind))
+      expect('callKey' in fields, name).toBe(kind === 'approval_requested')
     }
   })
 
@@ -375,7 +414,19 @@ describe('definitions', () => {
       if (key === 'pattern') patterns.push(value as string)
       return value
     })
-    expect([...new Set(patterns)]).toEqual([definition('Timestamp')['pattern']])
+    const timestamp = definition('Timestamp')['pattern']
+    expect(new Set(patterns)).toEqual(
+      new Set([
+        timestamp,
+        definition('ToolIdentifier')['pattern'],
+        definition('ToolPath')['pattern'],
+        (definition('ToolPath')['not'] as { pattern: string }).pattern,
+      ]),
+    )
+    for (const name of branchesOf('DurableRecord')) {
+      const props = definition(name)['properties'] as Record<string, { $ref?: string }>
+      expect(props['at']?.$ref).toBe('Timestamp')
+    }
   })
 
   it('list exactly the agreed error codes', () => {

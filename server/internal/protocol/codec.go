@@ -11,6 +11,8 @@ import (
 // protocol/PROTOCOL_VERSION. The two ends only work together on the same one.
 const Version = 1
 
+const maxFrameBytes = 4 << 20
+
 // The Go type of each "type" of message.
 var (
 	edgeMessages = map[string]func() EdgeToCenter{
@@ -58,28 +60,39 @@ func EncodeEdgeToCenter(m EdgeToCenter) ([]byte, error) {
 	return encode(m, DecodeEdgeToCenter)
 }
 
-// decode finds the one definition that "type" and, for commands, "kind" name,
-// checks the message against it and fills the Go type.
-func decode[T any](data []byte, union string, messages map[string]func() T) (T, error) {
-	var none T
-	value, err := parse(data)
-	if err != nil {
-		return none, err
-	}
+// messageName finds the definition named by the raw type and command kind.
+// A known message type may still have an unknown command kind.
+func (s definitionSet) messageName(union string, value any) (name string, known bool) {
 	object, _ := value.(map[string]any)
 	messageType, _ := object["type"].(string)
 	messageKind, _ := object["kind"].(string)
 
-	set := definitions()
-	name, known := "", false
-	for _, member := range set.leaves(union) {
-		if def := set[member]; def.messageType == messageType {
+	for _, member := range s.leaves(union) {
+		if def := s[member]; def.messageType == messageType {
 			known = true
 			if def.kind == "" || def.kind == messageKind {
 				name = member
 			}
 		}
 	}
+	return name, known
+}
+
+// decode finds the one definition that "type" and, for commands, "kind" name,
+// checks the message against it and fills the Go type.
+func decode[T any](data []byte, union string, messages map[string]func() T) (T, error) {
+	var none T
+	if len(data) > maxFrameBytes {
+		return none, invalidMessage("", "bytes")
+	}
+	value, err := parse(data)
+	if err != nil {
+		return none, err
+	}
+	object, _ := value.(map[string]any)
+	messageType, _ := object["type"].(string)
+	set := definitions()
+	name, known := set.messageName(union, value)
 	create, registered := messages[messageType]
 	switch {
 	case !known || !registered:
@@ -87,7 +100,7 @@ func decode[T any](data []byte, union string, messages map[string]func() T) (T, 
 	case name == "":
 		return none, invalidMessage("/kind", "enum")
 	}
-	if err := set.check(name, value); err != nil {
+	if err := set.check(name, value, data); err != nil {
 		return none, err
 	}
 

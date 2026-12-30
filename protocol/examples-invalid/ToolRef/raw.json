@@ -1,0 +1,14 @@
+{
+  "expect": {
+    "keyword": "additionalProperties",
+    "path": ""
+  },
+  "value": {
+    "driver": "codex",
+    "format": 1,
+    "bindingVersion": 1,
+    "state": "pending",
+    "scopeId": "scope_1",
+    "input": "x"
+  }
+}

@@ -51,6 +51,9 @@ type AgentMessageRecord struct {
 	// Body corresponds to the JSON schema field "body".
 	Body AgentMessageBody `json:"body"`
 
+	// EventID corresponds to the JSON schema field "eventId".
+	EventID *ToolIdentifier `json:"eventId,omitempty,omitzero"`
+
 	// Kind corresponds to the JSON schema field "kind".
 	Kind AgentMessageRecordKind `json:"kind"`
 
@@ -174,6 +177,38 @@ type ApprovalDetail struct {
 	Truncated *bool `json:"truncated,omitempty,omitzero"`
 }
 
+type ApprovalLinkBody struct {
+	// ApprovalID corresponds to the JSON schema field "approvalId".
+	ApprovalID string `json:"approvalId"`
+
+	// CallKey corresponds to the JSON schema field "callKey".
+	CallKey ToolIdentifier `json:"callKey"`
+}
+
+type ApprovalLinkRecord struct {
+	// 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
+	At Timestamp `json:"at"`
+
+	// Body corresponds to the JSON schema field "body".
+	Body ApprovalLinkBody `json:"body"`
+
+	// EventID corresponds to the JSON schema field "eventId".
+	EventID ToolIdentifier `json:"eventId"`
+
+	// Kind corresponds to the JSON schema field "kind".
+	Kind ApprovalLinkRecordKind `json:"kind"`
+
+	// 边缘按会话从 1 递增的编号
+	Seq int `json:"seq"`
+
+	// TurnID corresponds to the JSON schema field "turnId".
+	TurnID string `json:"turnId"`
+}
+
+type ApprovalLinkRecordKind string
+
+const ApprovalLinkRecordKindApprovalLink ApprovalLinkRecordKind = "approval_link"
+
 type ApprovalOption struct {
 	// Kind corresponds to the JSON schema field "kind".
 	Kind ApprovalOptionKind `json:"kind"`
@@ -234,6 +269,12 @@ type ApprovalRequestedRecord struct {
 	// Body corresponds to the JSON schema field "body".
 	Body ApprovalRequestedBody `json:"body"`
 
+	// CallKey corresponds to the JSON schema field "callKey".
+	CallKey *ToolIdentifier `json:"callKey,omitempty,omitzero"`
+
+	// EventID corresponds to the JSON schema field "eventId".
+	EventID *ToolIdentifier `json:"eventId,omitempty,omitzero"`
+
 	// Kind corresponds to the JSON schema field "kind".
 	Kind ApprovalRequestedRecordKind `json:"kind"`
 
@@ -270,6 +311,9 @@ type ApprovalResolvedRecord struct {
 
 	// Body corresponds to the JSON schema field "body".
 	Body ApprovalResolvedBody `json:"body"`
+
+	// EventID corresponds to the JSON schema field "eventId".
+	EventID *ToolIdentifier `json:"eventId,omitempty,omitzero"`
 
 	// Kind corresponds to the JSON schema field "kind".
 	Kind ApprovalResolvedRecordKind `json:"kind"`
@@ -893,6 +937,9 @@ type NoticeRecord struct {
 	// Body corresponds to the JSON schema field "body".
 	Body NoticeBody `json:"body"`
 
+	// EventID corresponds to the JSON schema field "eventId".
+	EventID *ToolIdentifier `json:"eventId,omitempty,omitzero"`
+
 	// Kind corresponds to the JSON schema field "kind".
 	Kind NoticeRecordKind `json:"kind"`
 
@@ -983,6 +1030,9 @@ type PromptParams struct {
 	// Text corresponds to the JSON schema field "text".
 	Text string `json:"text"`
 
+	// 由中心按产品回合选择，旧指令缺失时沿用旧模式
+	TrackTools *bool `json:"trackTools,omitempty,omitzero"`
+
 	// TurnID corresponds to the JSON schema field "turnId".
 	TurnID string `json:"turnId"`
 }
@@ -1031,6 +1081,20 @@ type RecordPushType string
 
 const RecordPushTypeRecord RecordPushType = "record"
 
+type RecordRejection struct {
+	// Reason corresponds to the JSON schema field "reason".
+	Reason RecordRejectionReason `json:"reason"`
+
+	// Seq corresponds to the JSON schema field "seq".
+	Seq int `json:"seq"`
+}
+
+type RecordRejectionReason string
+
+const RecordRejectionReasonApprovalUnavailable RecordRejectionReason = "approval_unavailable"
+const RecordRejectionReasonInvalidRecord RecordRejectionReason = "invalid_record"
+const RecordRejectionReasonRecordTooLarge RecordRejectionReason = "record_too_large"
+
 type Records struct {
 	// Records corresponds to the JSON schema field "records".
 	Records []DurableRecord `json:"records"`
@@ -1043,8 +1107,11 @@ type Records struct {
 }
 
 type RecordsAck struct {
-	// 中心已经收到的最大 seq
+	// 该会话连续处理至此，含已明确拒收的项
 	AckedSeq int `json:"ackedSeq"`
+
+	// 逐项按序号严格递增，不得超过本次确认。Edge 持久化处置后才可清队
+	Rejected []RecordRejection `json:"rejected,omitempty,omitzero"`
 
 	// SessionID corresponds to the JSON schema field "sessionId".
 	SessionID string `json:"sessionId"`
@@ -1244,6 +1311,240 @@ const SubscribedPushTypeSubscribed SubscribedPushType = "subscribed"
 // UTC、带毫秒的 ISO 时间
 type Timestamp string
 
+type ToolAction string
+
+const ToolActionChangeFile ToolAction = "change_file"
+const ToolActionDelegate ToolAction = "delegate"
+const ToolActionExternal ToolAction = "external"
+const ToolActionGitStatus ToolAction = "git_status"
+const ToolActionOther ToolAction = "other"
+const ToolActionReadFile ToolAction = "read_file"
+const ToolActionRunCommand ToolAction = "run_command"
+const ToolActionRunTest ToolAction = "run_test"
+const ToolActionSearch ToolAction = "search"
+const ToolActionWait ToolAction = "wait"
+
+type ToolCallBody struct {
+	// CallKey corresponds to the JSON schema field "callKey".
+	CallKey ToolIdentifier `json:"callKey"`
+
+	// Ref corresponds to the JSON schema field "ref".
+	Ref *ToolRef `json:"ref,omitempty,omitzero"`
+
+	// Summary corresponds to the JSON schema field "summary".
+	Summary ToolSummary `json:"summary"`
+}
+
+type ToolCallRecord struct {
+	// 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
+	At Timestamp `json:"at"`
+
+	// Body corresponds to the JSON schema field "body".
+	Body ToolCallBody `json:"body"`
+
+	// EventID corresponds to the JSON schema field "eventId".
+	EventID ToolIdentifier `json:"eventId"`
+
+	// Kind corresponds to the JSON schema field "kind".
+	Kind ToolCallRecordKind `json:"kind"`
+
+	// 边缘按会话从 1 递增的编号
+	Seq int `json:"seq"`
+
+	// TurnID corresponds to the JSON schema field "turnId".
+	TurnID string `json:"turnId"`
+}
+
+type ToolCallRecordKind string
+
+const ToolCallRecordKindToolCall ToolCallRecordKind = "tool_call"
+
+type ToolCapability string
+
+const ToolCapabilityChanges ToolCapability = "changes"
+const ToolCapabilityInput ToolCapability = "input"
+const ToolCapabilityInputOutput ToolCapability = "input_output"
+const ToolCapabilityOutput ToolCapability = "output"
+const ToolCapabilityResult ToolCapability = "result"
+const ToolCapabilityUnknown ToolCapability = "unknown"
+const ToolCapabilityUnsupported ToolCapability = "unsupported"
+
+// 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+type ToolIdentifier string
+
+type ToolItemType string
+
+const ToolItemTypeCommandExecution ToolItemType = "commandExecution"
+const ToolItemTypeFileChange ToolItemType = "fileChange"
+const ToolItemTypeMcpToolCall ToolItemType = "mcpToolCall"
+
+// 单个项目内文件的相对路径，另核 UTF-8 不超过 512 字节
+type ToolPath string
+
+type ToolRef struct {
+	// BindingVersion corresponds to the JSON schema field "bindingVersion".
+	BindingVersion int `json:"bindingVersion"`
+
+	// Driver corresponds to the JSON schema field "driver".
+	Driver ToolRefDriver `json:"driver"`
+
+	// Format corresponds to the JSON schema field "format".
+	Format ToolRefFormat `json:"format"`
+
+	// ItemID corresponds to the JSON schema field "itemId".
+	ItemID *ToolIdentifier `json:"itemId,omitempty,omitzero"`
+
+	// ItemType corresponds to the JSON schema field "itemType".
+	ItemType *ToolItemType `json:"itemType,omitempty,omitzero"`
+
+	// NativeTurnID corresponds to the JSON schema field "nativeTurnId".
+	NativeTurnID *ToolIdentifier `json:"nativeTurnId,omitempty,omitzero"`
+
+	// ScopeID corresponds to the JSON schema field "scopeId".
+	ScopeID ToolIdentifier `json:"scopeId"`
+
+	// State corresponds to the JSON schema field "state".
+	State ToolRefState `json:"state"`
+
+	// ThreadID corresponds to the JSON schema field "threadId".
+	ThreadID *ToolIdentifier `json:"threadId,omitempty,omitzero"`
+}
+
+type ToolRefDriver string
+
+const ToolRefDriverCodex ToolRefDriver = "codex"
+
+type ToolRefFormat int
+
+type ToolRefState string
+
+const ToolRefStateConfirmed ToolRefState = "confirmed"
+const ToolRefStateConflict ToolRefState = "conflict"
+const ToolRefStatePending ToolRefState = "pending"
+const ToolRefStateUnavailable ToolRefState = "unavailable"
+
+type ToolScopeBody struct {
+	// ScopeID corresponds to the JSON schema field "scopeId".
+	ScopeID ToolIdentifier `json:"scopeId"`
+
+	// ThreadID corresponds to the JSON schema field "threadId".
+	ThreadID ToolIdentifier `json:"threadId"`
+
+	// TurnIDs corresponds to the JSON schema field "turnIds".
+	TurnIDs []ToolIdentifier `json:"turnIds"`
+}
+
+type ToolScopeRecord struct {
+	// 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
+	At Timestamp `json:"at"`
+
+	// Body corresponds to the JSON schema field "body".
+	Body ToolScopeBody `json:"body"`
+
+	// EventID corresponds to the JSON schema field "eventId".
+	EventID ToolIdentifier `json:"eventId"`
+
+	// Kind corresponds to the JSON schema field "kind".
+	Kind ToolScopeRecordKind `json:"kind"`
+
+	// 边缘按会话从 1 递增的编号
+	Seq int `json:"seq"`
+
+	// TurnID corresponds to the JSON schema field "turnId".
+	TurnID string `json:"turnId"`
+}
+
+type ToolScopeRecordKind string
+
+const ToolScopeRecordKindToolScope ToolScopeRecordKind = "tool_scope"
+
+type ToolStatus string
+
+const ToolStatusCancelled ToolStatus = "cancelled"
+const ToolStatusFailed ToolStatus = "failed"
+const ToolStatusPending ToolStatus = "pending"
+const ToolStatusRunning ToolStatus = "running"
+const ToolStatusSucceeded ToolStatus = "succeeded"
+const ToolStatusUnknown ToolStatus = "unknown"
+
+type ToolSummary struct {
+	// Action corresponds to the JSON schema field "action".
+	Action ToolAction `json:"action"`
+
+	// FileCount corresponds to the JSON schema field "fileCount".
+	FileCount *int `json:"fileCount,omitempty,omitzero"`
+
+	// History corresponds to the JSON schema field "history".
+	History ToolCapability `json:"history"`
+
+	// Path corresponds to the JSON schema field "path".
+	Path *ToolPath `json:"path,omitempty,omitzero"`
+
+	// Runtime corresponds to the JSON schema field "runtime".
+	Runtime ToolCapability `json:"runtime"`
+
+	// Status corresponds to the JSON schema field "status".
+	Status ToolStatus `json:"status"`
+}
+
+type ToolTrackingBody struct {
+	// Mode corresponds to the JSON schema field "mode".
+	Mode ToolTrackingBodyMode `json:"mode"`
+}
+
+type ToolTrackingBodyMode string
+
+const ToolTrackingBodyModeEnabled ToolTrackingBodyMode = "enabled"
+const ToolTrackingBodyModeIncomplete ToolTrackingBodyMode = "incomplete"
+
+type ToolTrackingRecord struct {
+	// 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
+	At Timestamp `json:"at"`
+
+	// Body corresponds to the JSON schema field "body".
+	Body ToolTrackingBody `json:"body"`
+
+	// EventID corresponds to the JSON schema field "eventId".
+	EventID ToolIdentifier `json:"eventId"`
+
+	// Kind corresponds to the JSON schema field "kind".
+	Kind ToolTrackingRecordKind `json:"kind"`
+
+	// 边缘按会话从 1 递增的编号
+	Seq int `json:"seq"`
+
+	// TurnID corresponds to the JSON schema field "turnId".
+	TurnID string `json:"turnId"`
+}
+
+type ToolTrackingRecordKind string
+
+const ToolTrackingRecordKindToolTracking ToolTrackingRecordKind = "tool_tracking"
+
+type ToolUpdateRecord struct {
+	// 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
+	At Timestamp `json:"at"`
+
+	// Body corresponds to the JSON schema field "body".
+	Body ToolCallBody `json:"body"`
+
+	// EventID corresponds to the JSON schema field "eventId".
+	EventID ToolIdentifier `json:"eventId"`
+
+	// Kind corresponds to the JSON schema field "kind".
+	Kind ToolUpdateRecordKind `json:"kind"`
+
+	// 边缘按会话从 1 递增的编号
+	Seq int `json:"seq"`
+
+	// TurnID corresponds to the JSON schema field "turnId".
+	TurnID string `json:"turnId"`
+}
+
+type ToolUpdateRecordKind string
+
+const ToolUpdateRecordKindToolUpdate ToolUpdateRecordKind = "tool_update"
+
 type Turn struct {
 	// EndedAt corresponds to the JSON schema field "endedAt".
 	EndedAt *string `json:"endedAt"`
@@ -1291,6 +1592,9 @@ type TurnEndRecord struct {
 
 	// Body corresponds to the JSON schema field "body".
 	Body TurnEndBody `json:"body"`
+
+	// EventID corresponds to the JSON schema field "eventId".
+	EventID *ToolIdentifier `json:"eventId,omitempty,omitzero"`
 
 	// Kind corresponds to the JSON schema field "kind".
 	Kind TurnEndRecordKind `json:"kind"`

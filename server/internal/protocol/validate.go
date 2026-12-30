@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -52,7 +53,7 @@ func Validate(definition string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	return definitions().check(definition, value)
+	return definitions().check(definition, value, data)
 }
 
 // Decode checks data against the definition of that name, as Validate does, and
@@ -70,7 +71,7 @@ func Decode[T any](definition string, data []byte) (T, error) {
 	if err != nil {
 		return none, err
 	}
-	if err := set.check(definition, value); err != nil {
+	if err := set.check(definition, value, data); err != nil {
 		return none, err
 	}
 	if err := set.fill(&filled, definition, value); err != nil {
@@ -79,8 +80,7 @@ func Decode[T any](definition string, data []byte) (T, error) {
 	return filled, nil
 }
 
-// parse reads one JSON value. Numbers keep the way they are written; strings
-// lose every U+0000, before any rule about their length is checked.
+// parse preserves strings and the spelling of numbers until validation.
 func parse(data []byte) (any, error) {
 	// encoding/json would silently replace invalid bytes.
 	if utf8.Valid(data) {
@@ -88,11 +88,63 @@ func parse(data []byte) (any, error) {
 			if rule := exceededLimit(value); rule != "" {
 				return nil, invalidMessage("", rule)
 			}
-			return withoutNUL(value), nil
+			return value, nil
 		}
 	}
 	// The error of the parser quotes the input, so it is not passed on.
 	return nil, &Error{Reason: reasonInvalidJSON}
+}
+
+// Text is cleaned before checking its length. Identifiers, paths and
+// discriminators must never become another value through cleaning. Only
+// descend through names from the schemas, including in command results whose
+// shape is checked later, so errors cannot echo names from the wire.
+var declaredNames = sync.OnceValue(func() map[string]bool {
+	names := make(map[string]bool)
+	for _, d := range definitions() {
+		for _, name := range d.properties {
+			names[name] = true
+		}
+	}
+	return names
+})
+
+func checkNUL(field string, value any, root *definition) *Error {
+	switch v := value.(type) {
+	case string:
+		if !strings.ContainsRune(v, 0) {
+			return nil
+		}
+		switch field {
+		case "text", "message", "title", "label", "description", "name", "toolKind",
+			"notes", "command", "otherInput", "oldText", "newText",
+			"password", "currentPassword", "newPassword":
+			return nil
+		}
+		return invalidMessage("", "nul")
+	case []any:
+		for i, item := range v {
+			if found := checkNUL(field, item, nil); found != nil {
+				found.At = "/" + strconv.Itoa(i) + found.At
+				return found
+			}
+		}
+	case map[string]any:
+		for _, name := range slices.Sorted(maps.Keys(v)) {
+			if !declaredNames()[name] {
+				continue
+			}
+			// A later handshake version may send fields we do not know.
+			if root != nil && len(root.members) == 0 && !slices.Contains(root.properties, name) {
+				continue
+			}
+			if found := checkNUL(name, v[name], nil); found != nil {
+				found.At = "/" + name + found.At
+				return found
+			}
+		}
+	}
+	return nil
 }
 
 // withoutNUL removes U+0000 from all strings in value, which it changes in
@@ -211,8 +263,8 @@ type unionField struct {
 }
 
 type property struct {
-	Ref   string   `json:"$ref"`
-	Enum  []string `json:"enum"`
+	Ref   string `json:"$ref"`
+	Enum  []any  `json:"enum"`
 	Items *struct {
 		Ref string `json:"$ref"`
 	} `json:"items"`
@@ -293,10 +345,10 @@ func loadDefinitions() (definitionSet, error) {
 			return nil, err
 		}
 		if values := properties["type"].Enum; len(values) == 1 {
-			d.messageType = values[0]
+			d.messageType, _ = values[0].(string)
 		}
 		if values := properties["kind"].Enum; len(values) == 1 {
-			d.kind = values[0]
+			d.kind, _ = values[0].(string)
 		}
 		for _, field := range d.properties {
 			switch p := properties[field]; {
@@ -349,22 +401,39 @@ func (s definitionSet) leaves(name string) []string {
 	return found
 }
 
-// check validates a parsed value against one definition. Whether it passes is
-// decided by the validation of the whole value alone; the rest only chooses the
-// position to report, by the same rule as in TypeScript.
-func (s definitionSet) check(name string, value any) error {
+// check applies the same rules as the TypeScript parser. Check for U+0000
+// before removing it from text. Its only spelling in JSON is the escape.
+func (s definitionSet) check(name string, value any, data []byte) error {
 	def, ok := s[name]
 	if !ok {
 		return fmt.Errorf("protocol: no definition named %q", name)
 	}
-	err := def.schema.Validate(value)
-	if err == nil {
-		return nil
+	if name == "EdgeToCenter" || name == "CenterToEdge" || name == "Command" {
+		if member, _ := s.messageName(name, value); member != "" {
+			name, def = member, s[member]
+		}
 	}
-	if found := s.faultInUnionField(def, value); found != nil {
+	if bytes.Contains(data, []byte(`\u0000`)) {
+		if found := checkNUL("", value, def); found != nil {
+			return found
+		}
+		withoutNUL(value)
+	}
+	if err := def.schema.Validate(value); err != nil {
+		if name == "DurableRecord" {
+			if found := s.faultInItem(name, "", value); found != nil {
+				return found
+			}
+		}
+		if found := s.faultInUnionField(def, value); found != nil {
+			return found
+		}
+		return firstFault(err)
+	}
+	if found := s.checkRecordFields(name, value); found != nil {
 		return found
 	}
-	return firstFault(err)
+	return nil
 }
 
 // A union reports the faults of all of its members, which does not tell which
@@ -453,4 +522,101 @@ func compareFaults(a, b *jsonschema.ValidationError) int {
 		}),
 		slices.Compare(a.ErrorKind.KeywordPath(), b.ErrorKind.KeywordPath()),
 	)
+}
+
+// A schema integer may be spelled 1e3 or 1.0. Check the original spelling
+// even inside a body or params that will be kept as json.RawMessage.
+func unsigned(value any) (uint64, error) {
+	return strconv.ParseUint(value.(json.Number).String(), 10, 64)
+}
+
+func checkUnsigned(object map[string]any, key string) *Error {
+	if v, ok := object[key]; ok {
+		if _, err := unsigned(v); err != nil {
+			return invalidMessage("/"+key, "type")
+		}
+	}
+	return nil
+}
+
+// The schema has checked the shape and range of every field. Only look
+// inside the definitions that declare these fields, never handshake extras.
+func (s definitionSet) checkRecordFields(name string, value any) *Error {
+	object, _ := value.(map[string]any)
+	if name == "DurableRecord" || slices.Contains(s[name].properties, "seq") {
+		if found := checkUnsigned(object, "seq"); found != nil {
+			return found
+		}
+	}
+	checkChild := func(key, definition string) *Error {
+		child, ok := object[key]
+		if !ok {
+			return nil
+		}
+		found := s.checkRecordFields(definition, child)
+		if found != nil {
+			found.At = "/" + key + found.At
+		}
+		return found
+	}
+	switch name {
+	case "Records":
+		items := object["records"].([]any)
+		for i, item := range items {
+			if found := s.checkRecordFields("DurableRecord", item); found != nil {
+				found.At = "/records/" + strconv.Itoa(i) + found.At
+				return found
+			}
+		}
+	case "DurableRecord", "ToolCallRecord", "ToolUpdateRecord":
+		if object["kind"] == "tool_call" || object["kind"] == "tool_update" {
+			return checkChild("body", "ToolCallBody")
+		}
+	case "ToolCallBody":
+		if found := checkChild("summary", "ToolSummary"); found != nil {
+			return found
+		}
+		return checkChild("ref", "ToolRef")
+	case "ToolSummary":
+		if found := checkUnsigned(object, "fileCount"); found != nil {
+			return found
+		}
+		return checkChild("path", "ToolPath")
+	case "ToolPath":
+		if len(value.(string)) > 512 {
+			return invalidMessage("", "bytes")
+		}
+	case "ToolRef":
+		if found := checkUnsigned(object, "format"); found != nil {
+			return found
+		}
+		return checkUnsigned(object, "bindingVersion")
+	case "PromptCommand":
+		return checkChild("params", "PromptParams")
+	case "PromptParams":
+		return checkUnsigned(object, "lastSeq")
+	case "RecordsAck":
+		return checkAck(object)
+	}
+	return nil
+}
+
+func checkAck(object map[string]any) *Error {
+	acked, err := unsigned(object["ackedSeq"])
+	if err != nil {
+		return invalidMessage("/ackedSeq", "type")
+	}
+	rejected, _ := object["rejected"].([]any)
+	var previous uint64
+	for i, item := range rejected {
+		seq, err := unsigned(item.(map[string]any)["seq"])
+		if err != nil {
+			return invalidMessage("/rejected/"+strconv.Itoa(i)+"/seq", "type")
+		}
+		if seq <= previous || seq > acked {
+			return invalidMessage("/rejected/"+strconv.Itoa(i)+"/seq", "order")
+		}
+		previous = seq
+	}
+	return nil
 }

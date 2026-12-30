@@ -1,0 +1,41 @@
+{
+  "expect": {
+    "keyword": "dependentRequired",
+    "path": ""
+  },
+  "value": {
+    "seq": 2,
+    "turnId": "t1",
+    "at": "2026-12-28T09:30:00.000Z",
+    "kind": "approval_requested",
+    "body": {
+      "approvalId": "ap1",
+      "toolKind": "execute",
+      "title": "Run npm test",
+      "detail": {},
+      "options": [
+        {
+          "optionId": "allow",
+          "kind": "allow_once",
+          "label": "Allow"
+        },
+        {
+          "optionId": "always",
+          "kind": "allow_always",
+          "label": "Always allow"
+        },
+        {
+          "optionId": "no",
+          "kind": "reject_once",
+          "label": "Reject"
+        },
+        {
+          "optionId": "never",
+          "kind": "reject_always",
+          "label": "Always reject"
+        }
+      ]
+    },
+    "callKey": "c1"
+  }
+}

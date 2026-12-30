@@ -403,5 +403,157 @@
     },
     "reason": "invalid_message",
     "at": "/params/text"
+  },
+  {
+    "name": "identity cannot normalize to another session",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s\u0000a",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-12-28T09:30:00.000Z",
+          "kind": "agent_message",
+          "body": {
+            "text": "改好了。"
+          },
+          "nativeId": "msg-1"
+        },
+        {
+          "seq": 2,
+          "turnId": "t1",
+          "at": "2026-12-28T09:30:00.000Z",
+          "kind": "approval_requested",
+          "body": {
+            "approvalId": "ap1",
+            "toolKind": "execute",
+            "title": "Run npm test",
+            "detail": {},
+            "options": [
+              {
+                "optionId": "allow",
+                "kind": "allow_once",
+                "label": "Allow"
+              },
+              {
+                "optionId": "always",
+                "kind": "allow_always",
+                "label": "Always allow"
+              },
+              {
+                "optionId": "no",
+                "kind": "reject_once",
+                "label": "Reject"
+              },
+              {
+                "optionId": "never",
+                "kind": "reject_always",
+                "label": "Always reject"
+              }
+            ]
+          }
+        },
+        {
+          "seq": 3,
+          "turnId": "t1",
+          "at": "2026-12-28T09:30:00.000Z",
+          "kind": "approval_resolved",
+          "body": {
+            "approvalId": "ap1",
+            "outcome": "expired"
+          }
+        },
+        {
+          "seq": 4,
+          "turnId": "t1",
+          "at": "2026-12-28T09:30:00.000Z",
+          "kind": "turn_end",
+          "body": {
+            "reason": "completed"
+          }
+        },
+        {
+          "seq": 5,
+          "turnId": "t1",
+          "at": "2026-12-28T09:30:00.000Z",
+          "kind": "notice",
+          "body": {
+            "code": "agent_not_signed_in",
+            "message": "Codex is not signed in"
+          }
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/sessionId"
+  },
+  {
+    "name": "unsafe byte length in summary",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": [
+        {
+          "seq": 3,
+          "turnId": "t1",
+          "at": "2026-12-30T00:00:00.000Z",
+          "eventId": "event_3",
+          "kind": "tool_call",
+          "body": {
+            "callKey": "k1",
+            "summary": {
+              "action": "read_file",
+              "status": "running",
+              "runtime": "unknown",
+              "history": "unknown",
+              "path": "甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲"
+            }
+          }
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0/body/summary/path"
+  },
+  {
+    "name": "repeated rejected sequence",
+    "direction": "CenterToEdge",
+    "message": {
+      "type": "records_ack",
+      "sessionId": "s1",
+      "ackedSeq": 2,
+      "rejected": [
+        {
+          "seq": 1,
+          "reason": "approval_unavailable"
+        },
+        {
+          "seq": 1,
+          "reason": "approval_unavailable"
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/rejected/1/seq"
+  },
+  {
+    "name": "rejection beyond acknowledgement",
+    "direction": "CenterToEdge",
+    "message": {
+      "type": "records_ack",
+      "sessionId": "s1",
+      "ackedSeq": 2,
+      "rejected": [
+        {
+          "seq": 3,
+          "reason": "approval_unavailable"
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/rejected/0/seq"
   }
 ]

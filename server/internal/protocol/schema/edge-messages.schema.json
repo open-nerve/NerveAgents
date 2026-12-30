@@ -198,7 +198,8 @@
           "items": {
             "$ref": "records.schema.json#/$defs/DurableRecord"
           },
-          "minItems": 1
+          "minItems": 1,
+          "maxItems": 500
         }
       }
     },
@@ -216,9 +217,19 @@
           "minLength": 1
         },
         "ackedSeq": {
-          "description": "中心已经收到的最大 seq",
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "该会话连续处理至此，含已明确拒收的项"
+        },
+        "rejected": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RecordRejection"
+          },
+          "minItems": 1,
+          "maxItems": 500,
+          "description": "逐项按序号严格递增，不得超过本次确认。Edge 持久化处置后才可清队"
         }
       }
     },
@@ -381,7 +392,12 @@
         "lastSeq": {
           "description": "中心处理到的最大 seq，跳过的也算，没有则为 0。边缘给新记录编的号，是本机记得的最大号和它两者中较大的那个加一",
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "trackTools": {
+          "type": "boolean",
+          "description": "由中心按产品回合选择，旧指令缺失时沿用旧模式"
         }
       }
     },
@@ -887,6 +903,21 @@
           "$ref": "#/$defs/CommandsPending"
         }
       ]
+    },
+    "RecordRejection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "reason"],
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "reason": {
+          "$ref": "errors.schema.json#/$defs/RecordRejectionReason"
+        }
+      }
     }
   }
 }
