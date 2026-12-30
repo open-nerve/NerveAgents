@@ -1,0 +1,220 @@
+import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { it, afterEach, expect, vi } from 'vitest'
+import { HistoryReader, ReadError } from '../../src/driver/acp/history-reader.js'
+import type { ToolActivity } from '../../src/driver/types.js'
+import type { Step } from '../fake-agent/scenario.js'
+import { cleanup, driverOf, fake, reader } from './helpers.js'
+afterEach(async () => {
+  await cleanup()
+  vi.restoreAllMocks()
+})
+
+const read: Step = {
+  do: 'tool',
+  kind: 'read',
+  id: 'tool',
+  titles: ['first'],
+  wire: {
+    name: 'exec_command',
+    status: 'completed',
+    rawInput: { command: 'sample' },
+    rawOutput: { exit_code: 0 },
+  },
+}
+const plan: Step = {
+  do: 'permission',
+  title: 'plan',
+  wireAround: {
+    toolCall: { toolCallId: 'plan-review:test', kind: 'switch_mode', status: 'pending' },
+    options: [
+      { kind: 'allow_once', optionId: 'implement_plan', name: 'Go' },
+      { kind: 'reject_once', optionId: 'revise_plan', name: 'Revise' },
+    ],
+  },
+}
+async function fixture(steps: Step[]) {
+  const f = await fake({ turns: [steps] })
+  const driver = driverOf(f)
+  const session = await driver.open({ cwd: f.dir })
+  const source = reader(session)
+  let ids = ['first']
+  const directory = vi.fn(async () => ({ turns: ids.slice(), complete: true }))
+  const latest = vi.fn(async () => ids.at(-1))
+  const item = vi.fn(async (turnId: string, id: string) => ({
+    data: [
+      {
+        turnId,
+        item: {
+          type: 'commandExecution',
+          command: 'sample',
+          status: 'completed',
+          aggregatedOutput: turnId,
+          id,
+        },
+      },
+    ],
+  }))
+  const native = vi
+    .spyOn(HistoryReader.prototype, 'open')
+    .mockResolvedValue({ directory, latest, item, close: async () => {} } as unknown as Awaited<
+      ReturnType<HistoryReader['open']>
+    >)
+  const detail = (row: ToolActivity, phase: 'history' | 'runtime' = 'history') =>
+    driver.readToolDetail!(
+      row.ref,
+      { phase, cwd: f.dir, callKey: row.callKey, authorized: async () => true },
+      Date.now() + 2000,
+      new AbortController().signal,
+    )
+  const go = async () => {
+    expect(await session.prepareTools!('execution', AbortSignal.timeout(2000))).toBeUndefined()
+    session.prompt('test')
+  }
+  return {
+    f,
+    session,
+    source,
+    detail,
+    directory,
+    latest,
+    native,
+    item,
+    go,
+    turns: (...turns: string[]) => (ids = turns),
+  }
+}
+it('计划批准先固定边界，第二阶段重号也分别可查，不预取正文', async () => {
+  const s = await fixture([
+    read,
+    plan,
+    { ...read, wire: { ...read.wire, kind: 'read', sessionUpdate: 'tool_call' } },
+  ])
+  await s.go()
+  const before = await s.source.until('approval_requested')
+  const card = before.at(-1)!
+  if (card.type !== 'approval_requested') throw Error()
+  expect(card.plan).toBe(true)
+  const changes = await s.session.prepareApproval!(card.approvalNativeId)
+  const first = before
+    .concat(changes)
+    .filter((e) => e.type === 'activity')
+    .at(-1)!
+  expect(first.ref.nativeTurnId).toBe('first')
+  s.turns('second', 'first')
+  s.session.answerApproval(card.approvalNativeId, 'implement_plan')
+  const rest = await s.source.until('turn_end')
+  const second = rest.filter((e) => e.type === 'activity').at(-1)!
+  expect(second.ref.nativeTurnId).toBe('second')
+  expect(second.scope?.turnIds).toEqual(['second'])
+  expect(second.callKey).not.toBe(first.callKey)
+  expect(s.item).not.toHaveBeenCalled()
+  for (const [row, value] of [
+    [first, 'first'],
+    [second, 'second'],
+  ] as const) {
+    const result = await s.detail(row)
+    expect(result.detail?.blocks).toContainEqual({ kind: 'output', state: 'present', text: value })
+  }
+  expect(() => reader(s.session)).toThrow(/consumer/)
+}, 15000)
+it('运行片段不占第二个消费者，结束后清空，查询不发模型请求', async () => {
+  const s = await fixture([
+    {
+      do: 'tool',
+      kind: 'execute',
+      id: 'tool',
+      titles: ['start'],
+      command: { command: 'sample', cwd: '/work' },
+    },
+    {
+      do: 'tool',
+      id: 'tool',
+      kind: 'execute',
+      titles: [],
+      wire: { kind: 'switch_mode', rawInput: { command: 'foreign' } },
+    },
+    { do: 'title', title: 'ready' },
+    { do: 'gate', file: 'end' },
+  ])
+  await s.go()
+  const first = (await s.source.until('title_changed')).filter((e) => e.type === 'activity').at(-1)!
+  expect((await s.detail(first, 'runtime')).detail?.blocks[0]?.text).toBe('sample')
+  await writeFile(join(s.f.dir, 'end'), '')
+  await s.source.until('turn_end')
+  expect((await s.detail(first, 'runtime')).reason).toBe('finished')
+  expect(s.item).not.toHaveBeenCalled()
+}, 15000)
+it('已有会话边界读取失败不能当空目录继续定位', async () => {
+  const s = await fixture([read])
+  await s.go()
+  await s.source.until('turn_end')
+  s.native.mockRejectedValue(new ReadError())
+  expect(await s.session.prepareTools!('second', AbortSignal.timeout(2000))).toBeNull()
+  expect(s.item).not.toHaveBeenCalled()
+}, 15000)
+
+it('同一阶段第二个工具结束后可查，无须等整个回合', async () => {
+  const s = await fixture([
+    read,
+    { do: 'gate', file: 'next' },
+    { ...read, id: 'another' },
+    { do: 'gate', file: 'finish' },
+  ])
+  await s.go()
+  for (;;) {
+    const row = (await s.source.until('activity')).at(-1) as ToolActivity
+    if (row.ref.state === 'confirmed') break
+  }
+  await writeFile(join(s.f.dir, 'next'), '')
+  const second = (await s.source.until('activity')).at(-1) as ToolActivity
+  const latest =
+    second.ref.state === 'confirmed'
+      ? second
+      : await Promise.race([
+          s.source.until('activity').then((e) => e.at(-1)),
+          new Promise((resolve) => setTimeout(resolve, 500)),
+        ])
+  expect(latest).toMatchObject({
+    callKey: second.callKey,
+    ref: { state: 'confirmed', nativeTurnId: 'first' },
+  })
+  await writeFile(join(s.f.dir, 'finish'), '')
+  await s.source.until('turn_end')
+}, 15000)
+
+it('迟到终态冲突使用最新绑定版本，马上关闭旧查询', async () => {
+  const s = await fixture([
+    read,
+    {
+      do: 'after_turn',
+      steps: [
+        { do: 'gate', file: 'late' },
+        {
+          do: 'tool',
+          id: 'late',
+          kind: 'execute',
+          titles: ['end'],
+          wire: {
+            toolCallId: 'tool',
+            sessionUpdate: 'tool_call_update',
+            status: 'failed',
+            _meta: { terminal_exit: { terminal_id: 'tool', signal: null, exit_code: 7 } },
+          },
+        },
+        { do: 'title', title: 'end' },
+      ],
+    },
+  ])
+  await s.go()
+  const row = (await s.source.until('turn_end')).filter((e) => e.type === 'activity').at(-1)!
+  expect(row.ref.state).toBe('confirmed')
+  await writeFile(join(s.f.dir, 'late'), '')
+  const conflict = (await s.source.until('title_changed')).find((e) => e.type === 'activity')
+  expect(conflict?.ref).toMatchObject({
+    state: 'conflict',
+    bindingVersion: row.ref.bindingVersion + 1,
+    nativeTurnId: row.ref.nativeTurnId,
+  })
+  expect(await s.detail(row)).toEqual({ ok: false, reason: 'stale' })
+}, 15000)

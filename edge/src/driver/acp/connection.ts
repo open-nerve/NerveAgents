@@ -21,7 +21,7 @@ export type PermissionResponse =
   typeof CANCELLED | { outcome: { outcome: 'selected'; optionId: string } }
 
 export type Handlers = {
-  update?: (sessionId: unknown, update: unknown) => void
+  update?: (sessionId: unknown, update: unknown) => void | Promise<void>
   authStatus?: (status: unknown) => void
   permission?: (params: unknown, signal: AbortSignal) => Promise<PermissionResponse>
 }
@@ -41,7 +41,7 @@ function takeNotifications(stream: Stream, handlers: Handlers, heard: () => void
       const method = 'method' in message && !('id' in message) ? message.method : undefined
       const params = 'params' in message ? message.params : undefined
       if (method === methods.client.session.update) {
-        if (isRecord(params)) handlers.update?.(params.sessionId, params.update)
+        if (isRecord(params)) return handlers.update?.(params.sessionId, params.update)
       } else if (method === methods.client.auth.statusUpdate) {
         handlers.authStatus?.(params)
       } else {

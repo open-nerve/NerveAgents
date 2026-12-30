@@ -1,10 +1,18 @@
+import { ToolExecution } from './tool-execution.js'
+import { ToolAccess } from './tool-access.js'
 import { randomUUID } from 'node:crypto'
 import { methods, RequestError } from '@agentclientprotocol/sdk'
 import type { ChosenOptions, OptionId, SessionOptions } from '@nerveagents/protocol'
 import { EdgeError } from '../../errors.js'
 import type { Logger } from '../../log.js'
 import { AsyncQueue } from '../async-queue.js'
-import type { AgentDriver, AgentProfile, DriverEvent, DriverSession } from '../types.js'
+import type {
+  ToolActivity,
+  AgentDriver,
+  AgentProfile,
+  DriverEvent,
+  DriverSession,
+} from '../types.js'
 import { checkCli, VERSION_TIMEOUT_MS } from '../version.js'
 import { Background } from './background.js'
 import { AdapterConnection, CANCELLED, type PermissionResponse } from './connection.js'
@@ -20,6 +28,8 @@ export const RESPONSE_TIMEOUT_MS = 60_000
 const TURN_ONLY = new Set<unknown>(['agent_message_chunk', 'tool_call', 'tool_call_update'])
 
 type PendingApproval = {
+  plan?: true
+  prepared?: true
   optionIds: string[]
   respond(response: PermissionResponse): void
 }
@@ -31,6 +41,10 @@ class AcpSession implements DriverSession {
   nativeSessionId = ''
   readonly events = new AsyncQueue<DriverEvent>()
 
+  private fresh = false
+  private execution: ToolExecution | undefined
+  private prepared: ToolExecution | undefined
+  private readonly lifetime = new AbortController()
   private readonly translator: Translator
   private current: AgentOptions = parseOptions(undefined)
   private readonly approvals = new Map<string, PendingApproval>()
@@ -49,14 +63,19 @@ class AcpSession implements DriverSession {
 
   constructor(
     private readonly profile: AgentProfile,
-    cwd: string,
+    private readonly cwd: string,
+    private readonly access: ToolAccess,
     private readonly responseMs: number,
     private readonly log: Logger | undefined,
   ) {
-    this.translator = new Translator(cwd, (event) => this.emit([event]))
+    this.translator = new Translator(
+      cwd,
+      (event) => this.emit([event]),
+      (note) => this.execution?.progress(note),
+    )
     this.connection = new AdapterConnection(profile, cwd, {
       update: (sessionId, update) => {
-        if (this.nativeSessionId && sessionId === this.nativeSessionId) this.receive(update)
+        if (this.nativeSessionId && sessionId === this.nativeSessionId) return this.receive(update)
       },
       permission: (params, signal) => this.askPermission(params, signal),
     })
@@ -95,6 +114,7 @@ class AcpSession implements DriverSession {
     if (sessionId === undefined) {
       const created = await agent.request(methods.agent.session.new, { cwd, mcpServers: [] })
       this.nativeSessionId = created.sessionId
+      this.fresh = true
       this.current = parseOptions(created.configOptions)
       return
     }
@@ -122,12 +142,34 @@ class AcpSession implements DriverSession {
     })
   }
 
+  async prepareTools(executionId: string, signal: AbortSignal) {
+    if (this.turn) throw new EdgeError('turn_in_progress', 'a turn is running')
+    this.prepared = undefined
+    const execution = await ToolExecution.prepare(
+      {
+        access: this.access,
+        executionId,
+        threadId: this.nativeSessionId,
+        cwd: this.cwd,
+        signal: AbortSignal.any([this.lifetime.signal, this.lost.signal, signal]),
+        publish: (event) => this.activity(event),
+      },
+      this.fresh,
+    )
+    this.prepared = execution
+    return execution.before
+  }
+
   prompt(text: string): void {
     if (this.lost.signal.aborted || this.closing) {
       throw new EdgeError('adapter_exited', 'the adapter is gone')
     }
     if (this.turn) throw new EdgeError('turn_in_progress', 'a turn is running')
-    this.beginTools()
+    this.fresh = false
+    this.execution = this.prepared
+    this.prepared = undefined
+    if (this.execution) this.translator.begin(this.execution.locator.scope)
+    else this.beginTools()
     this.turn = { cancelled: false, toolCalls: new Set(), before: this.beforeTurn() }
     this.connection.agent
       .request(methods.agent.session.prompt, {
@@ -169,11 +211,27 @@ class AcpSession implements DriverSession {
     this.withdrawAll()
   }
 
+  async prepareApproval(id: string): Promise<ToolActivity[]> {
+    const pending = this.approvals.get(id)
+    if (!this.execution || !pending?.plan) return []
+    const changes = await this.execution.approval()
+    if (this.approvals.get(id) !== pending)
+      throw new EdgeError('approval_not_pending', 'the approval is not pending')
+    for (const change of changes) this.translator.remember(change)
+    pending.prepared = true
+    return changes
+  }
+
   answerApproval(approvalNativeId: string, optionId: string): void {
     const pending = this.approvals.get(approvalNativeId)
     if (!pending) throw new EdgeError('approval_not_pending', 'the approval is not pending')
     if (!pending.optionIds.includes(optionId)) {
       throw new EdgeError('invalid_request', 'the option was not offered')
+    }
+    if (pending.plan && this.execution) {
+      if (optionId === 'implement_plan' && !pending.prepared)
+        throw new EdgeError('invalid_request', 'approval boundary not checked')
+      this.execution.answer(optionId === 'implement_plan')
     }
     this.approvals.delete(approvalNativeId)
     pending.respond({ outcome: { outcome: 'selected', optionId } })
@@ -264,6 +322,7 @@ class AcpSession implements DriverSession {
   }
 
   close(): Promise<void> {
+    this.lifetime.abort('closed')
     this.closing ??= this.shutDown()
     return this.closing
   }
@@ -280,10 +339,23 @@ class AcpSession implements DriverSession {
     await this.finishing
     await this.endCommands(turn)
     this.emit(this.translator.finishTools())
+    this.execution?.close()
     this.events.end()
   }
 
-  private receive(update: unknown): void {
+  // 只在批准之后的第一个有效工具通知处等待目录，其间由流的背压保序。
+  private async transition(execution: ToolExecution) {
+    this.emit(this.translator.boundary())
+    await execution.transition()
+    this.translator.begin(execution.locator.scope)
+  }
+  private receive(update: unknown): void | Promise<void> {
+    const execution = this.execution
+    if (execution && this.turn && !this.finishing && execution.isPhaseStart(update))
+      return this.transition(execution).then(() => this.apply(update))
+    this.apply(update)
+  }
+  private apply(update: unknown) {
     const kind = isRecord(update) ? update.sessionUpdate : undefined
     if (isRecord(update) && kind === 'config_option_update') {
       if (!this.refresh(update.configOptions)) return
@@ -301,11 +373,14 @@ class AcpSession implements DriverSession {
       if (isRecord(update) && kind === 'tool_call_update') this.emit(this.translator.late(update))
       return
     }
+    if (this.execution && !this.execution.locator.accept(update)) return
     // 只看开始的这一条：后面的更新可能是之前的回合特意留在后台的
     if (kind === 'tool_call' && isRecord(update)) this.noteToolCall(update)
     // 只收到更新也可能有留下的服务，下一回合开始前要记下进程号。
     if (kind === 'tool_call_update' && this.turn) this.hadToolCalls = true
-    this.emit(this.translator.update(update))
+    const events = this.translator.update(update)
+    const note = isRecord(update) ? update : undefined
+    this.emit(events, note)
   }
 
   private noteToolCall({ toolCallId }: Record<string, unknown>): void {
@@ -333,6 +408,7 @@ class AcpSession implements DriverSession {
     await this.endCommands(this.turn)
     const message = cliGone ?? `adapter exited (${reason})`
     this.emit(this.translator.finishTools())
+    this.execution?.close()
     this.emit([{ type: 'error', code: 'adapter_exited', message }])
     this.events.end()
   }
@@ -363,6 +439,13 @@ class AcpSession implements DriverSession {
     this.withdrawAll()
     await this.translator.targetsChecked()
     const events = this.translator.turnEnd(result)
+    if (this.execution) {
+      this.emit(events.filter((e) => e.type !== 'turn_end'))
+      for (const row of await this.execution.end()) this.activity(row)
+      this.execution.close()
+      this.execution = undefined
+      events.splice(0, events.length, ...events.filter((e) => e.type === 'turn_end'))
+    }
     // 关闭的时候回合正好做完了：还在跑的是特意留在后台的
     const completed = events.some((e) => e.type === 'turn_end' && e.reason === 'completed')
     if (completed) this.turn?.toolCalls.clear()
@@ -371,7 +454,14 @@ class AcpSession implements DriverSession {
     this.emit(events)
   }
 
-  private askPermission(params: unknown, signal: AbortSignal): Promise<PermissionResponse> {
+  private async askPermission(params: unknown, signal: AbortSignal): Promise<PermissionResponse> {
+    if (
+      isRecord(params) &&
+      params.sessionId === this.nativeSessionId &&
+      this.execution?.isPhaseStart(params.toolCall)
+    )
+      await this.transition(this.execution)
+    if (signal.aborted) return CANCELLED
     // 回合之外或者取消之后来的审批没人能回答
     if (
       !this.turn ||
@@ -394,8 +484,9 @@ class AcpSession implements DriverSession {
         : { type: 'approval_unreadable' },
     ])
     // 看不了的也一样等着：没有选项可答，收到取消的时候回给 agent
-    return new Promise((respond, reject) => {
+    return new Promise<PermissionResponse>((respond, reject) => {
       this.approvals.set(approvalNativeId, {
+        ...(association.plan && { plan: true }),
         optionIds: (shown?.options ?? []).map((option) => option.optionId),
         respond,
       })
@@ -416,9 +507,17 @@ class AcpSession implements DriverSession {
     }
   }
 
-  private emit(events: DriverEvent[]): void {
+  private activity(row: ToolActivity) {
+    if (row.ref.state === 'conflict') this.access.invalidate(row.callKey)
+    this.translator.remember(row)
+    this.events.push(row)
+  }
+
+  private emit(events: DriverEvent[], note?: Record<string, unknown>): void {
     for (const event of events) {
       if (this.replay) this.replay.add(event)
+      else if (event.type === 'activity')
+        this.activity(this.execution?.observe(event, note) ?? event)
       else this.events.push(event)
     }
   }
@@ -438,6 +537,7 @@ export function createAcpDriver(
   const signInMs = opts.signInTimeoutMs ?? SIGN_IN_TIMEOUT_MS
   const responseMs = opts.responseTimeoutMs ?? RESPONSE_TIMEOUT_MS
   const background = new Background(profile.kind, opts.log)
+  const access = new ToolAccess(profile)
 
   async function listOptions(cwd: string, signal?: AbortSignal): Promise<SessionOptions> {
     await checkCli(profile, versionMs)
@@ -460,6 +560,9 @@ export function createAcpDriver(
 
   return {
     blockedCommands: profile.blockedCommands,
+    toolReaders: (status, signal) => background.track(access.capabilities(status, signal)),
+    readToolDetail: (ref, state, deadline, signal) =>
+      background.track(access.read(ref, state, deadline, signal)),
     detect: () => background.track(detectAgent(profile, { versionMs, signInMs }, background)),
     listOptions: (cwd, signal) => background.track(listOptions(cwd, signal)),
     async open({ cwd, nativeSessionId, options, replayHistory, skipRefusedOptions, signal }) {
@@ -468,7 +571,7 @@ export function createAcpDriver(
       }
       await checkCli(profile, versionMs)
       signal?.throwIfAborted()
-      const session = new AcpSession(profile, cwd, responseMs, opts.log)
+      const session = new AcpSession(profile, cwd, access, responseMs, opts.log)
       await session.start({
         cwd,
         ...(nativeSessionId !== undefined && { nativeSessionId }),

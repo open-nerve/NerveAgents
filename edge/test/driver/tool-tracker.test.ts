@@ -407,6 +407,10 @@ describe('动作和结果只用结构化证据', () => {
     for (const output of [
       { error: { message: 'ERROR_MARK' } },
       { result: { isError: true } },
+      {
+        result: { content: [{ type: 'text', text: 'FAIL_MARK' }], structuredContent: null },
+        error: null,
+      },
       { result: { isError: false } },
     ]) {
       const t = new Translator()

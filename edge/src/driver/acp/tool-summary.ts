@@ -113,6 +113,8 @@ export function statusOf(
   const terminal = object(u._meta).terminal_exit
   if (kind === 'mcpToolCall') {
     if (isRecord(output.error) || object(output.result).isError === true) return 'failed'
+    // 2.18.0 转发工具返回的失败结果时省略 isError。明确的失败状态和实际结果要同时存在。
+    if (u.status === 'failed' && Array.isArray(object(output.result).content)) return 'failed'
   } else if (terminal !== undefined) {
     if (kind !== 'commandExecution' || !isRecord(terminal) || terminal.terminal_id !== id) return
     if (terminal.signal !== null && terminal.signal !== undefined) return

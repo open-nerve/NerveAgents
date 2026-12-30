@@ -281,7 +281,11 @@ export class Translator {
   private readonly tracker: ToolTracker
   private scope: ToolScope = { executionId: randomUUID(), scopeId: randomUUID() }
 
-  constructor(cwd?: string, emit: (event: ToolActivity) => void = () => {}) {
+  constructor(
+    cwd?: string,
+    emit: (event: ToolActivity) => void = () => {},
+    private readonly progress?: (note: Record<string, unknown>) => void,
+  ) {
     this.tracker = new ToolTracker(cwd, emit)
   }
 
@@ -291,6 +295,9 @@ export class Translator {
     this.tracker.restore(scope, known)
   }
 
+  remember(row: ToolActivity) {
+    this.tracker.remember(row)
+  }
   targetsChecked() {
     return this.tracker.targetsChecked()
   }
@@ -422,6 +429,7 @@ export class Translator {
     if (!toolCallId) return []
     const { events, approval } = this.tracker.observe(this.scope, update)
     if (approval === 'keep') this.tools.set(toolCallId, merge(this.tools.get(toolCallId), update))
+    if (approval === 'keep' && !events.length) this.progress?.(update)
     if (approval === 'drop') this.tools.delete(toolCallId)
     return events.some((e) => e.first) ? [...this.endMessage(), ...events] : events
   }

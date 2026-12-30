@@ -123,7 +123,7 @@ function editsOf(note: Note) {
   if (edits.size) return signature([...edits].sort())
 }
 
-function evidence(id: string, note: Note) {
+export function evidence(id: string, note: Note) {
   const op = operation(note)
   const places = locations(note)
   const start = note.sessionUpdate === 'tool_call'
@@ -157,6 +157,17 @@ function changed(entry: Entry, summary: ToolSummary, ref: ToolRef): ToolActivity
 }
 
 /** 一个 ACP 会话各阶段共用。先判断身份，再决定是否应该截断文字、替换审批输入或生成变化。 */
+export class RetiredIds {
+  private bits?: Uint8Array
+  has(id: string) {
+    const bits = this.bits
+    return !!bits && slots(id).every(({ index, mask }) => !!(bits[index]! & mask))
+  }
+  add(id: string) {
+    const bits = (this.bits ??= new Uint8Array(FILTER_BYTES))
+    for (const { index, mask } of slots(id)) bits[index] = bits[index]! | mask
+  }
+}
 export class ToolTracker {
   private readonly current = new Map<string, Entry>()
   private readonly reserved = new Map<string, { key: string; family: Family }>()
@@ -166,7 +177,7 @@ export class ToolTracker {
     string,
     { row: ToolActivity; until: number; exit: ExitContext | undefined }
   >()
-  private evicted?: Uint8Array
+  private readonly evicted = new RetiredIds()
   private readonly checks = new Set<Promise<void>>()
 
   constructor(
@@ -175,13 +186,11 @@ export class ToolTracker {
   ) {}
 
   private wasEvicted(id: string) {
-    const bits = this.evicted
-    return !!bits && slots(id).every(({ index, mask }) => !!(bits[index]! & mask))
+    return this.evicted.has(id)
   }
 
   private rememberEvicted(id: string) {
-    const bits = (this.evicted ??= new Uint8Array(FILTER_BYTES))
-    for (const { index, mask } of slots(id)) bits[index] = bits[index]! | mask
+    this.evicted.add(id)
   }
 
   /** 只借用已独立核实是本执行、本阶段、同一原生会话的行。 */
@@ -452,6 +461,27 @@ export class ToolTracker {
     }
   }
 
+  remember(row: ToolActivity) {
+    const id = row.ref.itemId
+    if (!id) return
+    for (const entry of [this.current.get(id), this.recent.get(id)]) {
+      if (
+        !entry ||
+        entry.row.callKey !== row.callKey ||
+        entry.row.ref.bindingVersion > row.ref.bindingVersion
+      )
+        continue
+      entry.row = {
+        ...entry.row,
+        ref: row.ref,
+        summary: {
+          ...entry.row.summary,
+          runtime: row.summary.runtime,
+          history: row.summary.history,
+        },
+      }
+    }
+  }
   finish(): ToolActivity[] {
     const events: ToolActivity[] = []
     for (const [id, entry] of this.current) {
