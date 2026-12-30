@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useReadingPosition } from '../session/useReadingPosition.js'
 import { Link, useParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { useQuery } from '@tanstack/react-query'
@@ -117,52 +117,21 @@ function History({
   online: boolean
 }) {
   const { t } = useTranslation()
-  const pane = useRef<HTMLDivElement>(null)
-  const anchor = useRef<{ row: Element; top: number } | null>(null)
-  const follow = useRef(true)
-  const [away, setAway] = useState(false)
-  function scroll() {
-    const el = pane.current!
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 60
-    follow.current = near
-    setAway(!near)
-  }
+  const { pane, scroll, away, review, latest, inspect, remember } = useReadingPosition(view)
   function older() {
-    const el = pane.current!
-    const first = el.querySelector('[data-record-id]')
-    if (first)
-      anchor.current = { row: first, top: first.getBoundingClientRect().top + el.scrollTop }
+    remember()
     void view.loadOlder()
   }
-  useLayoutEffect(() => {
-    const el = pane.current!
-    const previous = anchor.current
-    if (previous && !view.loadingOlder) {
-      anchor.current = null
-      // 等待期间读者也可能滚动，只补上新插入的高度。
-      const delta = previous.row.getBoundingClientRect().top + el.scrollTop - previous.top
-      el.scrollTop += delta
-      scroll()
-    } else if (!previous && follow.current) {
-      // 长审批先显示命令和实际影响。不能把读者直接送到“允许”按钮。
-      const approval = el.querySelector('[data-pending]')
-      el.scrollTop = approval
-        ? Math.max(
-            0,
-            approval.getBoundingClientRect().top -
-              el.getBoundingClientRect().top +
-              el.scrollTop -
-              10,
-          )
-        : el.scrollHeight
-    }
-  }, [view.loadingOlder, view.messages, view.records, view.loading])
   return (
     <div className="history-wrap">
       <div
         ref={pane}
         className="history-pane"
         onScroll={scroll}
+        onClickCapture={(event) => {
+          if (event.target instanceof Element && event.target.closest('button[data-layout]'))
+            remember()
+        }}
         role="region"
         aria-label={t('timeline.history')}
         tabIndex={0}
@@ -178,7 +147,7 @@ function History({
           </button>
         )}
         {view.olderError && <Feedback error={view.olderError} onRetry={older} />}
-        {view.loading ? (
+        {view.loading && !view.records.length && !view.messages.length ? (
           <Loading />
         ) : (
           <Timeline
@@ -191,18 +160,20 @@ function History({
           />
         )}
       </div>
-      {away && (
-        <button
-          className="btn latest"
-          onClick={() => {
-            const el = pane.current!
-            el.scrollTop = el.scrollHeight
-            scroll()
-          }}
-        >
-          <ArrowDown size={16} />
-          {t('chat.bottom')}
-        </button>
+      {(away || review) && (
+        <div className="history-nav">
+          {review && (
+            <button type="button" className="btn" onClick={inspect}>
+              {t('chat.pending')}
+            </button>
+          )}
+          {away && (
+            <button type="button" className="btn" onClick={latest}>
+              <ArrowDown size={16} />
+              {t('chat.bottom')}
+            </button>
+          )}
+        </div>
       )}
     </div>
   )

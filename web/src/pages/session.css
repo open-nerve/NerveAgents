@@ -53,12 +53,14 @@
   color: var(--accent);
 }
 .history-wrap {
-  position: relative;
+  display: flex;
+  flex-direction: column;
   min-height: 0;
   flex: 1;
 }
 .history-pane {
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-width: thin;
@@ -72,11 +74,15 @@
   min-height: 34px;
   font-size: 0.85rem;
 }
-.latest {
-  position: absolute;
-  bottom: 15px;
-  left: 50%;
-  transform: translateX(-50%);
+/* 让键盘焦点和每一条审批始终可见，导航不盖在记录上。 */
+.history-nav {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  padding-block: 4px;
+}
+.history-nav .btn {
+  padding-inline: 10px;
   box-shadow: 0 3px 18px #17332c18;
   font-size: 0.86rem;
 }
@@ -217,4 +223,31 @@
   white-space: normal;
   overflow-wrap: anywhere;
   text-align: left;
+}
+
+@media (max-height: 540px) {
+  #root:has(.chat) .topbar nav {
+    height: 46px;
+  }
+  #root:has(.chat) .disconnected {
+    top: 46px;
+  }
+  .chat-head {
+    padding-block: 4px;
+  }
+  .chat-head h1 {
+    font-size: 1rem;
+    margin-top: 0;
+  }
+  .history-pane {
+    padding-block: 4px;
+  }
+  .history-nav .btn {
+    padding-block: 2px;
+    min-height: 32px;
+  }
+  .conversation-controls {
+    max-height: 32dvh;
+    padding-block: 4px;
+  }
 }

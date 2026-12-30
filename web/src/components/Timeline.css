@@ -189,6 +189,11 @@
 .na-markdown ol {
   list-style: decimal;
 }
+.na-markdown ol[start],
+.na-markdown ol:has(> li:nth-child(100)) {
+  list-style-position: inside;
+  padding-left: 0;
+}
 .na-markdown ul ul {
   list-style: circle;
 }

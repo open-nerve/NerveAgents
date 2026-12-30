@@ -67,6 +67,7 @@ function Files({ files }: { files: FileDiff[] }) {
             })}
           </span>
           <button
+            data-layout
             className="btn"
             type="button"
             disabled={!start}
@@ -75,6 +76,7 @@ function Files({ files }: { files: FileDiff[] }) {
             {t('approval.previous')}
           </button>
           <button
+            data-layout
             className="btn"
             type="button"
             disabled={limit >= files.length}

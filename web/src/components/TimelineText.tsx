@@ -83,6 +83,7 @@ const CodeBlock: NonNullable<Components['pre']> = ({ children, node }) => {
         {text && (
           <>
             <button
+              data-layout
               type="button"
               className="na-message-tool"
               title={t('timeline.wrap')}
@@ -207,6 +208,7 @@ export const TimelineText = memo(function TimelineText({
       {long && (
         <div className="na-text-more">
           <button
+            data-layout
             type="button"
             className="subtle"
             aria-expanded={expanded}

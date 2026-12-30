@@ -355,7 +355,11 @@ it('keeps the latest live text visible beyond the preview limit and replaces it 
   expect(live.textContent).toBe(text)
   rerender(tree([agent(1, text), end(2, 'completed')]))
   expect(container.querySelector('.na-live')).toBeNull()
-  expect(container.querySelector('.na-text > span')?.textContent?.startsWith('开头')).toBe(true)
+  expect(container.querySelector('.na-text > span')).toBe(live)
+  expect(live.textContent).toBe(text)
+  fireEvent.click(screen.getByRole('button', { name: '收起全文' }))
+  expect(live.textContent?.startsWith('开头')).toBe(true)
+  expect(live.textContent?.includes('最新文字')).toBe(false)
   fireEvent.click(screen.getByRole('button', { name: '展开全文' }))
   expect(container.querySelector('.na-text > span')?.textContent).toBe(text)
 })
@@ -447,4 +451,14 @@ it('does not infer rejection from duplicate option IDs, even after an earlier re
   expect(byId(3).getByText('已取消')).toBeVisible()
   expect(byId(3).queryByText(/已拒绝/)).toBeNull()
   expect(byId(2).queryByText(/拒绝|允许/)).toBeNull()
+})
+
+it('keeps deeply indented blocks readable on phones without flattening the rest of the reply', async () => {
+  const list = '- '.repeat(14) + '检查结果'
+  const quote = '> '.repeat(25) + '保留此行'
+  const { container } = await show([agent(1, ['**说明**', list, quote, '- 普通条目'].join('\n\n'))])
+  expect(screen.getByText('说明').tagName).toBe('STRONG')
+  expect(container.textContent).toContain(list)
+  expect(container.textContent).toContain(quote)
+  expect(screen.getByText('普通条目').tagName).toBe('LI')
 })

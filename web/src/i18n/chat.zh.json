@@ -15,6 +15,7 @@
   "working": "Codex 正在处理",
   "ready": "可以发送消息",
   "earlier": "加载更早的记录",
+  "pending": "查看待审批",
   "bottom": "回到最新消息",
   "again": "重新发送",
   "dismiss": "收起提示",
