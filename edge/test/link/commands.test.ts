@@ -202,7 +202,7 @@ async function start(opts: Options = {}) {
     /** 连上了，中心还没有问 */
     dial() {
       connected.yes = true
-      uplink.online()
+      uplink.online(Symbol())
     },
     /** 连上，中心问起这些 */
     connect(...asked: string[]) {

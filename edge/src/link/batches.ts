@@ -9,7 +9,7 @@ const ENVELOPE_BYTES = Buffer.byteLength(
   JSON.stringify({ type: 'records', sessionId: 'x'.repeat(64), records: [] }),
 )
 
-/** 次序不变，每批尽量多放。一件就超过上限的单独成一批，正常的到不了 */
+/** 次序不变，每批尽量多放。即使单件超限也不能发坏帧 */
 function pack<T>(parts: T[], most: number): T[][] {
   const batches: T[][] = []
   let bytes = 0
@@ -17,7 +17,9 @@ function pack<T>(parts: T[], most: number): T[][] {
   for (const part of parts) {
     // 加上逗号，加上它自己这一项
     const size = Buffer.byteLength(JSON.stringify(part)) + 1
-    const count = countItems(part) + 1
+    const count = countItems(part) + (most === MAX_RECORDS ? 1 : 0)
+    if (size + ENVELOPE_BYTES > MAX_BYTES || count > MAX_LIST_ITEMS)
+      throw new Error('a single item exceeds the frame limit')
     bytes += size
     items += count
     const batch = batches.at(-1)

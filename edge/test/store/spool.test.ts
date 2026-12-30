@@ -689,3 +689,60 @@ describe('being killed', () => {
     }
   })
 })
+
+it.each(['progress', 'missing', 'order', 'body', 'receipt', 'partial'])(
+  '新模式遇到 %s 损坏时停住本会话，原件不被改写',
+  async (fault) => {
+    const dir = await tempDir()
+    const spool = await openSpool(dir)
+    for (let i = 1; i <= 3; i++)
+      await spool.appendTracked('s1', { ...message('stored-' + i), eventId: 'e' + i })
+    await spool.appendTracked('other', { ...message(), eventId: 'ok' })
+    const file = fileOf(dir)
+    if (fault === 'progress') await truncate(join(dir, 's1.progress'))
+    if (fault === 'receipt') await truncate(join(dir, 's1.txn'))
+    if (fault === 'missing') await rm(file)
+    if (fault === 'body')
+      await writeFile(file, (await readFile(file, 'utf8')).replace('stored-1', 'changed'))
+    if (fault === 'order') {
+      const current = await lines(dir)
+      current.splice(1, 1)
+      await writeFile(file, current.join('\n'))
+    }
+    if (fault === 'partial') await truncate(file, (await stat(file)).size - 4)
+    const orig = await readFile(file).catch(() => null)
+    const again = await openSpool(dir)
+    expect(again.damaged).toEqual(['s1'])
+    expect(again.sessions()).toEqual(['other'])
+    expect(() => again.assertReady('s1')).toThrow()
+    expect(again.pending('s1')).toEqual([])
+    expect(await again.appendTracked('other', { ...message(), eventId: 'next' })).toBe(2)
+    await expect(again.append('s1', message())).rejects.toMatchObject({ code: 'storage_error' })
+    expect(await readFile(file).catch(() => null)).toEqual(orig)
+  },
+)
+
+it('断电留下的半行只能用原预留事件补齐，重试成功前阻止派活', async () => {
+  const dir = await tempDir()
+  const spool = await openSpool(dir)
+  await spool.appendTracked('s1', { ...message('one'), eventId: 'one' })
+  const addition = { ...message('two'), eventId: 'two' }
+  const prototype = await fileHandlePrototype()
+  const original = prototype.datasync
+  vi.spyOn(prototype, 'datasync')
+    .mockImplementationOnce(original)
+    .mockRejectedValueOnce(ioError('ENOSPC'))
+  await expect(spool.appendTracked('s1', addition)).rejects.toMatchObject({ code: 'storage_error' })
+  expect(spool.paused()).toEqual(['s1'])
+  expect(() => spool.assertReady('s1')).toThrow()
+  expect(spool.pending('s1')).toMatchObject([{ seq: 1, eventId: 'one' }])
+  await writeFile(fileOf(dir), '{"eventId":"two",', { flag: 'a' })
+  const again = await openSpool(dir)
+  expect(again.paused()).toEqual([])
+  expect(again.pending('s1')).toMatchObject([
+    { seq: 1, eventId: 'one' },
+    { seq: 2, eventId: 'two' },
+  ])
+  expect(await again.appendTracked('s1', addition)).toBe(2)
+  again.assertReady('s1')
+})

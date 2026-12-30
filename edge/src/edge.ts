@@ -72,6 +72,8 @@ export async function runEdge(
   const uplink = createUplink({
     connection,
     spool,
+    rejectApproval: (sessionId, turnId, approvalId) =>
+      sessions.rejectApproval(sessionId, turnId, approvalId),
     rewatch: (sessionId) => handler.rewatch(sessionId),
     isOpen: (sessionId) => sessions.isOpen(sessionId),
     clock,
@@ -128,8 +130,8 @@ export async function runEdge(
 
   function connect(): void {
     connection.start({
-      online() {
-        uplink.online()
+      online(source) {
+        uplink.online(source)
         reporter.online()
       },
       message: receive,
@@ -143,7 +145,7 @@ export async function runEdge(
     })
   }
 
-  function receive(m: CenterToEdge): void {
+  function receive(m: CenterToEdge, source: symbol): void {
     switch (m.type) {
       case 'command':
         return handler.received(m)
@@ -152,7 +154,7 @@ export async function runEdge(
       case 'commands_pending':
         return handler.pending(m.commandIds)
       case 'records_ack':
-        return uplink.acked(m)
+        return uplink.acked(m, source)
       case 'session_gone':
         return handler.gone(m.sessionId)
       case 'watch':

@@ -1,8 +1,9 @@
-import { readdir, writeFile } from 'node:fs/promises'
+import { readFile, stat, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { hashPrompt, openRunningTurns, type TurnMark } from '../../src/store/running-turns.js'
-import { breakDir, cleanup, expectSyncOrder, modes, tempDir } from './helpers.js'
+import * as files from '../../src/store/files.js'
+import { breakDir, ioError, cleanup, expectSyncOrder, modes, tempDir } from './helpers.js'
 
 afterEach(cleanup)
 
@@ -169,4 +170,87 @@ describe('running turns', () => {
       { ...marked, nativeIds: [{ nativeId: 'm2' }] },
     ])
   })
+})
+
+const tracking = {
+  commandId: 'c1',
+  executionId: 'instance',
+  delivery: 'prepared' as const,
+  before: 'older',
+}
+it('准备、尝试和已交付分别落盘，后到的回合不能覆盖或误清未收尾的标记', async () => {
+  const dir = await tempDir()
+  const marks = await openRunningTurns(dir)
+  await marks.mark('s1', { ...turn, tracking })
+  const first = await openRunningTurns(dir)
+  expect(first.all()[0]).toMatchObject({ tracking })
+  await expect(first.mark('s1', { ...turn, turnId: 't2' })).rejects.toMatchObject({
+    code: 'storage_error',
+  })
+  await expect(first.advance('s1', 't1', 'delivered')).rejects.toMatchObject({
+    code: 'storage_error',
+  })
+  await first.advance('s1', 't1', 'attempting')
+  const again = await openRunningTurns(dir)
+  expect(again.all()[0]?.tracking?.delivery).toEqual('attempting')
+  await again.advance('s1', 't1', 'delivered')
+  await expect(again.advance('s1', 't1', 'attempting')).rejects.toMatchObject({
+    code: 'storage_error',
+  })
+  await again.clear('s1', 'wrong')
+  expect((await openRunningTurns(dir)).all()[0]?.tracking?.delivery).toBe('delivered')
+  await again.clear('s1', 't1')
+  await again.mark('s1', { ...turn, turnId: 't2', tracking })
+  await again.clear('s1', 't1')
+  expect((await openRunningTurns(dir)).all()[0]?.turnId).toBe('t2')
+})
+it('新旧标记不能混用，也不能存入未允许的恢复字段', async () => {
+  const marks = await openRunningTurns(await tempDir())
+  for (const fields of [
+    { legacy: true, tracking },
+    { tracking: { ...tracking, commandId: '' } },
+    { tracking: { ...tracking, before: '/' } },
+    { tracking: { ...tracking, extra: 'input' } },
+    { tracking, extra: 'output' },
+  ]) {
+    await expect(marks.mark('s1', { ...turn, ...fields } as TurnMark)).rejects.toMatchObject({
+      code: 'internal',
+    })
+  }
+})
+
+it('损坏回合标记保留原件，反复重开不放行，也不增加硬链接', async () => {
+  const dir = await tempDir()
+  const path = join(dir, 's1.json')
+  await openRunningTurns(dir)
+  await writeFile(path, '{}')
+  for (let i = 0; i < 2; i++) {
+    const store = await openRunningTurns(dir)
+    expect(store.damaged).toEqual(['s1'])
+    await expect(store.mark('s1', { ...turn, tracking })).rejects.toMatchObject({
+      code: 'storage_error',
+    })
+  }
+  expect((await stat(path)).nlink).toBe(1)
+})
+
+it('新标记改名后目录同步失败，不能覆盖未确认的文件', async () => {
+  const dir = await tempDir()
+  const store = await openRunningTurns(dir)
+  const write = files.writeWhole
+  const spy = vi.spyOn(files, 'writeWhole').mockImplementationOnce(async (...args) => {
+    await write(...args)
+    throw ioError('EIO')
+  })
+  await expect(store.mark('s1', { ...turn, tracking })).rejects.toMatchObject({
+    code: 'storage_error',
+  })
+  spy.mockRestore()
+  expect(JSON.parse(await readFile(join(dir, 's1.json'), 'utf8'))).toMatchObject({ turnId: 't1' })
+  await store.clear('s1', 't2')
+  await expect(store.mark('s1', { ...turn, tracking, turnId: 't2' })).rejects.toMatchObject({
+    code: 'storage_error',
+  })
+  await store.clear('s1', 't1')
+  await store.mark('s1', { ...turn, tracking, turnId: 't2' })
 })

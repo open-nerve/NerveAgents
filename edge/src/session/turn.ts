@@ -31,6 +31,7 @@ type Failure = keyof typeof FAILURES
 
 /** 暂存直接满足它 */
 export interface RecordSink {
+  assertReady?(sessionId: string): void
   append(sessionId: string, record: NewRecord, lastSeq?: number): Promise<number>
 }
 
@@ -163,6 +164,11 @@ export class Turn {
     })
     this.agent.cancel()
     return true
+  }
+
+  // 卡的产品编号每次申请都新建。核对和停止在同一次回调内，不取消后来的回合或已经撤回的审批。
+  rejectApproval(approvalId: string): void {
+    if (this.approvals.get(approvalId)) this.cancel()
   }
 
   answer(approvalId: string, optionId: string): void {

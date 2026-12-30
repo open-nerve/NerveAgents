@@ -1157,3 +1157,32 @@ describe('closing a session', { timeout: 30_000 }, () => {
     await s.expectWorks()
   })
 })
+
+it('上一轮标记未清掉时拒绝接活，但保留原定重试并核对原回合', async () => {
+  let fail = true
+  const cleared: (string | undefined)[] = []
+  const s = await start(
+    {},
+    {
+      marks: (marks) => ({
+        ...marks,
+        clear: async (id, turn) => {
+          cleared.push(turn)
+          if (fail) throw new EdgeError('storage_error', 'no')
+          await marks.clear(id, turn)
+        },
+      }),
+    },
+  )
+  await s.prompt()
+  await s.ended()
+  await s.clock.untilArmed(RETRY_MS)
+  await expect(s.manager.prompt({ ...s.params(), trackTools: true })).rejects.toMatchObject({
+    code: 'storage_error',
+  })
+  expect(s.clock.armed(RETRY_MS)).toBe(1)
+  fail = false
+  s.clock.advance(RETRY_MS)
+  await vi.waitFor(() => expect(s.marks.all()).toEqual([]), slow)
+  expect(cleared).toEqual(['t1', 't1'])
+})

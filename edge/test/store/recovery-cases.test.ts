@@ -65,7 +65,7 @@ async function upload(spool: Spool) {
     clock: manualClock(),
     log: memoryLog().log,
   })
-  uplink.online()
+  uplink.online(Symbol())
   await vi.waitFor(() => expect(received.length).toBeGreaterThan(0), soon)
   uplink.offline()
   return received

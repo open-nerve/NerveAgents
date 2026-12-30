@@ -97,6 +97,11 @@ describe('splitting records into messages', () => {
     expect(split([...filler, approval(101, room + 1)])).toEqual([100, 1])
   })
 
+  it('一件就超过列表或帧上限，整批停止，不能跳过它继续推高确认号', () => {
+    expect(() => toBatches([message(1, 'one'), approval(2, 9999), message(3, 'three')])).toThrow()
+    expect(() => toBatches([message(1, 'x'.repeat(4 * MiB))])).toThrow()
+  })
+
   it('gives a large approval a message of its own', () => {
     const records = [message(1, 'x'), approval(2, 9998), message(3, 'x'), message(4, 'x')]
     expect(split(records)).toEqual([1, 1, 2])

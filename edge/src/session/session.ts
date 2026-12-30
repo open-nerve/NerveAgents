@@ -115,6 +115,7 @@ export class Session {
   private stopIdle: () => void = () => {}
   /** 最近一次清标记。有值就是还没清掉 */
   private clearing: Promise<void> | undefined
+  private clearingTurnId: string | undefined
   private stopRetry: () => void = () => {}
 
   private watching = false
@@ -146,6 +147,7 @@ export class Session {
         ? notRecorded()
         : new EdgeError('turn_in_progress', 'a turn is running')
     }
+    if (p.trackTools) this.deps.records.assertReady?.(this.id)
     const operation = new AbortController()
     const current = { turnId: p.turnId, operation, ...(deferClear && { deferClear }) }
     this.current = current
@@ -178,6 +180,10 @@ export class Session {
     // 马上让出来，不等它收拾完
     this.current = undefined
     operation.abort(new EdgeError('no_turn_in_progress', 'cancelled before it was handed over'))
+  }
+
+  rejectApproval(turnId: string, approvalId: string): void {
+    if (this.turn?.turnId === turnId) this.turn.rejectApproval(approvalId)
   }
 
   answer(approvalId: string, optionId: string): void {
@@ -237,7 +243,7 @@ export class Session {
       if (!this.clearing) return
       // 最后再试一次，还不行就把标记留给下次启动
       this.stopRetry()
-      await this.clearMark(true)
+      await this.clearMark(true, this.clearingTurnId)
       this.stopRetry()
     })
   }
@@ -375,14 +381,20 @@ export class Session {
     this.reportChange({ options: driver.options })
     await this.clearing
     signal.throwIfAborted()
-    // 上一个标记还没清掉的话，新的会盖掉它。要先停下重试，不然会清掉新的
-    this.stopRetry()
 
     const { nativeSessionId } = driver
     const { turnId, agent, cwd, options, lastSeq } = p
     const mark = { turnId, agent, cwd, nativeSessionId, options, lastSeq }
+    // 旧回合的恢复标记不能被新请求覆盖，也不能在新请求出错时顺手清掉。
+    const previous = this.deps.runningTurns.all().find((t) => t.sessionId === this.id)
+    if (previous && (previous.tracking || previous.legacy || p.trackTools)) throw notRecorded()
+    // 拒绝接活时保留原回合的重试，只有准备写新标记才停止。
+    this.stopRetry()
+    // 旧模式允许用下一轮覆盖已结束的标记。万一写不成，仍需重试上轮的清理。
+    let clearTurn = previous?.turnId ?? turnId
     try {
       await this.deps.runningTurns.mark(this.id, { ...mark, promptHash: hashPrompt(p.text) })
+      clearTurn = turnId
       signal.throwIfAborted()
       const turn = this.newTurn(driver, p)
       driver.prompt(p.text)
@@ -391,7 +403,7 @@ export class Session {
       // 从这里起不能再说没有执行
       this.stoppable.delete(operation)
     } catch (error) {
-      await this.clearMark()
+      await this.clearMark(false, clearTurn)
       throw error
     }
     this.deps.log.info('turn started', { sessionId: this.id, turnId })
@@ -409,7 +421,7 @@ export class Session {
           this.turn = undefined
           // 首个回合可能比指令结果写得快。等确认时下一回合可能已经开始，只能清这一个。
           const clear = () => runningTurns.clear(this.id, p.turnId)
-          if (!this.current?.deferClear?.(clear)) void this.clearMark()
+          if (!this.current?.deferClear?.(clear)) void this.clearMark(false, p.turnId)
           this.release()
         },
       },
@@ -424,8 +436,9 @@ export class Session {
   }
 
   /** 清掉标记。清不掉就隔一会儿再试，直到清掉，或者写了新的 */
-  private clearMark(again = false): Promise<void> {
-    this.clearing = this.deps.runningTurns.clear(this.id).then(
+  private clearMark(again = false, turnId?: string): Promise<void> {
+    this.clearingTurnId = turnId
+    this.clearing = this.deps.runningTurns.clear(this.id, turnId).then(
       () => {
         this.clearing = undefined
         this.forgetIfUnused()
@@ -433,7 +446,7 @@ export class Session {
       (error: unknown) => {
         // 重试期间不反复记
         if (!again) this.log('mark not cleared', { code: codeOf(error) })
-        this.stopRetry = this.deps.clock.after(RETRY_MS, () => void this.clearMark(true))
+        this.stopRetry = this.deps.clock.after(RETRY_MS, () => void this.clearMark(true, turnId))
       },
     )
     return this.clearing

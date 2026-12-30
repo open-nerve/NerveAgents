@@ -401,7 +401,11 @@ describe('the stop', { timeout: 60_000 }, () => {
     await turnOfLoop()
     expect(seen.over).toBe(false)
     expect(peer.closed).toBeUndefined()
-    peer.send({ type: 'records_ack', sessionId: 's1', ackedSeq: end.seq })
+    // 停止期间也逐批确认，不能跳过可能带有拒收原因的前一份回执。
+    for (const m of peer.received) {
+      if (m.type === 'records' && m.sessionId === 's1')
+        peer.send({ type: 'records_ack', sessionId: 's1', ackedSeq: m.records.at(-1)!.seq })
+    }
     await stopped
     expect(await peer.ended()).toBe(1000)
     expect(edge.status()).toMatchObject({ link: 'connecting', runningTurns: 0, waitingRecords: 0 })

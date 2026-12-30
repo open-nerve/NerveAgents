@@ -135,6 +135,7 @@ async function start(
   const real = await openSpool(await tempDir())
   const spool = { ...real, ...opts.spool?.(real) }
   const line = fakeLine()
+  const source = Symbol()
   const clock = manualClock()
   const { log, lines } = memoryLog()
   logs.push(lines)
@@ -152,7 +153,7 @@ async function start(
     log,
   })
   return {
-    ...{ uplink, spool: real, line, clock, lines, open, rewatched },
+    ...{ uplink, source, spool: real, line, clock, lines, open, rewatched },
     /** 存进去几条 */
     async add(sessionId: string, count = 1, record = say()) {
       for (let i = 0; i < count; i++) await uplink.append(sessionId, record)
@@ -162,7 +163,7 @@ async function start(
     /** 断线再连上 */
     again() {
       uplink.offline()
-      uplink.online()
+      uplink.online(Symbol())
     },
     seqs: (sessionId: string) => real.pending(sessionId).map(({ seq }) => seq),
   }
@@ -172,7 +173,7 @@ describe('records', () => {
   it('are stored first, then sent, without waiting for the center', async () => {
     const stored = gate()
     const s = await start({ spool: returningAfter(stored.opened) })
-    s.uplink.online()
+    s.uplink.online(s.source)
     const appended = s.uplink.append('s1', say(), 40)
     await vi.waitFor(() => expect(s.seqs('s1')).toEqual([41]))
     await idle()
@@ -187,7 +188,7 @@ describe('records', () => {
   it('are not sent when they cannot be stored, the error is passed on', async () => {
     const error = new EdgeError('spool_full', 'full')
     const s = await start({ spool: () => ({ append: () => Promise.reject(error) }) })
-    s.uplink.online()
+    s.uplink.online(s.source)
     await expect(s.uplink.append('s1', say())).rejects.toBe(error)
     await idle()
     expect(s.line.sent).toEqual([])
@@ -198,7 +199,7 @@ describe('records', () => {
     const s = await start({
       spool: (real) => ({ pending: (...args) => (read++, real.pending(...args)) }),
     })
-    s.uplink.online()
+    s.uplink.online(s.source)
     await s.add('s1', 2)
     await s.add('s2')
     expect(s.line.news()).toEqual(['s1: 1', 's1: 2', 's2: 1'])
@@ -208,7 +209,7 @@ describe('records', () => {
   it('that were appended while offline go out in order after connecting', async () => {
     const s = await start()
     await s.add('s1', 2)
-    s.uplink.online()
+    s.uplink.online(s.source)
     await s.line.says('s1: 1 2')
     await s.add('s1', 2)
     expect(s.line.news()).toEqual(['s1: 3', 's1: 4'])
@@ -216,9 +217,10 @@ describe('records', () => {
 
   it('that are not confirmed, and only those, go out again on the next connection', async () => {
     const s = await start()
-    s.uplink.online()
+    s.uplink.online(s.source)
     await s.add('s1', 4)
-    s.uplink.acked(ack('s1', 2))
+    s.uplink.acked(ack('s1', 1), s.source)
+    s.uplink.acked(ack('s1', 2), s.source)
     await vi.waitFor(() => expect(s.seqs('s1')).toEqual([3, 4]))
     s.line.news()
     s.again()
@@ -234,7 +236,7 @@ describe('records', () => {
     const s = await start({ spool: returningAfter(stored.opened) })
     const appended = s.uplink.append('s1', say())
     await vi.waitFor(() => expect(s.seqs('s1')).toEqual([1]))
-    s.uplink.online()
+    s.uplink.online(s.source)
     await s.line.says('s1: 1')
     stored.open()
     await appended
@@ -244,7 +246,7 @@ describe('records', () => {
 
   it('are kept when the connection does not take them any more', async () => {
     const s = await start()
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.open = false
     await s.add('s1', 2)
     s.line.open = true
@@ -261,7 +263,7 @@ describe('a slow line', () => {
     const s = await start()
     await s.add('s1', 10, long)
     s.line.block()
-    s.uplink.online()
+    s.uplink.online(s.source)
     await s.line.says('s1: 1 2 3')
     expect(s.line.buffered).toBeLessThan(4 * MiB)
     s.line.flush()
@@ -272,7 +274,7 @@ describe('a slow line', () => {
 
   it('gets new records as long as at most 4 MiB wait, the rest later and in order', async () => {
     const s = await start()
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.block()
     s.line.buffered = 4 * MiB
     await s.add('s1')
@@ -293,7 +295,7 @@ describe('a slow line', () => {
     await s.add('big', 7, long)
     await s.add('small', 2)
     await s.add('many', 501)
-    s.uplink.online()
+    s.uplink.online(s.source)
     await vi.waitFor(() => expect(s.line.sent).toHaveLength(6), soon)
     expect(s.line.news().map((text) => text.slice(0, 12))).toEqual([
       ...['big: 1 2 3', 'small: 1 2', 'many: 1 2 3 '],
@@ -315,7 +317,7 @@ describe('a long backlog', () => {
       }),
     })
     await s.add('s1', 1100)
-    s.uplink.online()
+    s.uplink.online(s.source)
     const seqs = () => s.line.sent.flatMap((m) => (m.type === 'records' ? m.records : []))
     await vi.waitFor(() => expect(seqs()).toHaveLength(1100), soon)
     // 多读一条，才知道后面还有没有
@@ -333,7 +335,7 @@ describe('a long backlog', () => {
       setTimeout(() => order.push('timer'), 0)
       return send(m)
     }
-    s.uplink.online()
+    s.uplink.online(s.source)
     await vi.waitFor(() => expect(order).toHaveLength(6), soon)
     expect(order).toEqual(['batch', 'timer', 'batch', 'timer', 'batch', 'timer'])
   })
@@ -341,7 +343,7 @@ describe('a long backlog', () => {
   it('is not sent twice when the connection changes just before a batch', async () => {
     const s = await start()
     await s.add('s1')
-    s.uplink.online()
+    s.uplink.online(s.source)
     // 前一样写完了，下一样还没有交出去
     await new Promise((resolve) => process.nextTick(resolve))
     s.again()
@@ -364,7 +366,7 @@ describe('a step that fails', () => {
     const s = await start({ isOpen })
     s.uplink.info.emit('s1', { title: 'one' })
     s.uplink.info.emit('s2', { title: 'two' })
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.block()
     s.line.buffered = 4 * MiB + 1
     s.uplink.reportInfo()
@@ -380,7 +382,7 @@ describe('a step that fails', () => {
     const s = await start({ isOpen })
     s.uplink.info.emit('s1', { title: 'one' })
     s.uplink.info.emit('s2', { title: 'two' })
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.uplink.reportInfo()
     expect(s.line.news()).toEqual(['info s1 one -', 'info s2 two -'])
     expect(s.lines).toEqual([failed])
@@ -388,7 +390,7 @@ describe('a step that fails', () => {
 
   it('keeps a successful append and leaves no gap if sending it directly throws', async () => {
     const s = await start()
-    s.uplink.online()
+    s.uplink.online(s.source)
     vi.spyOn(s.line, 'send').mockImplementationOnce(() => {
       throw new Error(CONTENT)
     })
@@ -423,7 +425,7 @@ describe('a step that fails', () => {
     }
     await s.add('s1', 2)
     await s.add('s2', 2)
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.uplink.send(state)
     await s.line.says('s2: 1 2', 'commands_state')
     expect(read).toBe(1)
@@ -442,14 +444,15 @@ describe('a step that fails', () => {
 })
 
 describe('a confirmation', () => {
-  it('of more than was sent clears only what was sent', async () => {
+  it('of more than was sent clears nothing', async () => {
     const s = await start()
     await s.add('s1', 4, long)
     s.line.block()
-    s.uplink.online()
+    s.uplink.online(s.source)
     await s.line.says('s1: 1 2 3')
-    s.uplink.acked(ack('s1', 1000))
-    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([4]))
+    s.uplink.acked(ack('s1', 1000), s.source)
+    await idle()
+    expect(s.seqs('s1')).toEqual([1, 2, 3, 4])
     s.line.flush(true)
     await s.line.says('s1: 4')
     expect(await s.uplink.append('s1', say())).toBe(5)
@@ -465,34 +468,37 @@ describe('a confirmation', () => {
   it('that comes twice, late, or for nothing that was sent changes nothing', async () => {
     const s = await start()
     await s.add('s1', 3)
-    s.uplink.acked(ack('s1', 3))
-    s.uplink.online()
-    s.uplink.acked(ack('s1', 3))
+    s.uplink.acked(ack('s1', 3), s.source)
+    s.uplink.online(s.source)
+    s.uplink.acked(ack('s1', 3), s.source)
     await s.line.says('s1: 1 2 3')
-    s.uplink.acked(ack('s1', 2))
-    s.uplink.acked(ack('s1', 2))
-    s.uplink.acked(ack('s1', 1))
-    s.uplink.acked(ack('nobody', 7))
-    s.uplink.acked(ack('../x', 7))
-    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([3]))
+    s.uplink.acked(ack('s1', 2), s.source)
+    s.uplink.acked(ack('s1', 2), s.source)
+    s.uplink.acked(ack('s1', 1), s.source)
+    s.uplink.acked(ack('nobody', 7), s.source)
+    s.uplink.acked(ack('../x', 7), s.source)
+    await idle()
+    expect(s.seqs('s1')).toEqual([1, 2, 3])
+    s.uplink.acked(ack('s1', 3), s.source)
+    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([]))
     await s.uplink.drop('s1')
-    s.uplink.acked(ack('s1', 3))
+    s.uplink.acked(ack('s1', 3), s.source)
     await idle()
     expect(s.seqs('s1')).toEqual([])
     expect(s.lines).toEqual([])
   })
 
-  it('that cannot be written down is only logged, the next one clears both', async () => {
+  it('that cannot be written down must be retried before a later one', async () => {
     let broken = true
     const s = await start({
       spool: (real) => ({
-        ack: (...args) =>
-          broken ? Promise.reject(new EdgeError('storage_error', CONTENT)) : real.ack(...args),
+        applyAck: (...args) =>
+          broken ? Promise.reject(new EdgeError('storage_error', CONTENT)) : real.applyAck(...args),
       }),
     })
-    s.uplink.online()
+    s.uplink.online(s.source)
     await s.add('s1', 2)
-    s.uplink.acked(ack('s1', 1))
+    s.uplink.acked(ack('s1', 1), s.source)
     await vi.waitFor(() => expect(s.lines).toHaveLength(1))
     expect(s.lines).toEqual([
       {
@@ -502,7 +508,10 @@ describe('a confirmation', () => {
       },
     ])
     broken = false
-    s.uplink.acked(ack('s1', 2))
+    s.uplink.acked(ack('s1', 2), s.source)
+    await idle()
+    expect(s.seqs('s1')).toEqual([1, 2])
+    s.clock.advance(5000)
     await vi.waitFor(() => expect(s.seqs('s1')).toEqual([]))
   })
 })
@@ -514,51 +523,50 @@ describe('confirmations that come faster than they can be written down', () => {
     const steps: ReturnType<typeof gate>[] = []
     const s = await start({
       spool: (real) => ({
-        async ack(sessionId, seq) {
+        async applyAck(m, batch, reject) {
+          const seq = m.ackedSeq
           calls.push(seq)
           const step = gate()
           steps.push(step)
-          await real.ack(sessionId, seq)
+          await real.applyAck(m, batch, reject)
           await step.opened
         },
       }),
     })
-    s.uplink.online()
+    s.uplink.online(s.source)
     await s.add('s1', 6)
     return { ...s, calls, go: () => steps.shift()!.open() }
   }
 
-  it('are written down one at a time, and only the highest of those that wait', async () => {
+  it('are written down one at a time, without merging pending rejections', async () => {
     const s = await slowly()
-    for (const seq of [1, 2, 3, 5, 4]) s.uplink.acked(ack('s1', seq))
-    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([2, 3, 4, 5, 6]))
-    expect(s.calls).toEqual([1])
-    s.go()
-    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([6]))
-    s.go()
-    await idle()
-    expect(s.calls).toEqual([1, 5])
-    s.uplink.acked(ack('s1', 6))
-    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([]))
-    expect(s.calls).toEqual([1, 5, 6])
+    for (const seq of [1, 2, 3, 5, 4, 5, 6]) s.uplink.acked(ack('s1', seq), s.source)
+    for (let i = 1; i <= 6; i++) {
+      await vi.waitFor(() => expect(s.seqs('s1')).toEqual([1, 2, 3, 4, 5, 6].slice(i)), soon)
+      expect(s.calls).toEqual([1, 2, 3, 4, 5, 6].slice(0, i))
+      s.go()
+    }
   })
 
   it('do not wait for those of another session', async () => {
     const s = await slowly()
     await s.add('s2', 2)
-    s.uplink.acked(ack('s1', 1))
-    s.uplink.acked(ack('s2', 2))
-    expect(s.calls).toEqual([1, 2])
+    s.uplink.acked(ack('s1', 1), s.source)
+    s.uplink.acked(ack('s2', 1), s.source)
+    expect(s.calls).toEqual([1, 1])
+    await vi.waitFor(() => expect(s.seqs('s2')).toEqual([2]), soon)
+    s.go()
+    s.go()
   })
 
   it('are forgotten when the session is deleted, as its numbers start again', async () => {
     const s = await slowly()
-    s.uplink.acked(ack('s1', 1))
-    s.uplink.acked(ack('s1', 2))
+    s.uplink.acked(ack('s1', 1), s.source)
+    s.uplink.acked(ack('s1', 2), s.source)
     s.uplink.gone('s1')
-    s.uplink.acked(ack('s1', 3))
+    s.uplink.acked(ack('s1', 3), s.source)
     const dropped = s.uplink.drop('s1')
-    s.uplink.acked(ack('s1', 4))
+    s.uplink.acked(ack('s1', 4), s.source)
     await dropped
     await s.add('s1', 2)
     s.go()
@@ -572,7 +580,7 @@ describe('other messages', () => {
   it('go out at once while nothing waits, and are dropped while offline', async () => {
     const s = await start()
     s.uplink.send(result('c1'))
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.uplink.send(state)
     s.uplink.send(result('c2'))
     s.uplink.send(status)
@@ -584,7 +592,7 @@ describe('other messages', () => {
     await s.add('s1', 7, long)
     await s.add('s2')
     s.line.block()
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.uplink.send(state)
     s.uplink.info.emit('s3', { title: 'three' })
     await s.line.says('s1: 1 2 3')
@@ -598,7 +606,7 @@ describe('other messages', () => {
 
   it('come after a record that waits because of the slow line', async () => {
     const s = await start()
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.block()
     s.line.buffered = 4 * MiB + 1
     await s.add('s1')
@@ -610,7 +618,7 @@ describe('other messages', () => {
 
   it('wait for a slow line even when no record does', async () => {
     const s = await start()
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.block()
     s.line.buffered = 4 * MiB + 1
     s.uplink.send(result('c1'))
@@ -623,7 +631,7 @@ describe('other messages', () => {
 
   it('that still wait when the connection is lost do not go out on the next one', async () => {
     const s = await start()
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.block()
     s.line.buffered = 4 * MiB + 1
     s.uplink.send(result('c1'))
@@ -638,7 +646,7 @@ describe('live content', () => {
   it('goes out at once, and nowhere while offline', async () => {
     const s = await start()
     s.live('s1')
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.live('s1', 5)
     expect(s.line.news()).toEqual(['live s1 5'])
     await idle()
@@ -647,7 +655,7 @@ describe('live content', () => {
 
   it('is dropped while more than 1 MiB waits, and repeated once after that', async () => {
     const s = await start({ rewatch: (sessionId) => s.live(sessionId, 0) })
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.block()
     s.line.buffered = MiB
     s.live('s1', 1)
@@ -675,7 +683,7 @@ describe('live content', () => {
         s.uplink.live.emit(sessionId, 't1', { kind: 'usage', used: 1, size: 2 })
       },
     })
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.block()
     s.line.buffered = MiB + 1
     s.live('s1', 1)
@@ -691,7 +699,7 @@ describe('live content', () => {
     const s = await start({ rewatch: (sessionId) => s.live(sessionId, 0) })
     await s.add('s1', 4, long)
     s.line.block()
-    s.uplink.online()
+    s.uplink.online(s.source)
     await s.line.says('s1: 1 2 3')
     s.line.buffered = 1000
     s.live('s1', 1)
@@ -707,7 +715,7 @@ describe('live content', () => {
     const s = await start()
     await s.add('s2', 4, long)
     s.line.block()
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.uplink.info.emit('s1', { title: 'one' })
     await s.line.says('s2: 1 2 3')
     s.line.buffered = 1000
@@ -729,7 +737,7 @@ describe('live content', () => {
         if (error) throw error
       }),
     })
-    s.uplink.online()
+    s.uplink.online(s.source)
     const appended = [s.uplink.append('s1', say()), s.uplink.append('s1', say())]
     const done = Promise.allSettled(appended)
     s.live('s1', 1)
@@ -752,7 +760,7 @@ describe('live content', () => {
   it('from before the connection was lost does not go out on the next one', async () => {
     const stored = gate()
     const s = await start({ spool: storingAfter(() => stored.opened) })
-    s.uplink.online()
+    s.uplink.online(s.source)
     const appended = s.uplink.append('s1', say())
     s.live('s1', 1)
     s.again()
@@ -763,7 +771,7 @@ describe('live content', () => {
 
   it('is not repeated after the connection was lost', async () => {
     const s = await start()
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.block()
     s.line.buffered = MiB + 1
     s.live('s1')
@@ -783,7 +791,7 @@ describe('live content', () => {
         s.live(sessionId, 0)
       },
     })
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.buffered = MiB + 1
     s.live('s1')
     s.live('s2')
@@ -805,7 +813,7 @@ describe('titles and options', () => {
   it('go out at once, and the latest again after the reconciliation', async () => {
     const s = await start()
     s.open.add('s1')
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.uplink.info.emit('s1', { title: 'one', options: options('a') })
     s.uplink.info.emit('s1', { options: options('b') })
     expect(s.line.news()).toEqual(['info s1 one a', 'info s1 - b'])
@@ -813,7 +821,7 @@ describe('titles and options', () => {
     s.uplink.info.emit('s1', { title: 'two' })
     s.uplink.reportInfo()
     await s.add('s1')
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.uplink.send(state)
     s.uplink.reportInfo()
     await s.line.says('s1: 1', 'commands_state', 'info s1 two b')
@@ -824,7 +832,7 @@ describe('titles and options', () => {
     s.open.add('s2')
     s.uplink.info.emit('s1', { title: 'one' })
     s.uplink.info.emit('s2', { title: 'two' })
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.uplink.reportInfo()
     expect(s.line.news()).toEqual(['info s1 one -', 'info s2 two -'])
     s.again()
@@ -835,12 +843,12 @@ describe('titles and options', () => {
   it('of closed sessions are kept until they are really out', async () => {
     const s = await start()
     s.uplink.info.emit('s1', { title: 'one' })
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.buffered = 4 * MiB + 1
     s.uplink.reportInfo()
     s.uplink.offline()
     s.line.buffered = 0
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.open = false
     s.uplink.reportInfo()
     s.line.open = true
@@ -852,7 +860,7 @@ describe('titles and options', () => {
   it('that are newer than the report are not forgotten with it', async () => {
     const s = await start()
     s.uplink.info.emit('s1', { title: 'one' })
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.block()
     s.line.buffered = 4 * MiB + 1
     s.uplink.reportInfo()
@@ -877,7 +885,7 @@ describe('a deleted session', () => {
     await s.add('s1', 4, long)
     await s.add('s2')
     s.line.block()
-    s.uplink.online()
+    s.uplink.online(s.source)
     await s.line.says('s1: 1 2 3')
     s.uplink.info.emit('s1', { title: 'one' })
     s.uplink.info.emit('s2', { title: 'two' })
@@ -904,7 +912,7 @@ describe('a deleted session', () => {
 
   it('is gone from the spool after `drop`', async () => {
     const s = await start()
-    s.uplink.online()
+    s.uplink.online(s.source)
     await s.add('s1', 2)
     s.uplink.gone('s1')
     await s.uplink.drop('s1')
@@ -926,7 +934,7 @@ describe('a deleted session', () => {
     await s.add('s1')
     s.uplink.gone('s1')
     await expect(s.uplink.drop('s1')).rejects.toBe(error)
-    s.uplink.online()
+    s.uplink.online(s.source)
     await idle()
     expect(s.line.news()).toEqual([])
     broken = false
@@ -947,17 +955,17 @@ describe('settling', () => {
     const s = await start()
     await s.add('s1', 2)
     s.line.block()
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.uplink.send(result('c1'))
     const waiting = settling(s)
     await s.line.says('s1: 1 2')
     s.line.flush()
     await s.line.says('result c1')
-    s.uplink.acked(ack('s1', 1))
-    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([2]))
+    s.uplink.acked(ack('s1', 1), s.source)
     await idle()
+    expect(s.seqs('s1')).toEqual([1, 2])
     expect(waiting.over).toBe(false)
-    s.uplink.acked(ack('s1', 2))
+    s.uplink.acked(ack('s1', 2), s.source)
     await vi.waitFor(() => expect(s.seqs('s1')).toEqual([]))
     await idle()
     // 结果还没写出去
@@ -970,7 +978,7 @@ describe('settling', () => {
   it('waits for a record that is being stored, and for its confirmation', async () => {
     const stored = gate()
     const s = await start({ spool: storingAfter(() => stored.opened) })
-    s.uplink.online()
+    s.uplink.online(s.source)
     const appended = s.uplink.append('s1', say())
     const waiting = settling(s)
     await idle()
@@ -980,7 +988,7 @@ describe('settling', () => {
     await idle()
     expect(s.line.news()).toEqual(['s1: 1'])
     expect(waiting.over).toBe(false)
-    s.uplink.acked(ack('s1', 1))
+    s.uplink.acked(ack('s1', 1), s.source)
     await vi.waitFor(() => expect(waiting.over).toBe(true))
   })
 
@@ -990,7 +998,7 @@ describe('settling', () => {
     const s = await start({
       spool: storingAfter(() => stored.opened.then(() => Promise.reject(error))),
     })
-    s.uplink.online()
+    s.uplink.online(s.source)
     const appended = s.uplink.append('s1', say())
     const waiting = settling(s)
     await idle()
@@ -1002,7 +1010,7 @@ describe('settling', () => {
 
   it('looks again when the last message is written, a record may have been sent', async () => {
     const s = await start()
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.block()
     s.uplink.send(result('c1'))
     const waiting = settling(s)
@@ -1011,14 +1019,14 @@ describe('settling', () => {
     s.line.flush()
     await idle()
     expect(waiting.over).toBe(false)
-    s.uplink.acked(ack('s1', 1))
+    s.uplink.acked(ack('s1', 1), s.source)
     await vi.waitFor(() => expect(waiting.over).toBe(true))
   })
 
   it('looks again when the last message is written, a record may still be on its way', async () => {
     const stored = gate()
     const s = await start({ spool: storingAfter(() => stored.opened) })
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.block()
     s.uplink.send(result('c1'))
     const waiting = settling(s)
@@ -1028,13 +1036,13 @@ describe('settling', () => {
     expect(waiting.over).toBe(false)
     stored.open()
     await appended
-    s.uplink.acked(ack('s1', 1))
+    s.uplink.acked(ack('s1', 1), s.source)
     await vi.waitFor(() => expect(waiting.over).toBe(true))
   })
 
   it('waits for a message too that came while the last one was being written', async () => {
     const s = await start()
-    s.uplink.online()
+    s.uplink.online(s.source)
     s.line.block()
     s.uplink.send(result('c1'))
     const waiting = settling(s)
@@ -1049,7 +1057,7 @@ describe('settling', () => {
 
   it('is over when the time is up', async () => {
     const s = await start()
-    s.uplink.online()
+    s.uplink.online(s.source)
     await s.add('s1')
     const waiting = settling(s)
     s.clock.advance(4999)
@@ -1061,7 +1069,7 @@ describe('settling', () => {
 
   it('is over when the connection is lost', async () => {
     const s = await start()
-    s.uplink.online()
+    s.uplink.online(s.source)
     await s.add('s1')
     const waiting = settling(s)
     await idle()
@@ -1075,7 +1083,7 @@ describe('settling', () => {
     const s = await start()
     await s.add('s1')
     await s.uplink.settled(5000)
-    s.uplink.online()
+    s.uplink.online(s.source)
     await s.line.says('s1: 1')
     const waiting = settling(s)
     await idle()
@@ -1123,9 +1131,9 @@ describe('with a real connection', () => {
     for (let i = 0; i < 15; i++) await uplink.append('s1', long)
     await uplink.append('s2', say())
     real.start({
-      online: () => uplink.online(),
+      online: (source) => uplink.online(source),
       offline: () => uplink.offline(),
-      message: (m) => m.type === 'records_ack' && uplink.acked(m),
+      message: (m, source) => m.type === 'records_ack' && uplink.acked(m, source),
       state: () => {},
     })
     try {
@@ -1146,6 +1154,7 @@ describe('with a real connection', () => {
       expect(most).toBeLessThan(4 * MiB + 100)
       await vi.waitFor(() => expect(rewatched).toEqual(['s1']), soon)
 
+      first.send(ack('s1', 3))
       first.send(ack('s1', 6))
       first.send(ack('s2', 1))
       await vi.waitFor(() => expect(spool.pending('s1')).toHaveLength(9), soon)
@@ -1160,7 +1169,7 @@ describe('with a real connection', () => {
         expect(seqs(again)).toBe('7 8 9 10 11 12 13 14 15 16')
       }, soon)
       const settled = uplink.settled(5000)
-      second.send(ack('s1', 16))
+      for (const seq of [9, 12, 15, 16]) second.send(ack('s1', seq))
       await settled
       expect(spool.sessions()).toEqual([])
     } finally {
@@ -1169,4 +1178,55 @@ describe('with a real connection', () => {
       await stopped
     }
   })
+})
+
+it('两会话交错确认。重连补发批尾相同，拒绝无来源、另一会话、旧连接的确认', async () => {
+  const s = await start()
+  await s.add('s1', 3)
+  await s.add('s2', 2)
+  s.uplink.online(s.source)
+  await s.line.says('s1: 1 2 3', 's2: 1 2')
+  s.uplink.offline()
+  const next = Symbol()
+  s.uplink.online(next)
+  await s.line.says('s1: 1 2 3', 's2: 1 2')
+  s.uplink.acked(ack('s1', 3), s.source)
+  s.uplink.acked(ack('s1', 3), undefined as unknown as symbol)
+  s.uplink.acked(ack('s1', 2), next)
+  s.uplink.acked(ack('s2', 2), next)
+  await vi.waitFor(() => expect(s.seqs('s2')).toEqual([]), soon)
+  expect(s.seqs('s1')).toEqual([1, 2, 3])
+  s.uplink.acked({ ...ack('s1', 3), rejected: [{ seq: 2, reason: 'invalid_record' }] }, next)
+  await vi.waitFor(() => expect(s.seqs('s1')).toEqual([]), soon)
+  expect(s.spool.rejections('s1')).toEqual([{ seq: 2, reason: 'invalid_record' }])
+})
+
+it('关键结尾不能按永久拒收处理，只暂停本会话，换线核实原批后恢复', async () => {
+  const s = await start()
+  const end = {
+    turnId: 't1',
+    kind: 'turn_end',
+    eventId: 'e1',
+    at: '2026-12-28T00:00:00.000Z',
+    body: { reason: 'interrupted' },
+  } as const
+  s.uplink.online(s.source)
+  await s.uplink.appendTracked('s1', end)
+  await s.line.says('s1: 1')
+  s.uplink.acked({ ...ack('s1', 1), rejected: [{ seq: 1, reason: 'invalid_record' }] }, s.source)
+  await vi.waitFor(() => expect(s.lines.length).toBeGreaterThan(0), soon)
+  expect(s.seqs('s1')).toEqual([1])
+  expect(() => s.uplink.assertReady('s2')).not.toThrow()
+  expect(() => s.uplink.assertReady('s1')).toThrow()
+  s.clock.advance(5000)
+  await idle()
+  expect(s.lines).toHaveLength(1)
+  s.uplink.offline()
+  const next = Symbol()
+  s.uplink.online(next)
+  await s.line.says('s1: 1')
+  expect(() => s.uplink.assertReady('s1')).toThrow()
+  s.uplink.acked(ack('s1', 1), next)
+  await vi.waitFor(() => expect(s.seqs('s1')).toEqual([]), soon)
+  expect(() => s.uplink.assertReady('s1')).not.toThrow()
 })

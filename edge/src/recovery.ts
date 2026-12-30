@@ -23,7 +23,7 @@ const IN_USE_MS = 15_000
 
 type Deps = Pick<SessionManagerDeps, 'drivers' | 'checkDir'> & {
   runningTurns: RunningTurns
-  spool: Pick<Spool, 'append' | 'pending' | 'lastEndedTurn'>
+  spool: Pick<Spool, 'append' | 'pending' | 'lastEndedTurn'> & Partial<Pick<Spool, 'progress'>>
   commands: CommandStore
   retryResult?: CommandHandler['retryResult']
   clock: Clock
@@ -129,7 +129,7 @@ async function recoverTurn(
       log.info('turn recovered', { ...at, messages: messages.length, code })
     }
     if (unsaved) unsaved.clearMark = () => runningTurns.clear(sessionId, turnId)
-    else await runningTurns.clear(sessionId)
+    else await runningTurns.clear(sessionId, turnId)
   } catch (error) {
     // 标记还在，下次启动再做。已经写下的会再写一遍，中心去掉重复的
     log.warn('turn not recovered', { ...at, code: codeOf(error) })
@@ -237,6 +237,10 @@ async function write(
   const resolved = new Set(
     stored.flatMap((r) => (r.kind === 'approval_resolved' ? [r.body.approvalId] : [])),
   )
+  // 结论上行后已确认清队，但从旧标记移除审批的那次写入可能还没完成。
+  for (const event of spool.progress?.(sessionId, turnId) ?? []) {
+    if (event.kind === 'approval_resolved') resolved.add(event.approvalId)
+  }
   for (const approvalId of pendingApprovals) {
     if (resolved.has(approvalId)) continue
     await append({ kind: 'approval_resolved', body: { approvalId, outcome: 'expired' } })

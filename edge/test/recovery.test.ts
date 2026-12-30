@@ -1194,3 +1194,26 @@ it('旧标记的送达未知写盘失败，重启再写指令结果且只收尾�
   expect(s.written()).toEqual([notice('command_result_unknown'), END])
   expect(s.runningTurns.all()).toEqual([])
 })
+
+it('已答回执已清队，重启后按进度识别原卡，不再补报失效', async () => {
+  const s = await machine()
+  await s.mark({ nativeSessionId: 'n1', pendingApprovals: ['a1', 'a2'] })
+  const at = '2026-12-30T00:00:00.000Z'
+  await s.spool.appendTracked('s1', {
+    turnId: 't1',
+    at,
+    eventId: 'resolved',
+    kind: 'approval_resolved',
+    body: { approvalId: 'a1', outcome: 'answered', optionId: 'yes' },
+  })
+  await s.spool.applyAck({ type: 'records_ack', sessionId: 's1', ackedSeq: 1 }, [1])
+  const spool = await openSpool(s.spoolDir)
+  const deps = { ...s.deps, spool, drivers: { codex: stub(() => Promise.resolve(empty())) } }
+  await recover(deps)
+  await recover(deps)
+  expect(spool.pending('s1')).toMatchObject([
+    { kind: 'approval_resolved', body: { approvalId: 'a2', outcome: 'expired' } },
+    { kind: 'turn_end' },
+  ])
+  expect(s.runningTurns.all()).toEqual([])
+})

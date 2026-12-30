@@ -67,13 +67,13 @@ function create(over: Partial<EdgeConfig> = {}, handlers: Partial<LinkEvents> = 
   const problems: (string | undefined)[] = []
   const begin = () =>
     connection.start({
-      online() {
+      online(source) {
         events.push('online')
-        handlers.online?.()
+        handlers.online?.(source)
       },
-      message(m) {
+      message(m, source) {
         events.push(m)
-        handlers.message?.(m)
+        handlers.message?.(m, source)
       },
       offline() {
         events.push('offline')
@@ -465,22 +465,40 @@ describe('messages', () => {
     expect(await peer.ended()).toBe(1009)
   })
 
-  it('that cannot be read are logged without their content, and cost nothing else', async () => {
-    const { connection, lines, messages, until, goOnline } = start()
+  it.each([
+    '{' + WORDS,
+    JSON.stringify({ type: WORDS }),
+    JSON.stringify({ ...ack(1), ackedSeq: WORDS }),
+    Buffer.from(JSON.stringify(ack(2))),
+  ])('无法核实的帧后更大确认不得送出 %#', async (bad) => {
+    const { connection, messages, waiting, goOnline } = start()
     const peer = await goOnline()
-    peer.ws.send(`{"${WORDS}`)
-    peer.ws.send(JSON.stringify({ type: WORDS }))
-    peer.ws.send(JSON.stringify({ ...ack(1), ackedSeq: WORDS }))
-    peer.ws.send(Buffer.from(JSON.stringify(ack(2))))
+    peer.ws.send(bad)
     peer.send(ack(3))
-    await until(ack(3))
-    expect(messages()).toEqual([ack(3)])
-    expect(connection.state).toBe('online')
-    expect(lines.slice(1)).toEqual(
-      ['invalid_json', 'unknown_type', 'invalid_message at /ackedSeq: type', 'binary'].map(
-        (reason) => ({ level: 'warn', message: expect.any(String) as string, fields: { reason } }),
-      ),
+    await waiting(500)
+    expect(messages()).toEqual([])
+    expect(connection.state).toBe('connecting')
+  })
+
+  it('逐条交出真实来源，重连时更换本地标识', async () => {
+    const opened: symbol[] = [],
+      received: symbol[] = []
+    const { goOnline, waiting, clock, until } = start(
+      {},
+      { online: (source) => opened.push(source), message: (_, source) => received.push(source) },
     )
+    const first = await goOnline()
+    first.send(ack(2))
+    await until(ack(2))
+    first.cut()
+    await waiting(500)
+    clock.advance(500)
+    const second = await goOnline()
+    second.send(ack(3))
+    await until(ack(3))
+    expect(typeof opened[0]).toBe('symbol')
+    expect(opened[0]).not.toBe(opened[1])
+    expect(received).toEqual(opened)
   })
 
   it('before the answer to the hello are not handed over', async () => {

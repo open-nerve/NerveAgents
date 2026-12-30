@@ -18,6 +18,7 @@ export interface SessionManager {
   /** 消息交给 agent 之后就返回，不等回合结束 */
   prompt(p: PromptParams, deferClear?: DeferClear): Promise<PromptResult>
   cancel(sessionId: string, turnId: string): Promise<void>
+  rejectApproval(sessionId: string, turnId: string, approvalId: string): void
   answerApproval(sessionId: string, approvalId: string, optionId: string): Promise<void>
   setOption(p: SetOptionParams): Promise<SetOptionResult>
   /** 会话已被删除：不再写它的记录，进程没了才返回 */
@@ -72,6 +73,10 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
       const session = sessions.get(sessionId)
       if (!session) throw new EdgeError('no_turn_in_progress', 'this turn is not running')
       session.cancel(turnId)
+    },
+
+    rejectApproval(sessionId, turnId, approvalId) {
+      sessions.get(sessionId)?.rejectApproval(turnId, approvalId)
     },
 
     async answerApproval(sessionId, approvalId, optionId) {

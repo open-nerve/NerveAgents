@@ -538,3 +538,29 @@ describe('an approval shows everything it grants', { timeout: 30_000 }, () => {
     expect((await asked(s)).detail).toEqual(detail)
   })
 })
+
+it.each(['waiting', 'answered', 'closing'])(
+  '中心明确拒收原卡，在 %s 时只取消仍持有这张卡的实例',
+  async (state) => {
+    const s = await start({ turns: [[push, ask, done]] })
+    const { approvalId } = await asked(s)
+    const reject = () => s.manager.rejectApproval('s1', 't1', approvalId)
+    s.manager.rejectApproval('s1', 't1', 'unknown')
+    s.manager.rejectApproval('s2', 't1', approvalId)
+    s.manager.rejectApproval('s1', 'other', approvalId)
+    if (state === 'answered') await s.manager.answerApproval('s1', approvalId, 'yes')
+    if (state === 'closing') await s.manager.cancel('s1', 't1')
+    reject()
+    reject()
+    const events = await s.ended()
+    reject()
+    expect(events.filter((e) => e.kind === 'turn_end')).toHaveLength(1)
+    expect(events.filter((e) => e.kind === 'approval_resolved')).toMatchObject([
+      { body: { approvalId, outcome: state === 'answered' ? 'answered' : 'expired' } },
+    ])
+    expect((await s.f.log()).filter((e) => e.method === 'session/cancel')).toHaveLength(
+      state === 'answered' ? 0 : 1,
+    )
+  },
+  20_000,
+)
