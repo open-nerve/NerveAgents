@@ -24,8 +24,10 @@ unpack() {
             {size += $3; if (size > 268435456) exit 1}
         ' "$temp/list" &&
         mkdir "$temp/package" &&
-        tar --keep-old-files --no-same-owner --no-same-permissions -xzf "$temp/package.tgz" -C "$temp/package" &&
-        [ -s "$temp/package/dist/cli.js" ]
+        tar --keep-old-files --no-same-owner --no-same-permissions -xzf "$temp/package.tgz" -C "$temp/package" || return 1
+    for file in dist/cli.js dist/checkdir-child.js node_modules/@agentclientprotocol/codex-acp/dist/index.js; do
+        [ -f "$temp/package/$file" ] && [ -s "$temp/package/$file" ] || return 1
+    done
 }
 
 install() {

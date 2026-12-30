@@ -191,7 +191,11 @@ class Line {
         // 按字节算，不按消息：一条长消息在慢的线路上可以走好几分钟。
         // 不能早于 `open`：一有人听数据就开始流，和应答一起到的那几个字节 `ws` 就收不到了
         socket.prependListener('data', () => (this.heardAt = clock.monotonic()))
-        this.socket.send(JSON.stringify(hello))
+        try {
+          this.socket.send(JSON.stringify(hello))
+        } catch {
+          this.end(lost(`the hello could not be sent to ${this.host}`))
+        }
       })
     })
     this.socket.on('message', (data, isBinary) => {

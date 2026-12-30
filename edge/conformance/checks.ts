@@ -137,7 +137,19 @@ async function answered<T>({ driver, processes, note }: Bench, ask: () => Promis
 
 const noProcess = (processes: Process[]) => (processes.length === 0 ? true : undefined)
 
-/** 用全新的进程重放，返回用户说的话、每条消息的编号和文字、每个工具调用的编号和状态 */
+// 进行中的工具会连续更新，重放只有最终状态。按它第一次出现时已有几条消息来对照位置。
+type Calls = Map<string, { after: number; status: string }>
+
+function noteCall(
+  calls: Calls,
+  messages: number,
+  { toolCallId, status }: { toolCallId: string; status: string },
+) {
+  const after = calls.get(toolCallId)?.after ?? messages
+  calls.set(toolCallId, { after, status })
+}
+
+/** 用全新的进程重放，返回用户说的话、每条消息的编号和文字、每个工具调用的编号、位置和状态 */
 async function replay({ driver, dir }: Bench, nativeSessionId: string) {
   const session = await driver.open({ cwd: dir, nativeSessionId, replayHistory: true })
   // 重放在打开之前就收齐了，关掉以后照样读得到
@@ -146,7 +158,7 @@ async function replay({ driver, dir }: Bench, nativeSessionId: string) {
   for await (const event of session.events) events.push(event)
   const prompts: string[] = []
   const replies: Map<string, string>[] = []
-  const tools: Map<string, string>[] = []
+  const tools: Calls[] = []
   for (const event of events) {
     if (event.type === 'turn_started') {
       prompts.push(event.text)
@@ -162,7 +174,7 @@ async function replay({ driver, dir }: Bench, nativeSessionId: string) {
     if (event.type === 'activity') {
       const calls = tools.at(-1)
       expect(calls, 'a replayed tool call belongs to a turn')
-      calls.set(event.toolCallId, event.status)
+      noteCall(calls, replies.at(-1)!.size, event)
     }
   }
   return { prompts, messages: replies.flatMap((group) => [...group]), replies, tools }
@@ -365,12 +377,22 @@ async function replayedHistory(bench: Bench): Promise<void> {
     'This is a test with three steps, do all of them in this order. 1: write one short sentence ' +
       'as a message. 2: call your shell tool once with "ls". 3: write another short sentence.',
   ] as const
-  const turnId = await asking(texts, async (text) => {
+  const { turnId, shown } = await asking(texts, async (text) => {
     const id = await chat.send(text)
-    await chat.end(id, 'completed')
+    // end 可能因额外审批被拒绝而要求重试。这一轮仍会重放，不能跳过它的编号。
     turns.push(id)
-    const used = chat.live.some(({ turnId, event }) => turnId === id && event.kind === 'activity')
-    if (used && chat.records(id, 'agent_message').length > 1) return id
+    await chat.end(id, 'completed')
+    const shown: Calls = new Map()
+    const messages = new Set<string>()
+    for (const { turnId, event } of chat.live) {
+      if (turnId !== id) continue
+      if (event.kind === 'message_delta') messages.add(event.messageId)
+      if (event.kind === 'activity') noteCall(shown, messages.size, event)
+    }
+    const used = [...shown.values()].some(
+      ({ status, after }) => status === 'completed' && after > 0 && after < messages.size,
+    )
+    if (used) return { turnId: id, shown }
     throw new NotDone('the agent did not write before and after a command')
   })
   await chat.stop()
@@ -396,20 +418,11 @@ async function replayedHistory(bench: Bench): Promise<void> {
     )
   }
   // 只看照做了的那个回合：重试之前被拒绝的工具调用，重放出来可能不一样
-  const shown = new Map(
-    chat.live.flatMap(({ turnId: id, event }) =>
-      id === turnId && event.kind === 'activity' ? [[event.toolCallId, event.status]] : [],
-    ),
-  )
   const replayed = [...tools[turns.indexOf(turnId)]!]
   expect(replayed.length > 0, 'the tool calls are replayed')
   expect(
     JSON.stringify(replayed.sort()) === JSON.stringify([...shown].sort()),
-    'the replayed tool calls have the same ids and results as the live ones',
-  )
-  expect(
-    replayed.some(([, status]) => status === 'completed'),
-    'a finished tool call is completed',
+    'the replayed tool calls have the same ids, positions and results as the live ones',
   )
 }
 

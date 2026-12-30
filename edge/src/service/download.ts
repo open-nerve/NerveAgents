@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { checkRelease, InstallationError, VERSION } from './installation.js'
+import { InstallationError, VERSION } from './installation.js'
 
 const exec = promisify(execFile)
 const MAX_COMPRESSED = 64 * 1024 * 1024
@@ -98,6 +98,5 @@ export async function download(serverUrl: string, temp: string, dir: string) {
   const archive = join(temp, 'package.tgz')
   await writeFile(archive, data, { flag: 'wx', mode: 0o600 })
   await unpack(archive, dir)
-  await checkRelease(dir, version)
   return version
 }

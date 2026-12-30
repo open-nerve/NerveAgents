@@ -15,16 +15,18 @@ type Agent = Awaited<ReturnType<typeof fakeAgent>>
 const prompt = '请检查项目中的示例文件'
 const progress = '准备核对示例。'
 const tool = '检查文件'
+const command = 'cat -- sample.txt'
 const beforeCut = '已读取示例。'
 const duringCut = '核对完毕。'
 const conclusion = '示例符合预期。'
 
-const steps: Step[] = [
+const steps = (cwd: string): Step[] => [
   { do: 'message', id: 'm1', parts: [progress] },
-  { do: 'tool', kind: 'execute', id: 'check', titles: [tool] },
+  { do: 'tool', kind: 'execute', id: 'check', titles: [tool], command: { command, cwd } },
   { do: 'gate', file: 'ask' },
   { do: 'permission', toolId: 'check', title: tool },
   { do: 'gate', file: 'read' },
+  { do: 'tool', kind: 'execute', id: 'check', titles: [], status: 'completed' },
   { do: 'message', id: 'm2', parts: [beforeCut] },
   { do: 'tool', kind: 'execute', id: 'compare', titles: ['比对文件'], status: 'completed' },
   { do: 'gate', file: 'finish' },
@@ -96,7 +98,17 @@ async function sentTwice(link: Proxy) {
   expect(results()[1]).toEqual(results()[0])
 }
 
-async function approve(other: Page, link: Proxy, agent: Agent, loseAck: boolean) {
+async function checkApproval(page: Page, project: string) {
+  const card = page
+    .getByRole('article')
+    .filter({ has: page.getByRole('heading', { name: '执行命令' }) })
+  // 测试在审批前和重开历史后都核对原命令及工作目录。失败报告不带出原文。
+  const shown = (text: string) => card.getByText(text, { exact: true }).isVisible()
+  expect(await shown(command), 'the approval shows the command').toBe(true)
+  expect(await shown(project), 'the approval shows the working directory').toBe(true)
+}
+
+async function approve(other: Page, link: Proxy, agent: Agent, loseAck: boolean, project: string) {
   await visible(other, progress)
   await expect(other.getByRole('status').filter({ hasText: 'Codex 正在处理' })).toContainText(tool)
   await release(agent, 'ask')
@@ -110,6 +122,7 @@ async function approve(other: Page, link: Proxy, agent: Agent, loseAck: boolean)
     link.restore()
     await expect(allow).toBeEnabled()
   }
+  await checkApproval(other, project)
   await allow.click()
   await expect(other.getByText('已回答', { exact: false })).toBeVisible()
   await expect(allow).toHaveCount(0)
@@ -167,9 +180,10 @@ async function disconnect(page: Page, agent: Agent, link: Proxy, loseAck: boolea
   }
 }
 
-async function checkHistory(page: Page, center: Center) {
+async function checkHistory(page: Page, center: Center, project: string) {
   for (const text of [prompt, progress, beforeCut, duringCut, conclusion]) await visible(page, text)
   await expect(page.getByText('已回答', { exact: false })).toBeVisible()
+  await checkApproval(page, project)
   const id = new URL(page.url()).pathname.split('/').at(-1)!
   // Playwright 的请求错误含完整请求头。让页面用自己的登录读取，失败时不带出原文。
   const history = await page.evaluate(
@@ -259,7 +273,7 @@ export async function journey(path: string, fault: 'offline' | 'lost-ack') {
     const home = await mkdtemp(join(tmpdir(), 'nerveagents-browser-'))
     const project = join(home, '测试 项目')
     privateDir(home, () => rm(home, { recursive: true, force: true }))
-    const agent = await fakeAgent({ byPrompt: { [prompt]: steps } })
+    const agent = await fakeAgent({ byPrompt: { [prompt]: steps(project) } })
     privateDir(agent.dir, agent.cleanup)
     async function login() {
       // Docker 变更网卡时 Chromium 可能在首个 GET 收到响应前转到内部错误页。
@@ -303,14 +317,14 @@ export async function journey(path: string, fault: 'offline' | 'lost-ack') {
     const other = await test.step('第二台电脑独立登录、观察和审批', async () => {
       const other = await login()
       await other.goto(page.url())
-      await approve(other, link, agent, loseAck)
+      await approve(other, link, agent, loseAck, project)
       return other
     })
     await test.step('让机器断网，等任务完成再恢复', () =>
       disconnect(page, agent, link, loseAck, edge))
     await test.step('核对两份历史和实际执行次数，停机后重新打开', async () => {
-      const before = await checkHistory(page, center)
-      expect(await checkHistory(other, center)).toEqual(before)
+      const before = await checkHistory(page, center, project)
+      expect(await checkHistory(other, center, project)).toEqual(before)
       await stop()
       clean.splice(clean.indexOf(stop), 1)
       await visible(page, '机器离线，状态未知')
@@ -327,7 +341,7 @@ export async function journey(path: string, fault: 'offline' | 'lost-ack') {
         )
       await other.reload()
       await visible(other, '机器离线，状态未知')
-      expect(await checkHistory(other, center)).toEqual(before)
+      expect(await checkHistory(other, center, project)).toEqual(before)
       expect(failedRead).toBe(loseAck)
       await checkAgent(agent, project)
       expect(link.waiting()).toEqual([])

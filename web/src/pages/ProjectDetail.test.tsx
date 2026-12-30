@@ -350,3 +350,82 @@ it('preserves embedded newlines and never joins two directory names together', a
   await dialog().findByRole('alert')
   expect(received).toEqual({ path: directory })
 })
+
+it('pauses directory checks during a lost web connection without losing the path', async () => {
+  const live = start()
+  const { path, submit } = await openAdd()
+  fireEvent.change(path, { target: { value: '/work' } })
+  expect(submit).toBeEnabled()
+  act(() => live.at(-1)!.close())
+  expect(submit).toBeDisabled()
+  expect(screen.queryByText('在线')).toBeNull()
+  expect(path).toHaveValue('/work')
+  await waitFor(() => expect(live.at(1)?.readyState).toBe(1), { timeout: 4000 })
+  await waitFor(() => expect(submit).toBeEnabled())
+  expect(path).toHaveValue('/work')
+})
+
+it('keeps creation paused after reconnect until the machine snapshot catches up', async () => {
+  const live = start()
+  await openPage('/projects/p1')
+  const create = await screen.findByRole('button', { name: '新建会话' })
+  expect(create).toBeEnabled()
+  const began = gate()
+  const slow = gate()
+  server.use(
+    http.get('*/api/machines/m1', async () => {
+      began.resume()
+      await slow.wait
+      return HttpResponse.json({ ...machine, status: 'offline' })
+    }),
+  )
+  try {
+    await reconnect(live)
+    await began.wait
+    expect(create).toBeDisabled()
+    expect(screen.queryByText('在线')).toBeNull()
+  } finally {
+    slow.resume()
+  }
+  await screen.findByText('离线')
+  expect(create).toBeDisabled()
+  act(() => live.at(-1)!.push({ type: 'machine', machine }))
+  await waitFor(() => expect(create).toBeEnabled())
+})
+
+it('keeps an uncertain directory check visible across machine refresh errors', async () => {
+  start()
+  const began = gate()
+  const pending = gate()
+  let calls = 0
+  server.use(
+    http.post(list, async () => {
+      calls++
+      began.resume()
+      await pending.wait
+      return HttpResponse.error()
+    }),
+  )
+  const { path, submit } = await openAdd()
+  fireEvent.change(path, { target: { value: '/work' } })
+  fireEvent.click(submit)
+  try {
+    await began.wait
+    server.use(http.get('*/api/machines/m1', () => HttpResponse.error()))
+    fireEvent(window, new Event('visibilitychange'))
+    await screen.findByText('暂时连不上中心')
+    expect(path).toBeInTheDocument()
+    expect(path).toHaveValue('/work')
+    expect(submit).toBeDisabled()
+  } finally {
+    pending.resume()
+  }
+  expect(await dialog().findByRole('alert')).toHaveTextContent('操作结果未知')
+  fireEvent.click(dialog().getByRole('button', { name: '查看项目列表' }))
+  expect(add()).toBeDisabled()
+  expect(screen.getByRole('button', { name: '改名' })).toBeDisabled()
+  server.use(http.get('*/api/machines/m1', () => HttpResponse.json(machine)))
+  fireEvent.click(screen.getByRole('button', { name: '重试' }))
+  await waitFor(() => expect(add()).toBeEnabled())
+  expect(calls).toBe(2)
+})

@@ -176,6 +176,78 @@ it.each(Object.keys(cases))('checks %s with the fake agent', { timeout: 65_000 }
   }
 })
 
+it.each([
+  ['command-approval', 'approved', 'yes'],
+  ['reject', 'rejected', 'no'],
+  ['reject', 'rejected', 'yes'],
+] as const)(
+  'does not answer %s with duplicate option ID %s/%s',
+  { timeout: 65_000 },
+  async (name, action, optionId) => {
+    const options = [
+      { optionId: 'yes', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+      { optionId, name: 'Always allow', kind: 'allow_always' },
+    ]
+    const f = await fakeAgent({ turns: [[{ do: 'perform', action, wireAround: { options } }]] })
+    try {
+      const { exited, reason } = launch(f, name)
+      expect(await exited).toEqual([1, null])
+      expect(await reason).toBe('an approval has distinct option ids')
+      const answers = (await f.log()).filter((entry) => entry.kind === 'response')
+      expect(answers.map((entry) => entry.result)).toEqual([{ outcome: { outcome: 'cancelled' } }])
+      expect(await readdir(join(f.dir, 'work'))).toEqual([])
+    } finally {
+      await cleanup(f.dir).finally(() => f.cleanup())
+    }
+  },
+)
+
+it(
+  'aligns the replay after declining an unexpected approval and retrying',
+  { timeout: 65_000 },
+  async () => {
+    const [, ...turns] = cases.replay!
+    // 第一遍提了额外审批，检查程序拒绝后再问一次。被拒绝的回合仍在历史里。
+    turns.splice(1, 0, [say('attempt', 'checking'), { do: 'permission', title: 'Unexpected' }])
+    const f = await fakeAgent({ turns })
+    try {
+      const { exited, reason } = launch(f, 'replay')
+      const [code, signal] = await exited
+      expect(signal).toBeNull()
+      expect(code, await reason).toBe(0)
+      const log = await f.log()
+      expect(log.filter((entry) => entry.method === 'session/prompt')).toHaveLength(3)
+      const answers = log.filter((entry) => entry.kind === 'response')
+      expect(answers.map((entry) => entry.result)).toEqual([
+        { outcome: { outcome: 'selected', optionId: 'no' } },
+      ])
+    } finally {
+      await cleanup(f.dir).finally(() => f.cleanup())
+    }
+  },
+)
+
+it.each(['before', 'after'])(
+  'does not count two messages %s a tool call as one on each side',
+  { timeout: 65_000 },
+  async (position) => {
+    const attempt = (id: string): Step[] => {
+      const replies = [say(id + '-1', 'first'), say(id + '-2', 'second')]
+      const tool: Step = { do: 'tool', id, kind: 'execute', titles: ['ls'], status: 'completed' }
+      return position === 'before' ? [...replies, tool] : [tool, ...replies]
+    }
+    const f = await fakeAgent({ turns: [[say('ok', 'ok')], attempt('one'), attempt('two')] })
+    try {
+      const { exited, reason } = launch(f, 'replay')
+      expect(await exited).toEqual([1, null])
+      expect(await reason).toBe('the agent did not write before and after a command')
+    } finally {
+      await cleanup(f.dir).finally(() => f.cleanup())
+    }
+  },
+)
+
 it.each(['wrong-added', 'wrong-changed'] as const)(
   'fails file approval when the actual edit differs from the preview (%s)',
   { timeout: 65_000 },

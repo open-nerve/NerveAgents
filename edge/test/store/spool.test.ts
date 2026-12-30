@@ -145,6 +145,83 @@ describe('acknowledging', () => {
     expect(await reopened.append('s1', message())).toBe(4)
   })
 
+  it('remembers only the latest end across partial and complete acknowledgments', async () => {
+    const dir = await tempDir()
+    const first = await openSpool(dir)
+    const end = (turnId: string): NewRecord => ({
+      kind: 'turn_end',
+      turnId,
+      at,
+      body: { reason: 'completed' },
+    })
+    await first.append('s1', end('t1'))
+    await first.ack('s1', 1)
+    const second = await openSpool(dir)
+    expect(second.lastEndedTurn('s1')).toBe('t1')
+    expect(second.lastEndedTurn('s2')).toBeUndefined()
+    await second.append('s1', { ...message(), turnId: 't2' })
+    await second.append('s1', end('t2'))
+    expect((await openSpool(dir)).lastEndedTurn('s1')).toBe('t2')
+    await second.ack('s1', 2)
+    expect((await openSpool(dir)).lastEndedTurn('s1')).toBe('t2')
+    await second.ack('s1', 3)
+    const third = await openSpool(dir)
+    expect(third.lastEndedTurn('s1')).toBe('t2')
+    expect(third.sessions()).toEqual([])
+    expect(await lines(dir)).toEqual(['{"version":1,"next":4,"lastEnd":"t2"}', ''])
+    await third.drop('s1')
+    expect(third.lastEndedTurn('s1')).toBeUndefined()
+    expect((await openSpool(dir)).lastEndedTurn('s1')).toBeUndefined()
+  })
+
+  it.each(['corrupted', 'truncated'])(
+    'does not count a %s unconfirmed end as acknowledged after a partial rewrite',
+    async (damage) => {
+      const dir = await tempDir()
+      const spool = await openSpool(dir)
+      const end = (turnId: string): NewRecord => ({
+        kind: 'turn_end',
+        turnId,
+        at,
+        body: { reason: 'completed' },
+      })
+      await spool.append('s1', end('t1'))
+      await spool.append('s1', { ...message(), turnId: 't2' })
+      await spool.append('s1', end('t2'))
+      await spool.ack('s1', 2)
+      const [header, pending] = await lines(dir)
+      expect((await openSpool(dir)).lastEndedTurn('s1')).toBe('t2')
+      const broken = damage === 'corrupted' ? 'invalid\n' : pending!.slice(0, -3)
+      await writeFile(fileOf(dir), header + '\n' + broken)
+      const reopened = await openSpool(dir)
+      expect(reopened.pending('s1')).toEqual([])
+      expect(reopened.lastEndedTurn('s1')).toBe('t1')
+      expect((await openSpool(dir)).lastEndedTurn('s1')).toBe('t1')
+    },
+  )
+
+  it('ignores an end from a header with an invalid next sequence', async () => {
+    const dir = await tempDir()
+    await mkdir(dir)
+    const line = JSON.stringify({ ...message(), seq: 1 })
+    await writeFile(fileOf(dir), '{"version":1,"next":0,"lastEnd":"t1"}\n' + line + '\n')
+    const spool = await openSpool(dir)
+    expect(spool.damaged).toEqual(['s1'])
+    expect(spool.lastEndedTurn('s1')).toBeUndefined()
+  })
+
+  it('reads an unconfirmed end from a legacy file, then preserves it on acknowledgment', async () => {
+    const dir = await tempDir()
+    await mkdir(dir)
+    const end = { kind: 'turn_end', turnId: 't1', body: { reason: 'completed' }, seq: 1, at }
+    await writeFile(fileOf(dir), '{"version":1,"next":1}\n' + JSON.stringify(end) + '\n')
+    const spool = await openSpool(dir)
+    expect(spool.damaged).toEqual([])
+    expect(spool.lastEndedTurn('s1')).toBe('t1')
+    await spool.ack('s1', 1)
+    expect((await openSpool(dir)).lastEndedTurn('s1')).toBe('t1')
+  })
+
   it('does nothing for an older number or an unknown session', async () => {
     const dir = await filled(3)
     const spool = await openSpool(dir)

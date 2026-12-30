@@ -47,11 +47,27 @@ async function setup(problem = '') {
     if(e.PROBLEM===action) process.exit(2)
   `,
   )
+  const adapter = join(home, 'node_modules', '@agentclientprotocol', 'codex-acp', 'dist')
+  await mkdir(adapter, { recursive: true })
+  await writeFile(join(adapter, 'index.js'), problem === 'adapter' ? '' : 'export {}\n')
+  await writeFile(join(dist, 'checkdir-child.js'), problem === 'checker' ? '' : 'export {}\n')
+  const folder = {
+    'cli-folder': join(dist, 'cli.js'),
+    'checker-folder': join(dist, 'checkdir-child.js'),
+    'adapter-folder': join(adapter, 'index.js'),
+  }[problem]
+  if (folder) {
+    // Node 把目录当入口时会执行里面的 index.js。
+    const program = await readFile(folder)
+    await rm(folder)
+    await mkdir(folder)
+    await writeFile(join(folder, 'index.js'), program)
+  }
   if (problem === 'link') await symlink('../outside', join(dist, 'link'))
   if (problem === 'empty') await writeFile(join(dist, 'cli.js'), '')
   if (problem === 'codex') await symlink('/usr/bin/uname', join(home, 'uname'))
   if (problem === 'missing') await rm(join(dist, 'cli.js'))
-  await exec('tar', ['-czf', archive, '-C', home, 'dist'])
+  await exec('tar', ['-czf', archive, '-C', home, 'dist', 'node_modules'])
   const data = await readFile(archive)
   let sum = createHash('sha256').update(data).digest('hex') + '\n'
   if (problem === 'checksum') sum = sum.split('').reverse().join('')
@@ -138,18 +154,28 @@ it('rejects implicit HTTP, ambiguous arguments and malformed URLs without using 
   expect(t.requests).toEqual([])
 })
 
-it.each(['redirect', 'offline', 'checksum', 'malformed', 'link', 'missing', 'empty'])(
-  'does not execute an unverified download (%s)',
-  async (problem) => {
-    const t = await setup(problem)
-    const r = await t.run()
-    expect(t.requests.length).toBeGreaterThan(0)
-    expect(t.requests).not.toContain('/elsewhere')
-    expect(r.success).toBe(false)
-    expect(r.output).toMatch(/download|package|checksum/i)
-    expect(r.calls).toBe('')
-  },
-)
+it.each([
+  'redirect',
+  'offline',
+  'checksum',
+  'malformed',
+  'link',
+  'missing',
+  'empty',
+  'checker',
+  'adapter',
+  'cli-folder',
+  'checker-folder',
+  'adapter-folder',
+])('does not execute an unverified download (%s)', async (problem) => {
+  const t = await setup(problem)
+  const r = await t.run()
+  expect(t.requests.length).toBeGreaterThan(0)
+  expect(t.requests).not.toContain('/elsewhere')
+  expect(r.success).toBe(false)
+  expect(r.output).toMatch(/download|package|checksum/i)
+  expect(r.calls).toBe('')
+})
 
 it.each(['enroll', 'install-service'])(
   'stops if %s fails and does not retry the code',

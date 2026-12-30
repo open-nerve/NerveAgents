@@ -8,6 +8,7 @@ import { expect, it } from 'vitest'
 import { me } from '../../test/browser.js'
 import { server } from '../../test/server.js'
 import type { LiveSocket, LiveStatus } from '../api/ws.js'
+import { useMachineConnection } from '../api/machines.js'
 import { AccountContext } from '../app/live.js'
 import { createI18n, type Lang } from '../i18n/index.js'
 import { SessionList } from './SessionList.js'
@@ -52,6 +53,11 @@ function gate() {
   return { wait, release }
 }
 
+function ConnectedList({ machine, project }: { machine: Machine; project: Project }) {
+  const connected = useMachineConnection(machine.id) === 'online'
+  return <SessionList machine={machine} project={project} connected={connected} />
+}
+
 async function view(lang: Lang = 'zh', machine = box) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
   const i18n = await createI18n(lang)
@@ -78,7 +84,7 @@ async function view(lang: Lang = 'zh', machine = box) {
       <QueryClientProvider client={client}>
         <AccountContext.Provider value={{ me, live, signOut: () => {} }}>
           <MemoryRouter>
-            <SessionList project={shown} machine={machine} />
+            <ConnectedList project={shown} machine={machine} />
           </MemoryRouter>
         </AccountContext.Provider>
       </QueryClientProvider>
@@ -141,8 +147,10 @@ it('keeps history navigable but marks active turns unknown until both connection
   connection('reconnecting')
   expect(screen.getByText('状态未知')).toBeVisible()
   expect(screen.queryByText('运行中')).toBeNull()
+  expect(button('新建会话')).toBeDisabled()
   connection('online')
   await screen.findByText('运行中')
+  expect(button('新建会话')).toBeEnabled()
 })
 
 it('renames by title and requires confirmation before deleting only the center copy', async () => {
@@ -432,4 +440,26 @@ it('shows the newest page after an uncertain create result on a later page', asy
   fireEvent.click(dialog().getByRole('button', { name: '查看会话列表' }))
   expect(await link('History 0')).toBeVisible()
   expect(screen.queryByText('History 40')).toBeNull()
+})
+
+it('pauses writes without losing a title draft when the list refresh fails', async () => {
+  let failed = false
+  server.use(
+    http.get(listPath, () => (failed ? HttpResponse.error() : HttpResponse.json({ items: [row] }))),
+  )
+  const { client } = await view()
+  await link('Alpha')
+  fireEvent.click(button('改名 Alpha'))
+  const title = dialog().getByRole('textbox')
+  fireEvent.change(title, { target: { value: 'Draft' } })
+  failed = true
+  await act(() => client.invalidateQueries({ queryKey: ['sessions'] }))
+  await screen.findByText('暂时连不上中心')
+  expect(title).toHaveValue('Draft')
+  expect(dialog().getByRole('button', { name: '保存' })).toBeDisabled()
+  expect(button('新建会话')).toBeDisabled()
+  failed = false
+  await act(() => client.invalidateQueries({ queryKey: ['sessions'] }))
+  await waitFor(() => expect(dialog().getByRole('button', { name: '保存' })).toBeEnabled())
+  expect(title).toHaveValue('Draft')
 })

@@ -39,7 +39,7 @@ async function view(overrides: Partial<Machine> = {}) {
     <I18nextProvider i18n={i18n}>
       <QueryClientProvider client={client}>
         <BrowserRouter>
-          <NewSession project={p} machine={machine} />
+          <NewSession project={p} machine={machine} connected />
           <NewSessionBlock machine={machine} />
         </BrowserRouter>
       </QueryClientProvider>
@@ -233,3 +233,107 @@ it('refreshes a slow first list to verify creation after losing both responses',
   }
   expect(await screen.findByRole('link', { name: 'Recovered' })).toBeVisible()
 })
+
+it('discards choices on machine loss after a rejected creation', async () => {
+  server.use(
+    http.get('*/api/projects/p1/options', () => HttpResponse.json(options)),
+    http.post('*/api/projects/p1/sessions', () =>
+      HttpResponse.json({ error: { code: 'machine_offline' } }, { status: 409 }),
+    ),
+  )
+  const { change } = await view()
+  fireEvent.click(start())
+  fireEvent.click(await screen.findByRole('button', { name: '创建' }))
+  await screen.findByRole('alert')
+  change({ ...box, status: 'offline' })
+  change(box)
+  expect(screen.queryByRole('dialog')).toBeNull()
+  server.use(
+    http.get('*/api/projects/p1/options', () => HttpResponse.json({ ...options, mode: null })),
+  )
+  fireEvent.click(start())
+  await screen.findByRole('combobox', { name: '模型' })
+  expect(screen.queryByRole('combobox', { name: '档位' })).toBeNull()
+})
+
+it('refreshes choices before retrying a creation rejected across a machine reconnect', async () => {
+  let finish!: () => void
+  const wait = new Promise<void>((resolve) => {
+    finish = resolve
+  })
+  let begun = false
+  server.use(
+    http.get('*/api/projects/p1/options', () => HttpResponse.json(options)),
+    http.post('*/api/projects/p1/sessions', async () => {
+      begun = true
+      await wait
+      return HttpResponse.json({ error: { code: 'machine_offline' } }, { status: 409 })
+    }),
+  )
+  const { change } = await view()
+  fireEvent.click(start())
+  fireEvent.click(await screen.findByRole('button', { name: '创建' }))
+  try {
+    await waitFor(() => expect(begun).toBe(true))
+    change({ ...box, status: 'offline' })
+    server.use(
+      http.get('*/api/projects/p1/options', () => HttpResponse.json({ ...options, mode: null })),
+    )
+    change(box)
+  } finally {
+    finish()
+  }
+  await screen.findByRole('alert')
+  await waitFor(() => expect(dialog().getByRole('button', { name: '创建' })).toBeEnabled())
+  expect(screen.queryByRole('combobox', { name: '档位' })).toBeNull()
+})
+
+it.each(['project', 'machine'])(
+  'keeps the submitted dialog when a %s refresh fails',
+  async (resource) => {
+    signedIn()
+    remember('scope', '1')
+    let release!: () => void
+    const pending = new Promise<void>((r) => {
+      release = r
+    })
+    let calls = 0
+    server.use(
+      http.get('*/api/projects/p1', () => HttpResponse.json(project)),
+      http.get('*/api/machines/m1', () => HttpResponse.json(box)),
+      http.get('*/api/projects/p1/options', () => HttpResponse.json(options)),
+      http.get('*/api/projects/p1/sessions', () => HttpResponse.json({ items: [] })),
+      http.post('*/api/projects/p1/sessions', async () => {
+        calls++
+        await pending
+        return HttpResponse.error()
+      }),
+    )
+    await openPage('/projects/p1')
+    fireEvent.click(await screen.findByRole('button', { name: '新建会话' }))
+    fireEvent.click(await screen.findByRole('button', { name: '创建' }))
+    try {
+      await waitFor(() => expect(calls).toBe(1))
+      const url = resource === 'project' ? '*/api/projects/p1' : '*/api/machines/m1'
+      server.use(http.get(url, () => HttpResponse.error()))
+      fireEvent(window, new Event(resource === 'project' ? 'focus' : 'visibilitychange'))
+      await screen.findByText('暂时连不上中心')
+      expect(screen.getByRole('dialog')).toBeVisible()
+      expect(screen.queryByText('在线')).toBeNull()
+    } finally {
+      release()
+    }
+    await dialog().findByText(/先查看会话列表/)
+    expect(calls).toBe(2)
+    fireEvent.click(dialog().getByRole('button', { name: '查看会话列表' }))
+    expect(start()).toBeDisabled()
+    expect(screen.getByRole('button', { name: '改名' })).toBeDisabled()
+    server.use(
+      http.get('*/api/projects/p1', () => HttpResponse.json(project)),
+      http.get('*/api/machines/m1', () => HttpResponse.json(box)),
+    )
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    await waitFor(() => expect(start()).toBeEnabled())
+    expect(calls).toBe(2)
+  },
+)

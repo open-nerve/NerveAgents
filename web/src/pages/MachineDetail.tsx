@@ -4,7 +4,13 @@ import { Link, useNavigate, useParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, Monitor } from 'lucide-react'
-import { forgetMachine, renameMachine, removeMachine, useMachine } from '../api/machines.js'
+import {
+  forgetMachine,
+  renameMachine,
+  removeMachine,
+  useMachine,
+  useMachineConnection,
+} from '../api/machines.js'
 import { MachineAdvice, MachineFacts, Status } from '../components/MachineStatus.js'
 import { ResourceActions } from '../components/ResourceActions.js'
 import { Feedback, Loading } from '../components/Feedback.js'
@@ -20,24 +26,26 @@ function Detail({ id }: { id: string }) {
   const navigate = useNavigate()
   const active = usePageActive()
   const client = useQueryClient()
-  const { data: machine, error, refetch } = useMachine(id)
+  const { data: machine, error, refetch, isFetchedAfterMount } = useMachine(id)
+  const connection = useMachineConnection(id)
   const back = (
     <Link className="back" to="/machines">
       <ArrowLeft size={17} />
       {t('machines.all')}
     </Link>
   )
-  if (error)
+  if (error && !machine)
     return (
       <>
         {back}
         <Feedback error={error} onRetry={() => void refetch()} />
       </>
     )
-  if (!machine) return <Loading />
+  if (!machine || !isFetchedAfterMount) return <Loading />
   return (
     <>
       {back}
+      {error && <Feedback error={error} onRetry={() => void refetch()} />}
       <header className="page-heading">
         <div className="box-title">
           <span className="machine-icon">
@@ -46,9 +54,10 @@ function Detail({ id }: { id: string }) {
           <h1>
             <bdi>{machine.name}</bdi>
           </h1>
-          <Status machine={machine} />
+          <Status machine={machine} stale={connection !== 'online' || !!error} />
         </div>
         <ResourceActions
+          paused={!!error}
           name={machine.name}
           label={t('machines.label')}
           title={t('machines.rename')}
@@ -70,7 +79,7 @@ function Detail({ id }: { id: string }) {
         <MachineFacts machine={machine} detail />
         <MachineAdvice machine={machine} detail />
       </section>
-      <ProjectList machine={machine} />
+      <ProjectList machine={machine} connection={error ? 'stale' : connection} />
     </>
   )
 }

@@ -23,6 +23,7 @@ export function NewSessionBlock({ machine }: { machine: Machine }) {
 interface CreateProps {
   project: Project
   machine: Machine
+  connected: boolean
   onCreated?: () => void
 }
 
@@ -30,10 +31,10 @@ export function NewSession(props: CreateProps) {
   return <Create key={props.project.id} {...props} />
 }
 
-function Create({ project, machine, onCreated }: CreateProps) {
+function Create({ project, machine, connected, onCreated }: CreateProps) {
   const { t } = useTranslation()
   const [stage, setStage] = useState<'closed' | 'selecting' | 'submitted'>('closed')
-  const blocked = !!codexStatus(machine).blocked
+  const blocked = !connected || !!codexStatus(machine).blocked
   // 选项会随机器变化。已提交的请求即使掉线也要等结果，以免重复创建。
   if (blocked && stage === 'selecting') setStage('closed')
   return (
@@ -54,6 +55,7 @@ function Create({ project, machine, onCreated }: CreateProps) {
           project={project}
           close={() => setStage('closed')}
           onSubmit={() => setStage('submitted')}
+          onRejected={() => setStage('selecting')}
           verify={() => onCreated?.()}
           blocked={blocked}
         />
@@ -66,12 +68,14 @@ function NewSessionDialog({
   project,
   close,
   onSubmit,
+  onRejected,
   verify,
   blocked,
 }: {
   project: Project
   close: () => void
   onSubmit: () => void
+  onRejected: () => void
   verify: () => void
   blocked: boolean
 }) {
@@ -89,7 +93,9 @@ function NewSessionDialog({
     refetch,
     isFetching,
   } = useQuery({
-    queryKey: ['new-session-options', project.id],
+    // 创建请求跨过机器重连时仍要等回信，但不能用断线前的旧选项重试。
+    queryKey: ['new-session-options', project.id, blocked],
+    enabled: !blocked && !unknown,
     queryFn: ({ signal }) => projectOptions(project.id, signal),
     retry: false,
     gcTime: 0,
@@ -120,7 +126,7 @@ function NewSessionDialog({
       if (cause instanceof ApiError && cause.code === 'command_result_unknown') {
         if (active.current) verify()
         refreshList()
-      }
+      } else onRejected()
     } finally {
       setBusy(false)
     }

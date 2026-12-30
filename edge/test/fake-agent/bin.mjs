@@ -118,7 +118,7 @@ const STEP_FIELDS = {
     wire: optional(isObject),
     wireAround: optional(isObject),
   },
-  perform: { action: supported },
+  perform: { action: supported, wireAround: optional(isObject) },
   gate: { file: isString },
   wait: {},
   ignore_cancel: {},
@@ -664,10 +664,10 @@ async function spawnOrphan(session, turn, step) {
   } catch (error) {
     failed(error.message)
   }
-  // token 只出现在这些子进程的命令行里，cleanup() 靠它认人
+  // 清理时同时核对本次测试的目录和每个子进程自己的随机标记。
   const token = randomUUID()
   appendFileSync(join(stateDir, 'orphans.jsonl'), `${JSON.stringify({ token })}\n`)
-  const argv = ['-e', code, pidFile, token, speakOn, lateLines(session)]
+  const argv = ['-e', code, pidFile, token, speakOn, lateLines(session), stateDir]
   // 命令和真实的一样由一个 shell 带着：子进程没了，它接着跑下一条
   const shell = ['-c', `trap '' TERM; "$@"; : > "$0.next"`, pidFile, process.execPath, ...argv]
   const child = tool
@@ -732,7 +732,7 @@ async function playStep(session, turn, step) {
       const id = randomUUID()
       const { tool, run } = operation(baseDir, session.cwd, step.action)
       await playTool(session, turn, { ...tool, id })
-      const answer = await askPermission(session, turn, { toolId: id })
+      const answer = await askPermission(session, turn, { toolId: id, wireAround: step.wireAround })
       if (turn.abort.signal.aborted) return
       if (answer !== 'yes') die('expected a single approval')
       const lost = await run(id, turn.abort.signal)

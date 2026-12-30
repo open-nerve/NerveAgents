@@ -909,6 +909,22 @@ describe('fake agent', { timeout: 20_000 }, () => {
     expect((await stat()).alive).toBe(false)
   })
 
+  it('does not clean up a child of another fake even if the list of tokens was copied', async () => {
+    const step: Step = { do: 'spawn_orphan', pidFile: 'orphan.pid', ownGroup: true }
+    const owner = await fake({ turns: [[step, { do: 'exit', code: 0 }]] })
+    const other = await fake()
+    const c = await initialized(owner)
+    void prompt(c.agent, await newSession(c.agent)).catch(() => {})
+    expect(await exited(c.child)).toBe(0)
+    const pid = Number(await readFile(join(owner.dir, 'orphan.pid'), 'utf8'))
+    const list = (f: Fake) => join(f.dir, 'state', 'orphans.jsonl')
+    await writeFile(list(other), await readFile(list(owner)))
+    await other.cleanup()
+    expect((await processStat(pid)).alive).toBe(true)
+    await owner.cleanup()
+    expect((await processStat(pid)).alive).toBe(false)
+  })
+
   it('leaves nothing behind after spawn_orphan has played twice', async () => {
     const spawnTurn: Step[] = [
       { do: 'spawn_orphan', pidFile: 'orphan.pid' },

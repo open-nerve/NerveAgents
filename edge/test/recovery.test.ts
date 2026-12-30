@@ -93,12 +93,11 @@ describe('a program that was killed', { timeout: 120_000 }, () => {
 
   /** 再起一个，等它把第一个回合收了尾，再发一条消息：正常完成 */
   async function again({ f, desk, config, commandId }: Begun) {
-    const before = desk.raw().length
     const program = startProgram(cli, config.home)
     const peer = await desk.serve(commandId)
-    await vi.waitFor(() => {
-      expect(desk.raw().slice(before).at(-1)).toMatchObject({ kind: 'turn_end', turnId: 't1' })
-    }, patient)
+    // 对账在补发之后。若结尾已经收到、只是确认丢了，重发的是同一个序号。
+    await peer.heard('commands_state')
+    await desk.recorded('turn_end')
     const kept = desk.kept()
     // 回合的结尾和指令结果分开发，结尾可能先到。
     const result = await vi.waitUntil(() => desk.results(commandId).at(-1), patient)
@@ -238,6 +237,57 @@ describe('a program that was killed', { timeout: 120_000 }, () => {
     expect(spool.includes('"m2"')).toBe(when === 'after')
     expect(await again(s)).toEqual([message('Looking.'), message('Found it.'), interrupted])
   })
+
+  it.each([true, false])(
+    'after the first turn ended before the result was stored (end acknowledged: %s)',
+    async (ack) => {
+      preload = join(top, 'delay.mjs')
+      await writeFile(
+        preload,
+        `import fs from 'node:fs'
+       import { syncBuiltinESMExports } from 'node:module'
+       const { rename } = fs.promises
+       fs.promises.rename = (from, to) => {
+         if (to.endsWith('/commands/c1.json') && fs.existsSync(to)) return new Promise(() => {})
+         return rename(from, to)
+       }
+       syncBuiltinESMExports()`,
+      )
+      const s = await begin(gate('more'), say('m1', 'Done.'))
+      s.desk.confirming = ack
+      await writeFile(join(s.f.dir, 'more'), '')
+      expect(await s.desk.recorded('turn_end')).toMatchObject({ body: { reason: 'completed' } })
+      // 另一个指令也已走完。不是在写入结尾之前杀的
+      const cancel = s.desk.command(s.peer, 'cancel', { sessionId: 's1', turnId: 't1' })
+      expect(await s.desk.result(cancel)).toMatchObject({ error: { code: 'no_turn_in_progress' } })
+      expect(s.desk.results(s.commandId)).toEqual([])
+      if (ack) {
+        await vi.waitFor(async () => {
+          const spool = await readFile(stateDir(s.config, 'spool', 's1.jsonl'), 'utf8')
+          expect(spool.trim().split('\n')).toHaveLength(1)
+        }, patient)
+      }
+      s.first.child.kill('SIGKILL')
+      await s.first.exited
+      const nativeSessionId = (await readJson(s.mark)).nativeSessionId as string
+      // 已完成的回合不该再打开，即使这时 CLI 的历史读不到也不能追加错误提示
+      if (ack) await rm(await historyFile(s.f))
+      s.desk.confirming = true
+      startProgram(cli, s.config.home)
+      const peer = await s.desk.serve(s.commandId)
+      expect((await peer.heard('commands_state')).seen).toEqual([
+        { commandId: s.commandId, ok: true, result: { nativeSessionId } },
+      ])
+      expect(s.desk.raw().map((r) => r.kind)).toEqual(['agent_message', 'turn_end'])
+      expect((await methodsSeen(s.f)).filter((m) => m === 'session/load')).toHaveLength(0)
+      if (ack) return
+      s.desk.prompt(peer, s.f, { turnId: 't2', text: 'next', nativeSessionId })
+      expect(await s.desk.recorded('turn_end', 't2')).toMatchObject({
+        body: { reason: 'completed' },
+      })
+      expect(s.desk.kept().slice(-2)[0]).toMatchObject({ body: { text: 'Fine.' } })
+    },
+  )
 
   it('after the end was stored, before the mark was cleared', async () => {
     const s = await begin(say('m1', 'Looking.'), list, gate('more'))
@@ -886,6 +936,52 @@ describe('a disk that is full', () => {
       expect(s.spool.pending('s1').some(isEnd)).toBe(false)
     },
   )
+
+  it('does not reopen a turn with its own end still in the spool', async () => {
+    const s = await machine()
+    const open = vi.fn(() => Promise.reject(refused('internal')))
+    await s.mark({ nativeSessionId: 'n1' })
+    const at = new Date(s.clock.now()).toISOString()
+    await s.spool.append('s1', {
+      kind: 'turn_end',
+      body: { reason: 'completed' },
+      turnId: 't1',
+      at,
+    })
+    await recover({ ...s.deps, drivers: { codex: stub(open) } })
+    expect(open).not.toHaveBeenCalled()
+    expect(s.written()).toEqual([{ kind: 'turn_end', body: { reason: 'completed' } }])
+    expect(s.runningTurns.all()).toEqual([])
+  })
+
+  it('does not repeat approvals or warnings if only the end failed to be saved', async () => {
+    const s = await machine()
+    await s.mark({ nativeSessionId: 'n1', pendingApprovals: ['a1'] })
+    const at = new Date(s.clock.now()).toISOString()
+    await s.spool.append('s1', {
+      kind: 'turn_end',
+      body: { reason: 'completed' },
+      turnId: 'old',
+      at,
+    })
+    const drivers = { codex: stub(() => Promise.reject(refused('internal'))) }
+    const spool: typeof s.spool = {
+      ...s.spool,
+      append: (id, record, ...rest) =>
+        record.kind === 'turn_end'
+          ? Promise.reject(refused('storage_error'))
+          : s.spool.append(id, record, ...rest),
+    }
+    await recover({ ...s.deps, drivers, spool })
+    expect(s.runningTurns.all()).toHaveLength(1)
+    await recover({ ...s.deps, drivers })
+    expect(s.written().slice(1)).toEqual([
+      { kind: 'approval_resolved', body: { approvalId: 'a1', outcome: 'expired' } },
+      notice('internal'),
+      END,
+    ])
+    expect(s.runningTurns.all()).toEqual([])
+  })
 
   it('the mark is cleared only after the end, and one that cannot be cleared stays', async () => {
     const s = await machine()

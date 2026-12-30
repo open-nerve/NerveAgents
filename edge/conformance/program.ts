@@ -9,6 +9,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
+import { PROTOCOL_VERSION } from '@nerveagents/protocol'
 import type {
   CenterToEdge,
   Command,
@@ -17,7 +18,7 @@ import type {
   SetOptionResult,
 } from '@nerveagents/protocol'
 import { parseEdgeToCenter } from '@nerveagents/protocol/validate'
-import { WebSocketServer, type WebSocket } from 'ws'
+import { WebSocketServer, WebSocket } from 'ws'
 import { EdgeError } from '../src/errors.js'
 import type { SessionManager, SessionManagerDeps } from '../src/session/session-manager.js'
 import type { StoredResult } from '../src/store/commands.js'
@@ -52,7 +53,8 @@ export async function startProgram(bench: Bench): Promise<Program> {
   const root = dirname(bench.dir)
   const home = join(root, 'home')
   await mkdir(home)
-  await writeFile(join(home, 'credential'), randomUUID(), { mode: 0o600 })
+  const credential = randomUUID()
+  await writeFile(join(home, 'credential'), credential, { mode: 0o600 })
   const server = createServer()
   const center = new WebSocketServer({ server })
 
@@ -66,9 +68,8 @@ export async function startProgram(bench: Bench): Promise<Program> {
   }
 
   let deps: Parameters<Program['manager']>[0] | undefined
+  /** 唯一通过握手，可以收发消息的连接 */
   let line: WebSocket | undefined
-  /** 握过手了，可以发指令 */
-  let isConnected = false
   let child: ChildProcess
   let lastSeq = 0
   let commands = 0
@@ -94,7 +95,6 @@ export async function startProgram(bench: Bench): Promise<Program> {
         say({ type: 'hello_ok', serverVersion: m.edgeVersion })
         say({ type: 'commands_pending', commandIds: waiting })
         for (const sessionId of watched) say({ type: 'watch', sessionId, on: true })
-        isConnected = true
         return
       }
       case 'commands_state':
@@ -125,12 +125,8 @@ export async function startProgram(bench: Bench): Promise<Program> {
   }
 
   center.on('connection', (socket) => {
-    line = socket
-    isConnected = false
     socket.on('close', () => {
-      if (line !== socket) return
-      line = undefined
-      isConnected = false
+      if (line === socket) line = undefined
     })
     // 一条做完才做下一条
     let queue = Promise.resolve()
@@ -138,9 +134,29 @@ export async function startProgram(bench: Bench): Promise<Program> {
     socket.on('message', (data) => {
       queue = queue
         .then(() => {
-          if (line === socket) return receive(parseEdgeToCenter((data as Buffer).toString()))
+          if (socket.readyState !== WebSocket.OPEN) return
+          const message = parseEdgeToCenter((data as Buffer).toString())
+          if (line !== socket) {
+            // 只监听本机也可能有无关连接。握手通过之前，不能顶掉原连接或交进记录。
+            if (
+              message.type !== 'hello' ||
+              message.machineId !== MACHINE ||
+              message.credential !== credential ||
+              message.protocolVersion !== PROTOCOL_VERSION
+            )
+              return socket.terminate()
+            line?.terminate()
+            line = socket
+          } else if (message.type === 'hello') {
+            isValid = false
+            return socket.terminate()
+          }
+          return receive(message)
         })
-        .catch(() => void (isValid = false))
+        .catch(() => {
+          if (line === socket) isValid = false
+          socket.terminate()
+        })
     })
   })
 
@@ -190,7 +206,7 @@ export async function startProgram(bench: Bench): Promise<Program> {
     params: Extract<Command, { kind: K }>['params'],
   ): Promise<StoredResult['result']> {
     const commandId = `c${++commands}`
-    await bench.until('the program is connected', COMMAND_MS, () => isConnected || undefined)
+    await bench.until('the program is connected', COMMAND_MS, () => line)
     results.set(commandId, undefined)
     say({ type: 'command', commandId, kind, params } as Command)
     const { ok, error, result } = await bench.until('a command has a result', COMMAND_MS, () =>
@@ -230,7 +246,8 @@ export async function startProgram(bench: Bench): Promise<Program> {
     async restart() {
       await ended('SIGKILL')
       expect(!stopped && child.signalCode === 'SIGKILL', 'the program was killed before restarting')
-      isConnected = false
+      line?.terminate()
+      line = undefined
       await start()
     },
     isMarked: (sessionId) =>

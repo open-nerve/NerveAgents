@@ -25,6 +25,40 @@ id=$(sql postgres "SELECT replace(gen_random_uuid()::text, '-', '')") ||
 [[ $id =~ ^[a-f0-9]{32}$ ]] || fail 'Unexpected PostgreSQL response. Check the deployment.'
 stage=na_restore_$id
 previous=na_before_$id
+discard=na_discard_$id
+stage_oid="SELECT oid FROM pg_database WHERE datname='$stage' AND datdba=current_user::regrole"
+
+# 只交接或清理本次新建的临时库。改名已经锁住该库，在同一事务内查编号和所有者。
+stage_guard() {
+    echo "DO \$\$ BEGIN
+        IF NOT EXISTS (SELECT FROM pg_database WHERE datname='$1' AND oid=$oid AND datdba=current_user::regrole) THEN
+            RAISE EXCEPTION 'temporary database changed';
+        END IF;
+    END \$\$;"
+}
+discard_stage() {
+    # DROP DATABASE 不能放进事务。先改成专用清理名并禁止连接，任一步失败都保留现场。
+    pg psql -X -qAt -U na -d postgres -v ON_ERROR_STOP=1 \
+        -c "BEGIN; SET lock_timeout='10s';
+            ALTER DATABASE $stage RENAME TO $discard;
+            ALTER DATABASE $discard ALLOW_CONNECTIONS false;
+            $(stage_guard "$discard") COMMIT;" \
+        -c "DROP DATABASE $discard;" >/dev/null
+}
+
+# 备份导入可能很久。同名空库也不能替代操作者确认过的原库。
+target_id() {
+    local target
+    target=$(sql postgres "SELECT oid FROM pg_database WHERE datname='na'") || return 1
+    if [[ -n $target ]]; then
+        [[ $target =~ ^[0-9]+$ ]] && safe_target || return 1
+    fi
+    printf '%s' "$target"
+}
+unchanged() {
+    local current
+    current=$(target_id) && [[ $current == "$existing" ]]
+}
 phase=verify
 created=false
 resume=false
@@ -54,17 +88,21 @@ cleanup() {
     if [[ $phase == verify || $phase == original ]]; then
         if $created; then
             # 查库名后仍可能有延迟提交。只有成功删除临时库，才能确认它没有换成 na。
-            if ! pg env PGOPTIONS='-c lock_timeout=10s' dropdb -U na "$stage" >/dev/null; then
+            if ! discard_stage; then
                 if [[ $phase == original ]]; then
                     phase=unknown
-                    say "Cannot confirm removal of $stage. Do not start the server before checking na, $stage and $previous in PostgreSQL."
+                    say "Cannot confirm removal of $stage. Do not start the server before checking na, $stage, $discard and $previous in PostgreSQL."
                 else
-                    say "Cannot confirm removal of temporary database $stage. Check it before retrying."
+                    say "Cannot confirm removal of temporary database $stage. Check $stage and $discard before retrying."
                 fi
             fi
         fi
         if [[ $phase == original ]] && $resume; then
-            start_server || say 'Cannot restart the original server. Check Compose logs before starting server.'
+            if unchanged; then
+                start_server || say 'Cannot restart the original server. Check Compose logs before starting server.'
+            else
+                say 'Cannot verify the original database. Do not start the server before checking na.'
+            fi
         fi
     elif [[ $phase == switched ]]; then
         # 新库可能已经收到写入。不能假装回退成功，也不能删除新库。
@@ -82,25 +120,31 @@ pg mkdir -m 700 "$lock" ||
     fail 'Cannot lock this deployment. Check PostgreSQL and any running restore before retrying.'
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
-existing=$(sql postgres "SELECT datname FROM pg_database WHERE datname='na'") ||
-    fail 'Cannot inspect the original database. Check PostgreSQL.'
-if [[ -z $existing ]]; then
-    previous=
-else
-    safe_target || fail 'Cannot verify that na is empty or belongs to NerveAgents. Nothing was switched. Check the selected deployment.'
-fi
+existing=$(target_id) ||
+    fail 'Cannot verify that na is empty or belongs to NerveAgents. Nothing was switched. Check the selected deployment.'
+if [[ -z $existing ]]; then previous=; fi
 
-pg createdb -U na -T template0 "$stage" ||
-    fail 'Cannot create the temporary database. Check PostgreSQL permissions and disk space.'
+# 创建和取编号在同一连接完成。答复不全时不能凭库名猜测应清理哪一座。
+oid=$(pg psql -X -qAt -U na -d postgres -v ON_ERROR_STOP=1 \
+    -c "CREATE DATABASE $stage TEMPLATE template0" -c "$stage_oid") &&
+    [[ $oid =~ ^[0-9]+$ ]] ||
+    fail "Cannot create or identify the temporary database. Check $stage, PostgreSQL permissions and disk space."
 created=true
 
-if ! { gzip -dc <"$backup" | pg pg_restore -U na -d "$stage" --single-transaction --exit-on-error --no-owner --no-privileges; } >/dev/null 2>&1; then
+# 用实际写入的连接先核对编号。连接期间 PostgreSQL 禁止改名，导入中断也不会提交半份数据。
+restore_sql() {
+    echo 'BEGIN;'
+    stage_guard "$stage"
+    gzip -dc <"$backup" | pg pg_restore --file=- --exit-on-error --no-owner --no-privileges || return 1
+    echo 'COMMIT;'
+}
+if ! { restore_sql | pg psql -X -qAt -U na -d "$stage" -v ON_ERROR_STOP=1; } >/dev/null 2>&1; then
     fail 'Restore validation failed. The active database is unchanged. Check the backup, PostgreSQL and free space.'
 fi
 complete_database "$stage" ||
     fail 'Not a complete and compatible NerveAgents backup. The active database is unchanged. Check the backup and server release.'
-oid=$(sql postgres "SELECT oid FROM pg_database WHERE datname='$stage'") &&
-    [[ $oid =~ ^[0-9]+$ ]] || fail 'Cannot identify the restored database. Check PostgreSQL.'
+restored=$(sql postgres "$stage_oid") && [[ $restored == "$oid" ]] ||
+    fail 'Cannot verify the restored database. Nothing was switched. Check PostgreSQL.'
 
 services=$(compose ps -a --format '{{.Service}} {{.State}}') ||
     fail 'Cannot determine whether the server is running. Check Compose before retrying.'
@@ -112,6 +156,7 @@ while read -r service state; do
         *) fail 'Cannot safely stop the server. Check its state in Compose before retrying.' ;;
     esac
 done <<< "$services"
+unchanged || fail 'Cannot verify the original database after importing the backup. Nothing was switched. Check na before retrying.'
 phase=original
 if $resume; then
     compose stop server >/dev/null ||
@@ -124,10 +169,16 @@ fi
 # 改名在同一个事务里。其他客户端仍在写入时，PostgreSQL 拒绝改名，不断开别人的连接。
 retain=
 if [[ -n $previous ]]; then
-    retain="ALTER DATABASE na RENAME TO $previous; ALTER DATABASE $previous ALLOW_CONNECTIONS false;"
+    # 目标库到这里仍可能被同名替换。在改名事务内核对原库编号，不符就整笔回滚。
+    retain="ALTER DATABASE na RENAME TO $previous; ALTER DATABASE $previous ALLOW_CONNECTIONS false;
+        DO \$\$ BEGIN
+            IF NOT EXISTS (SELECT FROM pg_database WHERE datname='$previous' AND oid=$existing) THEN
+                RAISE EXCEPTION 'original database changed';
+            END IF;
+        END \$\$;"
 fi
 phase=switching
-sql postgres "BEGIN; $retain ALTER DATABASE $stage RENAME TO na; COMMIT;" >/dev/null ||
+sql postgres "BEGIN; $retain ALTER DATABASE $stage RENAME TO na; $(stage_guard na) COMMIT;" >/dev/null ||
     fail 'Database switch was not confirmed. Check PostgreSQL and other connections to na.'
 phase=switched
 if $resume; then

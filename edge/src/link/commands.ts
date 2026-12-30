@@ -153,7 +153,7 @@ export function createCommandHandler(deps: {
   async function carryOut(mine: Active): Promise<void> {
     let result: StoredResult
     try {
-      const value = await perform(mine.command)
+      const value = await perform(mine)
       result = { ok: true, ...(value && { result: { ...value } }) }
     } catch (error) {
       result = failureOf(error)
@@ -166,14 +166,21 @@ export function createCommandHandler(deps: {
   }
 
   /** 一调用就要交给会话管理，次序才对：前面不能有 await */
-  function perform(command: Command): Promise<object | void> {
+  function perform(mine: Active): Promise<object | void> {
+    const { command } = mine
     switch (command.kind) {
       case 'check_dir':
         return checkDir(command.params.path)
       case 'list_options':
         return listOptions(command.params)
       case 'prompt':
-        return sessions.prompt(command.params)
+        if (command.params.nativeSessionId !== null) return sessions.prompt(command.params)
+        // 这是唯一带回原生编号的指令。结果还没存好也没收到确认之前，标记是唯一的副本。
+        return sessions.prompt(command.params, (clear) => {
+          if (active.get(command.commandId) !== mine) return false
+          mine.settled = clear
+          return true
+        })
       case 'set_option':
         return sessions.setOption(command.params)
       case 'cancel':
@@ -216,7 +223,8 @@ export function createCommandHandler(deps: {
     }
     if (active.get(commandId) !== mine) return
     active.delete(commandId)
-    if (mine.settled) await mine.settled()
+    // 标记清不掉也要照常发结果，重启时还会检查它
+    if (mine.settled) track(mine.settled())
   }
 
   // ---- 删除了的会话 ----
@@ -289,23 +297,29 @@ export function createCommandHandler(deps: {
         else if (state) seen.push({ commandId, ...state })
         else unseen.push(commandId)
       }
-      const replies = toStates(orderOptions(seen, store.optionOrder), running, unseen)
+      // 中心只问最早的一批。没问到的选项若比这批里的更早生效，必须一起排，
+      // 否则在对账之后补发它，会用旧的权限等选项覆盖新的。
+      const order = store.optionOrder
+      const latest = seen.reduce((n, one) => Math.max(n, order.get(one.commandId) ?? 0), 0)
+      const others: SeenCommand[] = []
+      const include = (commandId: string, result: StoredResult) => {
+        if (asked.has(commandId)) return
+        const destination = (order.get(commandId) ?? Infinity) < latest ? seen : others
+        destination.push({ commandId, ...result })
+      }
+      for (const { commandId, result } of store.unacked()) include(commandId, result)
+      const changing = new Set<string>()
+      for (const [commandId, { result, command }] of active) {
+        if (result) include(commandId, result)
+        else if (command?.kind === 'set_option') changing.add(command.params.sessionId)
+      }
+      const replies = toStates(orderOptions(seen, order), running, unseen)
       // 发送时就可能断线，不能在 offline 之后又把它改回 true
       answered = true
       for (const m of replies) uplink.send(m)
       if (!answered) return
-      // 没有问到的，中心可能早就有了，只是我们没收到确认。再发一次才等得到
-      const others: SeenCommand[] = []
-      for (const { commandId, result } of store.unacked()) {
-        if (!asked.has(commandId)) others.push({ commandId, ...result })
-      }
-      const changing = new Set<string>()
-      for (const [commandId, { result, command }] of active) {
-        if (result && !asked.has(commandId)) others.push({ commandId, ...result })
-        if (!result && command?.kind === 'set_option') changing.add(command.params.sessionId)
-      }
-      for (const { commandId, ...result } of orderOptions(others, store.optionOrder))
-        say(commandId, result)
+      // 其余没问到的单独补发，拿到确认后本机才清得掉
+      for (const { commandId, ...result } of orderOptions(others, order)) say(commandId, result)
       uplink.reportInfo(changing)
     },
 
@@ -358,6 +372,7 @@ export function createCommandHandler(deps: {
         const unsaved = [...active.values()]
         unsaved.forEach((mine) => mine.stopRetry())
         await Promise.all(unsaved.map((mine) => keep(mine, mine.result!)))
+        await Promise.all(busy)
       })()
       return stopping
     },

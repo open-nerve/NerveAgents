@@ -1,6 +1,4 @@
-import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir } from 'node:fs/promises'
 import { setTimeout as wait } from 'node:timers/promises'
 import { ConfigError, homeDir, loadConfig } from '../config/config.js'
 import { download } from '../service/download.js'
@@ -8,7 +6,7 @@ import {
   activate,
   currentRelease,
   InstallationError,
-  markRelease,
+  installRelease,
   withMaintenance,
 } from '../service/installation.js'
 import { acquireLock, isRunning } from '../service/lock.js'
@@ -92,12 +90,12 @@ async function waitForInactive(home: string) {
   }
 }
 
-async function switchRelease(home: string, target: string) {
+async function switchRelease(home: string, expected: string, target: string) {
   await waitForInactive(home)
   const release = await acquireLock(home)
   try {
     await managed(home)
-    await activate(home, target)
+    await activate(home, expected, target)
   } finally {
     await release()
   }
@@ -125,7 +123,7 @@ async function replace(home: string, old: string, next: string, version: string,
       await waitForInactive(home)
       throw confirm()
     }
-    await switchRelease(home, next)
+    await switchRelease(home, old, next)
     await start(home, version)
   } catch {
     try {
@@ -133,7 +131,7 @@ async function replace(home: string, old: string, next: string, version: string,
       if (selected === next) {
         // 即使升级时传了 --yes，也没有确认中断新版本刚接到的回合。
         await stop(home, false, next)
-        await switchRelease(home, old)
+        await switchRelease(home, next, old)
       } else if (selected !== old || (await isRunning(home))) {
         throw confirm()
       }
@@ -155,21 +153,15 @@ async function install(home: string, yes: boolean) {
   await managed(home)
   if (!yes) await idle(home)
   const config = await loadConfig(home)
-  const temp = await mkdtemp(join(home, '.upgrade-'))
-  const next = 'releases/' + randomUUID()
-  const dir = join(home, next)
-  try {
-    await mkdir(dir, { mode: 0o700 })
-    const version = await download(config.serverUrl, temp, dir)
-    await markRelease(home, next)
-    await replace(home, old, next, version, yes)
-    await rm(join(home, old), { recursive: true, force: true })
-    return version
-  } finally {
-    // 恢复也失败时不删除 current 可能指向的目录。
-    if ((await currentRelease(home)) === old) await rm(dir, { recursive: true, force: true })
-    await rm(temp, { recursive: true, force: true })
-  }
+  return installRelease(
+    home,
+    old,
+    async (temp, dir) => {
+      await mkdir(dir, { mode: 0o700 })
+      return download(config.serverUrl, temp, dir)
+    },
+    (next, version) => replace(home, old, next, version, yes),
+  )
 }
 
 export async function upgrade(io: CliIO, yes: boolean): Promise<number> {
