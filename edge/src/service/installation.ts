@@ -19,6 +19,7 @@ import {
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { syncDir } from '../store/files.js'
 import { acquireLock, AlreadyRunningError } from './lock.js'
 
 export class InstallationError extends Error {}
@@ -176,21 +177,66 @@ async function releaseMarker(home: string, target: string) {
   return (await installationId(home)) + ' ' + target + '\n'
 }
 
-/** 以后只有本程序实际安装过的目录可以在升级成功后清理。 */
-export async function markRelease(home: string, target: string) {
-  const dir = join(home, target)
-  await chmod(dir, 0o700)
-  await writeFile(join(dir, RELEASE_MARKER), await releaseMarker(home, target), {
-    flag: 'wx',
-    mode: 0o600,
-  })
+async function selected(home: string) {
+  return (await info(join(home, 'current'))) ? currentRelease(home) : undefined
 }
 
-export async function activate(home: string, target: string) {
+// 复制、下载、检验和递归清理都可能中断。只把带完整归属标记的目录移入 releases，
+// 旧版本也先移出再清理，否则一个残留目录就能让以后的卸载一直失败。
+export async function installRelease(
+  home: string,
+  old: string | undefined,
+  stage: (temp: string, dir: string) => Promise<string | void>,
+  select: (next: string, version: string) => Promise<void>,
+) {
+  const temp = await mkdtemp(join(home, '.install-'))
+  const dir = join(temp, 'program')
+  const releases = join(home, 'releases')
+  const next = 'releases/' + randomUUID()
+  const retire = async (target: string) => {
+    await verifyRelease(home, target)
+    await rename(join(home, target), dir)
+    await syncDir(releases)
+  }
+  try {
+    const expected = await stage(temp, dir)
+    const version = await checkRelease(dir, expected ?? undefined)
+    await chmod(dir, 0o700)
+    await writeFile(join(dir, RELEASE_MARKER), await releaseMarker(home, next), {
+      flag: 'wx',
+      mode: 0o600,
+      flush: true,
+    })
+    await syncDir(dir)
+    await ownDir(releases)
+    if ((await selected(home)) !== old || (await info(join(home, next)))) throw unsafe()
+    await rename(dir, join(home, next))
+    await syncDir(releases)
+    try {
+      await select(next, version)
+    } catch (error) {
+      // 回退未确认时保留两个版本，不能删除 current 仍可能指向的程序。
+      if ((await selected(home)) === old) await retire(next)
+      throw error
+    }
+    if ((await currentRelease(home)) !== next) throw unsafe()
+    if (old) await retire(old)
+    return version
+  } finally {
+    await rm(temp, { recursive: true, force: true })
+  }
+}
+
+export async function activate(home: string, expected: string | undefined, target: string) {
+  await ownDir(join(home, 'releases'))
+  await verifyRelease(home, target)
   const swap = join(home, '.current-' + randomUUID())
   try {
     await symlink(target, swap)
+    // 停机和回退都可能等待很久，替换链接前要再确认仍然是原来的版本。
+    if ((await selected(home)) !== expected) throw unsafe()
     await rename(swap, join(home, 'current'))
+    await syncDir(home)
   } finally {
     await rm(swap, { force: true })
   }
@@ -198,11 +244,11 @@ export async function activate(home: string, target: string) {
 
 async function regularFile(path: string) {
   const file = await info(path)
-  if (!file?.isFile() || file.nlink !== 1)
+  if (!file?.isFile() || file.nlink !== 1 || file.size === 0)
     throw new InstallationError('The package is missing a regular program file. Download it again.')
 }
 
-export async function checkRelease(dir: string, expected?: string) {
+async function checkRelease(dir: string, expected?: string) {
   const entry = join(dir, 'dist', 'cli.js')
   const release = join(dir, 'RELEASE')
   const manifest = join(dir, 'package.json')
@@ -211,7 +257,13 @@ export async function checkRelease(dir: string, expected?: string) {
     if (!(await info(path))?.isDirectory()) throw unsafe()
     await chmod(path, 0o700)
   }
-  for (const path of [release, manifest, entry, join(dir, 'dist', 'checkdir-child.js')])
+  for (const path of [
+    release,
+    manifest,
+    entry,
+    join(dir, 'dist', 'checkdir-child.js'),
+    join(dir, 'node_modules', '@agentclientprotocol', 'codex-acp', 'dist', 'index.js'),
+  ])
     await regularFile(path)
   const version = (await readFile(release, 'utf8')).trim()
   const pkg: unknown = JSON.parse(await readFile(manifest, 'utf8'))
@@ -236,6 +288,7 @@ export async function checkRelease(dir: string, expected?: string) {
   const match = /^([0-9.]+) \(protocol [0-9]+\)$/.exec(stdout.trim())
   if (match?.[1] !== version)
     throw new InstallationError('The executable and the release have different versions.')
+  return version
 }
 
 export async function installInitial(home: string, source: string): Promise<void> {
@@ -246,30 +299,28 @@ export async function installInitial(home: string, source: string): Promise<void
     const bin = join(home, 'bin', 'nerveagents-edge')
     const command = await info(bin)
     if (command && (!command.isSymbolicLink() || (await readlink(bin)) !== BIN)) throw unsafe()
-    const old = (await info(join(home, 'current'))) ? await currentRelease(home) : undefined
-    const next = 'releases/' + randomUUID()
-    const dest = join(home, next)
-    try {
-      await cp(source, dest, {
-        recursive: true,
-        force: false,
-        errorOnExist: true,
-        filter: async (path) => {
-          if (path === join(source, RELEASE_MARKER)) return false
-          const file = await lstat(path)
-          if (!file.isDirectory() && !(file.isFile() && file.nlink === 1)) throw unsafe()
-          return true
-        },
-      })
-      await checkRelease(dest)
-      await markRelease(home, next)
-      if (!command) await symlink(BIN, bin)
-      await activate(home, next)
-    } catch (error) {
-      await rm(dest, { recursive: true, force: true })
-      throw error
-    }
-    if (old) await rm(join(home, old), { recursive: true, force: true })
+    const old = await selected(home)
+    await installRelease(
+      home,
+      old,
+      async (_, dest) => {
+        await cp(source, dest, {
+          recursive: true,
+          force: false,
+          errorOnExist: true,
+          filter: async (path) => {
+            if (path === join(source, RELEASE_MARKER)) return false
+            const file = await lstat(path)
+            if (!file.isDirectory() && !(file.isFile() && file.nlink === 1)) throw unsafe()
+            return true
+          },
+        })
+      },
+      async (next) => {
+        if (!command) await symlink(BIN, bin)
+        await activate(home, old, next)
+      },
+    )
   } catch (error) {
     if (error instanceof InstallationError) throw error
     throw new InstallationError(

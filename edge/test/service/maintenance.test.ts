@@ -6,6 +6,7 @@ import {
   link,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   readlink,
   realpath,
@@ -28,6 +29,7 @@ import {
 } from '../../src/service/installation.js'
 import { unitMarker, unitPath, UNIT } from '../../src/service/systemd.js'
 import * as systemd from '../../src/service/systemd.js'
+import * as storage from '../../src/store/files.js'
 import { acquireLock, isRunning } from '../../src/service/lock.js'
 
 const { stop, status } = vi.hoisted(() => ({ stop: vi.fn(), status: vi.fn() }))
@@ -51,7 +53,9 @@ const calls = async () => (await commands()).filter((x) => !x.startsWith('show '
 
 async function makePackage(dir: string, v: string) {
   await mkdir(join(dir, 'dist'), { recursive: true })
-  await mkdir(join(dir, 'node_modules'), { recursive: true })
+  const adapter = join(dir, 'node_modules', '@agentclientprotocol', 'codex-acp', 'dist')
+  await mkdir(adapter, { recursive: true })
+  await writeFile(join(adapter, 'index.js'), 'export {}\n')
   await writeFile(
     join(dir, 'package.json'),
     JSON.stringify({ name: '@nerveagents/edge', type: 'module', version: v }),
@@ -199,6 +203,17 @@ describe('installation boundary', () => {
     expect((await stat(join(home, 'current', 'dist'))).mode & 0o077).toBe(0)
   })
 
+  it('shows no incomplete release if the first install is interrupted during validation', async () => {
+    await writeFile(
+      join(source, 'dist', 'cli.js'),
+      `import { readdirSync } from 'node:fs'
+       if (readdirSync(process.env.NERVEAGENTS_HOME + '/releases').length) process.exit(1)
+       console.log("0.1.0 (protocol 1)")`,
+    )
+    await installInitial(home, source)
+    expect(await version()).toBe('0.1.0')
+    expect(await uninstall(io)).toBe(0)
+  })
   it('can retry an interrupted first install without depending on the source directory', async () => {
     await installInitial(home, source)
     expect((await stat(home)).mode & 0o077).toBe(0)
@@ -500,6 +515,86 @@ describe('upgrade', () => {
       await installed()
       await serve(undefined, reason)
       expect(await upgrade(io, true)).not.toBe(0)
+      expect(await version()).toBe('0.1.0')
+      expect(await calls()).toEqual([])
+    },
+  )
+  it.each([
+    ['switch', 'file'],
+    ['switch', 'link'],
+    ['rollback', 'file'],
+    ['rollback', 'link'],
+  ])('does not overwrite current replaced before %s with a foreign %s', async (when, kind) => {
+    await installed()
+    await serve()
+    const path = join(home, 'current')
+    let calls = 0
+    if (when === 'rollback') {
+      status.mockResolvedValueOnce({ runningTurns: 0 }).mockResolvedValueOnce({ version: 'wrong' })
+    }
+    stop.mockImplementation(async () => {
+      vi.stubEnv('ACTIVE_STATE', 'inactive')
+      if (++calls === (when === 'switch' ? 1 : 2)) {
+        await rm(path)
+        if (kind === 'file') await writeFile(path, 'keep')
+        else await symlink(other, path)
+      }
+      return 'stopped'
+    })
+    expect(await upgrade(io, false)).toBe(2)
+    if (kind === 'file') expect(await readFile(path, 'utf8')).toBe('keep')
+    else expect(await current()).toBe(other)
+  })
+  it('syncs the selected program on install, switch and rollback', async () => {
+    const sync = storage.syncDir
+    const versions: string[] = []
+    vi.spyOn(storage, 'syncDir').mockImplementation(async (path) => {
+      if (path === home) versions.push(await version())
+      await sync(path)
+    })
+    await installed()
+    await serve()
+    status.mockResolvedValueOnce({ runningTurns: 0 }).mockResolvedValueOnce({ version: 'wrong' })
+    expect(await upgrade(io, false)).toBe(2)
+    expect(versions).toEqual(['0.1.0', '0.2.0', '0.1.0'])
+  })
+  it('exposes only the old release if a download is interrupted', async () => {
+    await installed()
+    const before = await readdir(join(home, 'releases'))
+    let during: string[] | undefined
+    vi.stubGlobal('fetch', async () => {
+      during = await readdir(join(home, 'releases'))
+      throw Error('disconnected')
+    })
+    expect(await upgrade(io, false)).toBe(2)
+    expect(during).toEqual(before)
+    expect(await calls()).toEqual([])
+    expect(await uninstall(io)).toBe(0)
+  })
+  it.each(['before shutdown', 'after restart'])(
+    'preserves a foreign program substituted %s',
+    async (when) => {
+      await installed()
+      await serve()
+      const old = join(home, await current())
+      status.mockImplementationOnce(async () => {
+        const v = await version()
+        await rename(old, join(root, 'original'))
+        await mkdir(old, { mode: 0o700 })
+        await writeFile(join(old, 'foreign'), 'keep')
+        return { version: v, runningTurns: 0 }
+      })
+      expect(await upgrade(io, when === 'after restart')).toBe(2)
+      expect(await readFile(join(old, 'foreign'), 'utf8')).toBe('keep')
+      if (when === 'before shutdown') expect(stop).not.toHaveBeenCalled()
+    },
+  )
+  it.each(['dist/checkdir-child.js', 'node_modules/@agentclientprotocol/codex-acp/dist/index.js'])(
+    'rejects an empty %s before stopping',
+    async (file) => {
+      await installed()
+      await serve((dir) => writeFile(join(dir, file), ''))
+      expect(await upgrade(io, true)).toBe(2)
       expect(await version()).toBe('0.1.0')
       expect(await calls()).toEqual([])
     },
