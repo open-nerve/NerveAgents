@@ -70,9 +70,9 @@ describe('live events', { timeout: 30_000 }, () => {
       { kind: 'message_delta', messageId: 'm2', offset: 0, text: 'half a ' },
       {
         kind: 'activity',
-        toolCallId: 'c1',
-        toolKind: 'execute',
-        title: 'c1',
+        toolCallId: 'turn',
+        toolKind: 'other',
+        title: '',
         status: 'in_progress',
       },
       { kind: 'usage', used: 10, size: 100 },
@@ -397,4 +397,39 @@ describe('stopping', { timeout: 60_000 }, () => {
     expect(s.marks.all()).toEqual([])
     expect(await adapterPid(s.f)).toBeGreaterThan(0)
   })
+})
+
+it('并行调用仅有整体状态，快照、旧回合待发记录和日志均无工具细节', async () => {
+  const s = await start({
+    turns: [
+      [
+        tool('first_MARK', {
+          titles: ['TITLE_MARK', 'CHANGE_MARK'],
+          wire: { rawInput: { command: 'COMMAND_MARK' }, rawOutput: 'OUTPUT_MARK' },
+        }),
+        tool('second_MARK'),
+        tool('first_MARK', { titles: [], status: 'completed' }),
+        title('checkpoint'),
+        gateOn('finish'),
+        tool('second_MARK', { titles: [], status: 'completed' }),
+      ],
+    ],
+  })
+  s.manager.setWatching('s1', true)
+  await s.prompt()
+  await seen(s, 'checkpoint')
+  s.manager.setWatching('s1', true)
+  await touch(s, 'finish')
+  await s.ended()
+  expect(s.live.map(({ event }) => event)).toEqual(
+    ['in_progress', 'in_progress', 'completed'].map((status) => ({
+      kind: 'activity',
+      title: '',
+      toolKind: 'other',
+      toolCallId: 'turn',
+      status,
+    })),
+  )
+  expect(s.records().map((r) => r.kind)).toEqual(['turn_end'])
+  expect(JSON.stringify([s.live, s.records(), s.logs])).not.toContain('_MARK')
 })

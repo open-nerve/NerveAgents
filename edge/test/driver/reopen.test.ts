@@ -1,3 +1,4 @@
+import { Replay } from '../../src/driver/acp/reopen.js'
 import { readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -30,7 +31,14 @@ const toolStep: Step = {
 }
 const title: Step = { do: 'title', title: 'A title' }
 const usageStep: Step = { do: 'usage', used: 10, size: 100 }
-const activity = { type: 'activity', toolCallId: 't1', toolKind: 'execute' }
+const activity = (status: string) =>
+  expect.objectContaining({
+    type: 'activity',
+    first: true,
+    replayed: true,
+    ref: expect.objectContaining({ itemId: 't1' }),
+    summary: expect.objectContaining({ status }),
+  })
 
 /** 跑一个回合就关掉，返回实时收到的事件和会话编号 */
 async function once(scenario: Scenario) {
@@ -92,7 +100,7 @@ describe('reopening with the history', { timeout: 30_000 }, () => {
       started('go'),
       { type: 'message_delta', messageId: 'm1', text: 'I will look.', ...mark },
       { type: 'message_done', messageId: 'm1', ...mark },
-      { ...activity, title: 'ls', status: 'completed', ...mark },
+      activity('succeeded'),
       { type: 'message_delta', messageId: 'm2', text: 'Done.', ...mark },
       { type: 'message_done', messageId: 'm2', ...mark },
     ])
@@ -122,7 +130,7 @@ describe('reopening with the history', { timeout: 30_000 }, () => {
       started('go'),
       expect.objectContaining({ messageId: 'm1' }),
       expect.objectContaining({ type: 'message_done', messageId: 'm1' }),
-      { ...activity, title: 'ls', status: 'failed', replayed: true },
+      activity('unknown'),
     ])
   })
 
@@ -149,9 +157,9 @@ describe('reopening with the history', { timeout: 30_000 }, () => {
     const { f, nativeSessionId } = await once({ turns: [[toolStep]] })
     const late = { sessionUpdate: 'tool_call_update', toolCallId: 't1', title: 'ls -a' }
     await rewrite(f, nativeSessionId, (history) => [...history, late])
-    expect((await replayed(f, nativeSessionId)).filter((e) => e.type === 'activity')).toEqual([
-      { ...activity, title: 'ls -a', status: 'completed', replayed: true },
-    ])
+    const replay = await replayed(f, nativeSessionId)
+    expect(replay.filter((e) => e.type === 'activity')).toEqual([activity('succeeded')])
+    expect(JSON.stringify(replay)).not.toContain('ls -a')
   })
 
   it('delivers a title from the middle of the replay in place, unmarked', async () => {
@@ -192,8 +200,10 @@ describe('reopening with the history', { timeout: 30_000 }, () => {
   it('keeps tool calls of different turns apart, also with the same id', async () => {
     const { f, nativeSessionId } = await twice([toolStep])
     const events = await replayed(f, nativeSessionId)
-    const done = { ...activity, title: 'ls', status: 'completed', replayed: true }
+    const done = activity('succeeded')
     expect(events).toEqual([started('one'), done, started('two'), done])
+    const rows = events.filter((e) => e.type === 'activity')
+    expect(rows[0]!.callKey).not.toBe(rows[1]!.callKey)
   })
 
   const userChunk = (text: string, messageId?: string): Update => ({
@@ -378,4 +388,28 @@ describe('a session that is open somewhere else', { timeout: 30_000 }, () => {
     const driver = driverOf(f, {}, { adapterCommand: [process.execPath, '-e', refuse] })
     await expect(driver.open({ cwd: f.dir })).rejects.toMatchObject({ code: 'internal' })
   })
+})
+
+it('按调用键保留同一条用户消息后的两个阶段', () => {
+  const replay = new Replay()
+  replay.userChunk({ content: { type: 'text', text: 'run' } })
+  const itemId = 'repeat'
+  for (const callKey of ['plan', 'build']) {
+    replay.add({
+      type: 'activity',
+      first: true,
+      executionId: 'turn',
+      callKey,
+      summary: { action: 'read_file', status: 'succeeded', runtime: 'unknown', history: 'unknown' },
+      ref: {
+        driver: 'codex',
+        format: 1,
+        bindingVersion: 1,
+        scopeId: callKey,
+        itemId,
+        state: 'pending',
+      },
+    })
+  }
+  expect(replay.finish().filter((e) => e.type === 'activity')).toHaveLength(2)
 })

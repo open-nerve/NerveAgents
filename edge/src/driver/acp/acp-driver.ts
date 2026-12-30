@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { methods, RequestError } from '@agentclientprotocol/sdk'
 import type { ChosenOptions, OptionId, SessionOptions } from '@nerveagents/protocol'
 import { EdgeError } from '../../errors.js'
@@ -15,7 +16,7 @@ import { agentText, cliExit, isRecord, Translator, type TurnResult } from './tra
 
 const INVALID_PARAMS = -32602
 export const RESPONSE_TIMEOUT_MS = 60_000
-/** 回合之外来的这些是迟到的，丢掉，免得混进下一个回合 */
+/** 回合之外只有能按原身份核实的迟到结果可以补回 */
 const TURN_ONLY = new Set<unknown>(['agent_message_chunk', 'tool_call', 'tool_call_update'])
 
 type PendingApproval = {
@@ -30,11 +31,12 @@ class AcpSession implements DriverSession {
   nativeSessionId = ''
   readonly events = new AsyncQueue<DriverEvent>()
 
-  private readonly translator = new Translator()
+  private readonly translator: Translator
   private current: AgentOptions = parseOptions(undefined)
   private readonly approvals = new Map<string, PendingApproval>()
   private approvalCount = 0
   private turn: Turn | undefined
+  private finishing: Promise<void> | undefined
   private hadToolCalls = false
   private replay: Replay | undefined
   private losing: Promise<void> | undefined
@@ -51,8 +53,11 @@ class AcpSession implements DriverSession {
     private readonly responseMs: number,
     private readonly log: Logger | undefined,
   ) {
+    this.translator = new Translator(cwd, (event) => this.emit([event]))
     this.connection = new AdapterConnection(profile, cwd, {
-      update: (update) => this.receive(update),
+      update: (sessionId, update) => {
+        if (this.nativeSessionId && sessionId === this.nativeSessionId) this.receive(update)
+      },
       permission: (params, signal) => this.askPermission(params, signal),
     })
   }
@@ -94,7 +99,10 @@ class AcpSession implements DriverSession {
       return
     }
     this.nativeSessionId = sessionId
-    if (history) this.replay = new Replay()
+    if (history) {
+      this.replay = new Replay()
+      this.beginTools(true)
+    }
     const configOptions = await reopenSession(agent, { sessionId, cwd, history })
     this.current = parseOptions(configOptions)
     if (!this.replay) return
@@ -105,11 +113,21 @@ class AcpSession implements DriverSession {
     this.emit(replay.finish())
   }
 
+  private beginTools(replayed = false) {
+    this.translator.begin({
+      threadId: this.nativeSessionId,
+      executionId: randomUUID(),
+      scopeId: randomUUID(),
+      ...(replayed && { replayed: true }),
+    })
+  }
+
   prompt(text: string): void {
     if (this.lost.signal.aborted || this.closing) {
       throw new EdgeError('adapter_exited', 'the adapter is gone')
     }
     if (this.turn) throw new EdgeError('turn_in_progress', 'a turn is running')
+    this.beginTools()
     this.turn = { cancelled: false, toolCalls: new Set(), before: this.beforeTurn() }
     this.connection.agent
       .request(methods.agent.session.prompt, {
@@ -141,7 +159,8 @@ class AcpSession implements DriverSession {
   }
 
   cancel(): void {
-    if (!this.turn || this.lost.signal.aborted || this.closing) return
+    if (!this.turn || this.finishing || this.lost.signal.aborted || this.closing) return
+    if (!this.approvals.size) this.translator.cancelling()
     this.turn.cancelled = true
     // 发不出去说明连接断了，由 adapterLost 处理
     this.connection.agent
@@ -258,7 +277,9 @@ class AcpSession implements DriverSession {
     await this.losing
     await this.connection.answersSent()
     await this.connection.close()
+    await this.finishing
     await this.endCommands(turn)
+    this.emit(this.translator.finishTools())
     this.events.end()
   }
 
@@ -272,10 +293,14 @@ class AcpSession implements DriverSession {
     // 重放里的用户消息：上一个回合到头了，新的开始
     if (this.replay && isRecord(update) && kind === 'user_message_chunk') {
       this.emit(this.translator.boundary())
+      this.beginTools(true)
       this.replay.userChunk(update)
       return
     }
-    if (!this.turn && !this.replay && TURN_ONLY.has(kind)) return
+    if ((!this.turn || this.finishing) && !this.replay && TURN_ONLY.has(kind)) {
+      if (isRecord(update) && kind === 'tool_call_update') this.emit(this.translator.late(update))
+      return
+    }
     // 只看开始的这一条：后面的更新可能是之前的回合特意留在后台的
     if (kind === 'tool_call' && isRecord(update)) this.noteToolCall(update)
     // 只收到更新也可能有留下的服务，下一回合开始前要记下进程号。
@@ -304,8 +329,10 @@ class AcpSession implements DriverSession {
     // 连接也可能是单方面断的（比如一条消息超过 32 MiB），这时进程还在
     const reason = await this.connection.stopProcess()
     // 剩下的话里可能有回合的应答，到这里还没有的才是没结束
+    await this.finishing
     await this.endCommands(this.turn)
     const message = cliGone ?? `adapter exited (${reason})`
+    this.emit(this.translator.finishTools())
     this.emit([{ type: 'error', code: 'adapter_exited', message }])
     this.events.end()
   }
@@ -328,27 +355,42 @@ class AcpSession implements DriverSession {
   }
 
   private finishTurn(result: TurnResult): void {
+    // 请求已应答，等待异步路径核实时仍要拒绝新调用、审批和文字。
+    this.finishing = this.flushTurn(result)
+  }
+
+  private async flushTurn(result: TurnResult): Promise<void> {
+    this.withdrawAll()
+    await this.translator.targetsChecked()
     const events = this.translator.turnEnd(result)
     // 关闭的时候回合正好做完了：还在跑的是特意留在后台的
     const completed = events.some((e) => e.type === 'turn_end' && e.reason === 'completed')
     if (completed) this.turn?.toolCalls.clear()
     this.turn = undefined
-    this.withdrawAll()
+    this.finishing = undefined
     this.emit(events)
   }
 
   private askPermission(params: unknown, signal: AbortSignal): Promise<PermissionResponse> {
     // 回合之外或者取消之后来的审批没人能回答
-    if (!this.turn || this.turn.cancelled || this.lost.signal.aborted || this.closing) {
+    if (
+      !this.turn ||
+      this.finishing ||
+      this.turn.cancelled ||
+      this.lost.signal.aborted ||
+      this.closing
+    ) {
       return Promise.resolve(CANCELLED)
     }
-    if (isRecord(params) && isRecord(params.toolCall)) this.noteToolCall(params.toolCall)
-    const { events, shown } = this.translator.approval(params)
+    if (!isRecord(params) || params.sessionId !== this.nativeSessionId)
+      return Promise.resolve(CANCELLED)
+    if (isRecord(params.toolCall)) this.noteToolCall(params.toolCall)
+    const { events, shown, ...association } = this.translator.approval(params)
     const approvalNativeId = `approval-${++this.approvalCount}`
     this.emit(events)
     this.emit([
       shown
-        ? { type: 'approval_requested', approvalNativeId, ...shown }
+        ? { type: 'approval_requested', approvalNativeId, ...shown, ...association }
         : { type: 'approval_unreadable' },
     ])
     // 看不了的也一样等着：没有选项可答，收到取消的时候回给 agent

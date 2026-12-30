@@ -6,7 +6,7 @@ import { countItems, MAX_LIST_ITEMS } from '../list-items.js'
 const MAX_BODY_BYTES = 1024 * 1024
 /** 一段文字的上限。它编码后两头的引号也算在 1 MiB 里 */
 export const MAX_TEXT_BYTES = MAX_BODY_BYTES - 2
-/** 审批里的目录、工具种类、选项文字，还有会话标题、实时内容里的工具标题的上限，同样算上引号 */
+/** 审批里的目录、工具种类、选项文字，还有会话标题的上限，同样算上引号 */
 export const MAX_LABEL_BYTES = 4096 - 2
 const MAX_FILES = 1000
 /** 审批里的 `paths` 和 `notes` 各最多这么多条：中心收的一条消息，里面的列表加起来有上限 */

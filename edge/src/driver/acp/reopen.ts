@@ -20,13 +20,15 @@ export class Replay {
     switch (event.type) {
       case 'activity': {
         this.user = undefined
-        const earlier = this.activities.get(event.toolCallId)
+        const earlier = this.activities.get(event.callKey)
         if (earlier) {
-          Object.assign(earlier, event)
+          // 仅合并驱动已核实的同一行变化，不让迟到字段覆盖位置或身份。
+          earlier.summary = event.summary
+          earlier.ref = event.ref
           return
         }
-        const activity: Activity = { ...event, replayed: true }
-        this.activities.set(event.toolCallId, activity)
+        const activity: Activity = { ...event, first: true, replayed: true }
+        this.activities.set(event.callKey, activity)
         this.events.push(activity)
         return
       }

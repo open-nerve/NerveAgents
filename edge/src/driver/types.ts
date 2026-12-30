@@ -1,5 +1,6 @@
 import type {
-  ActivityEvent,
+  ToolRef,
+  ToolSummary,
   AgentKind,
   AgentStatus,
   ApprovalDetail,
@@ -11,7 +12,17 @@ import type {
   Usage,
 } from '@nerveagents/protocol'
 
-export type ActivityStatus = ActivityEvent['status']
+/** 只有可持久化的概览与编号。执行实例跨阶段不变，重放时沿用已经核实的调用键。 */
+export type ToolActivity = {
+  type: 'activity'
+  first: boolean
+  executionId: string
+  callKey: string
+  summary: ToolSummary
+  ref: ToolRef
+  replayed?: true
+  late?: true
+}
 
 export interface AgentDriver {
   /** 见 `AgentProfile` 里的同名字段 */
@@ -56,17 +67,12 @@ export type DriverEvent =
   | { type: 'turn_started'; replayed: true; text: string }
   | { type: 'message_delta'; messageId: string; text: string; replayed?: true }
   | { type: 'message_done'; messageId: string; replayed?: true }
-  | {
-      type: 'activity'
-      toolCallId: string
-      toolKind: string
-      title: string
-      status: ActivityStatus
-      replayed?: true
-    }
+  | ToolActivity
   | {
       type: 'approval_requested'
       approvalNativeId: string
+      callKey?: string
+      plan?: true
       toolKind: string
       title: string
       detail: ApprovalDetail

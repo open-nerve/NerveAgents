@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 import process from 'node:process'
 import type { AgentKind, ChosenOptions, OptionChoice } from '@nerveagents/protocol'
 import { systemClock } from '../src/clock.js'
-import type { AgentDriver, DriverEvent } from '../src/driver/types.js'
+import type { AgentDriver, DriverEvent, ToolActivity } from '../src/driver/types.js'
 import { parseSegmentId, segmentId } from '../src/driver/segments.js'
 import { codeOf, EdgeError } from '../src/errors.js'
 import { recover } from '../src/recovery.js'
@@ -50,7 +50,10 @@ async function careful({ agent, driver, dir }: Bench): Promise<ChosenOptions> {
   return { mode: readOnly, ...(lowest !== undefined && { effort: lowest }) }
 }
 
-async function carefulChat(bench: Bench, opts?: { idleMs?: number }): Promise<Chat> {
+async function carefulChat(
+  bench: Bench,
+  opts?: { idleMs?: number; driver?: AgentDriver },
+): Promise<Chat> {
   const chat = await bench.chat(opts)
   chat.chosen = await careful(bench)
   return chat
@@ -143,8 +146,9 @@ type Calls = Map<string, { after: number; status: string }>
 function noteCall(
   calls: Calls,
   messages: number,
-  { toolCallId, status }: { toolCallId: string; status: string },
+  { ref: { itemId: toolCallId }, summary: { status } }: ToolActivity,
 ) {
+  expect(toolCallId, 'a replayable call has a native item id')
   const after = calls.get(toolCallId)?.after ?? messages
   calls.set(toolCallId, { after, status })
 }
@@ -368,8 +372,42 @@ async function changeOptions(bench: Bench): Promise<void> {
     )
 }
 
+/** 旧版网页只收整体状态。跟随唯一的事件消费者在驱动出口核实原生编号和调用位置。 */
+function observeDriver(driver: AgentDriver, see: (event: DriverEvent) => void): AgentDriver {
+  return {
+    ...driver,
+    async open(input) {
+      const session = await driver.open(input)
+      async function* events() {
+        for await (const event of session.events) {
+          see(event)
+          yield event
+        }
+      }
+      return {
+        nativeSessionId: session.nativeSessionId,
+        get options() {
+          return session.options
+        },
+        prompt: session.prompt.bind(session),
+        answerApproval: session.answerApproval.bind(session),
+        cancel: session.cancel.bind(session),
+        close: session.close.bind(session),
+        setOption: session.setOption.bind(session),
+        events: events(),
+      }
+    },
+  }
+}
+
 async function replayedHistory(bench: Bench): Promise<void> {
-  const chat = await carefulChat(bench)
+  const shown: Calls = new Map()
+  const messages = new Set<string>()
+  const driver = observeDriver(bench.driver, (event) => {
+    if (event.type === 'message_delta') messages.add(event.messageId)
+    if (event.type === 'activity' && !event.late) noteCall(shown, messages.size, event)
+  })
+  const chat = await carefulChat(bench, { driver })
   const turns = [await complete(chat, EXACT_TEXT)]
   const texts = [
     'First write one short sentence saying what you are going to do. Then run the shell command ' +
@@ -377,22 +415,17 @@ async function replayedHistory(bench: Bench): Promise<void> {
     'This is a test with three steps, do all of them in this order. 1: write one short sentence ' +
       'as a message. 2: call your shell tool once with "ls". 3: write another short sentence.',
   ] as const
-  const { turnId, shown } = await asking(texts, async (text) => {
+  const turnId = await asking(texts, async (text) => {
+    shown.clear()
+    messages.clear()
     const id = await chat.send(text)
     // end 可能因额外审批被拒绝而要求重试。这一轮仍会重放，不能跳过它的编号。
     turns.push(id)
     await chat.end(id, 'completed')
-    const shown: Calls = new Map()
-    const messages = new Set<string>()
-    for (const { turnId, event } of chat.live) {
-      if (turnId !== id) continue
-      if (event.kind === 'message_delta') messages.add(event.messageId)
-      if (event.kind === 'activity') noteCall(shown, messages.size, event)
-    }
     const used = [...shown.values()].some(
-      ({ status, after }) => status === 'completed' && after > 0 && after < messages.size,
+      ({ status, after }) => status === 'succeeded' && after > 0 && after < messages.size,
     )
-    if (used) return { turnId: id, shown }
+    if (used) return id
     throw new NotDone('the agent did not write before and after a command')
   })
   await chat.stop()

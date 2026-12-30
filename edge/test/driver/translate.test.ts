@@ -29,7 +29,11 @@ describe('message boundaries', () => {
     expect(t.update(chunk('b', 'm2'))).toEqual([done('m1'), delta('m2', 'b')])
     expect(t.update(tool)).toEqual([done('m2'), expect.objectContaining({ type: 'activity' })])
     t.update(chunk('c', 'm3'))
-    expect(t.turnEnd(completed)).toEqual([done('m3'), { type: 'turn_end', reason: 'completed' }])
+    expect(t.turnEnd(completed)).toMatchObject([
+      done('m3'),
+      { type: 'activity', summary: { status: 'unknown' } },
+      { type: 'turn_end', reason: 'completed' },
+    ])
   })
 
   it('does not end a message for an update of a known tool call, the title or usage', () => {
@@ -71,24 +75,20 @@ describe('message boundaries', () => {
 })
 
 describe('tool calls', () => {
-  it('accumulates fields and only overwrites those an update has', () => {
+  it('does not turn an isolated progress update into a call', () => {
     const t = new Translator()
-    t.update(tool)
-    expect(
-      t.update({ sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'failed' }),
-    ).toEqual([
-      { type: 'activity', toolCallId: 't1', toolKind: 'execute', title: 'Run', status: 'failed' },
-    ])
-    expect(
-      t.update({ sessionUpdate: 'tool_call_update', toolCallId: 't1', title: null, status: 'odd' }),
-    ).toMatchObject([{ title: 'Run', status: 'failed' }])
+    expect(t.update({ sessionUpdate: 'tool_call_update', toolCallId: 't9' })).toEqual([])
   })
 
-  it('starts an activity for an update without a preceding call', () => {
+  it('only emits changes to the summary, keeping the first terminal result', () => {
     const t = new Translator()
-    expect(t.update({ sessionUpdate: 'tool_call_update', toolCallId: 't9' })).toEqual([
-      { type: 'activity', toolCallId: 't9', toolKind: 'other', title: '', status: 'pending' },
+    t.update(tool)
+    const change = { sessionUpdate: 'tool_call_update', toolCallId: 't1' }
+    expect(t.update({ ...change, status: 'completed' })).toMatchObject([
+      { summary: { status: 'succeeded' } },
     ])
+    expect(t.update({ ...change, status: 'odd', title: 'PRIVATE_TITLE' })).toEqual([])
+    expect(t.update({ ...change, status: 'in_progress' })).toEqual([])
   })
 
   it('builds the approval detail from the accumulated call and the request', () => {
@@ -100,6 +100,7 @@ describe('tool calls', () => {
     const toolCall = { toolCallId: 't1', title: 'Edit a' }
     expect(t.approval({ sessionId: 's1', toolCall, options: [yes] })).toEqual({
       events: [done('m1')],
+      callKey: expect.any(String),
       shown: {
         toolKind: 'edit',
         title: 'Edit a',
@@ -361,15 +362,14 @@ describe('a finished tool call', () => {
     ...{ sessionUpdate: 'tool_call_update', toolCallId, status },
   })
 
-  it.each(['completed', 'failed'])('keeps its kind, title and status: %s', (status) => {
+  it.each(['completed', 'failed'])('clears its approval data: %s', (status) => {
     const t = new Translator()
     t.update(edit('t1', 'x'))
     expect(ask(t, { toolCallId: 't1' }).detail).not.toEqual({})
     t.update(end('t1', status))
-    const kept = { toolKind: 'edit', title: 'Edit', status }
-    expect(t.update({ sessionUpdate: 'tool_call_update', toolCallId: 't1' })).toMatchObject([kept])
+    expect(t.update({ sessionUpdate: 'tool_call_update', toolCallId: 't1' })).toEqual([])
     // 适配器自己这时也忘了它的内容，不会再为它问；真问了，也只有请求自己带的
-    expect(ask(t, { toolCallId: 't1' })).toMatchObject({ toolKind: 'edit', title: 'Edit' })
+    expect(ask(t, { toolCallId: 't1' })).toMatchObject({ toolKind: 'other', title: '' })
     expect(ask(t, { toolCallId: 't1' }).detail).toEqual({})
   })
 

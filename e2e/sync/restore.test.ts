@@ -64,7 +64,8 @@ for (const state of ['回合 A 仍在运行', '回合 A 已经结束', '回合 B
       (p) =>
         p.turnId === a.turnId &&
         p.event.kind === 'activity' &&
-        p.event.toolCallId === 'check' &&
+        p.event.toolCallId === 'turn' &&
+        p.event.title === '' &&
         p.event.status === 'completed',
     )
     await api.recorded(id, 'agent_message', a.turnId)

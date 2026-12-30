@@ -16,7 +16,7 @@ import type { RunningTurns } from '../store/running-turns.js'
 import type { NewRecord } from '../store/spool.js'
 import { PendingApprovals, type Approval } from './approvals.js'
 import { Assembler, type Message } from './assembler.js'
-import { clean, limitApproval, limitText, MAX_LABEL_BYTES } from './limits.js'
+import { clean, limitApproval } from './limits.js'
 
 /** 磁盘出错后隔这么久再试 */
 export const RETRY_MS = 5000
@@ -80,7 +80,7 @@ export class Turn {
   private readonly texts = new Assembler()
   private readonly approvals = new PendingApprovals()
   /** 没结束的工具调用 */
-  private readonly tools = new Map<string, ActivityEvent>()
+  private readonly tools = new Set<string>()
   /** 前一条写完才写下一条 */
   private writes: Promise<void> = Promise.resolve()
   private settle: () => void = () => {}
@@ -147,7 +147,9 @@ export class Turn {
 
   /** 没说完的文字和没结束的工具调用，给刚开始看的人 */
   unfinished(): LiveEvent[] {
-    return this.over ? [] : [...this.texts.unfinished(), ...this.tools.values()]
+    return this.over
+      ? []
+      : [...this.texts.unfinished(), ...(this.tools.size ? [this.activity()] : [])]
   }
 
   /** 让 agent 停下，过了时限就关掉适配器。已经在取消或者已经结束的，返回 false */
@@ -204,13 +206,28 @@ export class Turn {
 
   // ---- 事件变成记录 ----
 
+  /** 旧页面和未启用概览的回合只报告整体进展，连原生调用编号也不传。 */
+  private activity(): ActivityEvent {
+    return {
+      kind: 'activity',
+      toolCallId: 'turn',
+      toolKind: 'other',
+      title: '',
+      status: this.tools.size ? 'in_progress' : 'completed',
+    }
+  }
+
   private showActivity(event: Extract<DriverEvent, { type: 'activity' }>): void {
-    const { toolCallId, toolKind, status } = event
-    const title = limitText(clean(event.title), MAX_LABEL_BYTES)
-    const shown: ActivityEvent = { kind: 'activity', toolCallId, toolKind, title, status }
-    if (status === 'completed' || status === 'failed') this.tools.delete(toolCallId)
-    else this.tools.set(toolCallId, shown)
-    this.deps.live(shown)
+    if (event.late || event.replayed) return
+    const busy = this.tools.size > 0
+    const {
+      callKey,
+      summary: { status },
+    } = event
+    if (status === 'pending' || status === 'running') this.tools.add(callKey)
+    else this.tools.delete(callKey)
+    const stillBusy = this.tools.size > 0
+    if (busy !== stillBusy) this.deps.live(this.activity())
   }
 
   private writeMessage({ messageId, ...body }: Message): void {
