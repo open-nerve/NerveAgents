@@ -1123,6 +1123,9 @@ type Machine struct {
 
 	// Status corresponds to the JSON schema field "status".
 	Status MachineState `json:"status"`
+
+	// 仅新版网页可见。缺省即本次连接未确认任何能力。
+	ToolReaders []ToolReader `json:"toolReaders,omitempty,omitzero"`
 }
 
 type MachineList struct {
@@ -1403,6 +1406,12 @@ type PromptResult struct {
 	// NativeSessionID corresponds to the JSON schema field "nativeSessionId".
 	NativeSessionID string `json:"nativeSessionId"`
 }
+
+type ReaderKind string
+
+const ReaderKindChanges ReaderKind = "changes"
+const ReaderKindCommand ReaderKind = "command"
+const ReaderKindIntegration ReaderKind = "integration"
 
 type RecordPage struct {
 	// HasMore corresponds to the JSON schema field "hasMore".
@@ -2130,6 +2139,9 @@ type ToolOverview struct {
 	// CallKey corresponds to the JSON schema field "callKey".
 	CallKey ToolIdentifier `json:"callKey"`
 
+	// Reader corresponds to the JSON schema field "reader".
+	Reader *ReaderKind `json:"reader,omitempty,omitzero"`
+
 	// Summary corresponds to the JSON schema field "summary".
 	Summary ToolSummary `json:"summary"`
 }
@@ -2162,6 +2174,18 @@ const ToolReadFailureTimeout ToolReadFailure = "timeout"
 const ToolReadFailureUnavailable ToolReadFailure = "unavailable"
 const ToolReadFailureUnsupported ToolReadFailure = "unsupported"
 const ToolReadFailureUpgradeRequired ToolReadFailure = "upgrade_required"
+
+// 网页按概览上的类型和阶段，核对本次连接的可读能力。省略的类型不可读。
+type ToolReader struct {
+	// History corresponds to the JSON schema field "history".
+	History ToolCapability `json:"history"`
+
+	// Kind corresponds to the JSON schema field "kind".
+	Kind ReaderKind `json:"kind"`
+
+	// Runtime corresponds to the JSON schema field "runtime".
+	Runtime ToolCapability `json:"runtime"`
+}
 
 type ToolReaderCapability struct {
 	// Driver corresponds to the JSON schema field "driver".

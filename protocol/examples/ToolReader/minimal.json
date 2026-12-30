@@ -1,0 +1,5 @@
+{
+  "kind": "command",
+  "runtime": "input_output",
+  "history": "input_output"
+}

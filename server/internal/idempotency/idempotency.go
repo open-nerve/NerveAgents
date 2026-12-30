@@ -151,6 +151,12 @@ func otherRequest() error {
 // fingerprint tells requests apart by their method, path and body.
 func fingerprint(r *http.Request, body []byte) []byte {
 	sum := sha256.New()
+	// Namespace new commands separately even if an old page were to
+	// copy the entire body. The validated body includes the epoch. Keep
+	// the original bytes and the exact old fingerprint for legacy pages.
+	if r.URL.Query().Get("view") == "2" {
+		_, _ = sum.Write([]byte("view=2\n"))
+	}
 	// Neither a method nor an escaped path contains a line break.
 	_, _ = fmt.Fprintf(sum, "%s\n%s\n", r.Method, r.URL.EscapedPath())
 	_, _ = sum.Write(body)

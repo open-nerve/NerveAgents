@@ -1002,6 +1002,14 @@ export interface CreatedEnrollCode {
   expiresAt: string
   installCommand: string
 }
+/**
+ * 网页按概览上的类型和阶段，核对本次连接的可读能力。省略的类型不可读。
+ */
+export interface ToolReader {
+  kind: 'command' | 'changes' | 'integration'
+  runtime: 'unknown' | 'unsupported' | 'input' | 'output' | 'input_output' | 'changes' | 'result'
+  history: 'unknown' | 'unsupported' | 'input' | 'output' | 'input_output' | 'changes' | 'result'
+}
 export interface Machine {
   id: string
   name: string
@@ -1012,6 +1020,12 @@ export interface Machine {
   lastSeenAt: string | null
   edgeVersion: string | null
   os: MachineOS | null
+  /**
+   * 仅新版网页可见。缺省即本次连接未确认任何能力。
+   *
+   * @maxItems 3
+   */
+  toolReaders?: ToolReader[]
   agents: AgentStatus[]
 }
 export interface EnrollCodeList {
@@ -1385,6 +1399,7 @@ export interface ToolOverview {
    */
   callKey: string
   summary: ToolSummary
+  reader?: 'command' | 'changes' | 'integration'
   availability:
     | 'available'
     | 'pending'
@@ -2043,6 +2058,11 @@ export type MachineState =
   | 'online'
   | 'offline'
   | 'needs_upgrade'
+
+export type ReaderKind =
+  | 'command'
+  | 'changes'
+  | 'integration'
 
 export type TimelineRecord =
   | UserMessageTimelineRecord

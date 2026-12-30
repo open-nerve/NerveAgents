@@ -101,7 +101,12 @@ func (s *Service) UpdateStatus(ctx context.Context, machineID string, status *pr
 		if n == 0 {
 			return store.ErrNotFound
 		}
-		tx.AfterCommit(func() { s.announce(ctx, machineID) })
+		tx.AfterCommit(func() {
+			if s.readers != nil {
+				s.readers.SetReaders(ctx, machineID, reportedReaders(status))
+			}
+			s.announce(ctx, machineID)
+		})
 		return nil
 	})
 }

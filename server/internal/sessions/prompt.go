@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -157,9 +158,11 @@ func (s *Service) cancel(ctx context.Context, sessionID string, expectedTurnID *
 
 // answer gives the machine the answer to an approval. It stays pending until the
 // machine says that the agent has got it.
-func (s *Service) answer(ctx context.Context, sessionID, approvalID, optionID string) (accepted protocol.CommandAccepted, err error) {
-	err = s.writeForUser(ctx, sessionID, func(ctx context.Context, c *change, _ dbgen.Session) error {
-		if err := c.checkAnswer(ctx, approvalID, optionID); err != nil {
+func (s *Service) answer(ctx context.Context, sessionID, approvalID, optionID string, expectedTurn *string) (any, error) {
+	var accepted protocol.CommandAccepted
+	var claim *change
+	err := s.writeForUser(ctx, sessionID, func(ctx context.Context, c *change, _ dbgen.Session) error {
+		if err := c.checkAnswer(ctx, approvalID, optionID, expectedTurn); err != nil {
 			return err
 		}
 		place, err := c.place(ctx)
@@ -171,14 +174,23 @@ func (s *Service) answer(ctx context.Context, sessionID, approvalID, optionID st
 		if err != nil {
 			return err
 		}
+		claim = c
 		return c.occupyApproval(ctx, approvalID, accepted.CommandID)
 	})
-	return accepted, err
+	if err != nil || expectedTurn == nil {
+		return accepted, err
+	}
+	// publishRevision assigned this revision under the same lock that
+	// claimed the card. The command may already have been released.
+	return protocol.AnswerApprovalResponseV2{
+		View: 2, Epoch: s.epoch, CommandID: protocol.ToolIdentifier(accepted.CommandID),
+		ClaimedRevision: protocol.PositiveLong(strconv.FormatInt(claim.revision, 10)),
+	}, nil
 }
 
 // checkAnswer checks that there is such an approval, with such an option. Whether
 // it can still be answered is for occupyApproval to say.
-func (c *change) checkAnswer(ctx context.Context, approvalID, optionID string) error {
+func (c *change) checkAnswer(ctx context.Context, approvalID, optionID string, expectedTurn *string) error {
 	unknown := apierr.New(protocol.ErrorCodeApprovalNotPending, "the session has no such approval")
 	if !utf8.ValidString(approvalID) || strings.Contains(approvalID, "\x00") {
 		return unknown // the database would refuse the query
@@ -192,6 +204,18 @@ func (c *change) checkAnswer(ctx context.Context, approvalID, optionID string) e
 	}
 	if approval.ApprovalID != approvalID || approval.Status != "pending" {
 		return unknown
+	}
+	if expectedTurn != nil {
+		if approval.TurnID != *expectedTurn {
+			return unknown
+		}
+		active, err := c.activeTurn(ctx)
+		if err != nil {
+			return err
+		}
+		if active == nil || active.ID != *expectedTurn {
+			return unknown
+		}
 	}
 	records, err := c.tx.ListTimelineRecords(ctx, []int64{approval.RecordID})
 	if err != nil {

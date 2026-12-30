@@ -729,6 +729,7 @@ var goTypes = map[string]any{
 	"ToolDetailRead":             protocol.ToolDetailRead{},
 	"ToolDetailResponse":         protocol.ToolDetailResponse{},
 	"ToolDetailResult":           protocol.ToolDetailResult{},
+	"ToolReader":                 protocol.ToolReader{},
 	"ToolReaderCapability":       protocol.ToolReaderCapability{},
 	"ToolCallBody":               protocol.ToolCallBody{},
 	"ToolCallRecord":             protocol.DurableRecord{},

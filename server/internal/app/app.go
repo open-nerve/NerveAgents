@@ -126,6 +126,7 @@ func start(ctx context.Context, d Deps, l limits) (*App, error) {
 	a.auth = auth.New(st, d.Config.PublicURL, d.Version, d.Now)
 	a.auth.OnRevoked(a.pages.CloseWebSessions)
 	workers := machines.New(st, a.gateway.Online, d.Now)
+	workers.UseReaders(a.gateway)
 	enrolment := enroll.New(st, d.Config.PublicURL, d.Now, workers)
 	cmds := commands.New(st, a.gateway, d.Now, commands.Options{})
 	workers.OnRemoved(func(machineID string) {

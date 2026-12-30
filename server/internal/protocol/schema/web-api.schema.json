@@ -103,6 +103,27 @@
       "type": "string",
       "enum": ["online", "offline", "needs_upgrade"]
     },
+    "ReaderKind": {
+      "type": "string",
+      "enum": ["command", "changes", "integration"]
+    },
+    "ToolReader": {
+      "type": "object",
+      "description": "网页按概览上的类型和阶段，核对本次连接的可读能力。省略的类型不可读。",
+      "additionalProperties": false,
+      "required": ["kind", "runtime", "history"],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ReaderKind"
+        },
+        "runtime": {
+          "$ref": "records.schema.json#/$defs/ToolCapability"
+        },
+        "history": {
+          "$ref": "records.schema.json#/$defs/ToolCapability"
+        }
+      }
+    },
     "Machine": {
       "type": "object",
       "additionalProperties": false,
@@ -136,6 +157,14 @@
               "type": "null"
             }
           ]
+        },
+        "toolReaders": {
+          "type": "array",
+          "description": "仅新版网页可见。缺省即本次连接未确认任何能力。",
+          "maxItems": 3,
+          "items": {
+            "$ref": "#/$defs/ToolReader"
+          }
         },
         "agents": {
           "type": "array",
@@ -1196,6 +1225,9 @@
         },
         "summary": {
           "$ref": "records.schema.json#/$defs/ToolSummary"
+        },
+        "reader": {
+          "$ref": "#/$defs/ReaderKind"
         },
         "availability": {
           "type": "string",

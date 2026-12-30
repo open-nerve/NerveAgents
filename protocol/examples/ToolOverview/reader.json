@@ -1,0 +1,12 @@
+{
+  "callKey": "A",
+  "summary": {
+    "action": "change_file",
+    "status": "running",
+    "runtime": "changes",
+    "history": "changes"
+  },
+  "availability": "pending",
+  "approvals": [],
+  "reader": "changes"
+}

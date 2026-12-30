@@ -104,3 +104,37 @@ func TestSubscribe_ItCannotBeFoundOut_IsAnotherError(t *testing.T) {
 	fails()
 	release()
 }
+
+// The snapshot is taken in the same critical section as the publication
+// that can supersede it. An update queued while the page joins must follow
+// the subscription, even if it only changes a row already on an old page.
+func TestSubscribe_HistoryRegistrationFence(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := s.tracking()
+	s.report(tool(2, id, "key", "running"))
+	before := len(s.recorder.Events())
+	done := make(chan error, 1)
+	var epoch protocol.ToolIdentifier
+	require.NoError(t, s.sessions.Subscribe(t.Context(), s.session, func(snapshot push.Subscription) {
+		epoch = snapshot.Epoch
+		assert.Equal(t, protocol.Revision("2"), snapshot.Revision)
+		go func() {
+			_, err := s.records(s.machine.id, s.session, update(3, id, "key", "succeeded"))
+			done <- err
+		}()
+		testutil.MustWait(t, done)
+		assert.Len(t, s.recorder.Events(), before)
+	}))
+	require.NoError(t, testutil.Receive(t, "update", done))
+	after := s.recorder.Events()[before:]
+	require.Len(t, after, 1)
+	assert.Equal(t, protocol.TimelineChangedPush{Type: "timeline_changed", View: 2, SessionID: s.session, Revision: "3", Epoch: epoch}, after[0].Message)
+	before++
+	_, err := s.records(s.machine.id, s.session, tool(4, id, "second", "running"), update(5, id, "missing", "failed"))
+	require.Error(t, err)
+	assert.Len(t, s.recorder.Events(), before)
+	require.NoError(t, s.sessions.Subscribe(t.Context(), s.session, func(snapshot push.Subscription) {
+		assert.Equal(t, epoch, snapshot.Epoch)
+		assert.Equal(t, protocol.Revision("3"), snapshot.Revision)
+	}))
+}

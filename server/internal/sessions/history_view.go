@@ -7,6 +7,7 @@ import (
 
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/push"
 )
 
 // The maps contain only the bodies for this read. The SQL projections leave
@@ -221,7 +222,12 @@ func toolOverview(row dbgen.HistoryToolsRow, locations []protocol.ApprovalLocati
 	if locations == nil {
 		locations = []protocol.ApprovalLocation{}
 	}
+	var reader *protocol.ReaderKind
+	if row.ItemType != nil && row.Format != nil && *row.Format == 1 {
+		reader = push.Reader(protocol.ToolItemType(*row.ItemType))
+	}
 	return protocol.ToolOverview{
+		Reader:  reader,
 		CallKey: protocol.ToolIdentifier(row.CallKey), Summary: summary, Approvals: locations,
 		Availability: detailAvailability(row.RefState, summary),
 	}

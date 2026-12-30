@@ -76,3 +76,18 @@ func (e Event) VisibleTo(v View) bool {
 type Publisher interface {
 	Publish(events ...Event)
 }
+
+// Reader identifies the public capability to match against the current
+// machine. The action shown to the user cannot identify the reader:
+// read_file and run_test may both have been reported as a command.
+func Reader(itemType protocol.ToolItemType) *protocol.ReaderKind {
+	switch itemType {
+	case protocol.ToolItemTypeCommandExecution:
+		return new(protocol.ReaderKindCommand)
+	case protocol.ToolItemTypeFileChange:
+		return new(protocol.ReaderKindChanges)
+	case protocol.ToolItemTypeMcpToolCall:
+		return new(protocol.ReaderKindIntegration)
+	}
+	return nil
+}

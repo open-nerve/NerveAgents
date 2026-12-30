@@ -1,0 +1,34 @@
+package edgegw
+
+import (
+	"context"
+	"slices"
+
+	"github.com/open-nerve/nerveagents/server/internal/protocol"
+)
+
+// SetReaders replaces the capabilities of exactly the connection that sent
+// this machine_status. Even on an immediate handover a new connection starts
+// with none, independently of what the last machine status on disk says.
+func (g *Gateway) SetReaders(ctx context.Context, machineID string, readers []protocol.ToolReaderCapability) {
+	id, _ := ctx.Value(connectionKey{}).(string)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	m := g.machines[machineID]
+	if id == "" || m == nil || m.active == nil || m.active.id != id || m.active.ended() {
+		return
+	}
+	m.active.readers = slices.Clone(readers)
+}
+
+// Readers is for display. A detail request must check the same list again
+// under the gateway lock when binding to a connection.
+func (g *Gateway) Readers(machineID string) []protocol.ToolReaderCapability {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	m := g.machines[machineID]
+	if m == nil || !m.online || m.active == nil || m.active.ended() {
+		return nil
+	}
+	return slices.Clone(m.active.readers)
+}

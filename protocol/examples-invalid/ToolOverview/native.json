@@ -1,0 +1,18 @@
+{
+  "expect": {
+    "keyword": "enum",
+    "path": "/reader"
+  },
+  "value": {
+    "callKey": "A",
+    "summary": {
+      "action": "change_file",
+      "status": "running",
+      "runtime": "changes",
+      "history": "changes"
+    },
+    "availability": "pending",
+    "approvals": [],
+    "reader": "fileChange"
+  }
+}

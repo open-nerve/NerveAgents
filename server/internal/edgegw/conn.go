@@ -29,6 +29,7 @@ type conn struct {
 	options Options
 	id      string // for the log
 	machine *machine
+	readers []protocol.ToolReaderCapability // guarded by Gateway.mu, only for this connection
 
 	ctx    context.Context // ends with the connection; the cause is the reason
 	cancel context.CancelCauseFunc

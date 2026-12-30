@@ -27,9 +27,20 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/store"
 )
 
+// ReaderRegistry belongs to the current gateway. SetReaders has to
+// verify the identity of the connection in ctx.
+type ReaderRegistry interface {
+	SetReaders(ctx context.Context, machineID string, readers []protocol.ToolReaderCapability)
+	Readers(machineID string) []protocol.ToolReaderCapability
+}
+
+// UseReaders binds the gateway before the service begins accepting requests.
+func (s *Service) UseReaders(r ReaderRegistry) { s.readers = r }
+
 // Service is the machines.
 type Service struct {
 	store     *store.Store
+	readers   ReaderRegistry
 	online    func(machineID string) bool
 	now       func() time.Time
 	onRemoved []func(machineID string)
@@ -183,7 +194,7 @@ func (s *Service) publishCurrent(ctx context.Context, id string, orRemoval bool)
 	if err != nil {
 		return nil, err
 	}
-	s.store.Publish(push.Event{Message: protocol.MachinePush{Type: protocol.MachinePushTypeMachine, Machine: machine}})
+	s.store.Publish(push.Event{Message: protocol.MachinePush{Type: protocol.MachinePushTypeMachine, Machine: s.withReaders(machine)}})
 	return &machine, nil
 }
 

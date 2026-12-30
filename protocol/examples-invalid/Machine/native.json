@@ -1,0 +1,35 @@
+{
+  "expect": {
+    "keyword": "required",
+    "path": "/toolReaders/0"
+  },
+  "value": {
+    "id": "m1",
+    "name": "devbox",
+    "status": "online",
+    "lastSeenAt": "2026-12-28T09:30:00.000Z",
+    "edgeVersion": "0.1.0",
+    "os": {
+      "platform": "linux",
+      "arch": "arm64",
+      "hostname": "devbox"
+    },
+    "agents": [
+      {
+        "kind": "codex",
+        "installed": true,
+        "version": "0.179.0"
+      }
+    ],
+    "toolReaders": [
+      {
+        "driver": "codex",
+        "version": "0.179.0",
+        "format": 1,
+        "itemType": "commandExecution",
+        "runtime": "input_output",
+        "history": "input_output"
+      }
+    ]
+  }
+}

@@ -123,9 +123,10 @@ type machine struct {
 	ignored logsafe.Limit
 
 	// Guarded by Gateway.mu.
-	online bool
-	active *conn // whose turn it is: only its goroutine calls the callbacks
-	next   *conn // the newest one, which waits for the turn
+	online         bool
+	refreshReaders bool  // immediate handover, the page must forget the previous capabilities
+	active         *conn // whose turn it is: only its goroutine calls the callbacks
+	next           *conn // the newest one, which waits for the turn
 }
 
 // New returns a Gateway that calls h.
@@ -331,10 +332,11 @@ func (g *Gateway) endTurn(c *conn) {
 		next, wasOnline := m.next, m.online
 		switch {
 		case next != nil:
+			m.refreshReaders = m.refreshReaders || len(c.readers) > 0
 			m.active, m.next = next, nil
 			close(next.turn)
 		case wasOnline:
-			m.online = false
+			m.online, m.refreshReaders = false, false
 		default:
 			m.active = nil
 		}
@@ -350,9 +352,9 @@ func (g *Gateway) endTurn(c *conn) {
 // setOnline must be called by the connection whose turn it is.
 func (g *Gateway) setOnline(c *conn) {
 	g.mu.Lock()
-	changed := !c.machine.online && !c.ended()
+	changed := (!c.machine.online || c.machine.refreshReaders) && !c.ended()
 	if changed {
-		c.machine.online = true
+		c.machine.online, c.machine.refreshReaders = true, false
 	}
 	g.mu.Unlock()
 	if changed {

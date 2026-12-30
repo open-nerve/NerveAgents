@@ -5,8 +5,10 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/httpx"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/push"
 )
 
 // Routes adds the routes of the web page to r, which has to see to the login.
@@ -23,6 +25,14 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, err)
 		return
 	}
+	if view, ok := push.RequestedView(r.URL.RawQuery); !ok {
+		httpx.WriteError(w, r, apierr.New(protocol.ErrorCodeInvalidRequest, "invalid machine view"))
+		return
+	} else if view == push.Timeline {
+		for i, m := range list.Items {
+			list.Items[i] = s.withReaders(m)
+		}
+	}
 	httpx.WriteJSON(w, http.StatusOK, list)
 }
 
@@ -36,6 +46,12 @@ func (s *Service) handleGet(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpx.WriteError(w, r, err)
 		return
+	}
+	if view, ok := push.RequestedView(r.URL.RawQuery); !ok {
+		httpx.WriteError(w, r, apierr.New(protocol.ErrorCodeInvalidRequest, "invalid machine view"))
+		return
+	} else if view == push.Timeline {
+		machine = s.withReaders(machine)
 	}
 	httpx.WriteJSON(w, http.StatusOK, machine)
 }

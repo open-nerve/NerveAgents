@@ -151,9 +151,19 @@ func (h *Hub) remove(c *conn) {
 // nobody can subscribe to that any more.
 func (h *Hub) Publish(events ...push.Event) {
 	encoded := make([][]byte, len(events))
+	var oldMachines map[int][]byte
 	for i, e := range events {
 		if (e.VisibleTo(push.Legacy) || e.VisibleTo(push.Timeline)) && h.anybody(e.SessionID) {
 			encoded[i] = encode(e.Message)
+			// Older pages reject a machine with new fields. Encode the two
+			// representations once, before taking the lock.
+			if p, ok := e.Message.(protocol.MachinePush); ok && p.Machine.ToolReaders != nil {
+				if oldMachines == nil {
+					oldMachines = map[int][]byte{}
+				}
+				p.Machine.ToolReaders = nil
+				oldMachines[i] = encode(p)
+			}
 		}
 	}
 	h.mu.Lock()
@@ -165,7 +175,11 @@ func (h *Hub) Publish(events ...push.Event) {
 		if encoded[i] != nil {
 			for c := range h.audience(e.SessionID) {
 				if e.VisibleTo(c.view) {
-					c.put(encoded[i], false)
+					data := encoded[i]
+					if c.view == push.Legacy && oldMachines[i] != nil {
+						data = oldMachines[i]
+					}
+					c.put(data, false)
 				}
 			}
 		}
