@@ -4,34 +4,6 @@ package protocol
 
 import "encoding/json"
 
-type ActivityEvent struct {
-	// Kind corresponds to the JSON schema field "kind".
-	Kind ActivityEventKind `json:"kind"`
-
-	// Status corresponds to the JSON schema field "status".
-	Status ActivityEventStatus `json:"status"`
-
-	// Title corresponds to the JSON schema field "title".
-	Title string `json:"title"`
-
-	// ToolCallID corresponds to the JSON schema field "toolCallId".
-	ToolCallID string `json:"toolCallId"`
-
-	// ToolKind corresponds to the JSON schema field "toolKind".
-	ToolKind string `json:"toolKind"`
-}
-
-type ActivityEventKind string
-
-const ActivityEventKindActivity ActivityEventKind = "activity"
-
-type ActivityEventStatus string
-
-const ActivityEventStatusCompleted ActivityEventStatus = "completed"
-const ActivityEventStatusFailed ActivityEventStatus = "failed"
-const ActivityEventStatusInProgress ActivityEventStatus = "in_progress"
-const ActivityEventStatusPending ActivityEventStatus = "pending"
-
 type AgentKind string
 
 const AgentKindCodex AgentKind = "codex"

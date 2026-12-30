@@ -260,16 +260,17 @@ func TestCancel_OvertakesItsPrompt_TheTurnGoesOn(t *testing.T) {
 			assert.Equal(t, "running", s.turn(prompt.TurnID).Status)
 
 			s.done(prompt.CommandID, `{"nativeSessionId":"native"}`)
-			s.report(message(1, prompt.TurnID, "n1"), requested(2, prompt.TurnID, "a1"))
+			s.report(track(1, prompt.TurnID), tracked(message(2, prompt.TurnID, "n1")), tracked(requested(3, prompt.TurnID, "a1")))
 			assert.Equal(t, "awaiting_approval", s.turn(prompt.TurnID).Status)
-			s.done(testutil.Decode[protocol.CommandAccepted](t, s.reply("a1", "yes")).CommandID, `{}`)
-			s.report(answered(3, prompt.TurnID, "a1", "yes"))
+			answer := testutil.Decode[protocol.CommandAccepted](t, s.reply("a1", "yes")).CommandID
+			s.done(answer, `{}`)
+			s.report(identified(answered(4, prompt.TurnID, "a1", "yes"), answer))
 			assert.Equal(t, "answered", s.approval("a1").Status)
 
 			s.done(cancel(), `{}`)
-			s.report(ended(4, prompt.TurnID, "cancelled"))
+			s.report(tracked(ended(5, prompt.TurnID, "cancelled")))
 			assert.Equal(t, "cancelled", s.turn(prompt.TurnID).Status)
-			assert.Equal(t, []string{"- user_message", "1 agent_message n1", "2 approval_requested a1", "3 approval_resolved a1", "4 turn_end cancelled"}, s.stored())
+			assert.Equal(t, []string{"- user_message", "2 agent_message n1", "3 approval_requested a1", "4 approval_resolved a1", "5 turn_end cancelled"}, s.stored())
 			next, params := s.said("the next one")
 			assert.Equal(t, 1, s.machine.times(next.CommandID))
 			assert.Equal(t, ptr("native"), params.NativeSessionID)

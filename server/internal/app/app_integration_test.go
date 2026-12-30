@@ -355,7 +355,6 @@ func TestApp_HistoryClaimAndEpoch(t *testing.T) {
 	base := "/sessions/" + id
 	turn, prompted := m.prompt(b, id)
 	m.done(prompted, protocol.PromptResult{NativeSessionID: "native"})
-	c.Execute("UPDATE turn SET tool_mode='pending' WHERE id=$1", turn)
 	enabled := record(t, 1, turn, "tool_tracking", protocol.ToolTrackingBody{Mode: "enabled"})
 	enabled.EventID = ptr("tracking")
 	request := record(t, 2, turn, "approval_requested", protocol.ApprovalRequestedBody{

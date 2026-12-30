@@ -466,31 +466,6 @@
         }
       }
     },
-    "ActivityEvent": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["kind", "toolCallId", "toolKind", "title", "status"],
-      "properties": {
-        "kind": {
-          "type": "string",
-          "enum": ["activity"]
-        },
-        "toolCallId": {
-          "type": "string",
-          "minLength": 1
-        },
-        "toolKind": {
-          "type": "string"
-        },
-        "title": {
-          "type": "string"
-        },
-        "status": {
-          "type": "string",
-          "enum": ["pending", "in_progress", "completed", "failed"]
-        }
-      }
-    },
     "UsageEvent": {
       "type": "object",
       "additionalProperties": false,
@@ -516,9 +491,6 @@
       "oneOf": [
         {
           "$ref": "#/$defs/MessageDeltaEvent"
-        },
-        {
-          "$ref": "#/$defs/ActivityEvent"
         },
         {
           "$ref": "#/$defs/UsageEvent"

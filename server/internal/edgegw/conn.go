@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/logsafe"
+	"github.com/open-nerve/nerveagents/server/internal/names"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
 
@@ -26,11 +28,12 @@ import (
 // writes, and one looks for signs of life, so that none of them waits for a
 // callback.
 type conn struct {
-	gateway *Gateway
-	options Options
-	id      string // for the log
-	machine *machine
-	readers []protocol.ToolReaderCapability // guarded by Gateway.mu, only for this connection
+	gateway     *Gateway
+	options     Options
+	id          string // for the log
+	machine     *machine
+	edgeVersion string                          // from the accepted hello, fixed before takeTurn
+	readers     []protocol.ToolReaderCapability // guarded by Gateway.mu, only for this connection
 
 	ctx    context.Context // ends with the connection; the cause is the reason
 	cancel context.CancelCauseFunc
@@ -87,6 +90,7 @@ func (c *conn) run(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	c.edgeVersion = strings.Clone(names.Fit(hello.EdgeVersion))
 	c.machine = c.gateway.machine(hello.MachineID)
 	slog.Info("a machine has connected", "machine", c.machine.id, "connection", c.id)
 	defer func() {

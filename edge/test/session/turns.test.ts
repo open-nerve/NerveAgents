@@ -400,12 +400,10 @@ describe('what is reported about the session', { timeout: 30_000 }, () => {
     await s.prompt()
     await vi.waitFor(() => expect(s.info).toHaveLength(3), slow)
     expect(s.info.slice(1)).toEqual([{ title: cut }, { title: exact }])
-    const titles = () =>
-      s.live.flatMap(({ event }) => (event.kind === 'activity' ? [event.title] : []))
-    expect(titles()).toEqual([''])
+    expect(s.live).toEqual([])
     // 后来才看的人也一样
     s.manager.setWatching('s1', true)
-    expect(titles()).toEqual(['', ''])
+    expect(s.live).toEqual([])
     await go(s)
     await s.ended()
   })

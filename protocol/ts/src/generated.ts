@@ -1,6 +1,6 @@
 // 由 make gen 生成，不要手改。
 
-export const PROTOCOL_VERSION = 1
+export const PROTOCOL_VERSION = 2
 
 export const ERROR_CODES: readonly ErrorCode[] = [
   'machine_offline',
@@ -599,7 +599,7 @@ export interface Live {
   type: 'live'
   sessionId: string
   turnId: string
-  event: MessageDeltaEvent | ActivityEvent | UsageEvent
+  event: MessageDeltaEvent | UsageEvent
 }
 export interface MessageDeltaEvent {
   kind: 'message_delta'
@@ -609,13 +609,6 @@ export interface MessageDeltaEvent {
    */
   offset: number
   text: string
-}
-export interface ActivityEvent {
-  kind: 'activity'
-  toolCallId: string
-  toolKind: string
-  title: string
-  status: 'pending' | 'in_progress' | 'completed' | 'failed'
 }
 export interface UsageEvent {
   kind: 'usage'
@@ -1281,7 +1274,7 @@ export interface LivePush {
   type: 'live'
   sessionId: string
   turnId: string
-  event: MessageDeltaEvent | ActivityEvent | UsageEvent
+  event: MessageDeltaEvent | UsageEvent
 }
 export interface SessionPush {
   type: 'session'
@@ -2010,7 +2003,6 @@ export type DurableRecord =
 
 export type LiveEvent =
   | MessageDeltaEvent
-  | ActivityEvent
   | UsageEvent
 
 /** 产品标识或经过驱动核实的原生标识，不接受路径和任意文字 */

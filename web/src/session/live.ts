@@ -1,5 +1,4 @@
 import type {
-  ActivityEvent,
   HistoryRecord,
   LivePush,
   MessageDeltaEvent,
@@ -16,10 +15,8 @@ export interface PartialMessage {
 // 实时内容和长期记录经不同通道抵达。即使还没有看到片段，也要记下已完成的编号。
 export class LiveTurn {
   private readonly finished = new Set<string>()
-  private readonly closedTools = new Set<string>()
   private ended = false
   messages: PartialMessage[] = []
-  activities: ActivityEvent[] = []
   usage: UsageEvent | undefined
 
   constructor(readonly turnId: string) {}
@@ -30,15 +27,6 @@ export class LiveTurn {
       case 'message_delta':
         this.write(event)
         break
-      case 'activity': {
-        const { toolCallId, status } = event
-        if (this.closedTools.has(toolCallId)) return
-        const others = this.activities.filter((a) => a.toolCallId !== toolCallId)
-        if (status === 'completed' || status === 'failed') this.closedTools.add(toolCallId)
-        else others.push(event)
-        this.activities = others
-        break
-      }
       case 'usage':
         this.usage = event
     }
@@ -56,10 +44,9 @@ export class LiveTurn {
     this.messages = messages
   }
 
-  // 断开后不沿用实时状态。同一回合重连时，还要认得已经说完的消息和做完的工具调用。
+  // 断开后不沿用实时状态。同一回合重连时，还要认得已经说完的消息。
   clearLive() {
     this.messages = []
-    this.activities = []
     this.usage = undefined
   }
 

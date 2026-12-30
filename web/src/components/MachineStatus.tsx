@@ -89,9 +89,11 @@ export function MachineAdvice({ machine, detail = false }: { machine: Machine; d
                 ? t('machines.required')
                 : t('machines.upgrade', { version: me.edgeVersion })}
             </strong>
-            <div>
-              {t('machines.run')} <code dir="ltr">nerveagents-edge upgrade</code>
-            </div>
+            {machine.status === 'needs_upgrade' && (
+              <div>
+                {t('machines.run')} <code dir="ltr">nerveagents-edge upgrade</code>
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -126,21 +126,6 @@ it('loads the project options for a blank session, applies chosen values, posts 
   await waitFor(() => expect(count).toBe(1))
   act(() => socket.push({ type: 'turn', turn, sessionId: 's' }))
   expect(await screen.findByRole('button', { name: '取消回合' })).toBeEnabled()
-  act(() =>
-    socket.push({
-      type: 'live',
-      sessionId: 's',
-      turnId: 't',
-      event: {
-        kind: 'activity',
-        toolCallId: 'call',
-        toolKind: 'read',
-        status: 'in_progress',
-        title: 'Inspect',
-      },
-    }),
-  )
-  expect(screen.queryByText('Inspect')).toBeNull()
   expect(await screen.findByText('Codex 正在处理')).toBeVisible()
 })
 it('keeps history readable offline and loads earlier messages in order', async () => {

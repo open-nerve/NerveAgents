@@ -261,7 +261,7 @@ func (p *simProgram) endInterrupted(sessionID string, mark *simMark) {
 		}
 	}
 	for len(mark.approvals) > 0 {
-		p.resolve(sessionID, mark, mark.approvals[0], protocol.ApprovalResolvedBody{Outcome: protocol.ApprovalResolvedBodyOutcomeExpired})
+		p.resolve(sessionID, mark, mark.approvals[0], "", protocol.ApprovalResolvedBody{Outcome: protocol.ApprovalResolvedBodyOutcomeExpired})
 	}
 	p.endTurn(sessionID, mark, protocol.TurnEndBody{Reason: protocol.TurnEndReasonInterrupted})
 }

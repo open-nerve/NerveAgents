@@ -41,3 +41,15 @@ func (g *Gateway) Readers(machineID string) []protocol.ToolReaderCapability {
 	}
 	return slices.Clone(m.active.readers)
 }
+
+// ActiveVersion reports only the accepted connection's version. Another
+// authenticated hello may be rejected without replacing this connection.
+func (g *Gateway) ActiveVersion(machineID string) (string, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	m := g.machines[machineID]
+	if m == nil || !m.online || m.active == nil || m.active.ended() {
+		return "", false
+	}
+	return m.active.edgeVersion, true
+}

@@ -414,7 +414,6 @@ func TestToolHistory_EarlyEndBeforeDeliveryOutcome(t *testing.T) {
 	for _, result := range []string{"unknown", "success"} {
 		t.Run(result, func(t *testing.T) {
 			s := newSite(t, sessions.Options{})
-			s.sessions.TrackNewTools()
 			p, _ := s.said("one")
 			id, c := p.TurnID, p.CommandID
 			s.report(tracked(ended(1, id, "interrupted")))
@@ -547,7 +546,6 @@ func TestToolHistory_OldGapCannotAuthorizeANewOwner(t *testing.T) {
 			prefix := 2
 			_, err := s.recordBatch(s.machine.id, &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix, Records: []protocol.DurableRecord{tracked(ended(3, previous, "completed"))}})
 			require.NoError(t, err)
-			s.sessions.TrackNewTools()
 			p, _ := s.said("new")
 			id := p.TurnID
 			s.report(track(4, id), tracked(record(5, id, "tool_tracking", protocol.ToolTrackingBody{Mode: "incomplete"})), tracked(requested(6, id, "card")))
@@ -572,7 +570,6 @@ func TestToolHistory_RestoredPendingSuffix(t *testing.T) {
 			s := newSite(t, sessions.Options{})
 			previous := s.startTurn()
 			s.report(ended(1, previous, "completed"))
-			s.sessions.TrackNewTools()
 			started, _ := s.said("task")
 			id := started.TurnID
 			prefix := 3
@@ -615,7 +612,6 @@ func TestToolHistory_LostCommandWhenFirstReceiptBelongsToAnotherTurn(t *testing.
 	s := newSite(t, sessions.Options{})
 	previous := s.startTurn()
 	s.report(ended(1, previous, "completed"))
-	s.sessions.TrackNewTools()
 	started, _ := s.said("task")
 	id := started.TurnID
 	s.report(track(2, id), tracked(requested(3, id, "card")))
@@ -677,7 +673,6 @@ func TestToolHistory_SecondStageMissingIdentity(t *testing.T) {
 
 func TestToolHistory_NoGapFromCurrentTrackingPrefix(t *testing.T) {
 	s := newSite(t, sessions.Options{})
-	s.sessions.TrackNewTools()
 	p, _ := s.said("one")
 	id := p.TurnID
 	prefix := 2

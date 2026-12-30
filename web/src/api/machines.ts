@@ -190,7 +190,10 @@ function compare(a?: string | null, b?: string | null) {
 }
 
 export function needsEdgeUpgrade(machine: Machine, available: string): boolean {
-  return machine.status === 'needs_upgrade' || compare(machine.edgeVersion, available) < 0
+  return (
+    machine.status === 'needs_upgrade' ||
+    (machine.status === 'online' && compare(machine.edgeVersion, available) < 0)
+  )
 }
 
 function unavailable(

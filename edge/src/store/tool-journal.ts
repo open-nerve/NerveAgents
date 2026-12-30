@@ -54,7 +54,7 @@ export type Progress = {
       DurableRecord,
       { kind: 'tool_tracking' | 'tool_call' | 'tool_update' | 'tool_scope' | 'approval_link' }
     >
-  | { kind: 'agent_message'; nativeId: string; hash: string; length: number }
+  | { kind: 'agent_message'; nativeId: string; hash: string; length: number; truncated?: boolean }
   | { kind: 'approval_requested'; approvalId: string; callKey?: string; plan?: true }
   | {
       kind: 'approval_resolved'
@@ -87,7 +87,14 @@ function project(record: DurableRecord): Progress {
   switch (kind) {
     case 'agent_message': {
       const { text } = record.body
-      return { ...base, kind, nativeId: record.nativeId, length: text.length, hash: hash(text) }
+      return {
+        ...base,
+        kind,
+        nativeId: record.nativeId,
+        length: text.length,
+        hash: hash(text),
+        truncated: record.body.truncated === true,
+      }
     }
     case 'approval_requested':
       return {

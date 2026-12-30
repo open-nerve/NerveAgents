@@ -99,17 +99,13 @@ func (s *Service) prompt(ctx context.Context, sessionID string, req protocol.Pro
 		if err := checkExpectedOptions(req.ExpectedOptions, options); err != nil {
 			return err
 		}
-		var track *bool
-		if s.trackTools {
-			if err := c.setToolMode(ctx, started, "pending"); err != nil {
-				return err
-			}
-			track = &s.trackTools
+		if err := c.setToolMode(ctx, started, "pending"); err != nil {
+			return err
 		}
 		response.TurnID = started.ID
 		response.CommandID, err = s.commands.Create(ctx, c.tx, place.MachineID, &sessionID, protocol.CommandKindPrompt, protocol.PromptParams{
 			SessionID: sessionID, TurnID: started.ID, Text: text, Agent: protocol.AgentKind(before.Agent), Cwd: place.Path,
-			NativeSessionID: before.NativeSessionID, Options: options, LastSeq: int(before.LastSeq), TrackTools: track,
+			NativeSessionID: before.NativeSessionID, Options: options, LastSeq: int(before.LastSeq), TrackTools: new(true),
 		})
 		return err
 	})

@@ -1,0 +1,18 @@
+{
+  "expect": {
+    "keyword": "oneOf",
+    "path": "/event"
+  },
+  "value": {
+    "type": "live",
+    "sessionId": "s1",
+    "turnId": "t1",
+    "event": {
+      "kind": "activity",
+      "toolCallId": "tc1",
+      "toolKind": "execute",
+      "title": "npm test",
+      "status": "in_progress"
+    }
+  }
+}

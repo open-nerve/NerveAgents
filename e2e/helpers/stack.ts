@@ -1,5 +1,4 @@
 // 一套真实的程序：中心、边缘程序、中间的代理和登录好的浏览器，只有 agent 是假的
-import { toolServer } from './tool-server.js'
 import { execFile, spawn } from 'node:child_process'
 import { randomInt, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -142,7 +141,6 @@ async function psql(run: Run, database: string, query: string): Promise<unknown[
 /** `name` 是没起来的时候，写经过的文件的名字 */
 export async function startStack(options: Options = {}, name = 'stack'): Promise<Stack> {
   const { scenario = {}, config: over, warnings = [], ends = [] } = options
-  const server = options.toolCut ? await toolServer() : SERVER
   const run = inject('run')
   const { port, release } = await claimPort(run)
   const url = `http://127.0.0.1:${port}`
@@ -199,7 +197,7 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
       NA_INITIAL_PASSWORD: password,
       ...run.mark,
     }
-    const child = spawn(server, {
+    const child = spawn(SERVER, {
       env: { ...process.env, ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     })

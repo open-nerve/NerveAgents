@@ -1044,7 +1044,6 @@ func TestToolHistory_PartialTrackingAloneIsNotEvidenceOfLostPrefix(t *testing.T)
 }
 func TestToolHistory_RestoredTrackedPromptKeepsTheSurvivingTail(t *testing.T) {
 	s := newSite(t, sessions.Options{})
-	s.sessions.TrackNewTools()
 	started, _ := s.said("one")
 	id := started.TurnID
 	prefix := 3

@@ -67,7 +67,7 @@ const UNIONS: Record<string, string[]> = {
     'ToolScopeRecord',
     'ApprovalLinkRecord',
   ],
-  LiveEvent: ['MessageDeltaEvent', 'ActivityEvent', 'UsageEvent'],
+  LiveEvent: ['MessageDeltaEvent', 'UsageEvent'],
   Command: [
     'CheckDirCommand',
     'ListOptionsCommand',
@@ -183,8 +183,6 @@ const MAY_BE_EMPTY = {
     'ApprovalBody.title',
     'ApprovalDetail.command',
     'ApprovalOption.label',
-    'ActivityEvent.toolKind',
-    'ActivityEvent.title',
     'Choice.label',
     'Choice.description',
     'TurnEndBody.message',

@@ -150,6 +150,10 @@ func (r *round) checkRecords(journal testutil.SimJournal) {
 			_ = json.Unmarshal(rec.Body, &body)
 			skipped := false
 			switch rec.Kind {
+			case "tool_tracking", "tool_update":
+				continue // These leave a receipt but no independent timeline row.
+			case "tool_call":
+				rec.Body = json.RawMessage("{}") // Summary and reference live in tool_call.
 			case "agent_message": // the agent repeats some after a restart
 				skipped = messages[*rec.NativeID]
 				messages[*rec.NativeID] = true

@@ -3,7 +3,7 @@
   "name": "devbox",
   "status": "online",
   "lastSeenAt": "2026-12-28T09:30:00.000Z",
-  "edgeVersion": "0.1.0",
+  "edgeVersion": "0.1.1",
   "os": {
     "platform": "linux",
     "arch": "arm64",

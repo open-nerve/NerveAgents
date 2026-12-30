@@ -32,6 +32,7 @@ import (
 type ReaderRegistry interface {
 	SetReaders(ctx context.Context, machineID string, readers []protocol.ToolReaderCapability)
 	Readers(machineID string) []protocol.ToolReaderCapability
+	ActiveVersion(machineID string) (string, bool)
 }
 
 // UseReaders binds the gateway before the service begins accepting requests.
@@ -219,6 +220,12 @@ func (s *Service) view(row dbgen.Machine) (protocol.Machine, error) {
 	switch {
 	case s.online(row.ID):
 		machine.Status = protocol.MachineStateOnline
+		// The last authenticated report can be from a rejected connection.
+		if s.readers != nil {
+			if version, active := s.readers.ActiveVersion(row.ID); active {
+				machine.EdgeVersion = new(reportedVersion(version))
+			}
+		}
 	// Against the version of this server, so that after an upgrade of the server
 	// it shows before the machine has connected again.
 	case row.ProtocolVersion != nil && *row.ProtocolVersion != protocol.Version:

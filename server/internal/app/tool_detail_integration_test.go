@@ -54,7 +54,6 @@ func readingSite(t *testing.T, status string) *reading {
 	})
 	session := m.addSession(b)
 	turn, cmd := m.prompt(b, session)
-	c.Execute("UPDATE turn SET tool_mode='pending' WHERE id=$1", turn)
 	m.done(cmd, protocol.PromptResult{NativeSessionID: "thread"})
 	first := record(t, 1, turn, "tool_tracking", protocol.ToolTrackingBody{Mode: "enabled"})
 	first.EventID = ptr("event_1")

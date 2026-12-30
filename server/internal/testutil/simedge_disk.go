@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
 
@@ -29,6 +30,7 @@ type simCommand struct {
 
 type simMark struct {
 	turnID, nativeSessionID string
+	tracked, ended          bool
 	approvals               []string // that wait for an answer
 	said                    []*simMessage
 }
@@ -62,9 +64,21 @@ func (d *simDisk) markOf(turnID string) *simMark {
 
 // record stores a record in the spool, and sends it if there is a connection.
 func (p *simProgram) record(sessionID, turnID, kind, nativeID string, body any) {
+	p.recordEvent(sessionID, turnID, kind, nativeID, "", body)
+}
+
+// Only a tracked turn gives each record an identity. The result of a
+// successful approval uses the command's own id as proof of delivery.
+func (p *simProgram) recordEvent(sessionID, turnID, kind, nativeID, eventID string, body any) {
 	spool := p.e.disk.spool(sessionID)
 	r := protocol.DurableRecord{
 		Seq: spool.next, TurnID: turnID, At: protocol.FormatTime(time.Now()), Kind: kind, Body: p.encode(body),
+	}
+	if mark := p.e.disk.marks[sessionID]; mark != nil && mark.tracked {
+		if eventID == "" {
+			eventID = ids.New()
+		}
+		r.EventID = &eventID
 	}
 	if nativeID != "" {
 		r.NativeID = &nativeID
@@ -88,17 +102,25 @@ func (p *simProgram) recordsConfirmed(m *protocol.RecordsAck) {
 	p.written()
 }
 
-// resolve writes what has become of an approval, and only then that nobody waits for it
-// any more.
-func (p *simProgram) resolve(sessionID string, mark *simMark, approvalID string, body protocol.ApprovalResolvedBody) {
+// A tracked turn remembers durable writes on recovery. Legacy recovery
+// can write the same resolution, message or end under another sequence.
+func (p *simProgram) resolve(sessionID string, mark *simMark, approvalID, commandID string, body protocol.ApprovalResolvedBody) {
 	body.ApprovalID = approvalID
-	p.record(sessionID, mark.turnID, "approval_resolved", "", body)
+	if !mark.tracked {
+		p.record(sessionID, mark.turnID, "approval_resolved", "", body)
+	}
 	mark.approvals = slices.DeleteFunc(mark.approvals, func(id string) bool { return id == approvalID })
+	if mark.tracked {
+		p.recordEvent(sessionID, mark.turnID, "approval_resolved", "", commandID, body)
+	}
 	p.written()
 }
 
 func (p *simProgram) endTurn(sessionID string, mark *simMark, body protocol.TurnEndBody) {
-	p.record(sessionID, mark.turnID, "turn_end", "", body)
+	if !mark.ended {
+		mark.ended = mark.tracked
+		p.record(sessionID, mark.turnID, "turn_end", "", body)
+	}
 	delete(p.e.disk.marks, sessionID)
 	p.written()
 }

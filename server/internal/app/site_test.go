@@ -289,6 +289,7 @@ func (m *machine) prompt(b *testutil.Browser, sessionID string) (turnID, command
 	id, params := command[protocol.PromptParams](m, protocol.CommandKindPrompt)
 	require.Equal(m.c.t, response.CommandID, id)
 	require.Equal(m.c.t, response.TurnID, params.TurnID)
+	require.Equal(m.c.t, new(true), params.TrackTools)
 	return response.TurnID, response.CommandID
 }
 
@@ -307,6 +308,15 @@ func (m *machine) reported(sessionID string, records ...protocol.DurableRecord) 
 
 func record(t *testing.T, seq int, turnID, kind string, body any) protocol.DurableRecord {
 	return protocol.DurableRecord{Seq: seq, TurnID: turnID, At: protocol.FormatTime(time.Now()), Kind: kind, Body: encode(t, body)}
+}
+
+func tracked(r protocol.DurableRecord) protocol.DurableRecord {
+	r.EventID = ptr(fmt.Sprintf("event_%d", r.Seq))
+	return r
+}
+
+func tracking(t *testing.T, turnID string) protocol.DurableRecord {
+	return tracked(record(t, 1, turnID, "tool_tracking", protocol.ToolTrackingBody{Mode: "enabled"}))
 }
 
 func message(t *testing.T, seq int, turnID string) protocol.DurableRecord {

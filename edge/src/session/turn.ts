@@ -1,7 +1,6 @@
 // 一个回合，从消息交给 agent 起，到结尾写成为止
 import { randomUUID } from 'node:crypto'
 import type {
-  ActivityEvent,
   ApprovalResolvedBody,
   ErrorCode,
   LiveEvent,
@@ -89,8 +88,6 @@ export class Turn {
   private readonly startedAt: number
   private readonly texts = new Assembler()
   private readonly approvals = new PendingApprovals()
-  /** 没结束的工具调用 */
-  private readonly tools = new Set<string>()
   private readonly tracking: ToolRecords | undefined
   private queued = 0
   private queuedBytes = 0
@@ -142,7 +139,7 @@ export class Turn {
         return
       }
       case 'activity':
-        return this.showActivity(event)
+        return this.recordActivity(event)
       case 'approval_requested':
         return this.requestApproval(event)
       case 'approval_unreadable':
@@ -165,11 +162,9 @@ export class Turn {
     }
   }
 
-  /** 没说完的文字和没结束的工具调用，给刚开始看的人 */
+  /** 刚开始看时补发没说完的文字。工具调用只走持久记录。 */
   unfinished(): LiveEvent[] {
-    return this.over
-      ? []
-      : [...this.texts.unfinished(), ...(this.tools.size ? [this.activity()] : [])]
+    return this.over ? [] : [...this.texts.unfinished()]
   }
 
   /** 首批事件暂存溢出或慢盘积压。不能在一次缺失之后把后续更新当作一条新调用。 */
@@ -217,7 +212,7 @@ export class Turn {
       if (this.tracking && approval.plan && this.agent.prepareApproval) {
         const snapshot = await this.agent.prepareApproval(approval.nativeId, optionId)
         check()
-        for (const row of snapshot) this.showActivity(row)
+        for (const row of snapshot) this.recordActivity(row)
       }
       if (this.tracking && (approval.plan || !approval.recorded)) {
         // 先前已在队列中的原卡、调用、范围和本次补齐的阶段快照都要写完。
@@ -276,40 +271,17 @@ export class Turn {
 
   // ---- 事件变成记录 ----
 
-  /** 旧页面和未启用概览的回合只报告整体进展，连原生调用编号也不传。 */
-  private activity(): ActivityEvent {
-    return {
-      kind: 'activity',
-      toolCallId: 'turn',
-      toolKind: 'other',
-      title: '',
-      status: this.tools.size ? 'in_progress' : 'completed',
+  private recordActivity(event: ToolActivity): void {
+    if (!this.tracking || event.late || event.replayed || this.halted) return
+    for (const change of this.tracking.observe(event)) {
+      if (this.halted) return
+      const record = this.record(
+        change.kind === 'tool_call' || change.kind === 'tool_update'
+          ? { kind: change.kind, body: change.body }
+          : change,
+      )
+      this.queue(() => this.saveChange(change, record), record)
     }
-  }
-
-  private showActivity(event: Extract<DriverEvent, { type: 'activity' }>): void {
-    if (event.late || event.replayed || this.halted) return
-    if (this.tracking) {
-      for (const change of this.tracking.observe(event)) {
-        if (this.halted) return
-        const record = this.record(
-          change.kind === 'tool_call' || change.kind === 'tool_update'
-            ? { kind: change.kind, body: change.body }
-            : change,
-        )
-        this.queue(() => this.saveChange(change, record), record)
-      }
-      return
-    }
-    const busy = this.tools.size > 0
-    const {
-      callKey,
-      summary: { status },
-    } = event
-    if (status === 'pending' || status === 'running') this.tools.add(callKey)
-    else this.tools.delete(callKey)
-    const stillBusy = this.tools.size > 0
-    if (busy !== stillBusy) this.deps.live(this.activity())
   }
 
   private async saveChange(change: Change, record: NewRecord) {

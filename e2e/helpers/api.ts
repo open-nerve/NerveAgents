@@ -193,6 +193,14 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
       return ask<P.Session>('PATCH', `/sessions/${id}`, 'Session', { title })
     },
     removeSession: (id: string) => ask<void>('DELETE', `/sessions/${id}`),
+    history: (id: string) =>
+      ask<P.HistoryPage>('GET', `/sessions/${id}/records?view=2`, 'HistoryPage'),
+    members: (id: string, segment: string, epoch: string) =>
+      ask<P.SegmentPage>(
+        'GET',
+        `/sessions/${id}/segments/${segment}/records?view=2&epoch=${encodeURIComponent(epoch)}`,
+        'SegmentPage',
+      ),
     records,
     prompt(id: string, text: string) {
       keepText(secrets, text)

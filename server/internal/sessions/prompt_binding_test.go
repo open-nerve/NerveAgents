@@ -13,10 +13,9 @@ import (
 )
 
 func (s *site) bindingPrompt() (string, string) {
-	turn, cmd := s.prompt()
-	s.Execute("UPDATE turn SET tool_mode='pending' WHERE id=$1", turn)
-	s.Execute(`UPDATE command SET params=params || '{"trackTools":true}' WHERE id=$1`, cmd)
-	return turn, cmd
+	s.t.Helper()
+	response, _ := s.said("go")
+	return response.TurnID, response.CommandID
 }
 
 func (s *site) unknownPrompt(cmd, native string) error {

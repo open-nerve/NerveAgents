@@ -186,7 +186,12 @@ func (s *Service) detailTarget(q *detailRequest, key string) (detailTarget, prot
 		return none, "offline"
 	}
 	if int(*row.ProtocolVersion) != protocol.Version {
-		return none, "upgrade_required"
+		// A rejected hello can update the last authenticated version. Only
+		// a matching protocol can have a live connection. BeginDetail binds
+		// to that connection and checks its actual reader under lock.
+		if _, active := s.details.gateway.ActiveVersion(row.MachineID); !active {
+			return none, "upgrade_required"
+		}
 	}
 
 	c := row.ToolCall

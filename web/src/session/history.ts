@@ -1,5 +1,4 @@
 import type {
-  ActivityEvent,
   ApprovalRow,
   HistoryRecord,
   HistoryPage,
@@ -36,7 +35,6 @@ export interface HistoryView {
   members: ReadonlyMap<string, MemberWindow>
   turns: ReadonlyMap<string, TurnCoverage>
   messages: PartialMessage[]
-  activities: ActivityEvent[]
   usage: UsageEvent | undefined
   cards: ReadonlyMap<string, ApprovalRow>
   pending: ApprovalRow[]
@@ -72,7 +70,6 @@ const empty = () => ({
   cards: new Map(),
   pending: [],
   messages: [],
-  activities: [],
   usage: undefined,
   confirmed: undefined,
   gapBefore: undefined,
@@ -200,7 +197,6 @@ export class History {
       refreshing: false,
       loadingOlder: false,
       messages: [],
-      activities: [],
       usage: undefined,
       applyOptions: () => false,
       ...change,
@@ -305,7 +301,6 @@ export class History {
     const turn = this.live.get(session.currentTurn?.id ?? '')
     this.publish({
       session,
-      activities: turn?.activities ?? [],
       usage: turn?.usage,
       applyOptions: (result) => this.apply(scope, session, result),
     })
@@ -352,7 +347,7 @@ export class History {
       const turn = this.live.get(e.turnId)
       if (!turn || this.view.session?.currentTurn?.id !== e.turnId) return
       turn.push(e.event)
-      this.publish({ activities: turn.activities, usage: turn.usage, messages: this.messages() })
+      this.publish({ usage: turn.usage, messages: this.messages() })
     }
   }
   private messages() {

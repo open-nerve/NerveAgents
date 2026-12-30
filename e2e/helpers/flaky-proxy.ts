@@ -21,9 +21,9 @@ export interface Proxy {
   /** 不断开，也不再传任何东西，直到 `restore` */
   freeze(): void
   /** 下一条这种消息到达之前断开，返回时已经断了 */
-  cutBefore<F extends From>(from: F, type: TypeFrom<F>): Promise<void>
+  cutBefore<F extends From>(from: F, type: TypeFrom<F>, when?: Rule['match']): Promise<void>
   /** 对方收到下一条这种消息之后马上断开 */
-  cutAfter<F extends From>(from: F, type: TypeFrom<F>): Promise<void>
+  cutAfter<F extends From>(from: F, type: TypeFrom<F>, when?: Rule['match']): Promise<void>
   /** 下一条这种消息送两遍，紧接着；写了 `before` 就等到对方的这种消息要交出去之前 */
   repeatNext(from: 'center', type: TypeFrom<'center'>, before?: TypeFrom<'edge'>): void
   repeatNext(from: 'edge', type: TypeFrom<'edge'>, before?: TypeFrom<'center'>): void
@@ -228,16 +228,16 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
         center.pause()
       }
     },
-    cutBefore: (from, type) =>
+    cutBefore: (from, type, match = () => true) =>
       soon(`${type} from the ${from}`, (done) => {
         const before = () => {
           cut()
           done()
           return false
         }
-        rules.push({ from, type, before })
+        rules.push({ from, type, match, before })
       }),
-    cutAfter: (from, type) =>
+    cutAfter: (from, type, match = () => true) =>
       soon(`${type} from the ${from}`, (done) => {
         // 对方按次序读，答了这个 ping 就是前面的都收到了
         const after = (pair: Pair, to: WebSocket) => {
@@ -247,7 +247,7 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
           }
           to.once('close', () => pair.ending?.()).ping(OURS)
         }
-        rules.push({ from, type, after })
+        rules.push({ from, type, match, after })
       }),
     repeatNext(from: From, type: string, before?: string) {
       const again = (to: WebSocket, text: string) => {

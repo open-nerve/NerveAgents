@@ -197,7 +197,7 @@ func TestDecode_HelloFromNewerVersion(t *testing.T) {
 	m, err := protocol.DecodeEdgeToCenter(data)
 	require.NoError(t, err)
 	require.IsType(t, &protocol.Hello{}, m)
-	assert.Equal(t, 2, m.(*protocol.Hello).ProtocolVersion)
+	assert.Greater(t, m.(*protocol.Hello).ProtocolVersion, protocol.Version)
 }
 
 func TestDecode_HelloRejectedFromNewerVersion(t *testing.T) {
@@ -205,7 +205,10 @@ func TestDecode_HelloRejectedFromNewerVersion(t *testing.T) {
 	m, err := protocol.DecodeCenterToEdge(data)
 	require.NoError(t, err)
 	require.IsType(t, &protocol.HelloRejected{}, m)
-	assert.Equal(t, protocol.HelloRejectedReasonProtocolMismatch, m.(*protocol.HelloRejected).Reason)
+	rejected := m.(*protocol.HelloRejected)
+	assert.Equal(t, protocol.HelloRejectedReasonProtocolMismatch, rejected.Reason)
+	require.NotNil(t, rejected.RequiredProtocolVersion)
+	assert.Greater(t, *rejected.RequiredProtocolVersion, protocol.Version)
 }
 
 func TestDecode_EveryMemberOfTheUnionIsRegistered(t *testing.T) {
@@ -515,6 +518,9 @@ func TestValidate_UnknownDefinition(t *testing.T) {
 func TestVersion_MatchesTheFile(t *testing.T) {
 	text := strings.TrimSpace(string(readFile(t, "PROTOCOL_VERSION")))
 	assert.Equal(t, text, strconv.Itoa(protocol.Version))
+	hello, err := protocol.Decode[protocol.Hello]("Hello", readFile(t, "examples/Hello/minimal.json"))
+	require.NoError(t, err)
+	assert.Equal(t, protocol.Version, hello.ProtocolVersion)
 }
 
 // The generated type of the body or the params of each kind.
@@ -625,7 +631,6 @@ var goTypes = map[string]any{
 	"ToolDetailReadRequest":      protocol.ToolDetailReadRequest{},
 	"SubscribedPushV2":           protocol.SubscribedPushV2{},
 	"TimelineChangedPush":        protocol.TimelineChangedPush{},
-	"ActivityEvent":              protocol.ActivityEvent{},
 	"AgentMessageBody":           protocol.AgentMessageBody{},
 	"AgentMessageRecord":         protocol.DurableRecord{},
 	"AgentMessageTimelineRecord": protocol.TimelineRecord{},

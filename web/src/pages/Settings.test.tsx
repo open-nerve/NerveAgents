@@ -372,6 +372,7 @@ it('uses the new center and package versions on reconnect without resetting the 
   expect(screen.getByText('0.2.0')).toBeVisible()
   expect(screen.getByText('0.2.1')).toBeVisible()
   fireEvent.click(screen.getByRole('link', { name: 'NerveAgents' }))
-  await screen.findByText('nerveagents-edge upgrade')
+  await screen.findByText('可升级至 0.2.1')
+  expect(screen.queryByText('nerveagents-edge upgrade')).toBeNull()
   expect(connections).toHaveLength(2)
 })

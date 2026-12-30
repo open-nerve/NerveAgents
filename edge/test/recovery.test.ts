@@ -161,9 +161,14 @@ describe('a program that was killed', { timeout: 120_000 }, () => {
   })
 
   it('while a command runs', async () => {
-    const s = await begin(say('m1', 'Looking.'), run, NEVER)
-    await seenLive(s, 'activity')
+    // 旧回合不发工具标题。等调用后的下一段实时正文，确保命令已开始且尚未结束。
+    const s = await begin(say('m1', 'Looking.'), run, say('m2', 'Working.'), NEVER)
+    await seenLive(s, 'Working.')
     await noted(s)
+    expect(s.peer.received.filter((m) => m.type === 'live').map((m) => m.event.kind)).toEqual([
+      'message_delta',
+      'message_delta',
+    ])
     s.first.child.kill('SIGKILL')
     expect(await again(s)).toEqual([message('Looking.'), interrupted])
   })
@@ -1411,6 +1416,128 @@ describe('工具恢复', () => {
       END,
     ])
   })
+  it('同号正文跨工具合并重放，已确认的首段不重发，尾段写完再中止不重复', async () => {
+    const s = await interrupted('delivered', [
+      started,
+      ...phrase('m%232', '前一半后一半'),
+      activity('a'),
+      activity('b', 'failed'),
+    ])
+    await s.add(enabled)
+    await s.add(message('m%232', '前一半'))
+    await s.add(calls('a'))
+    await s.spool.applyAck({ type: 'records_ack', sessionId: 's1', ackedSeq: 3 }, [1, 2, 3])
+    const spool = {
+      ...s.spool,
+      append: async (...args: Parameters<typeof s.spool.append>) => {
+        if (args[1].kind === 'tool_call') throw refused('storage_error')
+        return s.spool.append(...args)
+      },
+    }
+    await recover({ ...s.deps, spool })
+    const pending = s.spool.pending('s1')
+    expect(pending).toMatchObject([
+      { seq: 4, kind: 'tool_update', body: { callKey: 'a', summary: { status: 'succeeded' } } },
+      { seq: 5, ...message('m%232#2', '后一半') },
+    ])
+    await recover(s.deps)
+    expect(s.spool.pending('s1')).toMatchObject([
+      ...pending,
+      {
+        seq: 6,
+        kind: 'tool_call',
+        body: { ref: { itemId: 'item_b' }, summary: { status: 'failed' } },
+      },
+      { seq: 7, ...END },
+    ])
+  })
+  it('同号正文跨工具合并重放，按已记各段的长度和摘要核实整段前缀', async () => {
+    const s = await interrupted('delivered', [
+      started,
+      ...phrase('m', '一🌱三'),
+      activity('a'),
+      activity('b'),
+    ])
+    await s.add(enabled)
+    await s.add(message('m', '一'))
+    await s.add(calls('a'))
+    await s.add(message('m#2', '🌱'))
+    await s.add(calls('b'))
+    await recover(s.deps)
+    expect(s.spool.pending('s1').slice(5)).toMatchObject([
+      { kind: 'tool_update', body: { callKey: 'a' } },
+      { kind: 'tool_update', body: { callKey: 'b' } },
+      message('m#3', '三'),
+      END,
+    ])
+  })
+  it.each([
+    [
+      '同文候选',
+      [
+        started,
+        ...phrase('m', '一'),
+        activity('a'),
+        started,
+        ...phrase('m', '一二'),
+        activity('a'),
+      ],
+    ],
+    ['换序', [started, ...phrase('m', '一二'), activity('b'), activity('a')]],
+    ['原号仍分段', [started, ...phrase('m', '一二'), activity('a'), ...phrase('m#2', '三')]],
+  ] as [string, DriverEvent[]][])('同号正文跨工具合并重放，%s 不猜尾段', async (_, events) => {
+    const s = await interrupted('delivered', events)
+    await s.add(enabled)
+    await s.add(message('m', '一'))
+    await s.add(calls('a'))
+    await recover(s.deps)
+    expect(s.spool.pending('s1').slice(3)).toMatchObject([
+      { kind: 'tool_update', body: { callKey: 'a', summary: { status: 'unknown' } } },
+      gap,
+      END,
+    ])
+  })
+  it.each([
+    ['确实截断', 'a', 1024 * 1024 - 2, true, false],
+    ['刚好写满但未截断', 'a', 1024 * 1024 - 2, false, true],
+    // 每个控制符编码成 6 字节，剩余 2 字节不够容纳 3 字节的下一字。
+    ['控制符转义后截断', '\u0001', 174_762, true, false],
+    ['旧进度可能截断', '\u0001', 174_762, undefined, false],
+    ['旧进度可排除截断', '首段', 1, undefined, true],
+  ] as const)(
+    '同号正文跨工具合并重放，%s，按原截断标志决定是否补尾段',
+    async (_, char, length, truncated, addTail) => {
+      const text = char.repeat(length)
+      const s = await interrupted('delivered', [
+        started,
+        ...phrase('m', text + '尾'),
+        activity('a'),
+      ])
+      await s.add(enabled)
+      await s.add({ ...message('m', text), body: { text, ...(truncated && { truncated }) } })
+      await s.add(calls('a'))
+      await s.spool.applyAck({ type: 'records_ack', sessionId: 's1', ackedSeq: 3 }, [1, 2, 3])
+      const saved = await openSpool(s.spoolDir)
+      const spool = {
+        ...saved,
+        progress(...args: Parameters<typeof saved.progress>) {
+          const entries = saved.progress(...args)
+          if (truncated === undefined) {
+            for (const entry of entries) if (entry.kind === 'agent_message') delete entry.truncated
+          }
+          return entries
+        },
+      }
+      await recover({ ...s.deps, spool })
+      expect(spool.pending('s1')).toMatchObject([
+        { kind: 'tool_update', body: { callKey: 'a', summary: { status: 'succeeded' } } },
+        ...(addTail ? [message('m#2', '尾')] : []),
+        END,
+      ])
+      if (truncated !== undefined)
+        expect(saved.progress('s1', 't1')[1]).toMatchObject({ kind: 'agent_message', truncated })
+    },
+  )
   it('前缀后重新分段，同号消息按已记长度继续，重启不重复', async () => {
     const s = await interrupted('delivered', [
       started,

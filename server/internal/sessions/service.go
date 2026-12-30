@@ -38,13 +38,12 @@ type Options struct {
 
 // Service is the sessions.
 type Service struct {
-	details    *Details
-	trackTools bool // Fixed before the service accepts requests.
-	epoch      protocol.ToolIdentifier
-	store      *store.Store
-	commands   *commands.Service
-	now        func() time.Time
-	options    Options
+	details  *Details
+	epoch    protocol.ToolIdentifier
+	store    *store.Store
+	commands *commands.Service
+	now      func() time.Time
+	options  Options
 
 	mu     sync.Mutex      // only for the map, never held for long
 	closed map[string]bool // the projects that get no new sessions, see CloseProject

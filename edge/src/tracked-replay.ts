@@ -62,7 +62,7 @@ function* candidates(events: DriverEvent[], turn: RunningTurn): Generator<Entry[
   if (current) yield current
 }
 
-/** 允许重放中相邻同号文字重新分段，不能跨调用拼接，也不能用截断部分推测下一段。 */
+/** 逐条核实已落盘的消息片段和调用，只从唯一匹配的回合追加尾部。 */
 function match(
   entries: Entry[],
   { order, calls, phases, mayHaveSwitched }: State,
@@ -71,14 +71,26 @@ function match(
   const suffix = new Map<string, number>()
   const ids = new Map<string, Set<string>>()
   let cursor = 0
+  let part: Message | undefined
   let offset = 0
+  let last: Map<string, Message> | undefined
   let evidence = false
   for (const recorded of order) {
     if (recorded.kind === 'tool_call') {
+      // ACP 可把工具前后的同号正文合成一条。只保留已验过开头的这条正文的读取位置，
+      // 调用仍逐条按序核实。若后面还有同号段，无法确定边界，不跨调用移动或拼接。
+      if (part) {
+        if (!last) {
+          last = new Map()
+          for (const entry of entries)
+            if ('messageId' in entry) last.set(parseSegmentId(entry.messageId).base, entry)
+        }
+        if (last.get(parseSegmentId(part.messageId).base) !== part) return
+      }
       const row = entries[cursor++]
       const key = recorded.body.callKey
       const old = calls.get(key)?.ref
-      if (offset || !row || !('callKey' in row) || !old?.itemId || old.state === 'conflict') return
+      if (!row || !('callKey' in row) || !old?.itemId || old.state === 'conflict') return
       const { ref } = row
       const native = phases.get(key)
       if (
@@ -107,36 +119,39 @@ function match(
     let remaining = recorded.length
     const chunks: string[] = []
     while (remaining > 0) {
-      const part = entries[cursor]
-      if (!part || !('messageId' in part) || parseSegmentId(part.messageId).base !== base) return
+      if (!part) {
+        const next = entries[cursor++]
+        if (!next || !('messageId' in next)) return
+        part = next
+      }
+      if (parseSegmentId(part.messageId).base !== base) return
       const length = Math.min(remaining, part.text.length - offset)
       chunks.push(part.text.slice(offset, offset + length))
       remaining -= length
       offset += length
       if (offset === part.text.length) {
         offset = 0
-        cursor++
+        part = undefined
       }
     }
     const text = chunks.join('')
     if (!text || hashPrompt(text) !== recorded.hash) return
-    const part = entries[cursor]
+    // 恰好写满和超限截断有相同的长度。只有缺标志的旧进度才按下一个完整字符保守判断。
     if (
-      offset &&
       part &&
-      'messageId' in part &&
-      text.length >= MAX_TEXT_BYTES / 6 &&
-      fit(text + part.text.slice(offset, offset + 2), MAX_TEXT_BYTES).length === text.length
+      (recorded.truncated ??
+        fit(text + part.text.slice(offset, offset + 2), MAX_TEXT_BYTES).length === text.length)
     ) {
       offset = 0
-      cursor++
+      part = undefined
     }
     evidence = true
   }
   if (!evidence) return
   const tail: Piece[] = []
-  for (; cursor < entries.length; cursor++) {
-    const entry = entries[cursor]!
+  while (part || cursor < entries.length) {
+    const entry = part ?? entries[cursor++]!
+    part = undefined
     if ('callKey' in entry) {
       const { ref, summary } = entry
       if (!ref.itemId || ref.state === 'conflict' || ids.has(ref.itemId)) return
@@ -158,10 +173,10 @@ function match(
     const texts = new Assembler()
     texts.add(nativeId, entry.text.slice(offset))
     offset = 0
-    const part = texts.finish(nativeId)
-    if (!part?.text.trim()) continue
+    const missing = texts.finish(nativeId)
+    if (!missing?.text.trim()) continue
     suffix.set(base, next)
-    const { text, truncated } = part
+    const { text, truncated } = missing
     tail.push({ kind: 'agent_message', nativeId, body: { text, ...(truncated && { truncated }) } })
   }
   return { results, tail }

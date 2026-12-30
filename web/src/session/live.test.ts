@@ -1,4 +1,4 @@
-import type { ActivityEvent, MessageDeltaEvent, TimelineRecord } from '@nerveagents/protocol'
+import type { MessageDeltaEvent, TimelineRecord } from '@nerveagents/protocol'
 import { describe, expect, it } from 'vitest'
 import { LiveTurn } from './live.js'
 
@@ -15,11 +15,6 @@ const delta = (offset: number, text: string, messageId = 'a'): MessageDeltaEvent
   offset,
   text,
 })
-const tool = (
-  status: ActivityEvent['status'],
-  title = 'work',
-  toolCallId = 'tool',
-): ActivityEvent => ({ kind: 'activity', title, status, toolCallId, toolKind: 'test' })
 const usage = { kind: 'usage', used: 80, size: 500 } as const
 
 describe('live turn', () => {
@@ -53,33 +48,17 @@ describe('live turn', () => {
     turn.record({ ...message, messageId: 'b', turnId: 'previous' })
     expect(turn.messages.map((m) => m.messageId)).toEqual(['b'])
   })
-  it.each(['completed', 'failed'] as const)(
-    'takes the latest tool title, removes %s and ignores its late progress',
-    (status) => {
-      const turn = new LiveTurn('t')
-      turn.push(tool('pending'))
-      turn.push(tool('in_progress', 'changed'))
-      expect(turn.activities).toEqual([tool('in_progress', 'changed')])
-      turn.push(tool('in_progress', 'copy', 'copy'))
-      turn.push(tool(status))
-      turn.push(tool('in_progress'))
-      expect(turn.activities).toEqual([tool('in_progress', 'copy', 'copy')])
-    },
-  )
   it.each(['completed', 'interrupted', 'failed', 'cancelled'] as const)(
     'closes all unfinished content on %s, including late events',
     (reason) => {
       const turn = new LiveTurn('t')
-      turn.push(tool('in_progress'))
       turn.push(delta(0, 'unfinished'))
       turn.push(usage)
       expect(turn.usage).toEqual(usage)
       turn.record({ ...base, kind: 'turn_end', body: { reason } })
-      turn.push(tool('in_progress'))
       turn.push(delta(0, 'late'))
       turn.push(usage)
       expect(turn.messages).toEqual([])
-      expect(turn.activities).toEqual([])
       expect(turn.usage).toBeUndefined()
     },
   )

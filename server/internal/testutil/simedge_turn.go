@@ -27,8 +27,8 @@ type SimStep string
 // What an agent can do.
 const (
 	SimSays     SimStep = "says"      // a message
-	SimWorks    SimStep = "works"     // with a tool, which is only seen live
-	SimCounts   SimStep = "counts"    // its tokens, the same
+	SimWorks    SimStep = "works"     // with a tool, recorded only for tracked prompts
+	SimCounts   SimStep = "counts"    // its tokens, only seen live
 	SimNotices  SimStep = "notices"   // a notice
 	SimAsks     SimStep = "asks"      // for an approval, and waits for the answer
 	SimAsksBoth SimStep = "asks both" // for two at the same time
@@ -69,7 +69,6 @@ type simTurn struct {
 
 	// What a page that begins to watch has to see:
 	messageID, text string // unfinished
-	tool            *protocol.ActivityEvent
 	usage           *protocol.UsageEvent
 }
 
@@ -145,7 +144,7 @@ func (t *simTurn) say() {
 		t.p.sleep(pause)
 	}
 	t.do(func() {
-		m := &simMessage{nativeID: id, text: t.text}
+		m := &simMessage{nativeID: id, text: t.text, noted: t.mark.tracked}
 		t.mark.said = append(t.mark.said, m)
 		t.messageID = ""
 		t.p.record(t.session.id, t.mark.turnID, "agent_message", id, protocol.AgentMessageBody{Text: m.text})
@@ -159,16 +158,18 @@ func (t *simTurn) delta(offset int, text string) *protocol.MessageDeltaEvent {
 }
 
 func (t *simTurn) work() {
-	tool := protocol.ActivityEvent{
-		Kind: protocol.ActivityEventKindActivity, ToolCallID: ids.New(), ToolKind: "execute", Title: "a secret command",
-		Status: protocol.ActivityEventStatusInProgress,
+	if !t.mark.tracked {
+		return // A recovered v1 prompt does not start recording tools midway.
 	}
-	t.do(func() { t.tool = &tool; t.show(tool) })
+	call := protocol.ToolCallBody{
+		CallKey: protocol.ToolIdentifier(ids.New()),
+		Summary: protocol.ToolSummary{Action: "run_command", Status: "running", Runtime: "unsupported", History: "unsupported"},
+	}
+	t.do(func() { t.p.record(t.session.id, t.mark.turnID, "tool_call", "", call) })
 	t.p.sleep(pause)
 	t.do(func() {
-		tool.Status = protocol.ActivityEventStatusCompleted
-		t.tool = nil
-		t.show(tool)
+		call.Summary.Status = "succeeded"
+		t.p.record(t.session.id, t.mark.turnID, "tool_update", "", call)
 	})
 }
 
@@ -210,7 +211,7 @@ func (t *simTurn) ask(n int) {
 func (t *simTurn) withdraw() {
 	for _, id := range sortedKeys(t.asked) {
 		delete(t.asked, id)
-		t.p.resolve(t.session.id, t.mark, id, protocol.ApprovalResolvedBody{Outcome: protocol.ApprovalResolvedBodyOutcomeExpired})
+		t.p.resolve(t.session.id, t.mark, id, "", protocol.ApprovalResolvedBody{Outcome: protocol.ApprovalResolvedBodyOutcomeExpired})
 	}
 }
 
@@ -245,9 +246,6 @@ func (t *simTurn) show(event any) {
 func (t *simTurn) showAll() {
 	if t.messageID != "" && t.text != "" {
 		t.show(t.delta(0, t.text))
-	}
-	if t.tool != nil {
-		t.show(*t.tool)
 	}
 	if t.usage != nil {
 		t.show(t.usage)

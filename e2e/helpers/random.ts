@@ -524,7 +524,7 @@ async function network(plan: Plan, s: Stack, turns: Turn[], orders: Order[], ste
   await Promise.all([...sources, actor].map((t) => api.ended(t.id, t.turnId)))
 }
 
-/** 中心去重也掩盖不了边缘多发：重放唯一允许重复的，是标记中最后一句。 */
+/** 跟踪标记已核实前缀。只有强停时边缘还没见过的末句需要补发。 */
 async function interrupt(plan: Plan, s: Stack, held: Turn[], steps: string[]) {
   const { api, link } = s
   // 回合结尾已送到，也可能还没清掉标记。这里只打断仍在等的回合。
@@ -535,7 +535,6 @@ async function interrupt(plan: Plan, s: Stack, held: Turn[], steps: string[]) {
   steps.push(`${plan.restart} edge ${held.map((t) => t.n).join(' ')}`)
   const kill = plan.restart === 'kill'
   if (kill) {
-    s.warnings.push('a record is skipped: the session has this message already')
     s.edge.child.kill('SIGSTOP')
     try {
       // 边缘不知道的最后一句，只有重放才看得到。
@@ -561,7 +560,7 @@ async function interrupt(plan: Plan, s: Stack, held: Turn[], steps: string[]) {
       .slice(from)
       .flatMap((m) => (m.type === 'records' && m.sessionId === t.id ? m.records : []))
     const ids = replayed.flatMap((r) => (r.kind === 'agent_message' ? [r.nativeId] : []))
-    expect(ids).toEqual(kill ? [t.prefix.at(-1), `m-${t.n}-${t.prefix.length}`] : [])
+    expect(ids).toEqual(kill ? [`m-${t.n}-${t.prefix.length}`] : [])
   }
 }
 

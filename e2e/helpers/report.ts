@@ -59,7 +59,6 @@ export function keepPush(secrets: Set<string>, push: CenterToWeb): void {
   if ('session' in push) keepText(secrets, push.session.title)
   if (push.type === 'record') keepRecord(secrets, push.record)
   if (push.type === 'live') {
-    if ('title' in push.event) keepText(secrets, push.event.title)
     if ('text' in push.event) keepText(secrets, push.event.text)
   }
 }

@@ -479,7 +479,7 @@ func TestSimEdge_Live_OnlyForThoseWhoWatch(t *testing.T) {
 			text = append(text, []rune(delta.Text)...)
 		}
 	}
-	assert.Equal(t, []string{"message_delta", "message_delta", "message_delta", "activity", "activity"}, kinds)
+	assert.Equal(t, []string{"message_delta", "message_delta", "message_delta"}, kinds)
 	assert.Equal(t, decoded[protocol.AgentMessageBody](t, written[1].Body).Text, string(text))
 	waitForState(t, e, func(state SimState) bool { return len(state.Turns) == 0 })
 
@@ -487,6 +487,25 @@ func TestSimEdge_Live_OnlyForThoseWhoWatch(t *testing.T) {
 	s.prompt("s1", "t2")
 	s.records(2)
 	assert.Empty(t, passed[*protocol.Live](s), "nobody watches any more")
+}
+
+func TestSimEdge_TrackedToolsAreDurableAndRetainCallIdentity(t *testing.T) {
+	s := newScripted(t)
+	s.edge(SimWorks)
+	s.accept()
+	s.prompt("s1", "t1", func(p *protocol.PromptParams) { p.TrackTools = new(true) })
+	written := s.records(4)
+	require.Equal(t, []string{"1 tool_tracking", "2 tool_call", "3 tool_update", "4 turn_end"}, short(written))
+	keys := make(map[string]bool)
+	for _, r := range written {
+		require.NotNil(t, r.EventID)
+		require.False(t, keys[*r.EventID])
+		keys[*r.EventID] = true
+	}
+	start := decoded[protocol.ToolCallBody](t, written[1].Body)
+	end := decoded[protocol.ToolCallBody](t, written[2].Body)
+	require.NotEmpty(t, start.CallKey)
+	assert.Equal(t, start.CallKey, end.CallKey)
 }
 
 func TestSimEdge_Options(t *testing.T) {

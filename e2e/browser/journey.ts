@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { chromium, expect, test, type Page } from '@playwright/test'
-import type { RecordPage } from '@nerveagents/protocol'
+import type { RecordPage, CenterToEdge, EdgeToCenter } from '@nerveagents/protocol'
 import { fakeAgent, type Step } from '../../edge/test/fake-agent/scenario.js'
 import type { Proxy } from '../helpers/flaky-proxy.js'
 import { startCenter } from './center.js'
@@ -109,9 +109,21 @@ async function checkApproval(page: Page, project: string) {
   expect(await shown(project), 'the approval shows the working directory').toBe(true)
 }
 
-async function approve(other: Page, link: Proxy, agent: Agent, loseAck: boolean, project: string) {
+async function approve(
+  first: Page,
+  other: Page,
+  link: Proxy,
+  agent: Agent,
+  loseAck: boolean,
+  project: string,
+) {
   await visible(other, progress)
-  await expect(other.getByRole('status').filter({ hasText: 'Codex 正在处理' })).toContainText(tool)
+  await expect(other.locator('.na-tool-status')).toHaveText('运行中')
+  await expect(other.locator('.activity')).not.toContainText(tool)
+  expect(link.passed('edge', 'hello')[0]).toMatchObject({
+    protocolVersion: 2,
+    edgeVersion: '0.1.1',
+  })
   await release(agent, 'ask')
   const allow = other.getByRole('button', { name: /允许一次/ })
   await expect(allow).toBeEnabled()
@@ -124,8 +136,27 @@ async function approve(other: Page, link: Proxy, agent: Agent, loseAck: boolean,
     await expect(allow).toBeEnabled()
   }
   await checkApproval(other, project)
-  await allow.click()
-  await expect(other.getByText('已回答', { exact: false })).toBeVisible()
+  if (loseAck) {
+    // 两页都先点击，验证同一张卡只有一个决定下发给 Edge。
+    const answer = '**/approvals/*/answer*'
+    const clicks = [first, other]
+    let releaseBoth!: () => void
+    const both = new Promise<void>((ready) => (releaseBoth = ready))
+    let count = 0
+    for (const tab of clicks)
+      await tab.route(answer, async (route) => {
+        if (++count === 2) releaseBoth()
+        await both
+        await route.continue()
+      })
+    const responses = Promise.all(clicks.map((tab) => tab.waitForResponse(answer)))
+    await Promise.all(clicks.map((tab) => tab.getByRole('button', { name: /允许一次/ }).click()))
+    const codes = (await responses).map((r) => r.status())
+    expect(codes.filter((code) => code >= 200 && code < 300)).toHaveLength(1)
+    expect(codes).toContain(409)
+    expect(count).toBe(2)
+  } else await allow.click()
+  await expect(other.getByRole('heading', { name: '已回答', exact: true })).toBeVisible()
   await expect(allow).toHaveCount(0)
   // 审批的确认先到，下一次要切掉的是 m2 的确认
   await expect
@@ -144,9 +175,11 @@ const readings = (link: Proxy) =>
   uploads(link).filter((r) => r.kind === 'agent_message' && r.nativeId === 'm2')
 
 async function disconnect(page: Page, agent: Agent, link: Proxy, loseAck: boolean, edge: Edge) {
+  const m2 = (ack: CenterToEdge | EdgeToCenter) =>
+    ack.type === 'records_ack' && readings(link).some((r) => r.seq <= ack.ackedSeq)
   const cut = loseAck
-    ? link.cutBefore('center', 'records_ack')
-    : link.cutAfter('center', 'records_ack')
+    ? link.cutBefore('center', 'records_ack', m2)
+    : link.cutAfter('center', 'records_ack', m2)
   await release(agent, 'read')
   await cut
   await visible(page, '机器离线，状态未知')
@@ -155,12 +188,17 @@ async function disconnect(page: Page, agent: Agent, link: Proxy, loseAck: boolea
   await release(agent, 'finish')
   // 假 agent 记下回复时，边缘还没收到。等边缘在断线期间写完 m3、m4 和回合结尾。
   // 丢掉 m2 的确认时，它也必须还在暂存里。
+  let waiting = 0
   await expect
     .poll(async () => {
       const state = await edge.status()
-      if (state?.link === 'connecting' && state.runningTurns === 0) return state.waitingRecords
+      if (state?.link === 'connecting' && state.runningTurns === 0)
+        return (waiting = state.waitingRecords)
     })
-    .toBe(loseAck ? 4 : 3)
+    .toBeGreaterThanOrEqual(loseAck ? 4 : 3)
+
+  const sent = link.passed('center', 'records_ack').at(-1)!.ackedSeq
+  const beforeReconnect = link.passed('edge', 'records').length
   expect(uploads(link).some((r) => r.kind === 'turn_end')).toBe(false)
   await expect(page.getByText(conclusion)).toHaveCount(0)
   link.restore()
@@ -175,6 +213,15 @@ async function disconnect(page: Page, agent: Agent, link: Proxy, loseAck: boolea
     })
     .toBe(true)
   await expect.poll(async () => (await edge.status())?.waitingRecords).toBe(0)
+  // 断线时已转发的后续确认可能尚未被 Edge 写入。以重连首批所附的落盘范围核对原待发数。
+  const resumed = link.passed('edge', 'records').slice(beforeReconnect)
+  const start = resumed[0]!.records[0]!.seq
+  expect(resumed[0]!.confirmedSeq).toBe(start - 1)
+  expect(start - 1).toBeLessThanOrEqual(sent)
+  expect(resumed.flatMap((b) => b.records.map((r) => r.seq))).toEqual(
+    Array.from({ length: waiting }, (_, i) => start + i),
+  )
+  expect(resumed.at(-1)!.records.at(-1)?.kind).toBe('turn_end')
   if (loseAck) {
     expect(readings(link)).toHaveLength(2)
     expect(readings(link)[1]).toEqual(readings(link)[0])
@@ -183,7 +230,14 @@ async function disconnect(page: Page, agent: Agent, link: Proxy, loseAck: boolea
 
 async function checkHistory(page: Page, center: Center, project: string) {
   for (const text of [prompt, progress, beforeCut, duringCut, conclusion]) await visible(page, text)
-  await expect(page.getByText('已回答', { exact: false })).toBeVisible()
+  const groups = page.locator('.na-segment-toggle')
+  await expect(groups).toHaveCount(2)
+  await expect(groups.first()).toContainText('1 次工具调用 · 1 次审批')
+  for (const group of await groups.all()) {
+    if ((await group.getAttribute('aria-expanded')) !== 'true') await group.click()
+  }
+  await expect(page.locator('.na-tool')).toHaveCount(2)
+  await expect(page.getByRole('heading', { name: '已回答', exact: true })).toBeVisible()
   await checkApproval(page, project)
   const id = new URL(page.url()).pathname.split('/').at(-1)!
   // Playwright 的请求错误含完整请求头。让页面用自己的登录读取，失败时不带出原文。
@@ -222,7 +276,7 @@ async function checkHistory(page: Page, center: Center, project: string) {
     { kind: 'turn_end', body: { reason: 'completed' } },
   ])
   expect(new Set(history.records.map((r) => r.turnId)).size).toBe(1)
-  const rows = page.locator('[data-record-id]')
+  const rows = page.locator('[data-record-id]:not(.na-compact)')
   await expect(rows).toHaveCount(history.records.length)
   for (const [index, record] of history.records.entries()) {
     await expect(rows.nth(index)).toHaveAttribute('data-record-id', String(record.id))
@@ -322,7 +376,7 @@ export async function journey(path: string, fault: 'offline' | 'lost-ack') {
     const other = await test.step('第二台电脑独立登录、观察和审批', async () => {
       const other = await login()
       await other.goto(page.url())
-      await approve(other, link, agent, loseAck, project)
+      await approve(page, other, link, agent, loseAck, project)
       return other
     })
     await test.step('让机器断网，等任务完成再恢复', () =>
@@ -337,7 +391,7 @@ export async function journey(path: string, fault: 'offline' | 'lost-ack') {
       let failedRead = false
       if (loseAck)
         await other.route(
-          '**/api/sessions/*/records',
+          '**/api/sessions/*/records?view=2*',
           async (route) => {
             failedRead = true
             await route.abort('internetdisconnected')

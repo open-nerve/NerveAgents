@@ -468,7 +468,6 @@ func TestHistory_AnEarlyEndWaitsForDeliveryEvidence(t *testing.T) {
 	} {
 		t.Run(string(tc.want)+"_"+string(tc.result), func(t *testing.T) {
 			s := newSite(t, sessions.Options{})
-			s.sessions.TrackNewTools()
 			prompt, _ := s.said("go")
 			s.report(tracked(ended(1, prompt.TurnID, "interrupted")))
 			before := s.history()
