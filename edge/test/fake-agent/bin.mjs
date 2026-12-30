@@ -118,7 +118,7 @@ const STEP_FIELDS = {
     wire: optional(isObject),
     wireAround: optional(isObject),
   },
-  perform: { action: supported },
+  perform: { action: supported, wireAround: optional(isObject) },
   gate: { file: isString },
   wait: {},
   ignore_cancel: {},
@@ -732,7 +732,7 @@ async function playStep(session, turn, step) {
       const id = randomUUID()
       const { tool, run } = operation(baseDir, session.cwd, step.action)
       await playTool(session, turn, { ...tool, id })
-      const answer = await askPermission(session, turn, { toolId: id })
+      const answer = await askPermission(session, turn, { toolId: id, wireAround: step.wireAround })
       if (turn.abort.signal.aborted) return
       if (answer !== 'yes') die('expected a single approval')
       const lost = await run(id, turn.abort.signal)

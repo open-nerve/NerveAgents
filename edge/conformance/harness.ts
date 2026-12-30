@@ -370,6 +370,11 @@ async function startChat(
     kind: ApprovalOption['kind'],
   ) => {
     signal.throwIfAborted()
+    // 这里绕过了真正的中心。和网页一样，选项重号时整张审批都不能答，连拒绝也不行。
+    expect(
+      new Set(offered.map((o) => o.optionId)).size === offered.length,
+      'an approval has distinct option ids',
+    )
     const option = offered.find((o) => o.kind === kind)
     expect(option, `an approval offers ${kind}`)
     await manager.answerApproval(SESSION, approvalId, option.optionId)
@@ -440,7 +445,13 @@ async function startChat(
       const turnId = `turn-${++turns}`
       const options = chat.chosen
       const p = { ...params(), turnId, text, nativeSessionId, options, lastSeq: 0 }
-      nativeSessionId = (await manager.prompt(p)).nativeSessionId
+      const opened = (await manager.prompt(p)).nativeSessionId
+      expect(typeof opened === 'string' && opened.length > 0, 'the session has a native id')
+      expect(
+        nativeSessionId === null || opened === nativeSessionId,
+        'a follow-up uses the same native session',
+      )
+      nativeSessionId = opened
       sent.push({ text, promptHash: marked })
       return turnId
     },

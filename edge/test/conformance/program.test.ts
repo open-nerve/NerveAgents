@@ -86,7 +86,7 @@ async function ready() {
   await vi.waitFor(() => expect(existsSync(join(root, 'home/ready'))).toBe(true), { timeout: 5000 })
 }
 
-async function connect() {
+async function openPeer() {
   const { serverUrl, machineId } = JSON.parse(
     await readFile(join(root, 'home/config.json'), 'utf8'),
   )
@@ -94,15 +94,19 @@ async function connect() {
   const client = new WebSocket(serverUrl)
   clients.push(client)
   await once(client, 'open')
-  client.send(
-    JSON.stringify({
-      type: 'hello',
-      protocolVersion: PROTOCOL_VERSION,
-      machineId,
-      credential,
-      edgeVersion: '0.1.0',
-    }),
-  )
+  const hello = {
+    type: 'hello',
+    protocolVersion: PROTOCOL_VERSION,
+    machineId,
+    credential,
+    edgeVersion: '0.1.0',
+  }
+  return { client, hello }
+}
+
+async function connect() {
+  const { client, hello } = await openPeer()
+  client.send(JSON.stringify(hello))
   await once(client, 'message')
   return client
 }
@@ -176,6 +180,51 @@ it('waits for a new connection and closes even a peer that stays open', async ()
   } finally {
     halfOpen.destroy()
   }
+})
+
+it.each(['machine', 'credential', 'protocol', 'no hello'])(
+  'only the checked program can receive commands (%s)',
+  async (fault) => {
+    const program = await startProgram(bench)
+    await ready()
+    const peer = await connect()
+    const { client, hello } = await openPeer()
+    const received: string[] = []
+    client.on('message', (data) => received.push(JSON.parse(String(data)).type))
+    if (fault === 'machine') hello.machineId += '-other'
+    if (fault === 'credential') hello.credential += '-other'
+    if (fault === 'protocol') hello.protocolVersion++
+    const first =
+      fault === 'no hello' ? { type: 'command_result', commandId: 'c1', ok: true } : hello
+    client.send(JSON.stringify(first))
+    await vi.waitFor(() =>
+      expect(client.readyState === WebSocket.CLOSED || received.length > 0).toBe(true),
+    )
+    expect(received).toEqual([])
+    const watched: string[] = []
+    peer.on('message', (data) => watched.push(JSON.parse(String(data)).type))
+    const chat = await bench.chat({ manager: program.manager })
+    await vi.waitFor(() => expect(watched).toContain('watch'))
+    await chat.stop()
+    clean()
+  },
+)
+
+it('fails a follow-up prompt that silently starts another native session', async () => {
+  const program = await startProgram(bench)
+  const chat = await bench.chat({ manager: program.manager })
+  await ready()
+  const peer = await connect()
+  peer.on('message', (data) => {
+    const { type, commandId } = JSON.parse(String(data))
+    if (type !== 'command') return
+    const result = { nativeSessionId: 'session-' + commandId }
+    peer.send(JSON.stringify({ type: 'command_result', commandId, ok: true, result }))
+  })
+  await chat.send('first')
+  await expect(chat.send('second')).rejects.toThrow('a follow-up uses the same native session')
+  await chat.stop()
+  clean()
 })
 
 it('forces a stuck program to exit and reports the timeout', async () => {

@@ -78,6 +78,7 @@ export type Step =
   // 只供检查程序用。在剧本目录的 work 子目录里申请审批，批准后实际执行一种固定操作。
   | {
       do: 'perform'
+      wireAround?: Record<string, unknown> // 和 permission 一样，操作本身仍然固定
       action:
         | 'approved'
         | 'cancelled'
