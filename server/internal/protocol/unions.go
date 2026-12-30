@@ -87,6 +87,7 @@ func (*HelloRejected) centerToEdge()    {}
 func (*ToolDetailRead) centerToEdge()   {}
 func (*ToolDetailCancel) centerToEdge() {}
 func (*RecordsAck) centerToEdge()       {}
+func (*RecordsPaused) centerToEdge()    {}
 func (*SessionGone) centerToEdge()      {}
 func (*Watch) centerToEdge()            {}
 func (*Command) centerToEdge()          {}

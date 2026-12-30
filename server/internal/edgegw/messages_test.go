@@ -134,30 +134,21 @@ func TestCallback_TheMachineGoesAway_ItsContextEnds(t *testing.T) {
 	}
 }
 
-func TestReceive_4MiBIsTheLimit_AndWhatIsLongerIsDropped(t *testing.T) {
+func TestReceive_4MiBIsTheLimit_AndWhatIsLongerEndsTheConnection(t *testing.T) {
 	s := newSite(t, quiet)
 	c := s.connect("m1")
 	c.SendRaw(padded(encode(report(1)), 4<<20))
+	s.wait("m1", "handle", 1)
 	c.SendRaw(padded(encode(report(2)), 4<<20+1))
-	c.SendRaw(padded(encode(report(3)), 64<<20))
-	c.Send(report(4))
-	s.wait("m1", "handle", 2)
-	assert.Equal(t, []string{"1", "4"}, numbers(s.received()))
-	assert.Equal(t, []string{"hello", "connected", "online", "handle", "handle"}, s.of("m1"))
-	line := s.ignored()[0]
-	assert.Equal(t, "session_info", line["kind"])
-	assert.EqualValues(t, 4<<20+1, line["size"])
-
-	c.SendRaw(padded(encode(report(5)), 64<<20+1))
 	c.ExpectClosed()
 	s.wait("m1", "offline", 1)
-	assert.Len(t, s.received(), 2)
+	assert.Equal(t, []string{"1"}, numbers(s.received()))
 }
 
 // ignored returns the lines of the log about messages that were ignored.
 func (s *site) ignored() []map[string]any { return s.logged("a message of a machine is ignored") }
 
-func TestReceive_WhatCannotBeUsed_IsIgnoredAndLoggedWithoutItsContent(t *testing.T) {
+func TestReceive_WhatCannotBeUsed_DoesNotLeakItsContent(t *testing.T) {
 	const content = "what-the-user-wrote"
 	for name, tt := range map[string]struct {
 		message      string
@@ -191,6 +182,12 @@ func TestReceive_WhatCannotBeUsed_IsIgnoredAndLoggedWithoutItsContent(t *testing
 				kind = websocket.MessageBinary
 			}
 			require.NoError(t, conn.Write(t.Context(), kind, []byte(tt.message)))
+			if tt.kind == "unknown" {
+				s.wait("m1", "offline", 1)
+				assert.Empty(t, s.received())
+				assert.NotContains(t, s.log.String(), content)
+				return
+			}
 			require.NoError(t, conn.Write(t.Context(), websocket.MessageText, encode(report(1))))
 			s.wait("m1", "handle", 1)
 			assert.Equal(t, []string{"1"}, numbers(s.received()))
@@ -218,9 +215,9 @@ func TestReceive_ManyIgnoredMessages_AreOneLineASecond(t *testing.T) {
 		if n == messages/2 {
 			c = s.connect("m1") // which does not start the count anew
 		}
-		c.SendRaw([]byte("no JSON"))
+		c.SendRaw([]byte(`{"type":"session_info"}`))
 	}
-	other.SendRaw([]byte("no JSON"))
+	other.SendRaw([]byte(`{"type":"session_info"}`))
 	c.Send(report(1))
 	other.Send(report(2))
 	s.wait("m1", "handle", 1)
@@ -352,4 +349,64 @@ func TestSend_MessageThatTheMachineWouldNotAccept_IsRefused(t *testing.T) {
 	testutil.Expect[*protocol.RecordsAck](c)
 	assert.Empty(t, c.Unexpected())
 	assert.Equal(t, []string{"hello", "connected", "online"}, s.of("m1"))
+}
+
+func TestReceive_BrokenReliableFrameEndsTheConnection(t *testing.T) {
+	for _, frame := range [][]byte{
+		[]byte(`{"type":"records","records":[]}`),
+		[]byte(`{"type":"records"`),
+		[]byte(`{"type":"records","type":"live"}`),
+		padded([]byte(`{"type":"records"}`), 4<<20+1),
+	} {
+		s := newSite(t, quiet)
+		c := s.connect("m1")
+		c.SendRaw(frame)
+		c.ExpectClosed()
+		s.wait("m1", "offline", 1)
+		assert.Empty(t, s.received())
+	}
+}
+
+func TestReceive_UnusableDetailDoesNotEndConnection(t *testing.T) {
+	s := newSite(t, quiet)
+	c := s.connect("m1")
+	bad := []byte(`{"type":"tool_detail_result","requestId":"query","sessionId":"s","turnId":"t","callKey":"k","bindingVersion":1,"ok":true,"detail":false}`)
+	c.SendRaw(bad)
+	c.SendRaw(padded(bad, 256<<10+1))
+	c.SendRaw([]byte(`{"type":"tool_detail_result","requestId":"untrusted/path"}`))
+	c.Send(report(1))
+	s.wait("m1", "handle", 3)
+	received := s.received()
+	require.Len(t, received, 3)
+	for _, reply := range received[:2] {
+		require.IsType(t, &protocol.ToolDetailResult{}, reply)
+		result := reply.(*protocol.ToolDetailResult)
+		assert.Equal(t, protocol.ToolIdentifier("query"), result.RequestID)
+		assert.False(t, result.OK)
+		require.NotNil(t, result.Reason)
+		assert.Equal(t, protocol.ToolReadFailureUnavailable, *result.Reason)
+		assert.Nil(t, result.Detail)
+	}
+	assert.IsType(t, &protocol.SessionInfo{}, received[2])
+	assert.NotContains(t, s.log.String(), "untrusted/path")
+}
+
+func TestHandle_ReplacedConnectionCannotReceiveAnOldReply(t *testing.T) {
+	s := newSite(t, quiet)
+	contexts := make(chan context.Context, 2)
+	s.handle = func(ctx context.Context, _ string, _ protocol.EdgeToCenter) error {
+		contexts <- context.WithoutCancel(ctx)
+		return nil
+	}
+	c := s.connect("m1")
+	c.Send(report(1))
+	old := testutil.Receive(t, "the original callback", contexts)
+	next := s.connect("m1")
+	next.Send(report(2))
+	now := testutil.Receive(t, "the new callback", contexts)
+	require.ErrorIs(t, s.gateway.Reply(old, "m1", ack("s1", 1)), edgegw.ErrOffline)
+	require.ErrorIs(t, s.gateway.Reply(t.Context(), "m1", ack("s1", 1)), edgegw.ErrOffline)
+	require.NoError(t, s.gateway.Reply(now, "m1", ack("s2", 3)))
+	require.Equal(t, "s2", testutil.Expect[*protocol.RecordsAck](next).SessionID)
+	assert.Empty(t, next.Unexpected())
 }

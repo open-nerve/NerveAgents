@@ -31,6 +31,7 @@ var (
 		"hello_ok":           func() CenterToEdge { return new(HelloOK) },
 		"hello_rejected":     func() CenterToEdge { return new(HelloRejected) },
 		"records_ack":        func() CenterToEdge { return new(RecordsAck) },
+		"records_paused":     func() CenterToEdge { return new(RecordsPaused) },
 		"session_gone":       func() CenterToEdge { return new(SessionGone) },
 		"watch":              func() CenterToEdge { return new(Watch) },
 		"command":            func() CenterToEdge { return new(Command) },

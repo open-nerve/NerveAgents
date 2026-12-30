@@ -22,10 +22,10 @@ import (
 
 // The largest messages, in bytes.
 const (
-	maxHello      = 16 << 10
-	maxMessage    = 4 << 20
-	maxDiscarded  = 64 << 20 // up to here a message that is too long costs only itself
-	queueCapacity = 1024     // messages that wait to be sent on a connection
+	maxHello   = 16 << 10
+	maxMessage = 4 << 20
+
+	queueCapacity = 1024 // messages that wait to be sent on a connection
 )
 
 // StatusReplaced tells an edge program that another one has connected as the same
@@ -37,6 +37,10 @@ const farewellTimeout = time.Second // for telling it
 
 // ErrOffline means that the machine has no connection that takes a message.
 var ErrOffline = errors.New("the machine is not connected")
+
+// ErrRecordsPaused is a Handle result. Leave this session queued until
+// reconnection. Other sessions and command replies can still progress.
+var ErrRecordsPaused = errors.New("session sync is paused")
 
 // Why a connection ends.
 var (
@@ -75,7 +79,7 @@ type Handler interface {
 	// error, the connection is closed. ctx ends with the connection.
 	Connected(ctx context.Context, machineID string) error
 	// Handle is called for each message, in the order of arrival. If it returns
-	// an error, the connection is closed. ctx ends with the connection.
+	// an error other than ErrRecordsPaused, the connection is closed. ctx ends with the connection.
 	Handle(ctx context.Context, machineID string, m protocol.EdgeToCenter) error
 	// Disconnected is called once the connection has ended. If a new one waits,
 	// the machine stays online meanwhile, though Send returns ErrOffline.
@@ -173,6 +177,22 @@ func (g *Gateway) remove(c *conn) {
 // connection, or its queue is full, which ends the connection. Any other error
 // means that a machine would not accept m; the connection stays.
 func (g *Gateway) Send(machineID string, m protocol.CenterToEdge) error {
+	return g.send(machineID, m, "")
+}
+
+type connectionKey struct{}
+
+// Reply uses only the connection from the Handle callback. A new connection
+// of the same machine must begin with its own handshake and replay.
+func (g *Gateway) Reply(ctx context.Context, machineID string, m protocol.CenterToEdge) error {
+	id, _ := ctx.Value(connectionKey{}).(string)
+	if id == "" {
+		return ErrOffline
+	}
+	return g.send(machineID, m, id)
+}
+
+func (g *Gateway) send(machineID string, m protocol.CenterToEdge, connectionID string) error {
 	data, err := protocol.EncodeCenterToEdge(m)
 	if err != nil {
 		return fmt.Errorf("encode a message for a machine: %T: %w", m, err)
@@ -183,7 +203,7 @@ func (g *Gateway) Send(machineID string, m protocol.CenterToEdge) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	found := g.machines[machineID]
-	if found == nil || found.active == nil || found.active.ended() {
+	if found == nil || found.active == nil || found.active.ended() || (connectionID != "" && found.active.id != connectionID) {
 		return ErrOffline
 	}
 	select {

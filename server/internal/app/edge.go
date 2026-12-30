@@ -9,6 +9,7 @@ import (
 
 	"github.com/open-nerve/nerveagents/server/internal/commands"
 	"github.com/open-nerve/nerveagents/server/internal/edgegw"
+	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/live"
 	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/machines"
@@ -73,13 +74,29 @@ func (e *edge) Handle(ctx context.Context, machineID string, m protocol.EdgeToCe
 		return e.machines.UpdateStatus(ctx, machineID, m)
 	case *protocol.Records:
 		answer, err := e.sessions.Records(ctx, machineID, m)
+		if errors.Is(err, sessions.ErrRecordConflict) {
+			// The pause has no acknowledgement number. All pending data stays on the machine.
+			id := m.SessionID
+			if !ids.Valid(id) {
+				id = "unknown"
+			}
+			slog.Warn("cannot verify a record, session sync is paused", "machine", machineID, "session", id)
+			pause := &protocol.RecordsPaused{Type: "records_paused", SessionID: m.SessionID, Reason: "record_conflict"}
+			if err := e.gateway.Reply(ctx, machineID, pause); err != nil && !errors.Is(err, edgegw.ErrOffline) {
+				return fmt.Errorf("pause record delivery: %w", err)
+			}
+			return edgegw.ErrRecordsPaused
+		}
 		if err != nil {
 			return err
 		}
 		// If the machine does not get it, it reports the records again.
-		if err := e.gateway.Send(machineID, answer); err != nil && !errors.Is(err, edgegw.ErrOffline) {
+		if err := e.gateway.Reply(ctx, machineID, answer); err != nil && !errors.Is(err, edgegw.ErrOffline) {
 			return fmt.Errorf("answer to records: %w", err)
 		}
+		return nil
+	case *protocol.ToolDetailResult:
+		// No pending detail request can consume this result yet.
 		return nil
 	case *protocol.SessionInfo:
 		return e.sessions.Info(ctx, machineID, m)

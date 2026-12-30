@@ -358,6 +358,11 @@ export class ToolJournal {
       throw full()
     await this.save({ ...this.state, work: { adding: record } })
   }
+  async requireVerification(seq: number) {
+    verify(!this.unfinished && validNumber(seq))
+    if (seq <= Math.max(this.confirmed, this.state.verifyThrough ?? 0)) return
+    await this.save({ ...this.state, verifyThrough: seq })
+  }
   async receive(
     ack: RecordsAck,
     batch: number[],
@@ -369,11 +374,7 @@ export class ToolJournal {
       actions(this.sessionId, ack, batch, records)
     } catch (error) {
       // 有效批次收到了不可能的拒收。保留原件，只有重连后重新核实整批才可接活。
-      if (error instanceof InvalidReceipt)
-        await this.save({
-          ...this.state,
-          verifyThrough: Math.max(this.state.verifyThrough ?? 0, ack.ackedSeq),
-        })
+      if (error instanceof InvalidReceipt) await this.requireVerification(ack.ackedSeq)
       throw error
     }
     if (!ack.rejected) {

@@ -48,11 +48,6 @@ for (const state of ['回合 A 仍在运行', '回合 A 已经结束', '回合 B
   const running = state === '回合 A 仍在运行'
   const approval = state === '回合 B 正等审批'
   const warnings = running ? [] : [gap]
-  if (approval)
-    warnings.push(
-      'a turn that the server did not know has been added: undefined',
-      'a record is skipped: the session has no such approval',
-    )
   scene('恢复备份时' + state + '，取消一次后能继续会话', { scenario, warnings }, async (s) => {
     const { api } = s
     const { id } = await s.newSession()
@@ -151,11 +146,18 @@ for (const state of ['回合 A 仍在运行', '回合 A 已经结束', '回合 B
     if (!running)
       expect(s.written().includes('there is a gap in the numbers of the records')).toBe(true)
     const all = await page.records(id)
+    if (!running) {
+      expect(s.link.passed('edge', 'records')[sent]?.confirmedSeq).toBe(latest)
+      const lost = all.filter((r) => r.kind === 'notice' && r.body.code === 'storage_error')
+      expect(lost.map((r) => r.turnId)).toEqual([b?.turnId ?? c.turnId])
+    }
+
     if (page !== api) page.close()
     expect(all.slice(0, history.length)).toEqual(history)
     expect(all.filter((r) => r.turnId === c.turnId).map((r) => r.kind)).toEqual([
       'user_message',
       'agent_message',
+      ...(!running && !approval ? ['notice'] : []),
       'turn_end',
     ])
   })

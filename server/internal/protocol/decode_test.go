@@ -149,3 +149,13 @@ func TestValidate_ExtraHandshakeFieldsDoNotUseRecordRules(t *testing.T) {
 		assert.NoError(t, protocol.Validate("EdgeToCenter", data))
 	}
 }
+
+func TestDecode_ConfirmedSeq(t *testing.T) {
+	const frame = `{"type":"records","sessionId":"s","records":[{"seq":7,"turnId":"t","at":"2026-01-01T00:00:00.000Z","kind":"notice","body":{"code":"storage_error","message":"retry"}}],"confirmedSeq":`
+	_, err := protocol.DecodeEdgeToCenter([]byte(frame + "6}"))
+	require.NoError(t, err)
+	for _, bad := range []string{"0", "5", "6.0", "6e0", "7", "9007199254740992"} {
+		_, err := protocol.DecodeEdgeToCenter([]byte(frame + bad + "}"))
+		require.ErrorContains(t, err, "/confirmedSeq")
+	}
+}

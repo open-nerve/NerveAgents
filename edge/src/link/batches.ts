@@ -6,7 +6,12 @@ const MAX_BYTES = 4 * 1024 * 1024
 export const MAX_RECORDS = 500
 /** 消息里除了要放的还有这些。会话编号最长 64 个字符。`commands_state` 的比它短 */
 const ENVELOPE_BYTES = Buffer.byteLength(
-  JSON.stringify({ type: 'records', sessionId: 'x'.repeat(64), records: [] }),
+  JSON.stringify({
+    type: 'records',
+    sessionId: 'x'.repeat(64),
+    confirmedSeq: Number.MAX_SAFE_INTEGER - 1,
+    records: [],
+  }),
 )
 
 /** 次序不变，每批尽量多放。即使单件超限也不能发坏帧 */

@@ -128,6 +128,10 @@ export interface Records {
   type: 'records'
   sessionId: string
   /**
+   * Edge 已经落盘的连续确认，仅紧邻本批第一条时提供。旧队列不能按文件头推断。
+   */
+  confirmedSeq?: number
+  /**
    * @minItems 1
    * @maxItems 500
    */
@@ -552,6 +556,14 @@ export interface RecordsAck {
 export interface RecordRejection {
   seq: number
   reason: 'invalid_record' | 'record_too_large' | 'approval_unavailable'
+}
+/**
+ * 仅暂停本连接上的该会话。无确认号，不得清队。重连后从落盘的待发项重新核对。
+ */
+export interface RecordsPaused {
+  type: 'records_paused'
+  sessionId: string
+  reason: 'record_conflict'
 }
 export interface SessionGone {
   type: 'session_gone'
@@ -1866,6 +1878,7 @@ export type CenterToEdge =
   | HelloOK
   | HelloRejected
   | RecordsAck
+  | RecordsPaused
   | SessionGone
   | Watch
   | Command

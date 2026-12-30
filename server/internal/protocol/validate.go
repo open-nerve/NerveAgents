@@ -567,7 +567,19 @@ func (s definitionSet) checkRecordFields(name string, value any) *Error {
 	}
 	switch name {
 	case "Records":
-		return s.checkList(object, "records", "DurableRecord")
+		if err := s.checkList(object, "records", "DurableRecord"); err != nil {
+			return err
+		}
+		if value, ok := object["confirmedSeq"]; ok {
+			confirmed, err := unsigned(value)
+			first, _ := unsigned(object["records"].([]any)[0].(map[string]any)["seq"])
+			if err != nil {
+				return invalidMessage("/confirmedSeq", "type")
+			}
+			if confirmed+1 != first {
+				return invalidMessage("/confirmedSeq", "order")
+			}
+		}
 	case "SegmentPage":
 		return s.checkList(object, "records", "SegmentMember")
 	case "SegmentMember", "ToolRow":

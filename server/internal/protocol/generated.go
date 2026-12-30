@@ -1439,6 +1439,9 @@ const RecordRejectionReasonInvalidRecord RecordRejectionReason = "invalid_record
 const RecordRejectionReasonRecordTooLarge RecordRejectionReason = "record_too_large"
 
 type Records struct {
+	// Edge 已经落盘的连续确认，仅紧邻本批第一条时提供。旧队列不能按文件头推断。
+	ConfirmedSeq *int `json:"confirmedSeq,omitempty,omitzero"`
+
 	// Records corresponds to the JSON schema field "records".
 	Records []DurableRecord `json:"records"`
 
@@ -1466,6 +1469,26 @@ type RecordsAck struct {
 type RecordsAckType string
 
 const RecordsAckTypeRecordsAck RecordsAckType = "records_ack"
+
+// 仅暂停本连接上的该会话。无确认号，不得清队。重连后从落盘的待发项重新核对。
+type RecordsPaused struct {
+	// Reason corresponds to the JSON schema field "reason".
+	Reason RecordsPausedReason `json:"reason"`
+
+	// SessionID corresponds to the JSON schema field "sessionId".
+	SessionID string `json:"sessionId"`
+
+	// Type corresponds to the JSON schema field "type".
+	Type RecordsPausedType `json:"type"`
+}
+
+type RecordsPausedReason string
+
+const RecordsPausedReasonRecordConflict RecordsPausedReason = "record_conflict"
+
+type RecordsPausedType string
+
+const RecordsPausedTypeRecordsPaused RecordsPausedType = "records_paused"
 
 type RecordsType string
 

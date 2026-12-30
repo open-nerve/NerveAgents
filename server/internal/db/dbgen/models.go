@@ -103,6 +103,7 @@ type RecordReceipt struct {
 	EventID     *string
 	ContentHash []byte
 	Rejection   *string
+	GapBefore   bool
 }
 
 type SchemaInfo struct {

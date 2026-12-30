@@ -39,6 +39,7 @@ export interface Uplink extends RecordSink {
   reportNewerOptions(sessionId: string, sent: unknown): void
   offline(): void
   acked(m: RecordsAck, source: symbol): void
+  pause(sessionId: string, source: symbol): void
   /** 这个会话已经删除：不再发它的，等 `drop` */
   gone(sessionId: string): void
   drop(sessionId: string): Promise<void>
@@ -98,6 +99,8 @@ export function createUplink(deps: {
   /** 每个会话最新的标题和选项 */
   const infos = new Map<string, Info>()
   const deleted = new Set<string>()
+  // 断线只解除发送限制，核实待发项之后再允许接新任务。
+  let pausing = 0
   /** 每个会话有几条记录正在写盘 */
   const writing = new Map<string, number>()
   // 旧连接已经交给磁盘的确认先做完，新的连接再从实际剩余的第一条补发。
@@ -133,7 +136,10 @@ export function createUplink(deps: {
   }
 
   function giveRecords(on: Line, sessionId: string, records: DurableRecord[]): void {
-    const taken = give({ type: 'records', sessionId, records })
+    // 文件头只描述下一个编号。只有已落盘、紧邻本批的确认才能证明前缀已处理。
+    const confirmedSeq = spool.confirmed(sessionId)
+    const proof = confirmedSeq > 0 && confirmedSeq === records[0]!.seq - 1 ? { confirmedSeq } : {}
+    const taken = give({ type: 'records', sessionId, ...proof, records })
     if (taken) {
       on.sent.set(sessionId, records.at(-1)!.seq)
       const sent =
@@ -336,7 +342,7 @@ export function createUplink(deps: {
     const open = [...writing.keys(), ...spool.sessions(), ...spool.paused()].some(
       (id) => !deleted.has(id),
     )
-    return !line || !(line.busy || open)
+    return pausing === 0 && (!line || !(line.busy || open))
   }
 
   function gone(sessionId: string): void {
@@ -441,10 +447,42 @@ export function createUplink(deps: {
 
     offline,
 
+    pause(sessionId, source) {
+      const on = line
+      if (
+        !on ||
+        source !== on.source ||
+        on.blocked.has(sessionId) ||
+        !on.outstanding.get(sessionId)?.batches.length
+      )
+        return
+      on.blocked.add(sessionId)
+      pausing++
+      const through = on.sent.get(sessionId)!
+      void spool
+        .requireVerification(sessionId, through)
+        .catch((error: unknown) => {
+          log.warn('session pause not stored', { sessionId, code: codeOf(error) })
+          if (spool.paused().includes(sessionId)) retry(sessionId)
+        })
+        .finally(() => {
+          pausing--
+          lookAgain()
+        })
+      log.warn('record conflict, session sync paused', { sessionId })
+    },
+
     acked(m, source) {
       const { sessionId, ackedSeq } = m
       const on = line
-      if (!source || !on || source !== on.source || deleted.has(sessionId)) return
+      if (
+        !source ||
+        !on ||
+        source !== on.source ||
+        deleted.has(sessionId) ||
+        on.blocked.has(sessionId)
+      )
+        return
       const sent = on.sent.get(sessionId)
       if (sent === undefined) return
       if (ackedSeq > sent) {

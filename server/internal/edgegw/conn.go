@@ -217,11 +217,22 @@ func (c *conn) serve() {
 	g.setOnline(c)
 	seen := time.NewTicker(c.options.SeenInterval)
 	defer seen.Stop()
+	paused := make(map[string]bool)
+	ctx := context.WithValue(c.ctx, connectionKey{}, c.id)
 	for !c.ended() {
 		select {
 		case <-c.ctx.Done():
 		case m := <-c.incoming:
-			if err := g.call(func() error { return g.handler.Handle(c.ctx, id, m) }); err != nil {
+			batch, records := m.(*protocol.Records)
+			if records && paused[batch.SessionID] {
+				continue
+			}
+			err := g.call(func() error { return g.handler.Handle(ctx, id, m) })
+			if records && errors.Is(err, ErrRecordsPaused) {
+				paused[batch.SessionID] = true
+				continue
+			}
+			if err != nil {
 				c.fail("cannot handle a message of a machine", err, "message", fmt.Sprintf("%T", m))
 			}
 		case <-seen.C:
@@ -243,7 +254,7 @@ func (c *conn) fail(what string, err error, about ...any) {
 // read hands over one message after the other, until the connection ends.
 func (c *conn) read() {
 	defer close(c.readOver)
-	c.ws.SetReadLimit(maxDiscarded)
+	c.ws.SetReadLimit(maxMessage + 1)
 	for {
 		var m protocol.EdgeToCenter
 		err := guarded(func() (err error) {
@@ -273,33 +284,31 @@ func (c *conn) receive() (protocol.EdgeToCenter, error) {
 	if err != nil {
 		return nil, err
 	}
-	keep := int64(maxMessage + 1)
 	if kind != websocket.MessageText {
-		keep = 0
+		return nil, errors.New("binary machine message")
 	}
-	data, err := io.ReadAll(io.LimitReader(r, keep))
+	data, err := io.ReadAll(io.LimitReader(r, maxMessage+1))
 	if err != nil {
 		return nil, err
 	}
-	rest, err := io.Copy(io.Discard, r)
-	if err != nil {
-		return nil, err
+	if len(data) > maxMessage {
+		return nil, errors.New("machine message is too long")
 	}
-	// It may have arrived long ago and waited in a buffer.
 	c.hear()
-
-	size := int64(len(data)) + rest
-	switch {
-	case kind != websocket.MessageText:
-		c.ignore(data, size, "binary")
-		return nil, nil
-	case size > maxMessage:
-		c.ignore(data, size, "too long")
-		return nil, nil
+	size := int64(len(data))
+	name := kindOf(data)
+	if name == "unknown" {
+		return nil, errors.New("unidentified machine message")
 	}
 	m, err := protocol.DecodeEdgeToCenter(data)
 	if err != nil {
+		if name == "records" {
+			return nil, errors.New("invalid records message")
+		}
 		c.ignore(data, size, err.Error())
+		if name == "tool_detail_result" {
+			return failedDetail(data), nil
+		}
 		return nil, nil
 	}
 	if _, again := m.(*protocol.Hello); again {

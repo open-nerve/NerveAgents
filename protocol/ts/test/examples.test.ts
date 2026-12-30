@@ -91,6 +91,7 @@ const UNIONS: Record<string, string[]> = {
     'HelloOK',
     'HelloRejected',
     'RecordsAck',
+    'RecordsPaused',
     'SessionGone',
     'Watch',
     'Command',

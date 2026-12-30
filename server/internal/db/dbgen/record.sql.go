@@ -47,8 +47,8 @@ func (q *Queries) CreateRecord(ctx context.Context, arg CreateRecordParams) (int
 }
 
 const createRecordReceipt = `-- name: CreateRecordReceipt :exec
-INSERT INTO record_receipt (session_id, seq, turn_id, kind, event_id, content_hash, rejection)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+INSERT INTO record_receipt (session_id, seq, turn_id, kind, event_id, content_hash, rejection, gap_before)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 `
 
 type CreateRecordReceiptParams struct {
@@ -59,6 +59,7 @@ type CreateRecordReceiptParams struct {
 	EventID     *string
 	ContentHash []byte
 	Rejection   *string
+	GapBefore   bool
 }
 
 func (q *Queries) CreateRecordReceipt(ctx context.Context, arg CreateRecordReceiptParams) error {
@@ -70,12 +71,148 @@ func (q *Queries) CreateRecordReceipt(ctx context.Context, arg CreateRecordRecei
 		arg.EventID,
 		arg.ContentHash,
 		arg.Rejection,
+		arg.GapBefore,
 	)
 	return err
 }
 
+const getRecordByNativeID = `-- name: GetRecordByNativeID :one
+SELECT turn_id, kind, native_id, body FROM record
+WHERE session_id = $1 AND md5(native_id) = md5($2::text) AND native_id IS NOT NULL
+`
+
+type GetRecordByNativeIDParams struct {
+	SessionID string
+	NativeID  string
+}
+
+type GetRecordByNativeIDRow struct {
+	TurnID   string
+	Kind     string
+	NativeID *string
+	Body     json.RawMessage
+}
+
+func (q *Queries) GetRecordByNativeID(ctx context.Context, arg GetRecordByNativeIDParams) (GetRecordByNativeIDRow, error) {
+	row := q.db.QueryRow(ctx, getRecordByNativeID, arg.SessionID, arg.NativeID)
+	var i GetRecordByNativeIDRow
+	err := row.Scan(
+		&i.TurnID,
+		&i.Kind,
+		&i.NativeID,
+		&i.Body,
+	)
+	return i, err
+}
+
+const hasReceiptInRange = `-- name: HasReceiptInRange :one
+SELECT EXISTS (
+   SELECT 1 FROM record_receipt
+   WHERE record_receipt.session_id = $1 AND record_receipt.seq > $2 AND record_receipt.seq <= $3
+   UNION ALL
+   SELECT 1 FROM record
+   WHERE record.session_id = $1 AND record.seq > $2 AND record.seq <= $3
+)
+`
+
+type HasReceiptInRangeParams struct {
+	SessionID  string
+	LowerBound int64
+	UpperBound int64
+}
+
+func (q *Queries) HasReceiptInRange(ctx context.Context, arg HasReceiptInRangeParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasReceiptInRange, arg.SessionID, arg.LowerBound, arg.UpperBound)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const hasRestoredPrefix = `-- name: HasRestoredPrefix :one
+SELECT EXISTS(SELECT 1 FROM record_receipt WHERE session_id = $1 AND gap_before)
+`
+
+func (q *Queries) HasRestoredPrefix(ctx context.Context, sessionID string) (bool, error) {
+	row := q.db.QueryRow(ctx, hasRestoredPrefix, sessionID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const legacyRecord = `-- name: LegacyRecord :one
+SELECT turn_id, kind, native_id, body, at FROM record
+WHERE session_id = $1 AND seq = $2
+`
+
+type LegacyRecordParams struct {
+	SessionID string
+	Seq       *int64
+}
+
+type LegacyRecordRow struct {
+	TurnID   string
+	Kind     string
+	NativeID *string
+	Body     json.RawMessage
+	At       time.Time
+}
+
+// Before the receipt table existed only the original record could prove
+// what was stored. Do not load an entire history to verify a repeated batch.
+func (q *Queries) LegacyRecord(ctx context.Context, arg LegacyRecordParams) (LegacyRecordRow, error) {
+	row := q.db.QueryRow(ctx, legacyRecord, arg.SessionID, arg.Seq)
+	var i LegacyRecordRow
+	err := row.Scan(
+		&i.TurnID,
+		&i.Kind,
+		&i.NativeID,
+		&i.Body,
+		&i.At,
+	)
+	return i, err
+}
+
+const listReceiptEvents = `-- name: ListReceiptEvents :many
+SELECT session_id, seq, turn_id, kind, event_id, content_hash, rejection, gap_before FROM record_receipt
+WHERE session_id = $1 AND event_id = ANY($2::text[])
+`
+
+type ListReceiptEventsParams struct {
+	SessionID string
+	Events    []string
+}
+
+func (q *Queries) ListReceiptEvents(ctx context.Context, arg ListReceiptEventsParams) ([]RecordReceipt, error) {
+	rows, err := q.db.Query(ctx, listReceiptEvents, arg.SessionID, arg.Events)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []RecordReceipt
+	for rows.Next() {
+		var i RecordReceipt
+		if err := rows.Scan(
+			&i.SessionID,
+			&i.Seq,
+			&i.TurnID,
+			&i.Kind,
+			&i.EventID,
+			&i.ContentHash,
+			&i.Rejection,
+			&i.GapBefore,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRecordReceipts = `-- name: ListRecordReceipts :many
-SELECT session_id, seq, turn_id, kind, event_id, content_hash, rejection FROM record_receipt
+SELECT session_id, seq, turn_id, kind, event_id, content_hash, rejection, gap_before FROM record_receipt
 WHERE session_id = $1 AND seq = ANY($2::bigint[]) ORDER BY seq
 `
 
@@ -101,6 +238,7 @@ func (q *Queries) ListRecordReceipts(ctx context.Context, arg ListRecordReceipts
 			&i.EventID,
 			&i.ContentHash,
 			&i.Rejection,
+			&i.GapBefore,
 		); err != nil {
 			return nil, err
 		}
@@ -186,35 +324,6 @@ func (q *Queries) ListRecordSizesBefore(ctx context.Context, arg ListRecordSizes
 			return nil, err
 		}
 		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listStoredSeqs = `-- name: ListStoredSeqs :many
-SELECT seq::bigint FROM record WHERE session_id = $1 AND seq = ANY($2::bigint[])
-`
-
-type ListStoredSeqsParams struct {
-	SessionID string
-	Seqs      []int64
-}
-
-func (q *Queries) ListStoredSeqs(ctx context.Context, arg ListStoredSeqsParams) ([]int64, error) {
-	rows, err := q.db.Query(ctx, listStoredSeqs, arg.SessionID, arg.Seqs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []int64
-	for rows.Next() {
-		var seq int64
-		if err := rows.Scan(&seq); err != nil {
-			return nil, err
-		}
-		items = append(items, seq)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

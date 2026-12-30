@@ -1,5 +1,25 @@
--- name: ListStoredSeqs :many
-SELECT seq::bigint FROM record WHERE session_id = @session_id AND seq = ANY(@seqs::bigint[]);
+-- Before the receipt table existed only the original record could prove
+-- what was stored. Do not load an entire history to verify a repeated batch.
+-- name: LegacyRecord :one
+SELECT turn_id, kind, native_id, body, at FROM record
+WHERE session_id = @session_id AND seq = @seq;
+
+-- name: GetRecordByNativeID :one
+SELECT turn_id, kind, native_id, body FROM record
+WHERE session_id = @session_id AND md5(native_id) = md5(@native_id::text) AND native_id IS NOT NULL;
+
+-- name: ListReceiptEvents :many
+SELECT * FROM record_receipt
+WHERE session_id = @session_id AND event_id = ANY(@events::text[]);
+
+-- name: HasReceiptInRange :one
+SELECT EXISTS (
+   SELECT 1 FROM record_receipt
+   WHERE record_receipt.session_id = @session_id AND record_receipt.seq > @lower_bound AND record_receipt.seq <= @upper_bound
+   UNION ALL
+   SELECT 1 FROM record
+   WHERE record.session_id = @session_id AND record.seq > @lower_bound AND record.seq <= @upper_bound
+);
 
 -- Returns no row if the session has a record with this native_id already.
 -- name: CreateRecord :one
@@ -37,5 +57,8 @@ SELECT * FROM record_receipt
 WHERE session_id = @session_id AND seq = ANY(@seqs::bigint[]) ORDER BY seq;
 
 -- name: CreateRecordReceipt :exec
-INSERT INTO record_receipt (session_id, seq, turn_id, kind, event_id, content_hash, rejection)
-VALUES (@session_id, @seq, @turn_id, @kind, @event_id, @content_hash, @rejection);
+INSERT INTO record_receipt (session_id, seq, turn_id, kind, event_id, content_hash, rejection, gap_before)
+VALUES (@session_id, @seq, @turn_id, @kind, @event_id, @content_hash, @rejection, @gap_before);
+
+-- name: HasRestoredPrefix :one
+SELECT EXISTS(SELECT 1 FROM record_receipt WHERE session_id = @session_id AND gap_before);

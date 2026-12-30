@@ -138,6 +138,7 @@ function requireSchema(ref: string, value: unknown) {
 const unsignedFields = new Set([
   'seq',
   'ackedSeq',
+  'confirmedSeq',
   'lastSeq',
   'fileCount',
   'format',
@@ -226,6 +227,11 @@ function parser<T>(union: string): (raw: string) => T {
       checkIntegerSyntax(ref, raw)
     }
     if (message.type === 'records') {
+      if (
+        message.confirmedSeq !== undefined &&
+        message.confirmedSeq + 1 !== message.records[0]?.seq
+      )
+        throw new ProtocolError('invalid_message', '/confirmedSeq', 'order')
       for (const [i, item] of message.records.entries()) {
         const fault = toolPathFault(item)
         if (fault)

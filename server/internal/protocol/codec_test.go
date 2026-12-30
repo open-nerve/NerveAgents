@@ -707,6 +707,7 @@ var goTypes = map[string]any{
 	"RecordRejection":            protocol.RecordRejection{},
 	"Records":                    protocol.Records{},
 	"RecordsAck":                 protocol.RecordsAck{},
+	"RecordsPaused":              protocol.RecordsPaused{},
 	"RenameRequest":              protocol.RenameRequest{},
 	"SeenCommand":                protocol.SeenCommand{},
 	"Session":                    protocol.Session{},

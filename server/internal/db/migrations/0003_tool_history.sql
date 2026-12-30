@@ -24,9 +24,12 @@ CREATE TABLE record_receipt (
     event_id     text CHECK (event_id ~ '^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$'),
     content_hash bytea NOT NULL CHECK (octet_length(content_hash) = 32),
     rejection    text CHECK (rejection IN ('invalid_record','record_too_large','approval_unavailable')),
+    gap_before boolean NOT NULL DEFAULT false,
     PRIMARY KEY (session_id, seq),
     UNIQUE (session_id, event_id)
 );
+
+CREATE INDEX receipt_prefix_gaps ON record_receipt (session_id) WHERE gap_before;
 
 -- A call can be pending before the driver can locate any native turn. Create
 -- the scope with just its id then. A confirmed reference must also match one

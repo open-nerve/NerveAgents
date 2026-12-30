@@ -164,3 +164,27 @@ func TestDisconnected_TheResultIsUnknown(t *testing.T) {
 	m.done(id, protocol.ListOptionsResult{})
 	assert.Equal(t, http.StatusOK, testutil.Receive(t, "the options", waiting).Code, "it has only taken longer")
 }
+
+func TestHandle_ConflictPausesOneSessionOnly(t *testing.T) {
+	c := newCenter(t)
+	b := c.signIn()
+	m := c.addMachine(b)
+	m.connect()
+	project := m.addProject(b)
+	a, other := c.newSession(b, project.ID), c.newSession(b, project.ID)
+	turn, cmd := m.prompt(b, a)
+	m.done(cmd, protocol.PromptResult{NativeSessionID: "native"})
+	second, cmd := m.prompt(b, other)
+	m.done(cmd, protocol.PromptResult{NativeSessionID: "other"})
+	m.reported(a, message(t, 1, turn))
+	m.report(a, turnEnd(t, 1, turn))
+	m.report(a, message(t, 2, turn)) // even a later valid position cannot pass the conflict
+	m.report(other, message(t, 1, second))
+	pause := testutil.Expect[*protocol.RecordsPaused](m.EdgeClient)
+	assert.Equal(t, a, pause.SessionID)
+	assert.Equal(t, protocol.RecordsPausedReasonRecordConflict, pause.Reason)
+	ack := testutil.Expect[*protocol.RecordsAck](m.EdgeClient)
+	assert.Equal(t, other, ack.SessionID)
+	assert.Empty(t, m.Unexpected())
+	assert.False(t, m.Closed())
+}

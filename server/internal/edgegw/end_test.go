@@ -125,7 +125,7 @@ func TestDisconnect_FromHandle_NoMoreMessagesAreHandled(t *testing.T) {
 		})
 		c := s.connect(id)
 		c.Send(report(1))
-		c.SendRaw([]byte("no JSON"))
+		c.SendRaw([]byte(`{"type":"session_info"}`))
 		c.Send(report(2))
 		s.wait(id, "offline", 1)
 		assert.Equal(t, []string{"hello", "connected", "online", "handle", "disconnected", "offline"}, s.of(id))

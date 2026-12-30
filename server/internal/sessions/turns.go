@@ -146,9 +146,9 @@ func (c *change) requestApproval(ctx context.Context, t *turn, r dbgen.CreateRec
 	if err != nil {
 		return err
 	}
-	_, err = c.approval(ctx, body.ApprovalID)
+	existing, err := c.approval(ctx, body.ApprovalID)
 	if err == nil {
-		return skipped("the session has this approval already")
+		return c.sameRequest(ctx, existing, t.ID, body, callKey)
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return err
@@ -198,8 +198,23 @@ func (c *change) resolveApproval(ctx context.Context, t *turn, r dbgen.CreateRec
 	if err != nil {
 		return err
 	}
+	if approval.ApprovalID != body.ApprovalID {
+		return ErrRecordConflict
+	}
 	if approval.Status != string(protocol.ApprovalStateStatusPending) {
-		return skipped("the approval is not pending any more")
+		// An expiry can precede the late answer or follow a saved one.
+		if approval.Status == "expired" || body.Outcome == "expired" || (approval.Status == "answered" && approval.OptionID != nil && body.OptionID != nil && *approval.OptionID == *body.OptionID) {
+			return nil
+		}
+		return ErrRecordConflict
+	}
+	if t == nil {
+		if t, err = c.turn(ctx, approval.TurnID); err != nil {
+			return err
+		}
+		if t == nil {
+			return ErrRecordConflict
+		}
 	}
 	if _, err := c.addRecord(ctx, t, r); err != nil {
 		return err

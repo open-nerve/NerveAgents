@@ -1,0 +1,5 @@
+{
+  "type": "records_paused",
+  "sessionId": "s1",
+  "reason": "record_conflict"
+}

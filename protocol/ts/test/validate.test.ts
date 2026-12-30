@@ -414,3 +414,12 @@ it('keeps the upload batch within the acknowledgement budget', () => {
   expect(() => parseEdgeToCenter(batch(500))).not.toThrow()
   expect(catchError(() => parseEdgeToCenter(batch(501))).at).toBe('/records')
 })
+
+it('仅接收本批第一条紧邻的已确认水位', () => {
+  const frame =
+    '{"type":"records","sessionId":"s","records":[{"seq":7,"turnId":"t","at":"2026-01-01T00:00:00.000Z","kind":"notice","body":{"code":"storage_error","message":"retry"}}],"confirmedSeq":'
+  expect(parseEdgeToCenter(frame + '6}')).toMatchObject({ confirmedSeq: 6 })
+  for (const bad of ['0', '5', '6.0', '6e0', '7', '9007199254740992']) {
+    expect(catchError(() => parseEdgeToCenter(frame + bad + '}')).at).toBe('/confirmedSeq')
+  }
+})

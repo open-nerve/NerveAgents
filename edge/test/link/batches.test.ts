@@ -77,9 +77,19 @@ describe('splitting records into messages', () => {
   })
 
   it('fills a message up to the limit', () => {
-    const rest = 4 * MiB - weigh([message(1, 'x'), message(2, 'x')]).bytes
+    const confirmedSeq = Number.MAX_SAFE_INTEGER - 2
+    const one = message(confirmedSeq + 1, 'x')
+    const two = message(confirmedSeq + 2, 'x')
+    const rest =
+      4 * MiB -
+      measure({
+        type: 'records',
+        sessionId: 's'.repeat(64),
+        confirmedSeq,
+        records: [one, two],
+      }).bytes
     // 逗号每条都算了一个，所以最多差一个字节
-    const pair = (excess: number) => [message(1, 'x'), message(2, 'x'.repeat(rest + excess))]
+    const pair = (excess: number) => [one, message(two.seq, 'x'.repeat(rest + excess))]
     expect(split(pair(0))).toEqual([2])
     expect(split(pair(2))).toEqual([1, 1])
   })

@@ -51,6 +51,8 @@ export interface Spool {
   rejections(sessionId: string): RecordRejection[]
   applyAck(ack: RecordsAck, batch: readonly number[], reject?: RejectApproval): Promise<void>
   retry(sessionId: string): Promise<void>
+  /** 本连接发出后收到冲突。换线仍须逐项确认到此处才可再接活。 */
+  requireVerification(sessionId: string, through: number): Promise<void>
   paused(): string[]
   /** 恢复未完、或没有最低收尾余量时不开始新工作。 */
   assertReady(sessionId: string): void
@@ -164,6 +166,7 @@ export async function openSpool(dir: string, opts: { limitBytes?: number } = {})
   const journals = new Map<string, ToolJournal>()
   const broken = new Set<string>()
   const paused = new Set<string>()
+  const verifying = new Map<string, number>()
   const waiting = new Map<string, { bytes: number; count: number }>()
   const halted = (id: string) => {
     if (broken.has(id)) throw uncertain()
@@ -323,6 +326,11 @@ export async function openSpool(dir: string, opts: { limitBytes?: number } = {})
         },
         (n) => prefix(session, n),
       )
+      const through = verifying.get(id)
+      if (through !== undefined) {
+        await store.requireVerification(through)
+        if (verifying.get(id) === through) verifying.delete(id)
+      }
       if (store.confirmed) await clear(id, session, store.confirmed)
       paused.delete(id)
     } catch (error) {
@@ -417,12 +425,23 @@ export async function openSpool(dir: string, opts: { limitBytes?: number } = {})
       checkId(id)
       halted(id)
       const store = journals.get(id)
-      if (paused.has(id) || store?.unfinished || store?.blocked) throw uncertain()
+      if (verifying.has(id) || paused.has(id) || store?.unfinished || store?.blocked)
+        throw uncertain()
       if (
         (sessions.get(id)?.pendingBytes ?? 0) >=
         limit - Math.min(RESERVE_BYTES, Math.floor(limit / 16))
       )
         throw full()
+    },
+    async requireVerification(id, through) {
+      checkId(id)
+      halted(id)
+      const store = journal(id)
+      if (through <= store.confirmed) return
+      if (!sessions.get(id)?.entries.some((entry) => entry.seq === through)) throw uncertain()
+      // 先同步封住接活入口，再按原队列顺序持久化。失败的请求随下次恢复重试。
+      verifying.set(id, Math.max(verifying.get(id) ?? 0, through))
+      await queue(id, () => guard(WHAT, () => resume(id)))
     },
     async retry(id) {
       checkId(id)
@@ -492,6 +511,7 @@ export async function openSpool(dir: string, opts: { limitBytes?: number } = {})
           if (journals.has(id) || broken.has(id)) await journal(id).remove()
         })
         journals.delete(id)
+        verifying.delete(id)
         paused.delete(id)
         broken.delete(id)
         sessions.delete(id)

@@ -227,7 +227,8 @@ func TestCenter_StartsAgain_TheMachineAndThePagesGoOn(t *testing.T) {
 	m.connect()
 	session := m.addSession(b)
 	turn, prompted := m.prompt(b, session)
-	m.reported(session, message(t, 1, turn))
+	first := message(t, 1, turn)
+	m.reported(session, first)
 
 	c.stop()
 	c.Execute(`UPDATE command SET status = 'sent' WHERE id = $1`, prompted) // as if it had been killed
@@ -241,7 +242,7 @@ func TestCenter_StartsAgain_TheMachineAndThePagesGoOn(t *testing.T) {
 	m.settle(protocol.CommandsState{Running: []string{prompted}})
 	c.WaitFor(`SELECT status = 'sent' FROM command WHERE id = $1`, prompted)
 	// The confirmation of the first one may have been lost, so all come again.
-	m.reported(session, message(t, 1, turn), message(t, 2, turn), turnEnd(t, 3, turn))
+	m.reported(session, first, message(t, 2, turn), turnEnd(t, 3, turn))
 	assert.Equal(t, []string{"record agent_message", "record turn_end", "turn completed", "session idle"}, next(t, page, 4))
 	assert.Equal(t, 4, c.Number(`SELECT count(*) FROM record`))
 	m.done(prompted, protocol.PromptResult{NativeSessionID: "native"})

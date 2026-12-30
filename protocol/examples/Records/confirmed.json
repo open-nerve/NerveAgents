@@ -1,0 +1,17 @@
+{
+  "type": "records",
+  "sessionId": "s1",
+  "confirmedSeq": 6,
+  "records": [
+    {
+      "seq": 7,
+      "turnId": "t1",
+      "at": "2026-01-01T00:00:00.000Z",
+      "kind": "notice",
+      "body": {
+        "code": "storage_error",
+        "message": "retry"
+      }
+    }
+  ]
+}

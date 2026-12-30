@@ -155,6 +155,8 @@ export async function runEdge(
         return handler.pending(m.commandIds)
       case 'records_ack':
         return uplink.acked(m, source)
+      case 'records_paused':
+        return uplink.pause(m.sessionId, source)
       case 'session_gone':
         return handler.gone(m.sessionId)
       case 'watch':

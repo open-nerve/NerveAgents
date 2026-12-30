@@ -202,6 +202,12 @@
           "type": "string",
           "minLength": 1
         },
+        "confirmedSeq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740990,
+          "description": "Edge 已经落盘的连续确认，仅紧邻本批第一条时提供。旧队列不能按文件头推断。"
+        },
         "records": {
           "type": "array",
           "items": {
@@ -239,6 +245,26 @@
           "minItems": 1,
           "maxItems": 500,
           "description": "逐项按序号严格递增，不得超过本次确认。Edge 持久化处置后才可清队"
+        }
+      }
+    },
+    "RecordsPaused": {
+      "description": "仅暂停本连接上的该会话。无确认号，不得清队。重连后从落盘的待发项重新核对。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId", "reason"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["records_paused"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "enum": ["record_conflict"]
         }
       }
     },
@@ -898,6 +924,9 @@
         },
         {
           "$ref": "#/$defs/RecordsAck"
+        },
+        {
+          "$ref": "#/$defs/RecordsPaused"
         },
         {
           "$ref": "#/$defs/SessionGone"

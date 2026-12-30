@@ -1,12 +1,15 @@
 package sessions
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/ids"
@@ -16,18 +19,18 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/store"
 )
 
-// Records stores what a machine reports about a session, and returns the answer to
-// send: a RecordsAck for all of the records, which are committed then, or a
-// SessionGone if the machine has no such session. A record that is there already,
-// that does not go together with what is there, or that the database refuses, is
-// left out and confirmed all the same: the machine would report it for ever.
-//
-// An error means that the database does not work, and that there is no answer: the
-// connection has to be closed, so that the machine reports the records again.
+// Records only acknowledges committed outcomes, including the rejections in
+// this batch even when the original acknowledgement was lost. An unverified
+// position stalls this session. A storage failure requires a new connection.
 func (s *Service) Records(ctx context.Context, machineID string, m *protocol.Records) (protocol.CenterToEdge, error) {
-	err := s.storeRecords(ctx, machineID, m.SessionID, m.Records)
-	if store.IsContentError(err) {
-		err = s.storeOneByOne(ctx, machineID, m.SessionID, m.Records)
+	if len(m.Records) == 0 {
+		return nil, ErrRecordConflict
+	}
+	last := m.Records[len(m.Records)-1].Seq
+	rejected, err := s.storeRecords(ctx, machineID, m, false)
+	var refused *recordRefused
+	if errors.As(err, &refused) {
+		rejected, err = s.storeOneByOne(ctx, machineID, m)
 	}
 	if errors.Is(err, store.ErrNotFound) {
 		return &protocol.SessionGone{Type: protocol.SessionGoneTypeSessionGone, SessionID: m.SessionID}, nil
@@ -35,129 +38,329 @@ func (s *Service) Records(ctx context.Context, machineID string, m *protocol.Rec
 	if err != nil {
 		return nil, fmt.Errorf("store the records of a session: %w", err)
 	}
-	last := 0
-	for _, r := range m.Records {
-		last = max(last, r.Seq)
-	}
-	return &protocol.RecordsAck{Type: protocol.RecordsAckTypeRecordsAck, SessionID: m.SessionID, AckedSeq: last}, nil
+	return &protocol.RecordsAck{Type: protocol.RecordsAckTypeRecordsAck, SessionID: m.SessionID, AckedSeq: last, Rejected: rejected}, nil
 }
 
-// storeOneByOne gives each record a transaction of its own, after the database has
-// refused one of them, to find out which. Each has the full limit for the database,
-// and stays stored whatever happens to the next.
-func (s *Service) storeOneByOne(ctx context.Context, machineID, sessionID string, records []protocol.DurableRecord) error {
-	for i, r := range records {
-		one := records[i : i+1]
-		err := s.storeRecords(ctx, machineID, sessionID, one)
-		if store.IsContentError(err) {
-			slog.Error("the database refuses a record", "machine", machineID, "session", sessionID,
-				"seq", r.Seq, "kind", r.Kind, "error", logsafe.Error(err))
-			err = s.write(ctx, machineID, sessionID, func(ctx context.Context, c *change, before dbgen.Session) error {
-				return c.countAsHandled(ctx, machineID, before.LastSeq, one)
-			})
+// Only a data error while applying an ordinary record can enter this path.
+// In particular neither constraints, receipt errors nor commit errors can.
+type recordRefused struct{ error }
+
+// The database rolled back the whole batch. Retry each member separately
+// before recording a definitive rejection in a fresh transaction.
+func (s *Service) storeOneByOne(ctx context.Context, machineID string, m *protocol.Records) ([]protocol.RecordRejection, error) {
+	var rejected []protocol.RecordRejection
+	part := *m
+	for i, r := range m.Records {
+		part.Records = m.Records[i : i+1]
+		items, err := s.storeRecords(ctx, machineID, &part, false)
+		var refused *recordRefused
+		if errors.As(err, &refused) {
+			slog.Error("the database refuses a record", "machine", machineID, "session", m.SessionID, "seq", r.Seq, "kind", r.Kind, "error", logsafe.Error(refused.error))
+			items, err = s.storeRecords(ctx, machineID, &part, true)
 		}
+		if err != nil {
+			return nil, err
+		}
+		rejected = append(rejected, items...)
+		part.ConfirmedSeq = nil
+	}
+	return rejected, nil
+}
+
+func (s *Service) storeRecords(ctx context.Context, machineID string, m *protocol.Records, refused bool) ([]protocol.RecordRejection, error) {
+	var rejected []protocol.RecordRejection
+	var originalSeq int64
+	err := s.write(ctx, machineID, m.SessionID, func(ctx context.Context, c *change, before dbgen.Session) error {
+		// Only pause sessions this machine actually owns. The connection
+		// must never remember an arbitrary unverified session id.
+		originalSeq = before.LastSeq
+		previous := 0
+		for _, r := range m.Records {
+			if r.Seq <= previous {
+				return ErrRecordConflict
+			}
+			previous = r.Seq
+		}
+		h, err := c.receipts(ctx, m.Records)
 		if err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-// storeRecords stores the records in one transaction, or none of them.
-func (s *Service) storeRecords(ctx context.Context, machineID, sessionID string, records []protocol.DurableRecord) error {
-	return s.write(ctx, machineID, sessionID, func(ctx context.Context, c *change, before dbgen.Session) error {
-		stored, err := c.storedSeqs(ctx, records)
+		last, err := c.verifiedPrefix(ctx, before.LastSeq, m)
 		if err != nil {
 			return err
 		}
-		for _, r := range records {
-			if stored[r.Seq] {
-				continue // reported again, as the confirmation was lost
+		restored := last > before.LastSeq
+		if restored {
+			h.gapAt = m.Records[0].Seq
+			h.afterGap = true
+			c.logLater(slog.LevelWarn, "there is a gap in the numbers of the records", "machine", machineID, "last", before.LastSeq, "next", m.Records[0].Seq)
+		}
+		if !restored {
+			// A single batch may have been split into separate transactions.
+			// Consult the original receipt, never infer loss from a large sequence.
+			for _, r := range m.Records {
+				if int64(r.Seq) > last && (r.Kind == "tool_update" || r.Kind == "approval_link" || r.Kind == "tool_scope") {
+					h.afterGap, err = c.tx.HasRestoredPrefix(ctx, c.sessionID)
+					if err != nil {
+						return fmt.Errorf("check for a restored prefix: %w", err)
+					}
+					break
+				}
 			}
-			err := c.take(ctx, r)
-			var why skipped
-			if errors.As(err, &why) {
-				c.logLater(slog.LevelWarn, "a record is skipped",
-					"machine", machineID, "seq", r.Seq, "kind", r.Kind, "reason", string(why))
-				continue
-			}
+		}
+		for _, r := range m.Records {
+			reason, err := c.applyPosition(ctx, h, last, r, refused)
 			if err != nil {
 				return err
 			}
-			stored[r.Seq] = true
+			if reason != "" {
+				rejected = append(rejected, protocol.RecordRejection{Seq: r.Seq, Reason: reason})
+			}
+			last = max(last, int64(r.Seq))
 		}
-		return c.countAsHandled(ctx, machineID, before.LastSeq, records)
+		if last == before.LastSeq {
+			return nil
+		}
+		return c.tx.SetLastSeq(ctx, dbgen.SetLastSeqParams{ID: c.sessionID, LastSeq: last})
 	})
-}
-
-// countAsHandled has the session remember the largest seq that it has been given,
-// whether the records were stored or not. last is what it remembers so far. If
-// numbers are missing in between, records are lost: this server or the machine has
-// lost some of its data.
-func (c *change) countAsHandled(ctx context.Context, machineID string, last int64, records []protocol.DurableRecord) error {
-	for _, r := range records {
-		seq := int64(r.Seq)
-		if seq-1 > last {
-			c.logLater(slog.LevelWarn, "there is a gap in the numbers of the records",
-				"machine", machineID, "last", last, "next", seq)
+	var missing *orphanScope
+	if errors.As(err, &missing) {
+		// Roll back the entire batch before recording the gap. An earlier row
+		// in this very batch may have supplied the owner, so only do this after
+		// applying positions in order and recheck the owner under the lock.
+		err = s.write(ctx, machineID, m.SessionID, func(ctx context.Context, c *change, before dbgen.Session) error {
+			if before.LastSeq != originalSeq {
+				return ErrRecordConflict
+			}
+			t, e := c.turn(ctx, missing.turnID)
+			if e != nil {
+				return e
+			}
+			if t != nil {
+				return ErrRecordConflict
+			}
+			return c.markGap(ctx, missing.turnID)
+		})
+		if err != nil {
+			return nil, err
 		}
-		last = max(last, seq)
+		return nil, ErrRecordConflict
 	}
-	if err := c.tx.SetLastSeq(ctx, dbgen.SetLastSeqParams{ID: c.sessionID, LastSeq: last}); err != nil {
-		return fmt.Errorf("remember the last number of the records: %w", err)
-	}
-	return nil
+	return rejected, err
 }
 
-// storedSeqs returns which of the records are stored already.
-func (c *change) storedSeqs(ctx context.Context, records []protocol.DurableRecord) (map[int]bool, error) {
-	seqs := make([]int64, len(records))
-	for i, r := range records {
-		seqs[i] = int64(r.Seq)
+type orphanScope struct{ turnID string }
+
+func (*orphanScope) Error() string { return "the original turn of a scope was lost" }
+
+// Verify both identities. A known event at a new position has the same
+// outcome but does not apply the business change a second time.
+func (c *change) applyPosition(ctx context.Context, h receipts, last int64, r protocol.DurableRecord, refused bool) (protocol.RecordRejectionReason, error) {
+	restored := r.Seq == h.gapAt
+	seq := int64(r.Seq)
+	if seq > last+1 || !ids.Valid(r.TurnID) {
+		return "", ErrRecordConflict
 	}
-	found, err := c.tx.ListStoredSeqs(ctx, dbgen.ListStoredSeqsParams{SessionID: c.sessionID, Seqs: seqs})
+	hash, err := fingerprint(r)
 	if err != nil {
-		return nil, fmt.Errorf("look for stored records: %w", err)
+		return "", err
 	}
-	stored := make(map[int]bool, len(records))
-	for _, seq := range found {
-		stored[int(seq)] = true
+	if found, ok := h.bySeq[seq]; ok {
+		if seq > last || !matchesReceipt(found, r, hash) {
+			return "", ErrRecordConflict
+		}
+		return rejectionOf(found), nil
 	}
-	return stored, nil
-}
-
-// take stores one record that a machine reports, with everything that follows from
-// it. The error is skipped if it is left out.
-func (c *change) take(ctx context.Context, r protocol.DurableRecord) error {
-	if !ids.Valid(r.TurnID) {
-		return skipped("its turn has an id that the server has not given out")
+	if seq <= last {
+		if err := c.verifyLegacy(ctx, r, hash); err != nil {
+			return "", err
+		}
+		return "", c.saveReceipt(ctx, h, r, hash, "")
 	}
 	t, err := c.turn(ctx, r.TurnID)
 	if err != nil {
-		return err
+		return "", err
+	}
+	if t != nil && t.SessionID != c.sessionID {
+		return "", ErrRecordConflict
+	}
+	if r.EventID != nil {
+		if found, ok := h.byEvent[*r.EventID]; ok {
+			if !matchesReceipt(found, r, hash) {
+				return "", ErrRecordConflict
+			}
+			if restored {
+				if err := c.markGap(ctx, r.TurnID); err != nil {
+					return "", err
+				}
+			}
+			return rejectionOf(found), c.saveReceipt(ctx, h, r, hash, rejectionOf(found))
+		}
+	}
+	if h.afterGap && r.Kind == "tool_scope" && (t == nil || (t.ToolMode == "legacy" && t.ToolIncomplete)) {
+		return "", &orphanScope{turnID: r.TurnID}
+	}
+	// Only the position just after the missing prefix gets a general
+	// notice. Later orphaned corrections each get their own rejection.
+	orphan := h.afterGap && (r.Kind == "tool_update" || r.Kind == "approval_link") && (t == nil || t.ToolIncomplete)
+	reason, err := c.deliver(ctx, t, r, refused, restored || orphan)
+	if err != nil {
+		return "", err
+	}
+	if restored || reason != "" {
+		if err := c.markGap(ctx, r.TurnID); err != nil {
+			return "", err
+		}
+	}
+	return reason, c.saveReceipt(ctx, h, r, hash, reason)
+}
+
+func (c *change) deliver(ctx context.Context, t *turn, r protocol.DurableRecord, refused, restored bool) (protocol.RecordRejectionReason, error) {
+	// Binding and terminal events must remain queued on any failure.
+	critical := r.Kind == kindTurnEnd || r.Kind == "tool_tracking" || r.Kind == "tool_scope"
+	if !refused {
+		if r.EventID != nil && !critical && tooLarge(r) {
+			return protocol.RecordRejectionReasonRecordTooLarge, nil
+		}
+		err := c.take(ctx, t, r, restored)
+		if err == nil {
+			return "", nil
+		}
+		if critical {
+			return "", err
+		}
+		var pg *pgconn.PgError
+		if errors.As(err, &pg) {
+			switch pg.Code {
+			case "22000", "22001", "22021", "22P05":
+				return "", &recordRefused{err}
+			}
+		}
+		var why skipped
+		if !errors.As(err, &why) {
+			return "", err
+		}
+	}
+	if r.Kind == kindApprovalRequested {
+		return protocol.RecordRejectionReasonApprovalUnavailable, nil
+	}
+	return protocol.RecordRejectionReasonInvalidRecord, nil
+}
+
+// The sender budgets the encoded text string or, for other records, the
+// encoded body. Go additionally escapes both Unicode line separators. Skip
+// escaped backslashes so a literal "\u2028" keeps its full encoded length.
+func tooLarge(r protocol.DurableRecord) bool {
+	const limit = 1 << 20
+	data := r.Body
+	if len(data) <= limit {
+		return false
+	}
+	if r.Kind == "agent_message" {
+		var body struct {
+			Text json.RawMessage `json:"text"`
+		}
+		if json.Unmarshal(data, &body) != nil {
+			return true
+		}
+		data = body.Text
+	}
+	n := len(data)
+	for n > limit {
+		i := bytes.IndexByte(data, '\\')
+		if i < 0 || i+1 >= len(data) {
+			break
+		}
+		data = data[i+1:]
+		if bytes.HasPrefix(data, []byte("u2028")) || bytes.HasPrefix(data, []byte("u2029")) {
+			n -= 3
+		}
+		data = data[1:]
+	}
+	return n > limit
+}
+
+// An update cannot start a turn. Only evidence of an already acknowledged
+// missing prefix permits us to leave a gap instead of waiting for the parent.
+func (c *change) take(ctx context.Context, t *turn, r protocol.DurableRecord, restored bool) error {
+	seq := int64(r.Seq)
+	row := dbgen.CreateRecordParams{Seq: &seq, NativeID: r.NativeID, Kind: r.Kind, Body: r.Body, At: c.reportedTime(r.At)}
+	switch r.Kind {
+	case kindApprovalResolved:
+		return c.resolveApproval(ctx, t, row)
+	case "tool_update", "tool_scope", "approval_link":
+		if t == nil || (t.ToolMode == "legacy" && t.ToolIncomplete) {
+			if restored && r.Kind != "tool_scope" {
+				return skipped("the original turn was lost")
+			}
+			return ErrRecordConflict
+		}
+		return c.applyToolRecord(ctx, t, r)
+	case "tool_tracking", "tool_call", kindApprovalRequested, kindTurnEnd, kindNotice, "agent_message":
+	default:
+		return ErrRecordConflict
 	}
 	if t == nil {
+		var err error
 		if t, err = c.addTurn(ctx, r.TurnID); err != nil {
 			return err
 		}
 	}
-	if t.SessionID != c.sessionID {
-		return skipped("its turn belongs to another session")
-	}
-
-	seq := int64(r.Seq)
-	row := dbgen.CreateRecordParams{Seq: &seq, NativeID: r.NativeID, Kind: r.Kind, Body: r.Body, At: c.reportedTime(r.At)}
 	switch r.Kind {
+	case "tool_tracking", "tool_call":
+		return c.applyToolRecord(ctx, t, r)
 	case kindApprovalRequested:
 		return c.requestApproval(ctx, t, row, r.CallKey)
-	case kindApprovalResolved:
-		return c.resolveApproval(ctx, t, row)
 	case kindTurnEnd:
+		if t.hasEnd {
+			return nil
+		}
 		return c.endTurn(ctx, t, row)
 	default:
 		_, err := c.addRecord(ctx, t, row)
+		var why skipped
+		if errors.As(err, &why) && r.Kind == "agent_message" {
+			return c.sameMessage(ctx, r)
+		}
 		return err
 	}
+}
+
+// Until the tool projection is installed a tool must stay in the outbox.
+// It must never pass through addRecord as a public timeline body.
+func (c *change) applyToolRecord(_ context.Context, _ *turn, _ protocol.DurableRecord) error {
+	return ErrRecordConflict
+}
+
+// Use a server-authored notice, never the rejected payload. A correction
+// whose owner disappeared must not leave a phantom turn in progress.
+func (c *change) markGap(ctx context.Context, id string) error {
+	t, err := c.turn(ctx, id)
+	if err != nil {
+		return err
+	}
+	if t == nil {
+		if t, err = c.createTurn(ctx, id, protocol.TurnStatusInterrupted); err != nil {
+			return err
+		}
+	}
+	if t.ToolIncomplete {
+		return nil
+	}
+	n, err := c.tx.MarkTurnIncomplete(ctx, dbgen.MarkTurnIncompleteParams{SessionID: c.sessionID, TurnID: id})
+	if err != nil {
+		return fmt.Errorf("mark a gap in a turn: %w", err)
+	}
+	if n != 1 {
+		return ErrRecordConflict
+	}
+	t.ToolIncomplete, t.changed = true, true
+	row, err := c.written(kindNotice, protocol.NoticeBody{Code: protocol.ErrorCodeStorageError, Message: "Some records are missing from this session."})
+	if err != nil {
+		return err
+	}
+	_, err = c.addRecord(ctx, t, row)
+	return err
 }
 
 // reportedTime reads the time that a machine gives, which is only shown. The

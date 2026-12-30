@@ -120,13 +120,14 @@ func TestOutcomeUnknown_WhatAMachineReports_IsNotConfirmed(t *testing.T) {
 			c.WaitFor(`SELECT status = 'sent' FROM command WHERE id = $1`, prompted)
 
 			c.line.BreakAtCommit(carriedOut, true)
-			m.report(session, message(t, 1, turn))
+			first := message(t, 1, turn)
+			m.report(session, first)
 			m.ExpectClosed()
 			assert.Empty(t, m.Unexpected(), "confirmed, although nobody knows whether it is stored")
 			c.repair()
 			assert.Equal(t, []string{prompted}, m.connect())
 			m.settle(protocol.CommandsState{Running: []string{prompted}})
-			m.reported(session, message(t, 1, turn))
+			m.reported(session, first)
 			assert.Equal(t, 1, c.Number(`SELECT count(*) FROM record WHERE seq = 1`))
 
 			c.line.BreakAtCommit(carriedOut, true)

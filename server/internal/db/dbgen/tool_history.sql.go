@@ -82,6 +82,24 @@ func (q *Queries) GetToolSegment(ctx context.Context, arg GetToolSegmentParams) 
 	return i, err
 }
 
+const markTurnIncomplete = `-- name: MarkTurnIncomplete :execrows
+UPDATE turn SET tool_incomplete = true
+WHERE session_id = $1 AND id = $2 AND NOT tool_incomplete
+`
+
+type MarkTurnIncompleteParams struct {
+	SessionID string
+	TurnID    string
+}
+
+func (q *Queries) MarkTurnIncomplete(ctx context.Context, arg MarkTurnIncompleteParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markTurnIncomplete, arg.SessionID, arg.TurnID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const nextRevision = `-- name: NextRevision :one
 UPDATE session SET revision = revision + 1
 WHERE id = $1 AND removed_at IS NULL RETURNING revision

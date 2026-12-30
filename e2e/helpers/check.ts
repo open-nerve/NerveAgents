@@ -102,6 +102,7 @@ async function checkTimelines(s: Stack): Promise<string[]> {
     if (lost) {
       // 只有恢复到旧备份时才会出现一个没有开头的回合。逐项核对它，其余回合照常检查。
       expect(records.filter((r) => r.turnId === lost.turnId)).toMatchObject([
+        { kind: 'notice', body: { code: 'storage_error' } },
         { kind: 'turn_end', body: { reason: 'interrupted' } },
       ])
       checkTurns(records.filter((r) => r.turnId !== lost.turnId))
@@ -116,7 +117,8 @@ async function checkTimelines(s: Stack): Promise<string[]> {
       return /^(failed|cancelled)$/.test(reason) || (reason === 'interrupted' && !hasAnswer)
     }
     const shown = records.flatMap((record): Said[] => {
-      if (lost && record.turnId === lost.turnId) return [{ who: 'user', text: lost.body.text }]
+      if (lost && record.turnId === lost.turnId && record.kind === 'turn_end')
+        return [{ who: 'user', text: lost.body.text }]
       if (record.kind === 'agent_message') {
         const interrupted = reasons.get(record.turnId) === 'interrupted'
         return [{ who: 'agent', messageId: record.messageId, interrupted, ...record.body }]

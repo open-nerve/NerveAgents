@@ -170,6 +170,29 @@ async function start(
 }
 
 describe('records', () => {
+  it('reports only a saved acknowledgement immediately before this batch', async () => {
+    const s = await start()
+    s.uplink.online(s.source)
+    await s.add('s1')
+    s.uplink.acked(ack('s1', 1), s.source)
+    await vi.waitFor(() => expect(s.seqs('s1')).toEqual([]))
+    s.line.news()
+    await s.add('s1', 2)
+    expect(s.line.sent[0]).toHaveProperty('confirmedSeq', 1)
+    expect(s.line.sent[1]).not.toHaveProperty('confirmedSeq')
+    s.line.news()
+    s.again()
+    await vi.waitFor(() => expect(s.line.sent[0]).toHaveProperty('confirmedSeq', 1))
+    expect(s.line.news()).toEqual(['s1: 2 3'])
+  })
+
+  it('does not infer confirmation from a local sequence or an unfinished clear', async () => {
+    const s = await start({ spool: () => ({ confirmed: () => 41 }) })
+    s.uplink.online(s.source)
+    await s.uplink.append('s1', say(), 40)
+    expect(s.line.sent).toEqual([])
+  })
+
   it('are stored first, then sent, without waiting for the center', async () => {
     const stored = gate()
     const s = await start({ spool: returningAfter(stored.opened) })
@@ -1229,4 +1252,89 @@ it('关键结尾不能按永久拒收处理，只暂停本会话，换线核实�
   s.uplink.acked(ack('s1', 1), next)
   await vi.waitFor(() => expect(s.seqs('s1')).toEqual([]), soon)
   expect(() => s.uplink.assertReady('s1')).not.toThrow()
+})
+
+it('keeps a conflicting session queued, isolated and blocked until a new line verifies it', async () => {
+  const s = await start()
+  s.uplink.online(s.source)
+  await s.add('s1')
+  s.uplink.pause('s1', Symbol())
+  expect(() => s.uplink.assertReady('s1')).not.toThrow()
+  s.uplink.pause('s1', s.source)
+  s.uplink.pause('s1', s.source)
+  s.uplink.acked(ack('s1', 1), s.source)
+  await s.add('s1')
+  await s.add('s2')
+  expect(s.line.news()).toEqual(['s1: 1', 's2: 1'])
+  expect(s.seqs('s1')).toEqual([1, 2])
+  expect(s.lines).toMatchObject([
+    { message: 'record conflict, session sync paused', fields: { sessionId: 's1' } },
+  ])
+  expect(() => s.uplink.assertReady('s1')).toThrow()
+  expect(() => s.uplink.assertReady('s2')).not.toThrow()
+  s.uplink.offline()
+  const next = Symbol()
+  s.uplink.online(next)
+  await vi.waitFor(() => expect(s.line.sent.length).toBe(2))
+  expect(() => s.uplink.assertReady('s1')).toThrow()
+  s.uplink.acked(ack('s1', 2), next)
+  await vi.waitFor(() => expect(s.seqs('s1')).toEqual([]))
+  expect(() => s.uplink.assertReady('s1')).not.toThrow()
+})
+it('有效确认落盘期间再换线也能解除暂停', async () => {
+  const release = gate(),
+    started = gate()
+  const s = await start({
+    spool: (real) => ({
+      async applyAck(...args) {
+        started.open()
+        await release.opened
+        await real.applyAck(...args)
+      },
+    }),
+  })
+  s.uplink.online(s.source)
+  await s.add('s1')
+  s.uplink.pause('s1', s.source)
+  expect(() => s.uplink.assertReady('s1')).toThrow()
+  s.line.news()
+  s.uplink.offline()
+  const next = Symbol()
+  s.uplink.online(next)
+  await s.line.says('s1: 1')
+  s.uplink.acked(ack('s1', 1), next)
+  await started.opened
+  s.again()
+  release.open()
+  await vi.waitFor(() => expect(s.seqs('s1')).toEqual([]))
+  await idle()
+  expect(() => s.uplink.assertReady('s1')).not.toThrow()
+})
+
+it('冲突暂停持久化到重新得到确认', async () => {
+  const dir = await tempDir()
+  const clock = manualClock(),
+    { log } = memoryLog()
+  const open = (spool: Spool) =>
+    createUplink({
+      connection: fakeLine(),
+      spool,
+      rewatch() {},
+      isOpen() {
+        return false
+      },
+      clock,
+      log,
+    })
+  const before = await openSpool(dir)
+  const uplink = open(before)
+  const source = Symbol()
+  uplink.online(source)
+  await uplink.append('s1', say())
+  uplink.pause('s1', source)
+  expect(() => uplink.assertReady('s1')).toThrow()
+  uplink.offline()
+  await before.retry('s1')
+  const reopened = open(await openSpool(dir))
+  expect(() => reopened.assertReady('s1')).toThrow()
 })
