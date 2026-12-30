@@ -1,21 +1,36 @@
-import type { Root } from 'mdast'
+import type { Nodes, Root } from 'mdast'
+import { gfmStrikethroughFromMarkdown } from 'mdast-util-gfm-strikethrough'
+import { gfmTaskListItemFromMarkdown } from 'mdast-util-gfm-task-list-item'
+import { gfmStrikethrough } from 'micromark-extension-gfm-strikethrough'
+import { gfmTaskListItem } from 'micromark-extension-gfm-task-list-item'
 import { gfmTableFromMarkdown } from 'mdast-util-gfm-table'
 import { gfmTable } from 'micromark-extension-gfm-table'
 import type {} from 'remark-parse'
 import type { Plugin } from 'unified'
 import { SKIP, visit } from 'unist-util-visit'
 
-// 只启用 GitHub 风格的表格，不改变裸网址、任务清单等其他文字的显示。
-export const remarkTables: Plugin<[], Root> = function () {
+// 一个引用定义、空链接或它们的组合可能使整条非空消息看起来像空白。
+function visible(node: Nodes): boolean {
+  if (node.type === 'definition') return false
+  if (node.type === 'text') return !!node.value.trim()
+  if ('children' in node && node.type !== 'table') return node.children.some(visible)
+  return true
+}
+
+// 只扩展表格、双波浪线删除线与任务列表。裸网址不变成链接，单个波浪线仍表示路径或范围。
+export const remarkMessages: Plugin<[], Root> = function () {
   const data = this.data()
   const syntax = (data.micromarkExtensions ??= [])
   const nodes = (data.fromMarkdownExtensions ??= [])
-  syntax.push(gfmTable())
-  nodes.push(gfmTableFromMarkdown())
+  syntax.push(gfmTable(), gfmStrikethrough({ singleTilde: false }), gfmTaskListItem())
+  nodes.push(gfmTableFromMarkdown(), gfmStrikethroughFromMarkdown(), gfmTaskListItemFromMarkdown())
 
   return (tree, file) => {
     // 解析器计算位置时忽略开头的一个 BOM，截取原文要从同一位置起算。
     const source = String(file).replace(/^\uFEFF/u, '')
+    if (source.trim() && !visible(tree)) {
+      tree.children = [{ type: 'paragraph', children: [{ type: 'text', value: source }] }]
+    }
     // 转成 HTML 时每行会按表头列数截短或补齐。保住多出的内容，也防止短输入生成大量空格子。
     let remaining = 1024
     visit(tree, 'table', (table, index, parent) => {

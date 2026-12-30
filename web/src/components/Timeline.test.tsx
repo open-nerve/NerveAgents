@@ -139,6 +139,8 @@ it('keeps interrupted text separate from a conclusion and explains the error cod
   expect(byId(2).getByText(/没有把消息交给 Codex/)).toBeVisible()
   expect(byId(2).getByText(/去掉消息开头的账号命令/)).toBeVisible()
   expect(byId(3).getByText('回合中断')).toBeVisible()
+  expect(byId(3).getByText(/末尾的内容可能不完整/)).toBeVisible()
+  expect(byId(2).queryByText('raw')).toBeNull()
 })
 
 it('does not inject markup, remote images or executable links from messages', async () => {
@@ -264,6 +266,141 @@ it('keeps extra cells visible and limits padding of sparse tables without losing
   expect(screen.getByText('结束').tagName).toBe('STRONG')
 })
 
+it('distinguishes deliberate line breaks, task items and crossed-out advice from plain text', async () => {
+  const text = [
+    '第一行',
+    '第二行  ',
+    '第三行',
+    '',
+    '- [x] 已完成',
+    '- [ ] 继续验证',
+    '  - 保留子列表',
+    '',
+    '~~废弃做法~~ 单个 ~保留~',
+    '',
+    '```text',
+    '- [x] 这只是示例',
+    '~~不处理~~',
+    '```',
+  ].join('\r\n')
+  const { container } = await show([agent(1, text)])
+  expect(container.querySelectorAll('.na-markdown p:first-child br')).toHaveLength(2)
+  expect(container.querySelector('del')).toHaveTextContent('废弃做法')
+  expect(container.textContent).toContain('单个 ~保留~')
+  const tasks = screen.getAllByRole('checkbox')
+  expect(tasks).toHaveLength(2)
+  expect(tasks[0]).toBeChecked()
+  expect(tasks[1]).not.toBeChecked()
+  for (const task of tasks) expect(task).toBeDisabled()
+  expect(container.querySelector('li ul ul')).toHaveTextContent('保留子列表')
+  expect(container.querySelector('pre code')?.textContent).toContain(
+    '- [x] 这只是示例\r\n~~不处理~~',
+  )
+})
+
+it('copies exactly the code or the original Markdown and allows inspecting hidden source', async () => {
+  const writeText = vi.fn(async () => {})
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const code = '  const n = 1\n\n  echo "<test>"  '
+  const original = '### 演示\n\n[文件](src/test.ts:22)\n\n```sh\n' + code + '\n```'
+  const { container } = await show([agent(1, original)])
+  expect(screen.getByText('sh')).toBeVisible()
+  const wrap = screen.getByRole('button', { name: '代码自动换行' })
+  expect(wrap).toHaveAttribute('aria-pressed', 'false')
+  fireEvent.click(wrap)
+  expect(container.querySelector('pre')).toHaveClass('na-wrap-code')
+  expect(wrap).toHaveAttribute('aria-pressed', 'true')
+  expect(screen.queryByRole('link')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '复制代码' }))
+  expect(writeText).toHaveBeenLastCalledWith(code)
+  expect(await screen.findByText('已复制')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: '查看原文' }))
+  expect(container.querySelector('pre')).toBeNull()
+  expect(container.querySelector('.na-text')?.textContent).toBe(original)
+  fireEvent.click(screen.getByRole('button', { name: '复制原文' }))
+  expect(writeText).toHaveBeenLastCalledWith(original)
+  fireEvent.click(screen.getByRole('button', { name: '查看排版' }))
+  expect(screen.getByRole('heading', { name: '演示' })).toBeVisible()
+})
+
+it('provides a manual alternative on copy failure and copies the entire unexpanded message', async () => {
+  const writeText = vi.fn(async () => {
+    throw new Error('private failure detail')
+  })
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const full = 'a'.repeat(13000) + 'end of answer'
+  const { container } = await show([agent(1, full)], 'en')
+  expect(container.textContent).not.toContain('end of answer')
+  fireEvent.click(screen.getByRole('button', { name: 'Copy source' }))
+  expect(writeText).toHaveBeenCalledWith(full)
+  expect(await screen.findByText(/copy manually/i)).toBeVisible()
+  const source = screen.getByRole('textbox', { name: 'Copy source' })
+  expect(source).toHaveValue(full)
+  expect(source).toHaveAttribute('readonly')
+  expect(document.body.textContent).not.toContain('private failure detail')
+  fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('keeps the latest live text visible beyond the preview limit and replaces it on save', async () => {
+  const { tree, rerender, container } = await show([])
+  const text = '开头' + '字'.repeat(7101) + '🚀'.repeat(6400) + '最新文字。'
+  rerender(tree([], [{ turnId: 't', messageId: 'm1', text }]))
+  const live = container.querySelector('.na-live .na-text > span')!
+  expect(live.textContent?.endsWith('最新文字。')).toBe(true)
+  expect(live.textContent?.length).toBeLessThanOrEqual(12288)
+  expect(/^[\uDC00-\uDFFF]/u.test(live.textContent!)).toBe(false)
+  expect(screen.getByText(/仅显示最近/)).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: '展开全文' }))
+  expect(live.textContent).toBe(text)
+  rerender(tree([agent(1, text), end(2, 'completed')]))
+  expect(container.querySelector('.na-live')).toBeNull()
+  expect(container.querySelector('.na-text > span')?.textContent?.startsWith('开头')).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: '展开全文' }))
+  expect(container.querySelector('.na-text > span')?.textContent).toBe(text)
+})
+
+it('keeps generated rule lines and large code samples from disabling unrelated formatting', async () => {
+  const code = '-'.repeat(72) + '\n' + 'foo-bar-baz\n'.repeat(170)
+  const text = '## 结果\n\n```text\n' + code + '```\n\n' + issues
+  const { container } = await show([agent(1, text)])
+  expect(screen.getByRole('heading', { name: '结果' })).toBeVisible()
+  expect(container.querySelector('pre code')?.textContent).toBe(code)
+  expect(screen.getByRole('table')).toBeVisible()
+})
+
+it.each([
+  '[docs]: /guide',
+  '> [doc]: /guide',
+  '[](src/test.ts:22)',
+  '[ ](https://example.test/file)',
+])('keeps otherwise invisible replies readable: %s', async (text) => {
+  const { container } = await show([agent(1, text)])
+  expect(container.textContent).toContain(text)
+  expect(container.querySelector('a')).toBeNull()
+})
+
+it('shows local date boundaries across days and retains exact timestamps', async () => {
+  const firstDay = new Date(2026, 10, 30, 23, 58)
+  const nextDay = new Date(2026, 11, 1, 0, 1)
+  const { container } = await show(
+    [
+      { ...agent(1, 'one'), at: firstDay.toISOString() },
+      { ...agent(2, 'two'), at: firstDay.toISOString() },
+      { ...agent(3, 'three'), at: nextDay.toISOString() },
+    ],
+    'en',
+  )
+  expect([...container.querySelectorAll('.na-day')].map((el) => el.textContent)).toEqual([
+    firstDay.toLocaleDateString('en'),
+    nextDay.toLocaleDateString('en'),
+  ])
+  expect(screen.getAllByRole('article')[2]?.querySelector('time')).toHaveAttribute(
+    'datetime',
+    nextDay.toISOString(),
+  )
+})
+
 it('shows a truncation warning and avoids rendering a whole megabyte on initial paint', async () => {
   const text = '# '.repeat((1 << 19) - 2) + 'tail'
   const { container } = await show([{ ...agent(1, text), body: { text, truncated: true } }])
@@ -276,12 +413,15 @@ it('shows a truncation warning and avoids rendering a whole megabyte on initial 
   expect(container.textContent!.includes('tail')).toBe(false)
 })
 
-it('renders unusually deep markup safely as text', async () => {
-  const text = '> '.repeat(3000) + 'middle'
-  const { container } = await show([agent(1, text)])
-  expect(container.textContent!.includes('middle')).toBe(true)
-  expect(container.querySelectorAll('blockquote').length).toBeLessThan(100)
-})
+it.each(['> ', '+ ', '1. ', '1) '])(
+  'renders deeply nested %s markup safely as text',
+  async (marker) => {
+    const text = marker.repeat(3000) + 'middle'
+    const { container } = await show([agent(1, text)])
+    expect(container.textContent!.includes('middle')).toBe(true)
+    expect(container.querySelectorAll('blockquote').length).toBeLessThan(100)
+  },
+)
 
 it('shows the whole HTTP page even if nested approval lists total over ten thousand items', async () => {
   const notes = Array.from({ length: 1000 }, (_, index) => 'Review ' + index)

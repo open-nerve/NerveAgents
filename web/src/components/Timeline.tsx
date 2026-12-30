@@ -1,11 +1,20 @@
-import { memo, useMemo } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { TimelineRecord, TurnEndBody } from '@nerveagents/protocol'
-import { Bot, CircleAlert, CircleCheck, CircleStop, MessageSquareText } from 'lucide-react'
+import {
+  Bot,
+  CodeXml,
+  BookOpen,
+  CircleAlert,
+  CircleCheck,
+  CircleStop,
+  MessageSquareText,
+} from 'lucide-react'
 import { errorText } from '../api/errors.js'
 import { answeredOption } from './approvalChoice.js'
 import { ApprovalCard } from './ApprovalCard.js'
-import { TimelineText } from './TimelineText.js'
+import { MessageCopy } from './MessageCopy.js'
+import { canFormat, TimelineText } from './TimelineText.js'
 import './Timeline.css'
 
 interface TimelineProps {
@@ -63,6 +72,7 @@ function TurnEnd({ body, rejected }: { body: TurnEndBody; rejected: boolean }) {
           </span>
         )}
       </div>
+      {reason === 'interrupted' && <p>{t('timeline.interruptedHint')}</p>}
       {body.message && <TimelineText text={body.message} />}
     </div>
   )
@@ -78,6 +88,7 @@ const Entry = memo(function Entry({
   rejected: boolean
 }) {
   const { t, i18n } = useTranslation()
+  const [source, setSource] = useState(false)
   const stamp = (
     <time dateTime={row.at}>
       {new Date(row.at).toLocaleTimeString(i18n.language, { hour: '2-digit', minute: '2-digit' })}
@@ -90,6 +101,7 @@ const Entry = memo(function Entry({
           <header>
             <strong>{t('timeline.you')}</strong>
             {stamp}
+            <MessageCopy text={row.body.text} />
           </header>
           <TimelineText text={row.body.text} />
         </article>
@@ -102,8 +114,22 @@ const Entry = memo(function Entry({
             <strong>{t('timeline.agent')}</strong>
             <span>{t(final ? 'timeline.result' : 'timeline.progress')}</span>
             {stamp}
+            <div className="na-message-tools">
+              {canFormat(row.body.text) && (
+                <button
+                  type="button"
+                  className="na-message-tool"
+                  title={t(source ? 'timeline.formatted' : 'timeline.source')}
+                  aria-label={t(source ? 'timeline.formatted' : 'timeline.source')}
+                  onClick={() => setSource(!source)}
+                >
+                  {source ? <BookOpen size={16} /> : <CodeXml size={16} />}
+                </button>
+              )}
+              <MessageCopy text={row.body.text} />
+            </div>
           </header>
-          <TimelineText text={row.body.text} markdown />
+          <TimelineText text={row.body.text} markdown={!source} />
           {row.body.truncated && (
             <strong className="na-truncated">{t('timeline.truncated')}</strong>
           )}
@@ -139,7 +165,20 @@ export function Timeline({
   waiting,
   currentTurn,
 }: TimelineProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const days = useMemo(() => {
+    const labels = new Map<number, string>()
+    const format = new Intl.DateTimeFormat(i18n.language)
+    let previous = ''
+    for (const record of records) {
+      const at = Date.parse(record.at)
+      if (!Number.isFinite(at)) continue
+      const day = format.format(at)
+      if (day !== previous) labels.set(record.id, day)
+      previous = day
+    }
+    return labels
+  }, [records, i18n.language])
   const { results, rejections } = useMemo(() => outcomes(records), [records])
   if (!records.length && !messages.length)
     return (
@@ -164,6 +203,7 @@ export function Timeline({
               : undefined
           }
         >
+          {days.has(row.id) && <div className="na-day">{days.get(row.id)}</div>}
           {row.kind === 'approval' ? (
             <ApprovalCard
               body={row.body}
@@ -184,7 +224,7 @@ export function Timeline({
               <strong>{t('timeline.agent')}</strong>
               <span>{t('timeline.live')}</span>
             </header>
-            <TimelineText text={message.text} />
+            <TimelineText text={message.text} live />
           </article>
         </li>
       ))}
