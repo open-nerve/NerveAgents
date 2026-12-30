@@ -97,8 +97,8 @@ it('搜索、目录、文件等均不依据标题、搜索词、位置片段和�
     start({ command: 'git status' }, 'search'),
     start({ command: 'git status' }, 'edit'),
     start({ command: 'git status' }, 'other'),
-    start({ type: 'webSearch', action: { type: 'openPage', url: 'URL_MARK' } }, 'search'),
-    start({ type: 'webSearch', action: { type: 'findInPage', pattern: 'QUERY_MARK' } }, 'search'),
+    start({ query: 'QUERY_MARK', action: { type: 'other' } }, 'search'),
+    start({ query: 'QUERY_MARK', action: null }, 'search'),
     start({ arguments: { command: 'git status' } }),
     start({ server: 'other', tool: 'github.fetch_file', command: 'git status' }),
     start({ server: 'codex_apps', tool: 'other.fetch_file' }),
@@ -203,11 +203,16 @@ it.each([
 it('搜索和查看图片仅使用明确的结构信息，不改变原生定位类型', () => {
   for (const rawInput of [
     { query: 'QUERY_MARK', type: 'webSearch', action: null },
+    { type: 'webSearch', action: { type: 'openPage', url: 'URL_MARK' } },
+    { type: 'webSearch', action: { type: 'findInPage', pattern: 'QUERY_MARK' } },
     { query: 'QUERY_MARK', action: { type: 'search', queries: ['QUERY_MARK'] } },
+    { query: 'URL_MARK', action: { type: 'openPage', url: 'URL_MARK' } },
+    { query: 'QUERY_MARK', action: { type: 'findInPage', pattern: 'QUERY_MARK' } },
   ]) {
     const row = activity(new Translator().update(start(rawInput, 'search')))
     expect(row.ref).not.toHaveProperty('itemType')
     expect(row.summary).toMatchObject({ action: 'search', hint: 'web_search' })
+    expect(row.summary).not.toHaveProperty('preview')
   }
   expect(read(start({ command: 'rg sample' }, 'search'))).toMatchObject({
     action: 'search',
@@ -225,6 +230,99 @@ it('搜索和查看图片仅使用明确的结构信息，不改变原生定位�
   const changed = activity(t.update({ ...end, kind: 'execute', rawInput: { command: 'git diff' } }))
   expect(changed.summary.action).toBe('run_command')
   expect(changed.summary).not.toHaveProperty('hint')
+})
+
+it.each([
+  ["/bin/bash -lc 'rg -n term src'", 'rg_search'],
+  ["/bin/bash -lc 'grep -r term src'", 'grep_search'],
+  ["/bin/bash -lc 'rg -e term -e other src test | head'", undefined],
+  ["find src -name '*.ts'", undefined],
+] as const)('本地搜索首报就能定位命令，原样保留范围和参数 %#', (command, hint) => {
+  const t = new Translator()
+  const rawInput = { command, cwd: '/DIR_MARK', commandAction: 'search' }
+  const first = activity(t.update(start(rawInput, 'search')))
+  expect(first.ref.itemType).toBe('commandExecution')
+  expect(first.summary).toMatchObject({ action: 'search', preview: command })
+  expect(first.summary.hint).toBe(hint)
+  const done = activity(t.update({ ...end, status: 'failed', rawOutput: { exit_code: 1 } }))
+  expect(done.callKey).toBe(first.callKey)
+  expect(done.summary).toMatchObject({ status: 'failed', preview: command })
+})
+
+it.each([
+  ['ls', 'ls_files'],
+  ['/bin/bash -lc ls', 'ls_files'],
+  ["/bin/bash -lc 'ls -al src'", 'ls_files'],
+  ["/bin/bash -lc 'rg --files src'", 'rg_files'],
+  ['rg --hidden --files src', 'rg_files'],
+  ['rg --hidden -- --files', undefined],
+  ["find src -type d -name 'a*'", undefined],
+  ['rg --files | head -n 5', undefined],
+] as const)('列目录保留原命令，复杂操作不猜工具名 %#', (command, hint) => {
+  const row = activity(
+    new Translator().update(
+      start({ command, cwd: '/DIR_MARK', commandAction: 'listFiles' }, 'read'),
+    ),
+  )
+  expect(row.ref.itemType).toBe('commandExecution')
+  expect(row.summary).toMatchObject({ action: 'run_command', preview: command })
+  expect(row.summary.hint).toBe(hint)
+  expect(row.summary).not.toHaveProperty('path')
+})
+
+it('本地搜索的类型只认明确的命令，混有网页或第三方参数时不能借用', () => {
+  const input = { command: 'rg term', cwd: '/DIR_MARK', commandAction: 'search' }
+  for (const rawInput of [
+    { ...input, command: '' },
+    { ...input, command: undefined },
+    { ...input, commandAction: 'other' },
+    { ...input, type: 'webSearch', query: 'QUERY_MARK', action: null },
+    { ...input, query: 'QUERY_MARK' },
+    { ...input, action: { type: 'other' } },
+    { ...input, arguments: {} },
+  ]) {
+    const row = activity(new Translator().update(start(rawInput, 'search')))
+    expect(row.ref).not.toHaveProperty('itemType')
+    expect(row.summary.hint).not.toBe('rg_search')
+    expect(row.summary).not.toHaveProperty('preview')
+  }
+})
+
+it('网页操作首报尚无动作时即标记类别，完成时不补查询内容', () => {
+  const t = new Translator()
+  const web = { type: 'webSearch', id: 'call' }
+  const first = activity(
+    t.update(start({ ...web, query: '', action: { type: 'other' } }, 'search')),
+  )
+  const done = activity(
+    t.update({
+      ...end,
+      rawInput: {
+        ...web,
+        query: 'QUERY_MARK',
+        action: { type: 'search', queries: ['QUERY_MARK'] },
+      },
+    }),
+  )
+  expect(done.callKey).toBe(first.callKey)
+  for (const row of [first, done]) {
+    expect(row.summary).toMatchObject({ action: 'search', hint: 'web_search' })
+    expect(row.summary).not.toHaveProperty('preview')
+    expect(row.ref).not.toHaveProperty('itemType')
+  }
+})
+
+it('网页操作的后续更新不能借搜索标记改成命令', () => {
+  const t = new Translator()
+  const first = activity(
+    t.update(start({ type: 'webSearch', query: '', action: { type: 'other' } }, 'search')),
+  )
+  const changed = activity(
+    t.update({ ...end, kind: 'search', rawInput: { command: 'rg term', commandAction: 'search' } }),
+  )
+  expect(changed.callKey).toBe(first.callKey)
+  expect(changed.ref).not.toHaveProperty('itemType')
+  expect(changed.summary).not.toHaveProperty('preview')
 })
 
 it('仅首报生成提示，更新、审批、迟到结果不补写或替换，恢复以原行优先', () => {

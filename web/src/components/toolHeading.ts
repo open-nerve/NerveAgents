@@ -74,7 +74,7 @@ export function toolHeading(t: TFunction, summary: ToolSummary): Heading {
       return { primary: title, secondary: t('timeline.tools.fileCount', { n: fileCount }) }
   }
   const known = hint && Object.hasOwn(names, hint) ? names[hint] : undefined
-  if (typeof preview === 'string' && preview) {
+  if (hint !== 'web_search' && typeof preview === 'string' && preview) {
     const text = visibleText(preview)
     // 机器回传“服务名: 工具名”，窄屏优先留出工具名的位置。
     if (action === 'external') {

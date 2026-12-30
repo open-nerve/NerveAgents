@@ -740,6 +740,20 @@ describe('文件范围', () => {
     expect(await tracked(edit([diff(location)]), true)).not.toHaveProperty('path')
   })
 
+  it('带原命令的单文件读取仍只显示已核实的项目内相对路径', async () => {
+    const request = (cwd: string) => ({
+      ...read('file'),
+      rawInput: { commandAction: 'read', command: 'head -n 1 file', cwd },
+    })
+    const local = await tracked(request(join(project, 'b')))
+    expect(local).toMatchObject({ action: 'read_file', path: 'b/file' })
+    expect(local).not.toHaveProperty('preview')
+    const linked = await tracked(request(join(project, 'outside')))
+    expect(linked).toMatchObject({ action: 'read_file', fileCount: 1 })
+    expect(linked).not.toHaveProperty('path')
+    expect(linked).not.toHaveProperty('preview')
+  })
+
   it('拒绝无工作目录、上级、同名前缀、借链接越界或非法的路径，不能洗成另一个文件', async () => {
     const known = join(project, 'a/file')
     for (const path of [

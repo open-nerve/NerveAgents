@@ -1,6 +1,7 @@
 FROM node:22.23.5-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS client
 WORKDIR /build
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY patches/ patches/
 COPY protocol/ts/package.json protocol/ts/
 COPY edge/package.json edge/
 COPY web/package.json web/

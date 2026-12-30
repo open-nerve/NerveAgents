@@ -18,3 +18,7 @@ allowBuilds:
 # 适配器只在没设 CODEX_PATH 时才用自带的 Codex。我们总是指向机器上装的 CLI，这里去掉它和各平台的二进制
 overrides:
   "@agentclientprotocol/codex-acp>@openai/codex": "-"
+
+# 单次本地搜索、读取和列目录仍保留原动作及非终端行为，同时提供结构化原命令。
+patchedDependencies:
+  "@agentclientprotocol/codex-acp@2.18.0": patches/codex-acp-2.18.0.patch

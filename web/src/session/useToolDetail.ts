@@ -28,7 +28,8 @@ export type Pane = {
   loading?: boolean
   finished?: boolean
   detail?: ToolDetail
-  reason?: ToolReadFailure
+  // 前三种是网页根据概览和当前连接给出的说明，不属于查询接口的失败码。
+  reason?: 'overview_only' | 'syncing' | 'reader_not_ready' | ToolReadFailure
 }
 
 const id = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$/
@@ -47,16 +48,23 @@ function changed(previous: Machine, current: Machine, row: ToolRow) {
   return before?.runtime !== after?.runtime || before?.history !== after?.history
 }
 
-function unavailable(machine: Machine, row: ToolRow): ToolReadFailure | undefined {
-  const { availability, summary } = row.body
+function capabilityReason(machine: Machine, row: ToolRow, phase: 'runtime' | 'history') {
+  const recorded = row.body.summary[phase]
+  const current = reader(machine, row)?.[phase]
+  if (recorded === 'unsupported' || current === 'unsupported') return 'unsupported'
+  if (!supported(recorded) || !supported(current)) return 'reader_not_ready'
+}
+
+function unavailable(machine: Machine, row: ToolRow): Pane['reason'] {
+  const { availability } = row.body
   if (availability === 'ambiguous' || availability === 'deleted') return availability
   if (machine.status === 'needs_upgrade') return 'upgrade_required'
   if (machine.status !== 'online') return 'offline'
-  if (availability !== 'available') return availability === 'pending' ? 'unavailable' : availability
-  const phase = running(row) ? 'runtime' : 'history'
-  const current = reader(machine, row)?.[phase]
-  if (summary[phase] === 'unsupported' || current === 'unsupported') return 'unsupported'
-  if (!supported(current) || !supported(summary[phase])) return 'unavailable'
+  // 概览中的 unavailable 表示无法定位，不代表向 Edge 读取了一次并失败。
+  if (availability === 'unavailable' || !id.test(row.body.callKey)) return 'overview_only'
+  if (availability === 'pending') return 'syncing'
+  if (availability !== 'available') return availability
+  return capabilityReason(machine, row, running(row) ? 'runtime' : 'history')
 }
 
 // 同一段的修订号随任意成员变化。在新版成员到达前，旧行不能再发起请求。
@@ -81,20 +89,19 @@ function context(view: DetailContext, machine: Machine, online: boolean) {
     id.test(view.session.id) &&
     id.test(view.epoch)
   )
-  const reason = (row: ToolRow): ToolReadFailure | undefined => {
+  const reason = (row: ToolRow): Pane['reason'] => {
     const denied = unavailable(machine, row)
     if (denied) return denied
     if (finished(row)) return 'finished'
     const page = view.members.get(row.segmentId)
     if (
       !verified ||
-      !id.test(row.body.callKey) ||
       !page?.revision ||
       page.error ||
       page.loading ||
       segments.get(row.segmentId) !== page.revision
     )
-      return 'unavailable'
+      return 'syncing'
   }
   return { view, machine, reason, verified, segments, finished }
 }
@@ -165,11 +172,10 @@ function check(answer: ToolDetailResponse, target: Selection, machine: Machine):
     return { reason: 'unavailable' }
   if (detail.source === 'runtime' && !running(row)) return { reason: 'stale' }
   // Edge 可能比中心先确认工具已经结束。只允许真实可回看的行切换到历史。
-  if (
-    detail.source === 'history' &&
-    (!supported(row.body.summary.history) || !supported(reader(machine, row)?.history))
-  )
-    return { reason: 'unsupported' }
+  if (detail.source === 'history') {
+    const reason = capabilityReason(machine, row, 'history')
+    if (reason) return { reason }
+  }
   return { detail }
 }
 

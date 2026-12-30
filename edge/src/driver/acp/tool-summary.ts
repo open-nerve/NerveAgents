@@ -35,6 +35,14 @@ function commandAction(command: unknown): ToolAction {
 
 type Operation = { action: ToolAction; itemType?: ToolItemType }
 
+// 网页搜索在重放时可能省略 type，但仍有 query 和 action。两种搜索不能共用原生引用。
+export function localSearchInput(input: Note) {
+  return (
+    !('type' in input || 'query' in input || 'action' in input || 'arguments' in input) &&
+    (input.commandAction === undefined || input.commandAction === 'search')
+  )
+}
+
 export function operation(u: Note): Operation {
   const input = object(u.rawInput)
   const meta = object(u._meta)
@@ -52,7 +60,18 @@ export function operation(u: Note): Operation {
     const file = Array.isArray(u.locations) && u.locations.length === 1
     return { action: file ? 'read_file' : 'run_command', itemType: 'commandExecution' }
   }
-  if (u.kind === 'search') return { action: 'search' }
+  if (u.kind === 'search') {
+    // 仅适配器从原生命令转交的单动作能在首报确定类型。旧版仍等退出码。
+    if (
+      u.sessionUpdate === 'tool_call' &&
+      input.commandAction === 'search' &&
+      typeof input.command === 'string' &&
+      input.command.trim() &&
+      localSearchInput(input)
+    )
+      return { action: 'search', itemType: 'commandExecution' }
+    return { action: 'search' }
+  }
   if (
     u.name === 'wait_agent' ||
     u.name === 'wait' ||

@@ -773,6 +773,83 @@ test('窄屏长路径只占一行，整行可点，无法回看时只在行内�
   expect(reads).toBe(0)
 })
 
+test('窄屏搜索与目录命令按原文省略，只有实际查询失败才提供重试', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 })
+  const section = largeSegment()
+  const search = 'rg -n "<img>" "https://example.invalid/?p=1&k=2" ' + '目录/'.repeat(50)
+  const ls = "ls -la 'docs/带  空格的路径'"
+  const items = [
+    ['150', 'unavailable', 'search', 'rg_search', search, '只有概览'],
+    ['151', 'pending', 'run_command', 'ls_files', ls, '等待调用记录同步'],
+    ['152', 'available', 'search', 'rg_search', search, '本次读取失败'],
+  ] as const
+  for (const [id, availability, action, hint, preview] of items) {
+    const row = section.members.find((r) => r.recordId === id)
+    if (row?.kind !== 'tool_call') throw new Error('missing call')
+    row.body.availability = availability
+    row.body.summary = {
+      action,
+      hint,
+      preview,
+      status: 'succeeded',
+      history: 'input_output',
+      runtime: 'input',
+    }
+  }
+  const requests: string[] = []
+  page.on('request', (req) => {
+    if (req.url().includes('/detail') || req.url().includes('example.invalid'))
+      requests.push(req.url())
+  })
+  const { pane } = await open(page, [reply(301)], [], undefined, section)
+  const url = 'http://reading.test/api/sessions/s/tools/c152/detail'
+  await page.route(url, (route) =>
+    route.fulfill({
+      json: {
+        view: 2,
+        epoch: 'first',
+        sessionId: 's',
+        callKey: 'c152',
+        ok: false,
+        reason: 'unavailable',
+      },
+    }),
+  )
+  await pane.locator('.na-segment-toggle').click()
+  for (const [id, availability, , , preview, message] of items) {
+    const item = pane.locator('[data-record-id="' + id + '"] .na-tool')
+    const button = item.locator('.na-tool-main')
+    expect(await button.textContent()).toBe(preview)
+    if (preview === search)
+      expect(
+        await button
+          .locator('.na-tool-title')
+          .evaluate(
+            (el) =>
+              el.scrollWidth > el.clientWidth &&
+              el.ownerDocument.defaultView!.getComputedStyle(el).textOverflow === 'ellipsis',
+          ),
+      ).toBe(true)
+    await button.click()
+    await expect(item.locator('.na-detail')).toContainText(message)
+    expect(await item.locator('.na-detail-title').textContent()).toContain(preview)
+    await expect(item.locator('a,img')).toHaveCount(0)
+    expect(await pane.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+    const retry = item.getByRole('button', { name: '重试' })
+    if (availability === 'available') {
+      expect(requests).toEqual([url])
+      await retry.click()
+      await expect(retry).toBeEnabled()
+      expect(requests).toEqual([url, url])
+    } else {
+      await expect(retry).toHaveCount(0)
+      expect(requests).toEqual([])
+    }
+    await button.click()
+    expect(await button.textContent()).toBe(preview)
+  }
+})
+
 test('两条同高的不可读说明直接切换，当前行仍在视野内', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 620 })
   const section = largeSegment()

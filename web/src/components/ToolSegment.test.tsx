@@ -322,7 +322,7 @@ it('十种动作都有图标和可读名称，没有首行时使用固定提示�
     ['run_test', 'go test', 'go_test'],
     ['run_test', '执行测试'],
     ['git_status', 'git status'],
-    ['search', '搜索网页', 'web_search'],
+    ['search', '访问网页', 'web_search'],
     ['search', '搜索'],
     ['external', 'github.fetch_file', 'github_fetch_file'],
     ['external', '调用外部工具'],
@@ -348,6 +348,15 @@ it('十种动作都有图标和可读名称，没有首行时使用固定提示�
     expect(button.querySelector('button')).toBeNull()
     expect(button).not.toHaveTextContent(/查看详情|暂时无法|成功/)
     expect(button).toHaveAccessibleName(/成功/)
+    if (action === 'search') {
+      expect(button.querySelector('strong')?.textContent).toBe(title)
+      expect(button.title).not.toContain('搜索代码')
+      if (!hint) expect(button.title).not.toContain('网页')
+      else {
+        expect(button).toHaveAccessibleName(/^访问网页 · 成功/)
+        expect(button.querySelector('.lucide-globe')).not.toBeNull()
+      }
+    }
     if (!hint && action === 'run_command')
       expect(button.querySelector('time')).toHaveAttribute('datetime', at)
   }
@@ -365,6 +374,21 @@ it('十种动作都有图标和可读名称，没有首行时使用固定提示�
   const path = screen.getByRole('button')
   expect(path).toHaveAccessibleName(/src\/x⟦U\+200B⟧y\/组件.ts/)
   expect(path.querySelector('strong')).toHaveTextContent('组件.ts')
+  // 已知网页搜索不能带命令预览，即使收到了不一致的记录，也不展示原文。
+  rerender(
+    tree({
+      action: 'search',
+      hint: 'web_search',
+      preview: 'unexpected command',
+      status: 'succeeded',
+      history: 'unknown',
+      runtime: 'unknown',
+    }),
+  )
+  const web = screen.getByRole('button')
+  expect(web).toHaveTextContent('访问网页')
+  expect(web).toHaveAccessibleName(/^访问网页 · 成功/)
+  expect(web.title).not.toContain('unexpected command')
 })
 
 const detail: ToolDetail = {
@@ -387,12 +411,28 @@ it('首行优先于固定提示，保留空格、参数和截断标记，英文�
     </I18nextProvider>
   )
   const { rerender } = render(tree(sample.body.summary))
+  rerender(
+    tree({
+      action: 'search',
+      hint: 'web_search',
+      status: 'succeeded',
+      history: 'unknown',
+      runtime: 'unknown',
+    }),
+  )
+  const web = screen.getByRole('button')
+  expect(web.textContent).toBe('Web activity')
+  expect(web.title).toMatch(/^Web activity · /)
   for (const [action, preview, primary, hint] of [
     ['run_command', 'git log -5 --oneline -- src/组件.ts', 'git log', 'git_log'],
     ['run_command', "printf '%s' 'word  two'", 'printf'],
     ['run_test', 'go test -race ./...', 'go test', 'go_test'],
     ['git_status', 'git status --short --branch', 'git status', 'git_status_short'],
     ['search', 'rg -n "name" src', 'rg', 'rg_search'],
+    ['search', 'grep -n "api_key" src/example.env', 'grep', 'grep_search'],
+    ['search', 'rg -e "<a>" -e "https://example.invalid/?p=1&k=2" src', 'rg', 'rg_search'],
+    ['run_command', "ls -la 'docs/测试  文档'", 'ls', 'ls_files'],
+    ['run_command', 'rg --files --hidden src', 'rg --files', 'rg_files'],
     ['search', 'Search symbol', 'Search'],
     ['external', 'codex_apps: github.fetch_file', 'github.fetch_file', 'github_fetch_file'],
     ['external', 'tools: lookup', 'lookup'],
@@ -411,6 +451,9 @@ it('首行优先于固定提示，保留空格、参数和截断标记，英文�
     )
     const button = screen.getByRole('button')
     expect(button.textContent).toBe(preview)
+    expect(button.querySelector('a,img')).toBeNull()
+    if (hint === 'ls_files' || hint === 'rg_files')
+      expect(button.querySelector('.lucide-folder-open')).not.toBeNull()
     expect(button.querySelector('strong')?.textContent).toBe(primary)
     expect(button.querySelector('time')).toBeNull()
     expect(button.title).toContain(preview)

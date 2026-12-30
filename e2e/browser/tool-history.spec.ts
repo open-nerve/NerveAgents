@@ -10,28 +10,74 @@ const ask = '核查本轮工具'
 const count = 208
 const title = 'fixture-history-title'
 const input = 'fixture-history-input'
+const query = 'fixture-history-query'
 const output = 'fixture-history-output'
 const error = 'fixture-history-error'
 
 const firstLine = "/bin/bash -lc 'ls -a; head -100 README* | head -120'"
 const gitLine = 'git log --oneline -- src/example.ts'
-const sensitive = input + ' --password-stdin'
+const sensitive = 'runner --password ' + input + ' --check'
+const masked = 'runner --password *** --check'
+const search = "rg -n 'password|token' config/example.env"
+const list = 'ls -a config'
+const url = 'https://example.invalid/docs?section=login'
+const stdin = 'runner --password-stdin'
+// 原值跨过裁剪线。先遮盖再计数，尾部的普通参数才会保留。
+const clipped = 'fixture-crop'
+const nearLimit = 'runner ' + 'a'.repeat(286) + ' --password '
+const longLine = 'printf ' + '𠮷'.repeat(312)
+const commands = [
+  [firstLine, firstLine],
+  [gitLine, gitLine],
+  [sensitive, masked],
+  ['pwd\n' + input, 'pwd…'],
+  [stdin, stdin],
+  ['curl ' + url, 'curl ' + url],
+  ['PASSWORD=' + input + ' runner', 'PASSWORD=*** runner'],
+  [
+    "curl -H 'Authorization: Bearer " + input + "' " + url,
+    "curl -H 'Authorization: Bearer ***' " + url,
+  ],
+  [nearLimit + clipped + '-boundary --check', nearLimit + '*** --check'],
+  [longLine + ' ' + input, longLine + '…'],
+] satisfies [string, string][]
+const previews = [...commands.map(([, preview]) => preview), search, list]
 
-const labels = [title, input, output, error]
+const labels = [title, input, output, error, clipped, query]
 const has = (data: string) => labels.some((m) => data.includes(m))
+const logged = (data: string) => has(data) || previews.some((preview) => data.includes(preview))
 
 function scenario(cwd: string) {
-  const commands = [firstLine, gitLine, sensitive, 'pwd\n' + input]
+  // 与适配器一致，单独的本地搜索和列目录有专门动作，网页搜索没有命令首行。
+  const run = (command: string) => ({ kind: 'execute', command: { cwd, command } })
+  const tools = [
+    ...commands.map(([command]) => run(command)),
+    { kind: 'search', wire: { rawInput: { command: search, cwd, commandAction: 'search' } } },
+    { kind: 'read', wire: { rawInput: { command: list, cwd, commandAction: 'listFiles' } } },
+  ]
   const steps: Step[] = [{ do: 'message', id: 'begin', parts: ['开始本轮'] }]
   for (let i = 0; i < count; i++) {
-    steps.push({
-      do: 'tool',
-      id: 'probe' + i,
-      kind: 'execute',
-      titles: [title],
-      command: { cwd, command: commands[i] ?? sensitive },
-      status: 'completed',
-    })
+    const tool = { do: 'tool' as const, id: 'probe' + i, titles: [title] }
+    if (i === tools.length) {
+      // 实测首报只有网页类型，搜索内容到结束才收到。两条通知必须归到同一行。
+      const web = { type: 'webSearch', id: tool.id }
+      steps.push(
+        {
+          ...tool,
+          kind: 'search',
+          wire: { rawInput: { ...web, query: '', action: { type: 'other' } } },
+        },
+        {
+          ...tool,
+          kind: 'search',
+          titles: [],
+          wire: {
+            status: 'completed',
+            rawInput: { ...web, query, action: { type: 'search', queries: [query] } },
+          },
+        },
+      )
+    } else steps.push({ ...tool, ...(tools[i] ?? run(sensitive)), status: 'completed' })
     if (i % 32 === 31) steps.push({ do: 'gate', file: 'batch' + i })
   }
   steps.push({ do: 'message', id: 'end', parts: ['长段完成'] })
@@ -61,17 +107,35 @@ test('S31、S32 超长单段按页展开，巨型详情只到点击页，备份�
         await writeFile(join(agent.dir, 'batch' + i), '')
       }
       await expect(page.getByText('回合完成', { exact: true })).toBeVisible({ timeout: 45000 })
-      expect(batches().filter((r) => r.kind === 'tool_call')).toHaveLength(count)
+      const calls = batches().filter((r) => r.kind === 'tool_call')
+      expect(calls).toHaveLength(count)
       expect(has(JSON.stringify(batches()))).toBe(false)
+      for (const [index, preview] of previews.entries())
+        expect(calls[index]?.body.summary.preview === preview, '上传首行 ' + index).toBe(true)
+      for (const index of [commands.length, commands.length + 1])
+        expect(calls[index]?.body.ref?.itemType).toBe('commandExecution')
+      const web = calls[previews.length]?.body
+      expect(web?.summary.hint).toBe('web_search')
+      expect(web?.summary.preview === undefined).toBe(true)
+      expect(web?.ref?.itemType).toBeUndefined()
+      const webUpdates = batches()
+        .filter((r) => r.kind === 'tool_update')
+        .filter((r) => r.body.callKey === web?.callKey)
+      expect(webUpdates.some((r) => r.body.summary.status === 'succeeded')).toBe(true)
+      for (const { body } of webUpdates) {
+        expect(body.summary.hint).toBe('web_search')
+        expect(body.summary.preview === undefined).toBe(true)
+        expect(body.ref?.itemType).toBeUndefined()
+      }
       await expect.poll(async () => (await edge.status())?.waitingRecords).toBe(0)
       const other = await login()
       let leaked = false
       for (const tab of [page, other]) {
         tab.on('console', (m) => {
-          if (has(m.text())) leaked = true
+          if (logged(m.text())) leaked = true
         })
         tab.on('pageerror', (e) => {
-          if (has(e.message)) leaked = true
+          if (logged(e.message)) leaked = true
         })
       }
       let members = 0
@@ -111,11 +175,13 @@ test('S31、S32 超长单段按页展开，巨型详情只到点击页，备份�
       await expect(show).toBeEnabled({ timeout: 3000 })
       await expect(show).toHaveAttribute('aria-expanded', 'false')
       expect(has(await rows.first().innerText())).toBe(false)
-      // 未点开就能看到真实参数。命中敏感模式的调用，整行退回通用名称。
-      await expect(show).toContainText(firstLine, { timeout: 3000 })
-      await expect(rows.nth(1).locator('.na-tool-main')).toContainText(gitLine)
-      await expect(rows.nth(2).locator('.na-tool-main')).toContainText('执行命令')
-      await expect(rows.nth(3).locator('.na-tool-main')).toContainText('pwd…')
+      // 未点开时即可阅读普通参数，明确的凭证值只留下占位符。
+      for (const [index, preview] of previews.entries()) {
+        const button = rows.nth(index).locator('.na-tool-main')
+        expect((await button.textContent())?.includes(preview), '页面首行 ' + index).toBe(true)
+      }
+      await expect(rows.nth(previews.length).locator('.na-tool-main')).toHaveText('访问网页')
+      expect(has(await other.locator('body').innerText())).toBe(false)
       expect(reads()).toHaveLength(0)
       expect(has(await rows.nth(1).innerText())).toBe(false)
       const memberBytes = (await size()) - firstBytes
@@ -164,9 +230,9 @@ test('S31、S32 超长单段按页展开，巨型详情只到点击页，备份�
         )
       }
       expect(has(JSON.stringify(link.passed('edge', 'tool_detail_result')))).toBe(false)
-      expect(has(link.trace())).toBe(false)
-      expect(center.hasInDump([firstLine, gitLine])).toEqual([true, true])
-      expect(center.hasInDump([...labels, ask])).toEqual([false, false, false, false, true])
+      expect(logged(link.trace())).toBe(false)
+      expect(center.hasInDump(previews)).toEqual(previews.map(() => true))
+      expect(center.hasInDump([...labels, ask])).toEqual([...labels.map(() => false), true])
       const bytes = await size()
       const metrics = {
         first,
@@ -258,6 +324,8 @@ test('F07 两个读取占满时仍能审批，关闭和换线清理，不在重�
       // 重新加载后没有上一页的内存，只能从 Center 得到首行。
       await first.reload()
       await first.locator('.na-segment-toggle').first().click()
+      await expect(show(first, 0)).toContainText(masked)
+      expect(has(await first.locator('body').innerText())).toBe(false)
       await expect(show(first, 1)).toContainText(firstLine)
       await expect(show(second, 1)).toContainText(firstLine)
       expect(reads()).toHaveLength(2)
@@ -272,6 +340,8 @@ test('F07 两个读取占满时仍能审批，关闭和换线清理，不在重�
       await expect(machine).toHaveText('在线')
       // 连接恢复后 Edge 还要重新报告读取能力。等这一条的入口真正就绪。
       await expect(show(second, 1)).toHaveAccessibleName(/展开详情/)
+      await expect(show(second, 0)).toContainText(masked)
+      expect(has(await second.locator('body').innerText())).toBe(false)
       expect(reads()).toHaveLength(2)
       expect(await seen()).toBe(2)
       await show(second, 1).click()
@@ -294,8 +364,10 @@ test('F07 两个读取占满时仍能审批，关闭和换线清理，不在重�
       await unlink(hold)
       expect(reads()).toHaveLength(4)
       expect(has(await second.locator('body').innerText())).toBe(false)
-      expect(center.hasInDump([...labels, approval])).toEqual([false, false, false, false, true])
-      expect(has(link.trace())).toBe(false)
+      expect(center.hasInDump([firstLine, masked])).toEqual([true, true])
+      expect(center.hasInDump([...labels, approval])).toEqual([...labels.map(() => false), true])
+      expect(has(JSON.stringify(link.passed('edge', 'records')))).toBe(false)
+      expect(logged(link.trace())).toBe(false)
       expect(has(JSON.stringify(link.passed('edge', 'tool_detail_result')))).toBe(false)
       process.stdout.write(JSON.stringify({ approveMs }) + '\n')
     },

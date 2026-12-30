@@ -4,6 +4,7 @@
 !package.json
 !pnpm-lock.yaml
 !pnpm-workspace.yaml
+!patches/codex-acp-2.18.0.patch
 !tsconfig.base.json
 !protocol/ts/package.json
 !protocol/ts/src/**

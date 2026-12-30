@@ -12,18 +12,7 @@
     "rg -F example",
     "ls -h",
     "codex_apps: github.fetch_file",
-    "ls -al '资料 📎'"
-  ],
-  "block": [
-    "",
-    "   ",
-    "echo first\nsecond",
-    "check\titem",
-    "foo\u200bbar",
-    "example\u202e",
-    "example\u2065",
-    "example\u034f",
-    "\ufffd",
+    "ls -al '资料 📎'",
     "docker login --password-stdin",
     "curl -u",
     "curl -s -u",
@@ -59,6 +48,185 @@
     "echo https://example.invalid/",
     "echo 密码",
     "env",
-    "printenv PATH"
+    "printenv PATH",
+    "rg -n \"password\" src/",
+    "rg -n \"access_token\" server/",
+    "rg -n 'password=' src",
+    "cat .env.example",
+    "curl https://example.invalid/api?limit=3&next=index",
+    "echo \"$API_KEY\"",
+    "git log --author=team",
+    "openssl version",
+    "docker login --password-stdin registry.invalid",
+    "rg -p field src",
+    "printf xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "curl --user demo https://example.invalid",
+    "rg --fixed-strings \"Bearer \" src",
+    "tokenizer --token-count 5",
+    "rg -e secret -e password .",
+    "ls ~/.config",
+    "rg -n token src | head -50",
+    "git fetch ssh://git@example.invalid/demo",
+    "go test ./... -count=1",
+    "rg --files -g \"*.env\" src",
+    "node tools/view.js --key user.name",
+    "cmd --password $PASSWORD --ok",
+    "cmd --token '${TOKEN}' --ok",
+    "cmd --password \"$MY_PASSWORD\" --ok",
+    "echo token=***…",
+    "rg -n -- '--password' src",
+    "rg 'password=' src 'more'",
+    "rg -n token= src",
+    "echo 'password='; rg 'test' src",
+    "/bin/bash -lc \"rg -n 'password=' src\"",
+    "/bin/bash -lc 'rg '\\''password='\\'' src; ls -al'",
+    "/bin/bash -lc 'rg -n -- '\\''--password'\\'' src'",
+    "/bin/bash -lc 'rg -n \"access_token\" src'",
+    "/bin/bash -lc 'echo \"password=\"; echo ok'",
+    "/bin/bash -lc \"rg 'password=' src; ls -al\"",
+    "/bin/bash -lc \"rg -n -- '--password' src\"",
+    "/bin/bash -lc \"rg -n \\\"access_token\\\" src\"",
+    "/bin/bash -lc \"echo \\\"password=\\\"; echo ok\"",
+    "ls docs/task-implementation-checklist.md",
+    "git log -- task-4-review-tool-preview.md",
+    "rg 'mask-sensitive-values' src",
+    "echo token=**…",
+    "echo token=*…",
+    "echo token=…"
+  ],
+  "block": [
+    "",
+    "   ",
+    "echo first\nsecond",
+    "check\titem",
+    "foo​bar",
+    "example‮",
+    "example⁥",
+    "example͏",
+    "�"
+  ],
+  "mask": [
+    ["command --password=fixture_MARK --color", "command --password=*** --color"],
+    ["command --password 'two words_MARK' --help", "command --password '***' --help"],
+    ["command --api-key \"two words_MARK\" -v", "command --api-key \"***\" -v"],
+    [
+      "command --token=fixture_MARK --access-token next_MARK",
+      "command --token=*** --access-token ***"
+    ],
+    ["export GITHUB_TOKEN=fixture_MARK; echo ok", "export GITHUB_TOKEN=***; echo ok"],
+    [
+      "export API_KEY='first_MARK' PGPASSWORD=second_MARK cmd",
+      "export API_KEY='***' PGPASSWORD=*** cmd"
+    ],
+    ["env DB_PASSWORD=one_MARK REDIS_PASS=two_MARK app", "env DB_PASSWORD=*** REDIS_PASS=*** app"],
+    [
+      "curl -H \"Authorization: Bearer fixture_MARK\" https://example.invalid/app",
+      "curl -H \"Authorization: Bearer ***\" https://example.invalid/app"
+    ],
+    ["curl -H 'Authorization: Basic fixture_MARK' -s", "curl -H 'Authorization: Basic ***' -s"],
+    ["curl -H 'X-Api-Key: fixture_MARK' -s", "curl -H 'X-Api-Key: ***' -s"],
+    ["curl -H 'Cookie: session=fixture_MARK; theme=other_MARK' -v", "curl -H 'Cookie: ***' -v"],
+    [
+      "curl -u demo:fixture_MARK https://example.invalid",
+      "curl -u demo:*** https://example.invalid"
+    ],
+    ["curl --user \"demo:two words_MARK\" -v", "curl --user \"demo:***\" -v"],
+    [
+      "git fetch https://demo:fixture_MARK@example.invalid/repo",
+      "git fetch https://demo:***@example.invalid/repo"
+    ],
+    [
+      "curl 'https://example.invalid/api?x=1&access_token=fixture_MARK&y=2'",
+      "curl 'https://example.invalid/api?x=1&access_token=***&y=2'"
+    ],
+    [
+      "curl https://example.invalid/?apiKey=fixture_MARK&limit=3",
+      "curl https://example.invalid/?apiKey=***&limit=3"
+    ],
+    [
+      "curl -d '{\"password\":\"two words_MARK\",\"name\":\"ok\"}'",
+      "curl -d '{\"password\":\"***\",\"name\":\"ok\"}'"
+    ],
+    ["mysql -h localhost -pfixture_MARK -e select", "mysql -h localhost -p*** -e select"],
+    ["docker login -p fixture_MARK registry.invalid", "docker login -p *** registry.invalid"],
+    ["env PGPASSWORD=abc\\ def_MARK psql", "env PGPASSWORD=*** psql"],
+    [
+      "/bin/bash -lc 'tool --password=fixture_MARK --ok'",
+      "/bin/bash -lc 'tool --password=*** --ok'"
+    ],
+    [
+      "/bin/bash -lc 'curl -H \"Authorization: Bearer fixture_MARK\" -s'",
+      "/bin/bash -lc 'curl -H \"Authorization: Bearer ***\" -s'"
+    ],
+    ["测试 --password=值_MARK --ok", "测试 --password=*** --ok"],
+    ["command --token 'unterminated_MARK words", "command --token '***"],
+    ["command --password=x --token=y", "command --password=*** --token=***"],
+    ["cmd '--password=two words_MARK' --ok", "cmd '--password=***' --ok"],
+    ["cmd \"API_KEY=two words_MARK\" --ok", "cmd \"API_KEY=***\" --ok"],
+    ["cmd --token 'one'\\''two_MARK' -v", "cmd --token '***' -v"],
+    ["cmd --password=one' two_MARK' -v", "cmd --password=*** -v"],
+    ["cmd --token \\\"abc def_MARK\\\" -v", "cmd --token \\\"***\\\" -v"],
+    [
+      "curl -d \"{\\\"password\\\":\\\"a b_MARK\\\",\\\"ok\\\":true}\"",
+      "curl -d \"{\\\"password\\\":\\\"***\\\",\\\"ok\\\":true}\""
+    ],
+    ["curl -H 'Authorization: fixture_MARK' -s", "curl -H 'Authorization: ***' -s"],
+    [
+      "curl 'https://example.invalid/?q=word&token=fixture_MARK#results'",
+      "curl 'https://example.invalid/?q=word&token=***#results'"
+    ],
+    ["mysql -P3306 -pfixture_MARK -e x", "mysql -P3306 -p*** -e x"],
+    ["redis-cli -p 6381 -a fixture_MARK", "redis-cli -p 6381 -a ***"],
+    [
+      "/bin/bash -lc \"printf '%s' '--password=two words_MARK'\"",
+      "/bin/bash -lc \"printf '%s' '--password=***'\""
+    ],
+    ["cmd '--token' fixture_MARK --green", "cmd '--token' *** --green"],
+    [
+      "/bin/bash -lc 'cmd '\\''--token'\\'' fixture_MARK --green'",
+      "/bin/bash -lc 'cmd '\\''--token'\\'' *** --green'"
+    ],
+    [
+      "/bin/bash -lc 'curl -u '\\''demo:two words_MARK'\\'' -s'",
+      "/bin/bash -lc 'curl -u '\\''demo:***'\\'' -s'"
+    ],
+    ["/bin/bash -lc 'API_KEY=fixture_MARK cmd --green'", "/bin/bash -lc 'API_KEY=*** cmd --green'"],
+    [
+      "/bin/bash -lc 'export API_KEY='\\''two words_MARK'\\''; cmd --green'",
+      "/bin/bash -lc 'export API_KEY='\\''***'\\''; cmd --green'"
+    ],
+    [
+      "/bin/bash -lc 'curl -H '\\''Authorization: Bearer fixture_MARK'\\'' -i'",
+      "/bin/bash -lc 'curl -H '\\''Authorization: Bearer ***'\\'' -i'"
+    ],
+    [
+      "/bin/bash -lc 'curl -H \"Authorization: Bearer fixture_MARK\" -i'",
+      "/bin/bash -lc 'curl -H \"Authorization: Bearer ***\" -i'"
+    ],
+    [
+      "/bin/bash -lc \"cmd '--token' fixture_MARK --green\"",
+      "/bin/bash -lc \"cmd '--token' *** --green\""
+    ],
+    [
+      "/bin/bash -lc \"curl -u 'demo:two words_MARK' -s\"",
+      "/bin/bash -lc \"curl -u 'demo:***' -s\""
+    ],
+    [
+      "/bin/bash -lc \"API_KEY=fixture_MARK cmd --green\"",
+      "/bin/bash -lc \"API_KEY=*** cmd --green\""
+    ],
+    [
+      "/bin/bash -lc \"export API_KEY='two words_MARK'; cmd --green\"",
+      "/bin/bash -lc \"export API_KEY='***'; cmd --green\""
+    ],
+    [
+      "/bin/bash -lc \"curl -H 'Authorization: Bearer fixture_MARK' -i\"",
+      "/bin/bash -lc \"curl -H 'Authorization: Bearer ***' -i\""
+    ],
+    [
+      "/bin/bash -lc \"curl -H \\\"Authorization: Bearer fixture_MARK\\\" -i\"",
+      "/bin/bash -lc \"curl -H \\\"Authorization: Bearer ***\\\" -i\""
+    ],
+    ["bash -lc \"curl -u \\\"demo:fixture_MARK\\\"\"", "bash -lc \"curl -u \\\"demo:***\\\"\""]
   ]
 }
