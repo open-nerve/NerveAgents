@@ -34,6 +34,22 @@ test-sync-random: build-sync
 check-sync: test-sync
 	NA_SYNC_ROUNDS=5 NA_SYNC_SEED=4 pnpm --filter @nerveagents/e2e test-sync
 
+# Playwright runs the packaged programs from their own directory, just like the center image.
+.PHONY: build-e2e test-e2e
+build-e2e:
+	pnpm --filter @nerveagents/web build --outDir ../e2e/dist/browser/web --emptyOutDir
+	pnpm --filter @nerveagents/edge pack:release --out-dir ../e2e/dist/browser/edge
+	cp deploy/edge/install.sh e2e/dist/browser/edge/
+	cd server && go build -race -ldflags="-X main.version=$$(node -p 'require("../edge/package.json").version')" -o ../e2e/dist/browser/nerveagents-server ./cmd/nerveagents-server
+test-e2e: build-e2e
+	pnpm --filter @nerveagents/e2e test-e2e
+
+# Uses the signed-in CLI and its quota. Always opt in to a specific agent.
+.PHONY: conformance
+conformance:
+	@test "$$AGENT" = codex || { echo 'Usage: make conformance AGENT=codex' >&2; exit 2; }
+	pnpm --filter @nerveagents/edge conformance "$$AGENT"
+
 .PHONY: node-lint node-typecheck node-test node-build server-build
 node-lint:
 	pnpm -r lint

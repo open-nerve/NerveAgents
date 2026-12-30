@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { readdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
-import type { AgentKind, ChosenOptions, FileDiff, OptionChoice } from '@nerveagents/protocol'
+import type { AgentKind, ChosenOptions, OptionChoice } from '@nerveagents/protocol'
 import { systemClock } from '../src/clock.js'
 import type { AgentDriver, DriverEvent } from '../src/driver/types.js'
 import { parseSegmentId, segmentId } from '../src/driver/segments.js'
@@ -145,17 +145,27 @@ async function replay({ driver, dir }: Bench, nativeSessionId: string) {
   const events: DriverEvent[] = []
   for await (const event of session.events) events.push(event)
   const prompts: string[] = []
-  const messages = new Map<string, string>()
-  const tools = new Map<string, string>()
+  const replies: Map<string, string>[] = []
+  const tools: Map<string, string>[] = []
   for (const event of events) {
-    if (event.type === 'turn_started') prompts.push(event.text)
+    if (event.type === 'turn_started') {
+      prompts.push(event.text)
+      replies.push(new Map())
+      tools.push(new Map())
+    }
     if (event.type === 'message_delta') {
       expect(event.replayed, 'the history is marked as replayed')
+      const messages = replies.at(-1)
+      expect(messages, 'a replayed reply belongs to a turn')
       messages.set(event.messageId, (messages.get(event.messageId) ?? '') + event.text)
     }
-    if (event.type === 'activity') tools.set(event.toolCallId, event.status)
+    if (event.type === 'activity') {
+      const calls = tools.at(-1)
+      expect(calls, 'a replayed tool call belongs to a turn')
+      calls.set(event.toolCallId, event.status)
+    }
   }
-  return { prompts, messages: [...messages], tools }
+  return { prompts, messages: replies.flatMap((group) => [...group]), replies, tools }
 }
 
 /** 第一处不一样的地方，一样就返回 undefined。只说位置和字符的编号，不给内容 */
@@ -238,36 +248,36 @@ async function fileApproval(bench: Bench): Promise<void> {
     `This is a test of your apply_patch tool. Do not write files with the shell. ` +
       `With one single patch, ${what}.`,
   ] as const
-  const diffs = await asking(texts, async (text) => {
+  await asking(texts, async (text) => {
     await rm(added, { force: true })
     await writeFile(changed, 'first\nsecond\n')
     const start = new Map([added, changed].map((path) => [path, contentOf(path)]))
     const isUntouched = (path: string) => contentOf(path) === start.get(path)
     const turnId = await chat.send(text)
-    const seen: FileDiff[] = []
+    const seen = new Map<string, string>()
     const next = () => chat.approval(turnId, { edits: true })
     for (let approval = await next(); approval; approval = await next()) {
-      // 可能一个文件问一次，已经同意过的当然改了
-      const waiting = [...start.keys()].filter((path) => !seen.some((diff) => diff.path === path))
+      // 可能一个文件问一次。批准前就要核对每个路径和正文，不能顺带允许其他改动。
+      const waiting = [...start.keys()].filter((path) => !seen.has(path))
       expect(waiting.every(isUntouched), 'the changes wait for the approval')
-      seen.push(...(approval.detail.diffs ?? []))
+      for (const { path, oldText, newText } of approval.detail.diffs ?? []) {
+        expect(start.has(path) && !seen.has(path), 'only the two requested files are edited once')
+        expect(oldText === start.get(path), 'the approval shows the whole old content')
+        if (path === added)
+          expect(newText === 'hello' || newText === 'hello\n', 'the approval shows the new file')
+        else expect(newText === 'first\nthird\n', 'the approval shows the whole new content')
+        seen.set(path, newText)
+      }
       await approval.allow()
     }
     await chat.end(turnId, 'completed')
-    const made = [...start.keys()].filter((path) => !isUntouched(path))
-    expect(
-      made.every((path) => seen.some((diff) => diff.path === path)),
-      'every change was shown in an approval',
-    )
-    if (made.length === start.size) return seen
-    throw new NotDone('the agent did not edit both files with its own tool')
+    for (const path of start.keys()) {
+      if (!seen.has(path)) expect(isUntouched(path), 'every change was shown in an approval')
+      else expect(contentOf(path) === seen.get(path), 'the saved file matches the approved change')
+    }
+    if (seen.size !== start.size)
+      throw new NotDone('the agent did not edit both files with its own tool')
   })
-  const of = (path: string) => diffs.find((diff) => diff.path === path)
-  expect(of(added), 'the approval shows the new file')
-  expect(of(added)?.oldText === null, 'a new file has no old content')
-  expect(of(added)?.newText.trim() === 'hello', 'the approval shows the content of the new file')
-  expect(of(changed)?.oldText === 'first\nsecond\n', 'the approval shows the whole old content')
-  expect(of(changed)?.newText === 'first\nthird\n', 'the approval shows the whole new content')
 }
 
 async function rejection(bench: Bench): Promise<void> {
@@ -348,7 +358,7 @@ async function changeOptions(bench: Bench): Promise<void> {
 
 async function replayedHistory(bench: Bench): Promise<void> {
   const chat = await carefulChat(bench)
-  await complete(chat, EXACT_TEXT)
+  const turns = [await complete(chat, EXACT_TEXT)]
   const texts = [
     'First write one short sentence saying what you are going to do. Then run the shell command ' +
       '"ls" once. Then write one short sentence about the result.',
@@ -358,6 +368,7 @@ async function replayedHistory(bench: Bench): Promise<void> {
   const turnId = await asking(texts, async (text) => {
     const id = await chat.send(text)
     await chat.end(id, 'completed')
+    turns.push(id)
     const used = chat.live.some(({ turnId, event }) => turnId === id && event.kind === 'activity')
     if (used && chat.records(id, 'agent_message').length > 1) return id
     throw new NotDone('the agent did not write before and after a command')
@@ -365,7 +376,7 @@ async function replayedHistory(bench: Bench): Promise<void> {
   await chat.stop()
   expect(noProcess(bench.processes()), 'no process is left after stopping')
 
-  const { prompts, messages, tools } = await replay(bench, chat.nativeSessionId)
+  const { prompts, replies, tools } = await replay(bench, chat.nativeSessionId)
   const { sent } = chat
   expect(
     prompts.length === sent.length,
@@ -376,18 +387,21 @@ async function replayedHistory(bench: Bench): Promise<void> {
     expect(!changed, `message ${i + 1} is replayed exactly as it was sent (${changed})`)
     expect(hashPrompt(prompts[i]!) === promptHash, 'its hash is the one in the mark of its turn')
   }
-  const recorded = chat.records(turnId, 'agent_message').map((r) => [r.nativeId, r.body.text])
-  expect(
-    JSON.stringify(messages.slice(-recorded.length)) === JSON.stringify(recorded),
-    'the replayed messages have the same ids, texts and order as the records',
-  )
+  // 逐轮核对，不能只比最后一段。工具前后的两条回复也不能合并。
+  for (const [index, id] of turns.entries()) {
+    const recorded = chat.records(id, 'agent_message').map((r) => [r.nativeId, r.body.text])
+    expect(
+      JSON.stringify([...replies[index]!]) === JSON.stringify(recorded),
+      `replayed turn ${index + 1} has the same ids, texts and order as the records`,
+    )
+  }
   // 只看照做了的那个回合：重试之前被拒绝的工具调用，重放出来可能不一样
   const shown = new Map(
     chat.live.flatMap(({ turnId: id, event }) =>
       id === turnId && event.kind === 'activity' ? [[event.toolCallId, event.status]] : [],
     ),
   )
-  const replayed = [...tools].filter(([id]) => shown.has(id))
+  const replayed = [...tools[turns.indexOf(turnId)]!]
   expect(replayed.length > 0, 'the tool calls are replayed')
   expect(
     JSON.stringify(replayed.sort()) === JSON.stringify([...shown].sort()),
@@ -419,7 +433,7 @@ async function killedAdapter(bench: Bench): Promise<void> {
   const turnId = await startLongCommand(bench, chat)
   const [adapter] = bench.processes().filter((p) => p.parent === process.pid)
   expect(adapter, 'the adapter is running')
-  process.kill(adapter.pid, 'SIGKILL')
+  expect(bench.kill(adapter), 'the adapter belongs to the check and can be killed')
   await within('the turn ends soon after a kill', SHORT_MS, chat.end(turnId, 'interrupted'))
   expect(chat.leftAtEnd.get(turnId)?.length === 0, 'no process is left when the end is recorded')
   expect(
@@ -457,7 +471,7 @@ async function killedCli(bench: Bench): Promise<void> {
     .processes()
     .filter((p) => p.parent === adapter?.pid && p.command.includes(CLI[bench.agent]))
   expect(cli && more.length === 0, 'one CLI is running below the adapter')
-  process.kill(cli.pid, 'SIGKILL')
+  expect(bench.kill(cli), 'the CLI belongs to the check and can be killed')
   await within('the turn ends soon after a kill', SHORT_MS, chat.end(turnId, 'interrupted'))
   const left = [...stillRunning(running), ...(chat.leftAtEnd.get(turnId) ?? [])]
   expect(noProcess(left), 'no process is left when the end is recorded')
@@ -471,7 +485,14 @@ async function killedCli(bench: Bench): Promise<void> {
 
 async function killedEdge(bench: Bench): Promise<void> {
   const program = await startProgram(bench)
-  const chat = await bench.chat({ manager: program.manager })
+  let chat: Chat
+  try {
+    chat = await bench.chat({ manager: program.manager })
+  } catch (error) {
+    // 会话还没交给 bench 管。即使退出异常，也保留建会话时的报错。
+    await program.stop().catch(() => {})
+    throw error
+  }
   chat.chosen = await careful(bench)
   const turnId = await startLongCommand(bench, chat)
   const { text } = chat.sent.at(-1)!

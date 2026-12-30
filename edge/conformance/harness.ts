@@ -1,5 +1,6 @@
 // 一项检查要用的东西：真的存储和会话管理，记下它们交出来的一切，看得到它们起的进程。
 // 只经过我们自己的接口，不认识 ACP。报错用我们自己的话，不带 agent 说的内容
+import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -29,6 +30,7 @@ import type { Manager } from './program.js'
 const TURN_MS = 180_000
 export const SESSION = 'conformance'
 const POLL_MS = 20
+const CHECK_ENV = 'NERVEAGENTS_CONFORMANCE'
 
 /** 我们的程序或者 agent 的行为和期望的不一样 */
 export class Unexpected extends Error {}
@@ -44,7 +46,7 @@ export function expect(condition: unknown, expectation: string): asserts conditi
 }
 
 export type RecordOf<K extends DurableRecord['kind']> = Extract<DurableRecord, { kind: K }>
-export type Process = { pid: number; parent: number; command: string }
+export type Process = { pid: number; parent: number; start: string; command: string }
 
 /** 检查请 agent 做的事：执行这条命令，或者改自己目录里的文件 */
 export type Asked = { command: string } | { edits: true }
@@ -63,14 +65,18 @@ export interface Bench {
   readonly driver: AgentDriver
   /** agent 干活的目录，一开始是空的 */
   readonly dir: string
+  /** 跨进程检查可以指定独立打包的程序和整套代理配置。 */
+  readonly program?: { cli: string; codex: { cliPath: string; adapterCommand: string[] } }
   /** `driver` 换掉这一个会话用的驱动，`manager` 换掉整个会话管理 */
   chat(opts?: {
     idleMs?: number
     driver?: AgentDriver
     manager?: (deps: SessionManagerDeps) => Manager
   }): Promise<Chat>
-  /** 这一刻被检查的程序起的、还活着的进程 */
+  /** 还活着的候选进程。只看目录不能确定归属。 */
   processes(): Process[]
+  /** 再认一次，确认是本项启动的同一个进程才发 SIGKILL。 */
+  kill(target: Process): boolean
   /** 等到 `read` 有结果 */
   until<T>(expectation: string, limitMs: number, read: () => T | undefined): Promise<T>
   /** 写在这一项结果后面的话 */
@@ -111,29 +117,45 @@ export async function within<T>(
   }
 }
 
-/** 机器上活着的进程 */
-function allProcesses(): Pick<Process, 'pid' | 'parent'>[] {
-  return readdirSync('/proc').flatMap((name) => {
-    if (!/^\d+$/.test(name)) return []
-    try {
-      const stat = readFileSync(`/proc/${name}/stat`, 'latin1')
-      const [state, parent] = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
-      return state === 'Z' ? [] : [{ pid: Number(name), parent: Number(parent) }]
-    } catch {
-      return []
-    }
+/** 等 `work`，`signal` 中止之后只再给它一点时间自己停下 */
+export async function settled(
+  work: Promise<void>,
+  signal: AbortSignal,
+  graceMs: number,
+): Promise<void> {
+  const aborted = new Promise<void>((resolve) => {
+    if (signal.aborted) resolve()
+    else signal.addEventListener('abort', () => resolve())
   })
+  await Promise.race([work, aborted])
+  await within('a stopped check ends', graceMs, work)
+  // 中止后的宽限只留给清理。检查主动收尾并正常返回，也已经超时或被打断。
+  signal.throwIfAborted()
+}
+
+// 进程名里可能带括号和空格。去掉前两项后，第 20 项是启动时刻。
+function identity(pid: number) {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'latin1')
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
+    const start = fields[19]
+    if (fields[0] === 'Z' || fields[0] === 'X' || !start) return
+    return { pid, parent: Number(fields[1]), start }
+  } catch {
+    return undefined
+  }
 }
 
 /** 其中还活着的，也包括已经脱离了我们的 */
 export function stillRunning(processes: Process[]): Process[] {
-  const running = new Set(allProcesses().map(({ pid }) => pid))
-  return processes.filter(({ pid }) => running.has(pid))
+  return processes.filter(({ pid, start }) => identity(pid)?.start === start)
 }
 
 /** 我们的子孙，加上在 `root` 里运行的：命令可能已经脱离了起它的进程 */
 export function processesOf(root: string): Process[] {
-  const all = allProcesses()
+  const all = readdirSync('/proc').flatMap((name) =>
+    /^\d+$/.test(name) ? (identity(Number(name)) ?? []) : [],
+  )
   const ours = new Set([process.pid])
   // 子进程的编号不一定比父进程大，所以找到没有新的为止
   for (let before = 0; before !== ours.size;) {
@@ -141,12 +163,12 @@ export function processesOf(root: string): Process[] {
     for (const { pid, parent } of all) if (ours.has(parent)) ours.add(pid)
   }
   ours.delete(process.pid)
-  return all.flatMap(({ pid, parent }) => {
+  return all.flatMap(({ pid, parent, start }) => {
     try {
       const inside = () => readlinkSync(`/proc/${pid}/cwd`).startsWith(`${root}/`)
       if (!ours.has(pid) && !inside()) return []
       const command = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ').trim()
-      return [{ pid, parent, command }]
+      return [{ pid, parent, start, command }]
     } catch {
       // 不是我们的进程看不到目录，或者刚好没了
       return []
@@ -462,6 +484,7 @@ export async function createBench(input: {
   agent: AgentKind
   driver: AgentDriver
   root: string
+  program?: Bench['program']
   signal: AbortSignal
   note(text: string): void
 }): Promise<Bench & { close(): Promise<void> }> {
@@ -486,11 +509,28 @@ export async function createBench(input: {
     close: () => input.driver.close(),
   }
   const processes = () => processesOf(root)
+
+  // 检查逐项执行。适配器和独立启动的边缘程序都把本项标记传给后代，脱离进程组也能认出。
+  const previous = process.env[CHECK_ENV]
+  const marker = randomUUID()
+  process.env[CHECK_ENV] = marker
+  function kill({ pid, start }: Process) {
+    if (pid <= 1 || pid === process.pid || !start) return false
+    try {
+      const env = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')
+      if (!env.includes(`${CHECK_ENV}=${marker}`) || identity(pid)?.start !== start) return false
+      return process.kill(pid, 'SIGKILL')
+    } catch {
+      return false
+    }
+  }
   const bench = {
+    ...(input.program && { program: input.program }),
     agent,
     driver,
     dir,
     processes,
+    kill,
     until: <T>(expectation: string, limitMs: number, read: () => T | undefined) =>
       until(signal, expectation, limitMs, read),
     note: (text: string) => input.note(text),
@@ -504,9 +544,16 @@ export async function createBench(input: {
       return chat
     },
     async close() {
-      await Promise.all(chats.map((chat) => chat.stop()))
-      await Promise.all(sessions.map((session) => session.close()))
-      await driver.close()
+      try {
+        await Promise.all(chats.map((chat) => chat.stop()))
+        await Promise.all(sessions.map((session) => session.close()))
+        await driver.close()
+      } finally {
+        if (process.env[CHECK_ENV] === marker) {
+          if (previous === undefined) delete process.env[CHECK_ENV]
+          else process.env[CHECK_ENV] = previous
+        }
+      }
     },
   }
 }

@@ -113,13 +113,17 @@ const link = (name: string) => screen.findByRole('link', { name })
 it('goes from loading to a retryable error to an empty list in English', async () => {
   let reads = 0
   server.use(
-    http.get(listPath, () => (!reads++ ? HttpResponse.error() : HttpResponse.json({ items: [] }))),
+    http.get(listPath, () =>
+      ++reads <= 2 ? HttpResponse.error() : HttpResponse.json({ items: [] }),
+    ),
   )
   await view('en')
   expect(screen.getByRole('status')).toBeVisible()
-  fireEvent.click(await screen.findByRole('button', { name: 'Retry' }))
-  await screen.findByText('No sessions yet')
+  const retry = await screen.findByRole('button', { name: 'Retry' })
   expect(reads).toBe(2)
+  fireEvent.click(retry)
+  await screen.findByText('No sessions yet')
+  expect(reads).toBe(3)
 })
 
 it('keeps history navigable but marks active turns unknown until both connections recover', async () => {

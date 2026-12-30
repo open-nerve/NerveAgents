@@ -66,6 +66,7 @@ it.each(['network', 'server'])(
 
 it.each([
   ['GET', '/me', false, 1, 'internal'],
+  ['GET', '/projects/p1/options?agent=codex', false, 1, 'internal'],
   ['POST', '/login', false, 1, 'command_result_unknown'],
   ['POST', '/password', true, 1, 'command_result_unknown'],
   ['POST', '/enroll-codes', true, 1, 'command_result_unknown'],
@@ -291,3 +292,42 @@ it.each(['network', 'server'])(
     }
   },
 )
+
+it.each([
+  '/machines',
+  '/machines/m1',
+  '/projects/p1',
+  '/sessions/s1',
+  '/sessions/s1/records?before=12',
+])('recovers the same read once after a network change on %s', async (path) => {
+  const fetch = vi
+    .spyOn(globalThis, 'fetch')
+    .mockRejectedValueOnce(new TypeError('network'))
+    .mockResolvedValueOnce(new Response('{}'))
+  await expect(api.request('GET', path)).resolves.toEqual({})
+  expect(fetch).toHaveBeenCalledTimes(2)
+  expect(String(fetch.mock.calls[1]![0])).toBe(String(fetch.mock.calls[0]![0]))
+})
+
+it('leaves a repeated disconnection visible, without retrying a server error', async () => {
+  const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('network'))
+  await expect(api.request('GET', '/sessions/s1/records')).rejects.toMatchObject({ status: 0 })
+  expect(fetch).toHaveBeenCalledTimes(2)
+  fetch.mockClear().mockResolvedValue(new Response('{}', { status: 500 }))
+  await expect(api.request('GET', '/sessions/s1/records')).rejects.toMatchObject({ status: 500 })
+  expect(fetch).toHaveBeenCalledTimes(1)
+})
+
+it('does not repeat a session read after cancellation or a change of login', async () => {
+  const leave = onUnauthorized(vi.fn())
+  const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('network'))
+  const pending = api.request('GET', '/sessions/s1/records')
+  leave()
+  await expect(pending).rejects.toMatchObject({ status: 0 })
+  expect(fetch).toHaveBeenCalledTimes(1)
+  const ctl = new AbortController()
+  const other = api.request('GET', '/sessions/s1', undefined, { signal: ctl.signal })
+  ctl.abort()
+  await expect(other).rejects.toMatchObject({ name: 'AbortError' })
+  expect(fetch).toHaveBeenCalledTimes(2)
+})

@@ -252,12 +252,12 @@ it('merges a slow page with pushed records and early answers; replaces live text
   expect(app.view.messages).toEqual([])
 })
 
-it('pages back exclusively, never asks twice on double click, and keeps a failed page retryable', async () => {
+it('shares one automatic retry on double click and keeps a failed page retryable', async () => {
   let tries = 0
   const app = open((q) =>
     q === ''
       ? page([message(7), message(11)], true)
-      : ++tries === 1
+      : ++tries <= 2
         ? HttpResponse.error()
         : page([message(2)]),
   )
@@ -267,6 +267,7 @@ it('pages back exclusively, never asks twice on double click, and keeps a failed
   await act(async () => {
     await Promise.all([app.view.loadOlder(), app.view.loadOlder()])
   })
+  expect(tries).toBe(2)
   expect(app.view.olderError?.code).toBe('internal')
   expect(app.ids).toEqual([7, 11])
   expect(app.view.loadingOlder).toBe(false)
@@ -279,7 +280,7 @@ it('pages back exclusively, never asks twice on double click, and keeps a failed
   await act(async () => {
     await app.view.loadOlder()
   })
-  expect(app.searches).toEqual(['', '?before=7', '?before=7'])
+  expect(app.searches).toEqual(['', '?before=7', '?before=7', '?before=7'])
 })
 
 it('does not skip unloaded history if an older push preceded the first page', async () => {

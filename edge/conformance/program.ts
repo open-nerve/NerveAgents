@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
@@ -26,7 +27,8 @@ import { expect, within, type Bench } from './harness.js'
 const CLI = resolve('dist/cli.js')
 const MACHINE = 'conformance'
 const COMMAND_MS = 120_000
-const EXIT_MS = 30_000
+const EXIT_MS = 25_000
+const KILL_MS = 5_000
 
 /** 检查对会话管理用到的部分 */
 export type Manager = Pick<
@@ -39,6 +41,8 @@ export interface Program {
   manager(deps: Pick<SessionManagerDeps, 'records' | 'live' | 'info'>): Manager
   /** 用 SIGKILL 杀掉，马上再起一个 */
   restart(): Promise<void>
+  /** 会话还没建好也能停，和 manager.stop 共用一次清理 */
+  stop(): Promise<void>
   /** 有没有没收尾的回合 */
   isMarked(sessionId: string): boolean
 }
@@ -47,13 +51,19 @@ export async function startProgram(bench: Bench): Promise<Program> {
   // 在 agent 的目录外面，又在这一项自己的目录里，留下来的进程才找得到
   const root = dirname(bench.dir)
   const home = join(root, 'home')
-  const center = new WebSocketServer({ host: '127.0.0.1', port: 0 })
-  await once(center, 'listening')
-  const serverUrl = `http://127.0.0.1:${(center.address() as AddressInfo).port}`
-  const config = { serverUrl, insecure: true, machineId: MACHINE, allowedRoots: [root] }
   await mkdir(home)
-  await writeFile(join(home, 'config.json'), JSON.stringify(config))
   await writeFile(join(home, 'credential'), randomUUID(), { mode: 0o600 })
+  const server = createServer()
+  const center = new WebSocketServer({ server })
+
+  async function closeCenter() {
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()))
+    // 没完成握手的连接归 HTTP 服务管，已经升级的归 WebSocket 服务管。
+    server.closeAllConnections()
+    const disconnected = new Promise<void>((resolve) => center.close(() => resolve()))
+    for (const socket of center.clients) socket.terminate()
+    await Promise.all([closed, disconnected])
+  }
 
   let deps: Parameters<Program['manager']>[0] | undefined
   let line: WebSocket | undefined
@@ -116,31 +126,61 @@ export async function startProgram(bench: Bench): Promise<Program> {
 
   center.on('connection', (socket) => {
     line = socket
+    isConnected = false
+    socket.on('close', () => {
+      if (line !== socket) return
+      line = undefined
+      isConnected = false
+    })
     // 一条做完才做下一条
     let queue = Promise.resolve()
     socket.on('error', () => {})
     socket.on('message', (data) => {
       queue = queue
-        .then(() => receive(parseEdgeToCenter((data as Buffer).toString())))
+        .then(() => {
+          if (line === socket) return receive(parseEdgeToCenter((data as Buffer).toString()))
+        })
         .catch(() => void (isValid = false))
     })
   })
 
-  function start(): void {
-    child = spawn(process.execPath, [CLI, 'run'], {
+  async function start(): Promise<void> {
+    child = spawn(process.execPath, [bench.program?.cli ?? CLI, 'run'], {
       cwd: home,
       env: { ...process.env, NERVEAGENTS_HOME: home },
       // 日志里没有对话内容，但检查的输出里只放我们挑过的话
       stdio: 'ignore',
     })
+    await once(child, 'spawn')
   }
-  start()
+
+  try {
+    server.listen(0, '127.0.0.1')
+    await once(center, 'listening')
+    const config = {
+      serverUrl: `http://127.0.0.1:${(center.address() as AddressInfo).port}`,
+      insecure: true,
+      machineId: MACHINE,
+      allowedRoots: [root],
+      ...(bench.program && { agents: { codex: bench.program.codex } }),
+    }
+    await writeFile(join(home, 'config.json'), JSON.stringify(config))
+    await start()
+  } catch (error) {
+    await closeCenter()
+    throw error
+  }
 
   async function ended(signal: NodeJS.Signals): Promise<number | null> {
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return child.exitCode
     const exited = once(child, 'exit')
     child.kill(signal)
-    if (child.exitCode === null && child.signalCode === null) {
+    try {
       await within('the program ends', EXIT_MS, exited)
+    } catch (error) {
+      child.kill('SIGKILL')
+      await within('the program ends after a kill', KILL_MS, exited)
+      throw error
     }
     return child.exitCode
   }
@@ -161,8 +201,9 @@ export async function startProgram(bench: Bench): Promise<Program> {
   }
 
   let stopped: Promise<void> | undefined
-  async function stop(): Promise<void> {
-    const code = await ended('SIGTERM').finally(() => center.close())
+  const stop = () => (stopped ??= close())
+  async function close(): Promise<void> {
+    const code = await ended('SIGTERM').finally(closeCenter)
     expect(code === 0, `the program ends normally when it is asked to, not with ${code}`)
     expect(isValid, 'everything the program sends follows the protocol')
     expect(isRepeatedExactly, 'a message that is recorded again has the same text')
@@ -182,13 +223,15 @@ export async function startProgram(bench: Bench): Promise<Program> {
           else watched.delete(sessionId)
           say({ type: 'watch', sessionId, on })
         },
-        stop: () => (stopped ??= stop()),
+        stop,
       }
     },
+    stop,
     async restart() {
       await ended('SIGKILL')
+      expect(!stopped && child.signalCode === 'SIGKILL', 'the program was killed before restarting')
       isConnected = false
-      start()
+      await start()
     },
     isMarked: (sessionId) =>
       existsSync(join(home, 'machines', MACHINE, 'turns', `${sessionId}.json`)),

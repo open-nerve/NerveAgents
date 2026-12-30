@@ -961,6 +961,11 @@ describe('fake agent', { timeout: 20_000 }, () => {
       { turns: [[{ do: 'permission', toolId: 't', title: 'x', withComand: true }]] },
       'permission does not take "withComand"',
     ],
+    [
+      'an arbitrary command',
+      { turns: [[{ do: 'perform', action: 'ls' }]] },
+      'perform has a bad "action"',
+    ],
     ['an unknown key', { turn: [] }, 'scenario does not take "turn"'],
     [
       'a diff without its old text',
@@ -1019,6 +1024,13 @@ describe('fake agent', { timeout: 20_000 }, () => {
     expect(await exited(c.child)).toBe(2)
     await expect(f.log()).rejects.toThrow(message)
     await expect(f.cleanup()).rejects.toThrow(message)
+  })
+
+  it('refuses real actions outside its private directory before asking for approval', async () => {
+    const f = await fake({ turns: [[{ do: 'perform', action: 'approved' }]] })
+    const c = await initialized(f)
+    await expect(prompt(c.agent, await newSession(c.agent))).rejects.toThrow()
+    expect(c.permissions.items).toHaveLength(0)
   })
 
   it('kills the children before cleanup reports a mistake', async () => {

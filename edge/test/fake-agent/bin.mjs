@@ -10,7 +10,7 @@
 // - 用户消息原样重放；真实的有几种会变样：适配器自己执行的命令（/compact、/review 这些）没有，或者是别的话，
 //   照 Codex 桌面版附件格式写的（# Files mentioned by the user:）拆成链接和文字
 // - 输入一关就退出，除非剧本写了 linger；真实的总要再过 2 秒，它起的 CLI 早就没了
-// - 没有单独的 CLI 进程，历史和锁都是适配器自己的。被 SIGTERM 结束和被 SIGKILL 一样，什么都来不及存
+// - 除了 perform 的 shell 场景，没有单独的 CLI 进程，历史和锁都是适配器自己的。被 SIGTERM 结束和被 SIGKILL 一样，什么都来不及存
 // - 真实的还会推送命令列表、额度、只有 _meta 的会话信息，这里不推
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -32,6 +32,7 @@ import { TransformStream, WritableStream } from 'node:stream/web'
 import { clearTimeout, setInterval, setTimeout } from 'node:timers'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { agent, methods, ndJsonStream, RequestError } from '@agentclientprotocol/sdk'
+import { operation, supported } from './operations.mjs'
 
 // 客户端只听不问时，隔这么久推送登录状态
 const AUTH_PUSH_FALLBACK_MS = 1000
@@ -117,6 +118,7 @@ const STEP_FIELDS = {
     wire: optional(isObject),
     wireAround: optional(isObject),
   },
+  perform: { action: supported },
   gate: { file: isString },
   wait: {},
   ignore_cancel: {},
@@ -606,7 +608,7 @@ async function askPermission(session, turn, step) {
   }
   const first = await Promise.race(ends)
   watching.abort()
-  if (first !== 'withdraw') return
+  if (first !== 'withdraw') return first?.outcome?.optionId
   withdrawal.abort() // 发 $/cancel_request；回答已经到了的话什么也不做
   await answer.catch((error) => {
     if (error.code !== -32800) throw error
@@ -726,6 +728,19 @@ async function playStep(session, turn, step) {
       return playTool(session, turn, step)
     case 'permission':
       return askPermission(session, turn, step)
+    case 'perform': {
+      const id = randomUUID()
+      const { tool, run } = operation(baseDir, session.cwd, step.action)
+      await playTool(session, turn, { ...tool, id })
+      const answer = await askPermission(session, turn, { toolId: id })
+      if (turn.abort.signal.aborted) return
+      if (answer !== 'yes') die('expected a single approval')
+      const lost = await run(id, turn.abort.signal)
+      if (lost) return loseCli(session, turn, lost)
+      if (!turn.abort.signal.aborted)
+        await updateTool(session, turn, turn.tools.get(id), { status: 'completed' })
+      return
+    }
     case 'gate':
       return untilExists(resolve(baseDir, step.file), turn.abort.signal)
     case 'wait':

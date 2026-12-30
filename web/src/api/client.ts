@@ -123,20 +123,26 @@ async function request<T>(
     ...(bytes !== undefined && { body: bytes }),
   }
 
+  // 切换网络时，浏览器可能同时中断会话、机器和历史的读取。只补读中心的
+  // 数据，不重复询问登录状态或让机器重新读取选项。超时、取消和 HTTP 错误直接报告。
+  const read =
+    method === 'GET' &&
+    /^\/(machines|projects|sessions)(\/|$)/.test(endpoint) &&
+    !endpoint.endsWith('/options')
   // 有编号的操作，只有网络没有应答、中心答复 500 时才重试一次。
   // 编号、路径和正文在循环外定格，避免期间的编辑改变请求。
-  for (let retry = retryable; ; retry = false) {
+  for (let retry = retryable || read; ; retry = false) {
     let answer
     try {
       answer = await send(url, init, signal)
-    } catch {
+    } catch (error) {
       signal?.throwIfAborted()
-      if (retry && sameLogin()) continue
+      if (retry && (retryable || error instanceof TypeError) && sameLogin()) continue
       throw new ApiError(fallback)
     }
     signal?.throwIfAborted()
     const { response, text } = answer
-    if (retry && response.status === 500 && sameLogin()) continue
+    if (retry && retryable && response.status === 500 && sameLogin()) continue
     if (response.status === 401) {
       for (const listener of listeners) if (unauthorized.has(listener)) listener()
     }
