@@ -76,6 +76,19 @@ no_pending_upgrade() {
     [[ $pending == 0 ]]
 }
 
+# 普通恢复也会更换库编号。原库仍需旧页时必须先走保留过渡信息的修复流程。
+needs_previous_web() {
+    local present
+    [[ $1 =~ ^[0-9]+$ ]] || return 1
+    present=$(sql postgres "SELECT to_regclass('public.na_upgrade_log') IS NOT NULL") || return 1
+    case "$present" in
+        f) echo f ;;
+        t) sql postgres "SELECT EXISTS (SELECT FROM public.na_upgrade_log
+            WHERE candidate_oid=$1 AND phase='opening' AND previous_web)" ;;
+        *) return 1 ;;
+    esac
+}
+
 # 独立子进程负责清理半份备份，不覆盖调用方的退出处理。
 backup_database() (
     local db=$1 target=$2 part

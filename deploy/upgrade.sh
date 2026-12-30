@@ -6,7 +6,7 @@ umask 077
 
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 usage() {
-    fail 'Usage: upgrade.sh {prepare|repair} --offline BACKUP | retry-repair ID BACKUP | activate ID | rollback --no-edge-writes ID'
+    fail 'Usage: upgrade.sh {prepare|repair} --offline BACKUP | retry-repair ID BACKUP | activate ID | rollback --no-edge-writes ID | finish-web --old-pages-closed ID'
 }
 case ${1:-} in
     prepare|repair|retry-repair)
@@ -22,6 +22,7 @@ case ${1:-} in
         version=2
         if [[ $1 != prepare ]]; then version=3; fi ;;
     activate) [[ $# == 2 ]] || usage; id=$2 ;;
+    finish-web) [[ $# == 3 && $2 == --old-pages-closed ]] || usage; id=$3 ;;
     rollback) [[ $# == 3 && $2 == --no-edge-writes ]] || usage; id=$3 ;;
     *) usage ;;
 esac
@@ -38,10 +39,10 @@ durable() {
     local ok
     ok=$(sql "$1" "SELECT current_setting('server_version_num')::int / 10000 = 18
         AND current_setting('fsync')='on' AND current_setting('synchronous_commit')='on'
-        AND NOT pg_is_in_recovery()") || return 1
+        AND current_setting('full_page_writes')='on' AND NOT pg_is_in_recovery()") || return 1
     [[ $ok == t ]]
 }
-durable postgres || fail 'Use writable PostgreSQL 18 with fsync and synchronous_commit enabled.'
+durable postgres || fail 'Use writable PostgreSQL 18 with fsync, full_page_writes and synchronous_commit enabled.'
 if [[ $1 == prepare || $1 == repair ]]; then
     no_pending_upgrade || fail 'Another upgrade is incomplete. Keep both databases and inspect the upgrade log.'
 fi
@@ -104,11 +105,37 @@ compare_and_seal() {
         COMMIT;" >/dev/null || fail "Cannot confirm verified databases. $halt"
 }
 
+# 修复时即使服务器容器已丢失，也要记住原来的旧页过渡期。
+# 只有运维人员核实旧页已关闭才能结束，只作用于正在使用的这一库。
+if [[ $1 == finish-web ]]; then
+    no_pending_upgrade || fail "$halt"
+    ended=$(sql postgres "UPDATE public.na_upgrade_log l SET previous_web=false
+        FROM pg_database d WHERE d.datname='na' AND d.oid=l.candidate_oid AND d.datdba=l.owner_oid
+        AND d.datallowconn AND l.id='$id' AND l.phase='opening' AND l.previous_web RETURNING l.id") &&
+        [[ $ended == "$id" ]] || fail 'Check the active database and the previous web transition.'
+    printf 'Previous web transition closed. Recreate the server without the previous web mount.\n'
+    exit 0
+fi
+
+check_web() {
+    local mode=check-web
+    case "$previous_web" in
+        t) mode=check-web-upgrade ;;
+        f) ;;
+        *) fail "$halt" ;;
+    esac
+    compose run --rm -T --no-deps -e NA_DATABASE_URL= -e NA_INITIAL_PASSWORD= -e PGPASSWORD= -e NA_REDIS_URL= \
+        server "$mode" >/dev/null 2>&1 ||
+        fail 'Verify the current build and the previous web mount before switching databases.'
+}
+
 if [[ $1 == activate ]]; then
     offline || fail "$halt"
     state=$(sql postgres "SELECT source_version,phase FROM public.na_upgrade_log WHERE id='$id'") &&
         [[ $state =~ ^[23][|](verified|checking)$ ]] || fail "$halt"
     version=${state%|*}
+    previous_web=$(sql postgres "SELECT previous_web FROM public.na_upgrade_log WHERE id='$id'") || fail "$halt"
+    check_web
     compare_and_seal "${state#*|}"
     # 核对后两库一直禁止连接。改名、可能写入的标记、开放连接一起同步提交。
     sql postgres "BEGIN;
@@ -137,7 +164,23 @@ if [[ $1 == rollback ]]; then
         fail "$halt"
     case "$phase" in
         verified|checking) version=2; compare_and_seal "$phase"; phase=verified ;;
-        frozen) ;; # 迁移未完成，仍保留原库和失败的候选库。
+        frozen)
+            # 候选库可能只导入了一部分。只读复核原库，失败也要重新封存。
+            no_clients="l.source_version=2 AND NOT EXISTS (SELECT FROM pg_stat_activity WHERE datid IN (s.oid,d.oid))"
+            sql postgres "BEGIN;
+                $(guard frozen "$no_clients")
+                ALTER DATABASE $dst ALLOW_CONNECTIONS false;
+                ALTER DATABASE $src SET default_transaction_read_only=on;
+                ALTER DATABASE $src ALLOW_CONNECTIONS true;
+                $(guard frozen "$no_clients AND s.datallowconn AND NOT d.datallowconn")
+                COMMIT;" >/dev/null || fail "$halt"
+            inspected=false
+            if durable "$src" && complete_database "$src" 2; then inspected=true; fi
+            sql postgres "BEGIN;
+                ALTER DATABASE $src ALLOW_CONNECTIONS false;
+                $(guard frozen 'l.source_version=2 AND NOT s.datallowconn AND NOT d.datallowconn')
+                COMMIT;" >/dev/null || fail "$halt"
+            $inspected || fail "Cannot verify the original database or its durability. $halt" ;;
         *) fail "$halt" ;;
     esac
     sql postgres "BEGIN;
@@ -172,6 +215,15 @@ else
 fi
 src_oid=$(sql postgres "SELECT oid FROM pg_database WHERE datname='$source_db' AND datdba=current_user::regrole") &&
     [[ $src_oid =~ ^[0-9]+$ ]] || fail 'Cannot verify ownership of the source database.'
+previous_web=t
+if [[ $version == 3 ]]; then
+    if [[ $1 == retry-repair ]]; then
+        previous_web=$(sql postgres "SELECT previous_web FROM public.na_upgrade_log WHERE id='$previous'") || fail "$halt"
+    else
+        previous_web=$(needs_previous_web "$src_oid") || fail "$halt"
+    fi
+fi
+check_web
 if [[ $1 != retry-repair ]]; then
     stop_writers || fail 'Close external access and stop all servers before retrying.'
 fi
@@ -184,7 +236,7 @@ dst_oid=$(pg psql -X -qAt -U na -d postgres -v ON_ERROR_STOP=1 \
 sql postgres "BEGIN;
     CREATE TABLE IF NOT EXISTS public.na_upgrade_log (
         id text PRIMARY KEY, source_version integer NOT NULL, owner_oid oid NOT NULL,
-        source_oid oid NOT NULL, candidate_oid oid NOT NULL UNIQUE,
+        source_oid oid NOT NULL, candidate_oid oid NOT NULL UNIQUE, previous_web boolean NOT NULL,
         phase text NOT NULL CHECK (phase IN ('frozen','checking','verified','opening','rolled_back','superseded')),
         created_at timestamptz NOT NULL DEFAULT now(), CHECK (source_oid <> candidate_oid)
     );
@@ -192,8 +244,8 @@ sql postgres "BEGIN;
     ALTER DATABASE $source_db RENAME TO $src;
     ALTER DATABASE $src ALLOW_CONNECTIONS true;
     ALTER DATABASE $src SET default_transaction_read_only=on;
-    INSERT INTO public.na_upgrade_log(id,source_version,owner_oid,source_oid,candidate_oid,phase)
-        VALUES ('$id',$version,current_user::regrole,$src_oid,$dst_oid,'frozen');
+    INSERT INTO public.na_upgrade_log(id,source_version,owner_oid,source_oid,candidate_oid,phase,previous_web)
+        VALUES ('$id',$version,current_user::regrole,$src_oid,$dst_oid,'frozen','$previous_web');
     $(guard frozen 's.datallowconn AND d.datallowconn')
     COMMIT;" >/dev/null || fail "Freeze not confirmed. $halt"
 if [[ $version == 3 ]]; then

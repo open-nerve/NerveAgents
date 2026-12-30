@@ -40,7 +40,7 @@ const visible = (page: Page, text: string) =>
   expect(page.getByText(text, { exact: true })).toBeVisible()
 const release = (agent: Agent, file: string) => writeFile(join(agent.dir, file), '')
 
-async function signIn(page: Page, center: Center) {
+export async function signIn(page: Page, center: Pick<Center, 'password'>) {
   // Playwright 的 fill 错误里会有填入的值
   try {
     await page.getByLabel('密码', { exact: true }).fill(center.password)

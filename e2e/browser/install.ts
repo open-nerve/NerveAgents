@@ -130,10 +130,14 @@ async function start(input: Input, env: Awaited<ReturnType<typeof environment>>)
   config.serverUrl = input.proxyUrl
   config.agents.codex.adapterCommand = [process.execPath, agentProgram]
   await writeFile(file, JSON.stringify(config))
+  return runInstalled(input.agent, env)
+}
+
+function runInstalled(agent: Input['agent'], env: Awaited<ReturnType<typeof environment>>) {
   return launch(process.execPath, [join(env.NERVEAGENTS_HOME, 'bin', 'nerveagents-edge'), 'run'], {
     ...env,
-    FAKE_AGENT_SCENARIO: input.agent.scenario,
-    FAKE_AGENT_STATE: input.agent.state,
+    FAKE_AGENT_SCENARIO: agent.scenario,
+    FAKE_AGENT_STATE: agent.state,
   })
 }
 
@@ -160,7 +164,19 @@ export async function install(input: Input) {
       sleep(20000, false, { ref: false }),
     ])
     if (!ready || edge.done()) throw new Error()
-    return { stop: edge.stop, memory: edge.memory, status: () => readStatus(env.NERVEAGENTS_HOME) }
+    return {
+      exited: edge.exited,
+      upgrade: () =>
+        launch(
+          process.execPath,
+          [join(env.NERVEAGENTS_HOME, 'bin', 'nerveagents-edge'), 'upgrade'],
+          env,
+        ),
+      restart: () => runInstalled(input.agent, env),
+      stop: edge.stop,
+      memory: edge.memory,
+      status: () => readStatus(env.NERVEAGENTS_HOME),
+    }
   } catch {
     await Promise.allSettled([installer?.force(), edge?.stop()])
     throw new Error('Could not ' + step + '.')

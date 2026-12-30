@@ -27,16 +27,18 @@ async function query(method, params) {
     }
   if (method !== 'thread/items/read' || params.itemIds.length !== 1) return
   const itemId = params.itemIds[0]
-  const entry = session.history.find(
-    (e) => e.toolCallId === itemId && e.sessionUpdate === 'tool_call',
-  )
-  if (!entry || params.turnId !== 'native1') return { data: [] }
+  let turn
+  const entry = session.history.find((e) => {
+    if (e.sessionUpdate === 'user_message_chunk') turn = e.messageId.replace(/^user-/, 'native')
+    return turn === params.turnId && e.toolCallId === itemId && e.sessionUpdate === 'tool_call'
+  })
+  if (!entry) return { data: [] }
   appendFileSync(join(state, 'reads'), '1')
   while (existsSync(join(state, 'hold'))) await sleep(20)
   const aggregatedOutput =
-    itemId === 'probe0' || itemId === 'probe1'
+    params.turnId === 'native1' && (itemId === 'probe0' || itemId === 'probe1')
       ? 'fixture-history-output' + '中文'.repeat(600000) + 'fixture-history-error'
-      : 'ok'
+      : 'fixture-history-output-' + params.turnId
   const item = {
     type: 'commandExecution',
     id: itemId,

@@ -54,7 +54,14 @@ function container(label: string, options: { password: string } | { workers: num
       '--health-interval',
       '1s',
       ...(postgres
-        ? ['--tmpfs', '/var/lib/postgresql', '--env', 'POSTGRES_PASSWORD', 'postgres:18']
+        ? [
+            ...(process.env['NA_TEST_UPGRADE'] === '1'
+              ? ['--mount', 'type=volume,dst=/var/lib/postgresql']
+              : ['--tmpfs', '/var/lib/postgresql']),
+            '--env',
+            'POSTGRES_PASSWORD',
+            'postgres:18',
+          ]
         : ['--tmpfs', '/data', 'redis:8', 'redis-server', '--databases', String(options.workers)]),
     ],
     postgres ? { ...process.env, POSTGRES_PASSWORD: options.password } : process.env,
@@ -124,7 +131,7 @@ export default async function setup({ workers }: FullConfig) {
   }
 }
 
-function readSettings(): Shared {
+export function readSettings(): Shared {
   const file = process.env[configFile]
   if (!file) throw new Error('missing browser test database setup')
   try {

@@ -12,6 +12,7 @@ COPY protocol/ protocol/
 COPY edge/ edge/
 COPY web/ web/
 RUN pnpm --filter @nerveagents/web build && \
+    (cd web/dist && sha256sum index.html assets/*.js assets/*.css > SHA256SUMS) && \
     pnpm --filter @nerveagents/edge pack:release && \
     node -p 'require("./edge/package.json").version' > /version
 
@@ -21,7 +22,9 @@ COPY server/go.mod server/go.sum ./
 RUN go mod download
 COPY server/ ./
 COPY --from=client /version /version
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$(cat /version)" \
+COPY --from=client /build/web/dist/SHA256SUMS /web.sha256
+RUN web_digest=$(sha256sum /web.sha256) && CGO_ENABLED=0 go build -trimpath \
+    -ldflags="-s -w -X main.version=$(cat /version) -X main.webManifestSHA256=${web_digest%% *}" \
     -o /nerveagents-server ./cmd/nerveagents-server
 
 FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2

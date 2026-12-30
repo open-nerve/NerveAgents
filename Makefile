@@ -44,6 +44,16 @@ build-e2e:
 test-e2e: build-e2e
 	pnpm --filter @nerveagents/e2e test-e2e
 
+# Keep the untouched v0.1 clone outside this tree. Check it before any cleanup.
+.PHONY: test-upgrade
+test-upgrade:
+	bash e2e/verify-upgrade.sh
+	bash e2e/verify-upgrade.test.sh
+	$(MAKE) build-e2e build-sync
+	bash e2e/verify-upgrade.sh --pair
+	NA_TEST_UPGRADE=1 pnpm --filter @nerveagents/e2e test-sync -t 'V03'
+	NA_TEST_UPGRADE=1 pnpm --filter @nerveagents/e2e test-e2e upgrade.spec.ts
+
 # Uses the signed-in CLI and its quota. Always opt in to a specific agent.
 .PHONY: conformance
 conformance:

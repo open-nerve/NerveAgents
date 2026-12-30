@@ -123,7 +123,12 @@ trap 'exit 1' INT TERM HUP
 no_pending_upgrade || fail 'Database upgrade pending. Keep the server stopped and verify the upgrade state first.'
 existing=$(target_id) ||
     fail 'Cannot verify that na is empty or belongs to NerveAgents. Nothing was switched. Check the selected deployment.'
-if [[ -z $existing ]]; then previous=; fi
+if [[ -z $existing ]]; then
+    previous=
+else
+    previous_web=$(needs_previous_web "$existing") && [[ $previous_web == f ]] ||
+        fail 'Check the previous web transition. Use upgrade.sh repair for the current data, or finish-web after all old pages have closed.'
+fi
 
 # 创建和取编号在同一连接完成。答复不全时不能凭库名猜测应清理哪一座。
 oid=$(pg psql -X -qAt -U na -d postgres -v ON_ERROR_STOP=1 \

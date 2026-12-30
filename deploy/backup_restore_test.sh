@@ -9,13 +9,24 @@ tmp=$(mktemp -d)
 mkdir "$tmp/deploy"
 cp "$root/deploy/backup.sh" "$root/deploy/restore.sh" "$root/deploy/database.sh" "$tmp/deploy/"
 (cd "$root/server" && CGO_ENABLED=0 go build -o "$tmp/deploy/nerveagents-server" ./cmd/nerveagents-server)
-cp "$root/deploy/upgrade.sh" "$tmp/deploy/"
+cp "$root/deploy/upgrade.sh" "$root/deploy/save-web.sh" "$root/deploy/compose.previous.yaml" "$tmp/deploy/"
 cd "$tmp"
 export COMPOSE_FILE="$tmp/deploy/compose.yaml"
 COMPOSE_PROJECT_NAME="na-recovery-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
 export COMPOSE_PROJECT_NAME
 POSTGRES_PASSWORD=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
 export POSTGRES_PASSWORD
+mkdir -p deploy/web/assets deploy/web/previous deploy/edge deploy/legacy/assets
+printf '%s' '<head></head><script src="./assets/old.js"></script>' >deploy/legacy/index.html
+printf '%s' old >deploy/legacy/assets/old.js
+printf '%s' chunk >deploy/legacy/assets/Session-old.js
+printf '%s' styles >deploy/legacy/assets/Session-old.css
+printf '%s' 0.1.0 >RELEASE
+tar -czf deploy/edge/package.tgz RELEASE
+printf '%s' '<head></head><script src="./assets/new.js"></script>' >deploy/web/index.html
+printf '%s' new >deploy/web/assets/new.js
+printf '%s' lazy >deploy/web/assets/Session-new.js
+(cd deploy/web && sha256sum index.html assets/*.js >SHA256SUMS)
 cat > "$COMPOSE_FILE" <<'YAML'
 services:
   postgres:
@@ -34,14 +45,16 @@ services:
   server:
     image: postgres:18
     volumes:
-      - ./nerveagents-server:/nerveagents-server:ro
+      - ./nerveagents-server:/app/nerveagents-server:ro
+      - ./edge:/app/edge:ro
+      - ./legacy:/app/web:ro
     environment:
       PGPASSWORD: ${POSTGRES_PASSWORD}
     entrypoint:
       - sh
       - -ec
       - |
-        if [ "$$#" = 1 ]; then exec /nerveagents-server "$$1"; fi
+        if [ "$$#" = 1 ]; then exec /app/nerveagents-server "$$1"; fi
         echo start >>/tmp/starts
         trap 'exit 0' TERM
         sleep infinity &
@@ -67,6 +80,8 @@ docker compose up -d --wait --wait-timeout 60 > /dev/null 2>&1 || fail 'starting
 sql() {
     docker compose exec -T postgres psql -X -qAt -U na -v ON_ERROR_STOP=1 -d "$1" "${@:2}"
 }
+[[ $(sql na -c "SELECT current_setting('fsync'),current_setting('synchronous_commit'),current_setting('full_page_writes')") == 'on|on|on' ]] ||
+    fail 'recovery requires durable commits'
 starts() { docker compose exec -T server sh -c 'wc -l </tmp/starts'; }
 assert_failure() {
     if "$@" >output 2>&1; then fail 'unexpected success'; fi
@@ -341,7 +356,54 @@ prepare() {
         fail 'unsealed database before activation'
     [[ -z $(sql postgres -c "SELECT oid FROM pg_database WHERE datname='na'") ]] || fail 'active database before activation'
 }
+docker compose start --wait server >/dev/null 2>&1
+./deploy/save-web.sh "$tmp/export" >output 2>&1 || fail 'cannot export previous assets'
+assert_failure ./deploy/save-web.sh "$tmp/export"
+# Only newly created containers use the candidate web files. The old server is still running.
+sed -i 's@./legacy:/app/web:@./web:/app/web:@' "$COMPOSE_FILE"
+assert_failure ./deploy/upgrade.sh prepare --offline missing-web.gz
+grep -q "previous web mount" output || fail "wrong preflight error"
+[[ ! -f missing-web.gz && -n $(docker compose ps -q --status running server) ]] || fail 'missing chunks stopped the source'
+export NA_PREVIOUS_WEB="$tmp/export/web"
+export COMPOSE_FILE="$COMPOSE_FILE:$tmp/deploy/compose.previous.yaml"
+# A globally unsafe PostgreSQL setting must be caught before stopping the old center.
+set_full_pages() {
+    sql postgres -c "ALTER SYSTEM SET full_page_writes='$1'" -c "SELECT pg_reload_conf()" >/dev/null
+    for _ in {1..50}; do
+        if [[ $(sql na -c 'SHOW full_page_writes') == "$1" ]]; then return; fi
+        sleep 0.1
+    done
+    fail 'cannot exercise the full page write guard'
+}
+set_full_pages off
+assert_failure ./deploy/upgrade.sh prepare --offline unsafe.gz
+grep -q 'full_page_writes' output && [[ ! -f unsafe.gz ]] || fail 'unsafe durability not detected'
+set_full_pages on
+mv deploy/web/assets/Session-new.js saved-new.js
+assert_failure ./deploy/upgrade.sh prepare --offline missing-lazy.gz
+grep -q "previous web mount" output || fail "missing current chunk not detected"
+mv saved-new.js deploy/web/assets/Session-new.js
+[[ -n $(docker compose ps -q --status running server) ]] || fail 'preflight stopped server'
+# Interrupted before or during migration, the candidate is not reusable.
+# Refuse to reopen the original with unsafe per-database settings.
+assert_failure ./deploy/upgrade.sh prepare --offline absent/initial.gz
+frozen=$(sql postgres -c "SELECT id FROM na_upgrade_log WHERE source_version=2 AND phase='frozen'")
+[[ $frozen =~ ^[0-9a-f]{32}$ ]] || fail 'no frozen source to roll back'
+sql postgres -c "ALTER DATABASE na_source_$frozen SET synchronous_commit=off"
+assert_failure ./deploy/upgrade.sh rollback --no-edge-writes "$frozen"
+[[ $(sql postgres -c "SELECT datallowconn FROM pg_database WHERE datname='na_source_$frozen'") == f ]] ||
+    fail 'unsafe original left open'
+sql postgres -c "ALTER DATABASE na_source_$frozen RESET synchronous_commit"
+./deploy/upgrade.sh rollback --no-edge-writes "$frozen" >output 2>&1 || fail 'frozen source not reusable'
+[[ $(sql postgres -c "SELECT oid FROM pg_database WHERE datname='na'") == "$source_oid" ]] || fail 'frozen source identity'
+sql na -c "UPDATE session SET last_seq=last_seq WHERE id='s2'"
+docker compose start --wait server >/dev/null 2>&1
 prepare prepare old.gz
+mv export/web/assets/Session-old.js saved.js
+assert_failure ./deploy/upgrade.sh activate "$id"
+grep -q "previous web mount" output || fail "missing lazy chunk not detected"
+[[ $(sql postgres -c "SELECT phase FROM na_upgrade_log WHERE id='$id'") == verified ]] || fail 'mismatched assets opened the database'
+mv saved.js export/web/assets/Session-old.js
 assert_failure ./deploy/upgrade.sh rollback "$id"
 sql postgres -c "ALTER DATABASE $next ALLOW_CONNECTIONS true"
 assert_failure ./deploy/upgrade.sh rollback --no-edge-writes "$id"
@@ -383,17 +445,32 @@ assert_failure ./deploy/upgrade.sh rollback --no-edge-writes "$id"
 assert_failure ./deploy/upgrade.sh prepare --offline stale.gz
 # A failed backup must remain recoverable from the same v3 database.
 active_oid=$(sql postgres -c "SELECT oid FROM pg_database WHERE datname='na'")
+# A repair must inherit the open transition even when the old container is already gone.
+both_files=$COMPOSE_FILE
+export COMPOSE_FILE=$tmp/deploy/compose.yaml
+assert_failure ./deploy/upgrade.sh repair --offline missing-mount.gz
+grep -q "previous web mount" output || fail 'repair dropped old pages'
+export COMPOSE_FILE=$both_files
 assert_failure ./deploy/upgrade.sh repair --offline absent/current.gz
 failed=$(sql postgres -c "SELECT id FROM na_upgrade_log WHERE source_version=3 AND phase='frozen'")
 [[ $failed =~ ^[0-9a-f]{32}$ ]] || fail 'no interrupted repair to recover'
 assert_failure ./deploy/upgrade.sh rollback --no-edge-writes "$failed"
 assert_failure ./deploy/upgrade.sh retry-repair "$id" wrong-source.gz
+mv export/web/assets/Session-old.js saved.js
+assert_failure ./deploy/upgrade.sh retry-repair "$failed" missing-on-retry.gz
+grep -q 'previous web mount' output || fail 'retry dropped old pages'
+mv saved.js export/web/assets/Session-old.js
 ./deploy/upgrade.sh retry-repair "$failed" current.gz >output 2>&1 || fail 'retrying failed v3 backup'
 id=$(sql postgres -c "SELECT id FROM na_upgrade_log WHERE source_oid=$active_oid AND source_version=3 AND phase='verified'")
 [[ $id =~ ^[0-9a-f]{32}$ && -s current.gz ]] || fail 'repair retry did not use the active source'
 old=na_source_$id
 next=na_upgrade_$id
 assert_failure ./deploy/upgrade.sh retry-repair "$failed" superseded.gz
+mv export/web/assets/Session-old.js saved.js
+assert_failure ./deploy/upgrade.sh activate "$id"
+grep -q 'previous web mount' output || fail 'repair activated with missing assets'
+[[ $(sql postgres -c "SELECT phase FROM na_upgrade_log WHERE id='$id'") == verified ]] || fail 'repair no longer sealed'
+mv saved.js export/web/assets/Session-old.js
 [[ $(sql postgres -c "SELECT datallowconn FROM pg_database WHERE datname='na_upgrade_$failed'") == f ]] ||
     fail 'abandoned candidate writable'
 # Test the same comparison used to seal the databases directly. Deliberately
@@ -452,6 +529,51 @@ PATH="$tmp/fault:$PATH" FAULT=compare-write STAGE_ID="$id" ./deploy/upgrade.sh a
 [[ -f compare-write && ! -f changed-card && ! -f changed-seq ]] || fail 'write possible after final comparison'
 assert_failure ./deploy/upgrade.sh rollback --no-edge-writes "$id"
 [[ $(sql na -c 'SELECT record_id FROM tool_call') == 83 ]] || fail 'repair lost new row'
-[[ $(sql na -c "SELECT nextval('record_id_seq')") == 84 ]] || fail 'repair reused a number'
+# Use the restored counters in real writes. A center-created user message
+# advances the record identity, not the sequence assigned by the edge.
+sql na <<'SQL'
+BEGIN;
+INSERT INTO record(session_id,turn_id,seq,kind,body,body_size,at,revision)
+    VALUES ('s','new',84,'turn_end','{}',2,now(),2);
+UPDATE turn SET status='interrupted',ended_at=now(),revision=2 WHERE id='new';
+UPDATE tool_call SET status='unknown',revision=2 WHERE record_id=83;
+UPDATE tool_segment SET closed_at_record_id=84,running=0,unknown=1,revision=2 WHERE segment_id=83;
+UPDATE session SET revision=2,last_seq=84 WHERE id='s' AND last_seq=83;
+COMMIT;
+BEGIN;
+INSERT INTO turn(id,session_id,number,status,started_at,tool_mode,revision)
+    VALUES ('third','s',3,'running',now(),'pending',3);
+INSERT INTO record(session_id,turn_id,kind,body,body_size,at,revision)
+    VALUES ('s','third','user_message','{}',2,now(),3);
+UPDATE session SET revision=3 WHERE id='s' AND revision=2;
+COMMIT;
+SQL
+docker compose restart postgres >/dev/null 2>&1
+docker compose up -d --no-deps --wait --wait-timeout 60 postgres >/dev/null 2>&1
+[[ $(sql na -c "SELECT id,turn_id,seq,kind FROM record WHERE id>=83 ORDER BY id") == $'83|new|83|tool_call\n84|new|84|turn_end\n85|third||user_message' ]] ||
+    fail 'repair did not preserve the original timeline and new writes'
+[[ $(sql na -c "SELECT s.last_seq,s.revision,t.number,t.status,s.native_session_id FROM session s JOIN turn t ON t.session_id=s.id WHERE t.id='third'") == '84|3|3|running|thread' ]] ||
+    fail 'session did not continue after repair'
+[[ $(sql na -c 'SELECT last_value,is_called FROM record_id_seq') == '85|t' &&
+   $(sql na -c 'SELECT c.status,g.unknown,g.running,g.closed_at_record_id FROM tool_call c JOIN tool_segment g USING (segment_id)') == 'unknown|1|0|84' ]] ||
+    fail 'counter or original segment changed across restart'
 [[ $(sql postgres -c "SELECT count(*) FROM pg_database WHERE datname LIKE 'na_source_%' AND datallowconn") == 0 ]] || fail 'source reopened'
+# A regular restore also changes the database OID. It must not lose the web transition.
+./deploy/backup.sh before-finish.gz >output 2>&1 || fail 'cannot archive during transition'
+before_restore=$(sql postgres -c "SELECT oid FROM pg_database WHERE datname='na'")
+assert_failure ./deploy/restore.sh --confirm before-finish.gz
+grep -q 'previous web' output || fail 'restore did not protect the web transition'
+[[ $(sql postgres -c "SELECT oid FROM pg_database WHERE datname='na'") == "$before_restore" ]] ||
+    fail 'restore replaced the active database during transition'
+[[ -n $(docker compose ps -q --status running server) ]] || fail 'restore stopped the active server'
+assert_failure ./deploy/upgrade.sh finish-web --old-pages-closed "$failed"
+assert_failure ./deploy/upgrade.sh finish-web "$id"
+./deploy/upgrade.sh finish-web --old-pages-closed "$id" >output 2>&1 || fail 'cannot end transition'
+export COMPOSE_FILE=$tmp/deploy/compose.yaml
+rmdir deploy/web/previous
+unset NA_PREVIOUS_WEB
+prepare repair after.gz
+./deploy/upgrade.sh activate "$id" >output 2>&1 || fail 'ordinary repair needs the old files'
+[[ $(sql na -c "SELECT count(*) FROM record WHERE id IN (83,84,85)") == 3 ]] || fail 'lost new rows after transition'
+./deploy/restore.sh --confirm before-finish.gz >output 2>&1 || fail 'cannot restore after transition'
 printf 'Backup, restore and upgrade tests passed.\n'

@@ -32,6 +32,10 @@ import (
 // version is set at build time: -ldflags "-X main.version=1.2.3".
 var version = "dev"
 
+// Set by the release Dockerfile. Local development and browser test builds
+// keep their existing loose assets without a generated inventory.
+var webManifestSHA256 string
+
 const (
 	connectTimeout    = 10 * time.Second // for the database
 	redisTimeout      = 3 * time.Second  // which the server can do without
@@ -64,14 +68,39 @@ func main() {
 	switch {
 	case len(os.Args) == 1:
 		code = run(ctx, os.Getenv, os.Stderr, defaults())
+	case len(os.Args) == 2 && (os.Args[1] == "check-web-upgrade" || os.Args[1] == "check-web"):
+		executable, err := os.Executable()
+		if err != nil || !validPackage(filepath.Dir(executable), os.Args[1] == "check-web-upgrade") {
+			_, _ = io.WriteString(os.Stderr, "Check the web assets and matching edge package before switching databases.\n")
+			code = 1
+		}
 	case len(os.Args) == 2 && os.Args[1] == "migrate-only":
 		code = migrateOnly(ctx, os.Getenv, os.Stderr)
 	default:
-		_, _ = io.WriteString(os.Stderr, "Usage: nerveagents-server [migrate-only]\n")
+		_, _ = io.WriteString(os.Stderr, "Usage: nerveagents-server [migrate-only|check-web|check-web-upgrade]\n")
 		code = 2
 	}
 	stop()
 	os.Exit(code)
+}
+
+// Called before stopping the old server, and again at the last reversible
+// step. A fresh installation does not need the previous build.
+func validPackage(dir string, previous bool) bool {
+	if version != "dev" {
+		if _, err := edgepkg.Load(filepath.Join(dir, "edge"), version); err != nil {
+			return false
+		}
+	}
+	_, err := webui.LoadVerified(filepath.Join(dir, "web"), "", webManifestSHA256, previous)
+	return err == nil
+}
+
+func loadWebsite(dir, base string) (http.HandlerFunc, error) {
+	if webManifestSHA256 != "" {
+		return webui.LoadVerified(dir, base, webManifestSHA256, false)
+	}
+	return webui.Load(dir, base, version != "dev")
 }
 
 // startupError is why the server did not start and what the person running it
@@ -136,7 +165,7 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 		return &startupError{"cannot load edge downloads", fixDownloads, err.Error()}, nil
 	}
 
-	website, err := webui.Load(filepath.Join(filepath.Dir(executable), "web"), config.BasePath(cfg.PublicURL), version != "dev")
+	website, err := loadWebsite(filepath.Join(filepath.Dir(executable), "web"), config.BasePath(cfg.PublicURL))
 	if err != nil {
 		return &startupError{"cannot load the website", "install the complete web directory next to the server from the same release", err.Error()}, nil
 	}
