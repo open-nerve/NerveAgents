@@ -1,0 +1,13 @@
+{
+  "expect": {
+    "keyword": "not",
+    "path": ""
+  },
+  "value": {
+    "action": "run_command",
+    "status": "running",
+    "runtime": "unknown",
+    "history": "unknown",
+    "path": "src/file.ts"
+  }
+}

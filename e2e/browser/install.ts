@@ -98,7 +98,17 @@ function launch(file: string, args: string[], env: NodeJS.ProcessEnv, input?: st
     throw new Error('The installed edge did not stop normally.')
   }
   let stopped: Promise<void> | undefined
-  return { exited, done, force, stop: () => (stopped ??= end()) }
+  return {
+    exited,
+    done,
+    force,
+    stop: () => (stopped ??= end()),
+    memory: async () => {
+      const hwm = /VmHWM:\s+(\d+)/.exec(await readFile(`/proc/${child.pid}/status`, 'utf8'))
+      if (!hwm) throw new Error('Missing peak memory')
+      return Number(hwm[1])
+    },
+  }
 }
 
 // 保留网页接入时保存的机器编号、凭证、CLI 和子路径。只有边缘连接走故障代理。
@@ -120,10 +130,14 @@ async function start(input: Input, env: Awaited<ReturnType<typeof environment>>)
   config.serverUrl = input.proxyUrl
   config.agents.codex.adapterCommand = [process.execPath, agentProgram]
   await writeFile(file, JSON.stringify(config))
+  return runInstalled(input.agent, env)
+}
+
+function runInstalled(agent: Input['agent'], env: Awaited<ReturnType<typeof environment>>) {
   return launch(process.execPath, [join(env.NERVEAGENTS_HOME, 'bin', 'nerveagents-edge'), 'run'], {
     ...env,
-    FAKE_AGENT_SCENARIO: input.agent.scenario,
-    FAKE_AGENT_STATE: input.agent.state,
+    FAKE_AGENT_SCENARIO: agent.scenario,
+    FAKE_AGENT_STATE: agent.state,
   })
 }
 
@@ -150,7 +164,19 @@ export async function install(input: Input) {
       sleep(20000, false, { ref: false }),
     ])
     if (!ready || edge.done()) throw new Error()
-    return { stop: edge.stop, status: () => readStatus(env.NERVEAGENTS_HOME) }
+    return {
+      exited: edge.exited,
+      upgrade: () =>
+        launch(
+          process.execPath,
+          [join(env.NERVEAGENTS_HOME, 'bin', 'nerveagents-edge'), 'upgrade'],
+          env,
+        ),
+      restart: () => runInstalled(input.agent, env),
+      stop: edge.stop,
+      memory: edge.memory,
+      status: () => readStatus(env.NERVEAGENTS_HOME),
+    }
   } catch {
     await Promise.allSettled([installer?.force(), edge?.stop()])
     throw new Error('Could not ' + step + '.')

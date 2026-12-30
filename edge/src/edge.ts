@@ -11,10 +11,12 @@ import { codeOf, EdgeError } from './errors.js'
 import { createCommandHandler } from './link/commands.js'
 import { createConnection, type LinkState } from './link/connection.js'
 import { createStatusReporter } from './link/status.js'
+import { createToolDetails } from './link/tool-detail.js'
 import { createUplink } from './link/uplink.js'
 import { createLogger, type Logger } from './log.js'
-import { recover } from './recovery.js'
+import { createRecovery } from './recovery.js'
 import { createSessionManager } from './session/session-manager.js'
+import type { ActiveGeneration } from './store/generation.js'
 import { openCommandStore } from './store/commands.js'
 import { openRunningTurns } from './store/running-turns.js'
 import { openSpool } from './store/spool.js'
@@ -40,10 +42,19 @@ export interface EdgeStatus {
 /** 存储都打开了就返回，恢复和连接在后面接着做。打不开就抛出 */
 export async function runEdge(
   config: EdgeConfig,
-  { clock = systemClock, log = createLogger() }: { clock?: Clock; log?: Logger } = {},
+  {
+    generation,
+    clock = systemClock,
+    log = createLogger(),
+  }: { generation: ActiveGeneration; clock?: Clock; log?: Logger },
 ): Promise<{ status(): EdgeStatus; stop(): Promise<void> }> {
   // 重新接入会换机器编号，旧的留下的就不会混进来
-  const dirOf = (name: string) => join(config.home, 'machines', config.machineId, name)
+  if (
+    generation.machineId !== config.machineId ||
+    generation.directory !== join(config.home, 'machines', config.machineId, 'v2')
+  )
+    throw new EdgeError('storage_error', 'Cannot open a different machine generation.')
+  const dirOf = (name: string) => join(generation.directory, name)
   const spool = await openSpool(dirOf('spool'))
   const commands = await openCommandStore(dirOf('commands'))
   const runningTurns = await openRunningTurns(dirOf('turns'))
@@ -62,12 +73,29 @@ export async function runEdge(
   const uplink = createUplink({
     connection,
     spool,
+    invalidateDetails: (id, record) => details.invalidate(id, record),
+    rejectApproval: (sessionId, turnId, approvalId) =>
+      sessions.rejectApproval(sessionId, turnId, approvalId),
     rewatch: (sessionId) => handler.rewatch(sessionId),
     isOpen: (sessionId) => sessions.isOpen(sessionId),
     clock,
     log,
   })
+  const stopping = new AbortController()
+  const { signal } = stopping
+  const recovery = createRecovery({
+    drivers,
+    runningTurns,
+    commands,
+    clock,
+    log,
+    signal,
+    checkDir: checkOwnDir,
+    spool: { ...spool, append: uplink.append },
+    retryResult: (...args) => handler.retryResult(...args),
+  })
   const sessions = createSessionManager({
+    recovery,
     drivers,
     checkDir: checkOwnDir,
     records: uplink,
@@ -88,22 +116,18 @@ export async function runEdge(
   })
   const reporter = createStatusReporter({ drivers, uplink, clock, log })
 
-  const stopping = new AbortController()
-  const { signal } = stopping
+  const details = createToolDetails({
+    clock,
+    uplink,
+    runningTurns,
+    drivers,
+    machineId: config.machineId,
+    readers: () => reporter.latest?.toolReaders,
+    checkDir: (path, options) => checkDir(path, config.allowedRoots, options),
+  })
+
   let recovering = true
-  const started = attempt('recovery', () =>
-    recover({
-      drivers,
-      runningTurns,
-      spool,
-      commands,
-      checkDir: checkOwnDir,
-      clock,
-      log,
-      signal,
-      retryResult: handler.retryResult,
-    }),
-  ).then(() => {
+  const started = attempt('recovery', recovery.start).then(() => {
     recovering = false
     if (!signal.aborted) connect()
   })
@@ -118,8 +142,8 @@ export async function runEdge(
 
   function connect(): void {
     connection.start({
-      online() {
-        uplink.online()
+      online(source) {
+        uplink.online(source)
         reporter.online()
       },
       message: receive,
@@ -133,8 +157,11 @@ export async function runEdge(
     })
   }
 
-  function receive(m: CenterToEdge): void {
+  function receive(m: CenterToEdge, source: symbol): void {
     switch (m.type) {
+      case 'tool_detail_read':
+      case 'tool_detail_cancel':
+        return details.receive(m, source)
       case 'command':
         return handler.received(m)
       case 'command_result_ack':
@@ -142,8 +169,12 @@ export async function runEdge(
       case 'commands_pending':
         return handler.pending(m.commandIds)
       case 'records_ack':
-        return uplink.acked(m)
+        return uplink.acked(m, source)
+      case 'records_paused':
+        return uplink.pause(m.sessionId, source)
       case 'session_gone':
+        // 先禁止回看，不等前面的执行指令收尾。
+        uplink.gone(m.sessionId)
         return handler.gone(m.sessionId)
       case 'watch':
         return handler.watch(m.sessionId, m.on)
@@ -156,7 +187,9 @@ export async function runEdge(
     ending ??= {
       // 不等它：它在等的事，要下面这句来打断
       handled: attempt('commands', () => handler.stop()),
-      ended: attempt('sessions', () => Promise.all([reporter.stop(), sessions.stop()])),
+      ended: attempt('sessions', () =>
+        Promise.all([details.stop(), reporter.stop(), sessions.stop()]),
+      ),
     }
     return ending
   }

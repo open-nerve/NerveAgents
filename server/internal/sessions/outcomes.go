@@ -58,24 +58,51 @@ func paramsOf[T any](cmd dbgen.Command) (T, error) {
 // promptEnded ends a turn that has not begun. One that has begun is ended by the
 // machine.
 func (c *change) promptEnded(ctx context.Context, cmd dbgen.Command, o commands.Outcome) error {
-	if o.Status == protocol.CommandStatusDone {
-		var result protocol.PromptResult
-		if err := json.Unmarshal(o.Result, &result); err != nil {
-			return fmt.Errorf("decode the result of a prompt: %T", err)
-		}
-		err := c.tx.SetNativeSessionID(ctx, dbgen.SetNativeSessionIDParams{ID: c.sessionID, NativeSessionID: result.NativeSessionID})
-		if err != nil {
-			return fmt.Errorf("store the native id of the session: %w", err)
-		}
-		return nil
-	}
 	params, err := paramsOf[protocol.PromptParams](cmd)
 	if err != nil {
 		return err
 	}
 	t, err := c.turn(ctx, params.TurnID)
-	if err != nil || t == nil || t.hasEnd {
+	if err != nil || t == nil {
 		return err
+	}
+	if t.SessionID != c.sessionID || params.SessionID != c.sessionID {
+		return ErrRecordConflict
+	}
+	if o.Status == protocol.CommandStatusDone {
+		var result protocol.PromptResult
+		if err := json.Unmarshal(o.Result, &result); err != nil {
+			return fmt.Errorf("decode the result of a prompt: %T", err)
+		}
+		if err := c.attachThread(ctx, t, cmd.ID, result.NativeSessionID); err != nil {
+			return err
+		}
+		if t.hasEnd && t.ToolMode == "pending" {
+			return c.markGap(ctx, t.ID)
+		}
+		return nil
+	}
+	// An id can be known even when the driver did not confirm delivery.
+	// The original command is authoritative on a resume. A late report can
+	// supply evidence to this turn but cannot switch the current session.
+	if o.PromptBinding != "" && params.TrackTools != nil && *params.TrackTools &&
+		toolID.MatchString(o.PromptBinding) && (params.NativeSessionID == nil || *params.NativeSessionID == o.PromptBinding) {
+		if err := c.attachThread(ctx, t, cmd.ID, o.PromptBinding); err != nil {
+			return err
+		}
+	}
+	t.unstarted = o.Status == protocol.CommandStatusUndelivered || o.Err.Code != protocol.ErrorCodeCommandResultUnknown
+	if t.hasEnd {
+		if t.ToolMode == "pending" {
+			if !t.unstarted {
+				return c.markGap(ctx, t.ID)
+			}
+			// The end was visible while its prompt was unsettled. We
+			// can now distinguish unstarted from pending, even though
+			// neither the end nor the legacy turn status changed.
+			t.coverage = t.coverage || !t.ToolIncomplete
+		}
+		return nil
 	}
 	// The user has cancelled it before the agent got it, or before the machine did.
 	cancelled := o.Err.Code == protocol.ErrorCodeNoTurnInProgress
@@ -95,6 +122,17 @@ func (c *change) promptEnded(ctx context.Context, cmd dbgen.Command, o commands.
 		return err
 	}
 	return c.concludeTurn(ctx, t, protocol.TurnEndReasonFailed)
+}
+
+// Late prompt results complete evidence on their original turn only.
+func (c *change) attachThread(ctx context.Context, t *turn, commandID, nativeSessionID string) error {
+	if err := c.bindPrompt(ctx, t, nativeSessionID); err != nil {
+		return err
+	}
+	if err := c.tx.SetNativeSessionID(ctx, dbgen.SetNativeSessionIDParams{ID: c.sessionID, NativeSessionID: nativeSessionID, CommandID: commandID}); err != nil {
+		return fmt.Errorf("store the native id of the session: %w", err)
+	}
+	return nil
 }
 
 // promptWanted says no if the prompt would start a turn that is over, or that the
@@ -173,6 +211,7 @@ func (c *change) answerEnded(ctx context.Context, cmd dbgen.Command, o commands.
 		return fmt.Errorf("release an approval: %w", err)
 	}
 	c.approvals = append(c.approvals, released...)
+	c.changed.Cards = append(c.changed.Cards, released...)
 	return nil
 }
 
@@ -188,7 +227,7 @@ func answerWanted(ctx context.Context, tx *store.Tx, cmd *dbgen.Command) (bool, 
 	if err != nil {
 		return false, fmt.Errorf("read the approval of an answer: %w", err)
 	}
-	return approval.Status == string(protocol.ApprovalStateStatusPending), nil
+	return approval.Status == string(protocol.ApprovalStateStatusPending) && approval.ApprovalID == params.ApprovalID && approval.AnswerCommandID != nil && *approval.AnswerCommandID == cmd.ID, nil
 }
 
 func (c *change) setOptionEnded(ctx context.Context, _ dbgen.Command, o commands.Outcome) error {

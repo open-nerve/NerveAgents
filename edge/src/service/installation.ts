@@ -7,6 +7,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
   readlink,
@@ -20,7 +21,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { syncDir } from '../store/files.js'
-import { acquireLock, AlreadyRunningError } from './lock.js'
+import { acquireLock, AlreadyRunningError, isRunning } from './lock.js'
 
 export class InstallationError extends Error {}
 
@@ -145,6 +146,8 @@ async function ownDir(path: string, create = false) {
 export async function currentRelease(home: string): Promise<string> {
   await verifyHome(home)
   await ownDir(join(home, 'releases'))
+  const link = await info(join(home, 'current'))
+  if (!link?.isSymbolicLink() || link.nlink !== 1 || link.uid !== process.getuid!()) throw unsafe()
   const target = await readlink(join(home, 'current'))
   if (!target.startsWith('releases/') || !UUID.test(target.slice('releases/'.length)))
     throw unsafe()
@@ -326,5 +329,163 @@ export async function installInitial(home: string, source: string): Promise<void
     throw new InstallationError(
       'Could not install the package. Check the download, disk space and directory permissions, then try again.',
     )
+  }
+}
+
+const uncertain = () =>
+  new InstallationError(
+    'Cannot confirm the running release. Keep both programs and machine directories, check current, releases and the package against the original download, and retry the upgrade.',
+  )
+
+// 摘要来自经下载校验的包，运行中的文件、安装标记和目录身份在两次检查之间也不能被替换。
+async function programIdentity(
+  home: string,
+  target: string,
+  version: string,
+  signal: AbortSignal,
+  sync: boolean,
+) {
+  const dir = join(home, target)
+  const fingerprint = createHash('sha256')
+  const files = new Map<string, string>()
+  async function walk(name: string) {
+    signal.throwIfAborted()
+    const path = join(dir, name)
+    const file = await lstat(path, { bigint: true })
+    if (file.uid !== BigInt(process.getuid!()) || file.mode & 0o022n) throw unsafe()
+    fingerprint.update([name, file.dev, file.ino, file.mode].join(':'))
+    if (file.isDirectory()) {
+      for (const child of (await readdir(path)).sort()) await walk(join(name, child))
+      if (sync) await syncDir(path)
+    } else {
+      if (!file.isFile() || file.nlink !== 1n || !file.size || file.size > 256n * 1024n * 1024n)
+        throw unsafe()
+      const handle = await open(path, 'r')
+      try {
+        const data = await handle.readFile({ signal })
+        const hash = createHash('sha256').update(data).digest('hex')
+        files.set(name, hash)
+        fingerprint.update(hash)
+        if (sync) await handle.sync()
+      } finally {
+        await handle.close()
+      }
+    }
+  }
+  await walk('')
+  const list: unknown = JSON.parse(await readFile(join(dir, 'FILES.sha256'), 'utf8'))
+  files.delete(RELEASE_MARKER)
+  files.delete('FILES.sha256')
+  if (
+    !list ||
+    typeof list !== 'object' ||
+    Object.keys(list).length !== files.size ||
+    !Object.entries(list).every(
+      ([key, value]) => typeof value === 'string' && files.get(key) === value,
+    )
+  )
+    throw uncertain()
+  if (
+    (await readFile(join(dir, 'RELEASE'), 'utf8')).trim() !== version ||
+    (JSON.parse(await readFile(join(dir, 'package.json'), 'utf8')) as { version?: string })
+      .version !== version
+  )
+    throw uncertain()
+  return fingerprint.digest('hex')
+}
+
+// 手动升级和托管升级都要在旧程序移走后重新校验并同步所选目录。
+async function confirmSelected(
+  home: string,
+  selected: string,
+  version: string,
+  signal: AbortSignal,
+  fingerprint: string,
+) {
+  const releases = join(home, 'releases')
+  if ((await currentRelease(home)) !== selected || (await readdir(releases)).length !== 1)
+    throw uncertain()
+  if ((await programIdentity(home, selected, version, signal, true)) !== fingerprint)
+    throw uncertain()
+  await syncDir(releases)
+  await syncDir(home)
+  if ((await currentRelease(home)) !== selected || (await readdir(releases)).length !== 1)
+    throw uncertain()
+}
+
+export async function manualCandidate(
+  home: string,
+  target: string,
+  version: string,
+  signal: AbortSignal,
+) {
+  await verifyRelease(home, target)
+  const fingerprint = await programIdentity(home, target, version, signal, true)
+  return {
+    fingerprint,
+    mode: 'manual' as const,
+    confirm: () => confirmSelected(home, target, version, signal, fingerprint),
+  }
+}
+
+/** 由 run 记录实际入口。非托管安装不得有残缺的安装标记，也不能直接运行另一个版本。 */
+export async function observeProgram(
+  home: string,
+  entry: string,
+  version: string,
+  signal: AbortSignal,
+  confirmed = false,
+) {
+  const releases = join(home, 'releases')
+  const managed = async () =>
+    !!(
+      (await info(join(home, MARKER))) ||
+      (await info(join(home, 'current'))) ||
+      (await info(releases)) ||
+      entry.startsWith(releases + '/')
+    )
+  if (!(await managed())) {
+    if (confirmed) throw uncertain()
+    return {
+      fingerprint: null,
+      mode: 'unmanaged' as const,
+      async confirm() {
+        if (await managed()) throw uncertain()
+      },
+    }
+  }
+  const selected = await currentRelease(home)
+  if (entry !== join(home, selected, 'dist', 'cli.js')) throw uncertain()
+  const fingerprint = await programIdentity(home, selected, version, signal, false)
+  const others = (await readdir(releases))
+    .map((name) => 'releases/' + name)
+    .filter((name) => name !== selected)
+  const previous = others[0]
+  if (others.length > 1 || (confirmed && previous)) throw uncertain()
+  if (previous) {
+    if (!UUID.test(previous.slice('releases/'.length))) throw unsafe()
+    if (!(await isRunning(home, 'manage'))) throw uncertain()
+    await verifyRelease(home, previous)
+    for (const path of [
+      'RELEASE',
+      'package.json',
+      'dist/cli.js',
+      'dist/checkdir-child.js',
+      'node_modules/@agentclientprotocol/codex-acp/dist/index.js',
+    ])
+      await regularFile(join(home, previous, path))
+  }
+  return {
+    fingerprint,
+    mode: previous
+      ? ('upgrade' as const)
+      : confirmed
+        ? ('confirmed' as const)
+        : ('install' as const),
+    async confirm(replied: boolean) {
+      // 0.1.0 的升级命令没有确认应答。只有它收到就绪后移走了已辨认的原程序，才能继续。
+      if (previous && (!replied || (await info(join(home, previous))))) throw uncertain()
+      await confirmSelected(home, selected, version, signal, fingerprint)
+    },
   }
 }

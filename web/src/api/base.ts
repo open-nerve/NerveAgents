@@ -20,8 +20,9 @@ export function apiUrl(path: string): URL {
   return url
 }
 
-export function wsUrl(): string {
+export function wsUrl(view?: 2): string {
   const url = apiUrl('/ws')
+  if (view === 2) url.searchParams.set('view', '2')
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
   return url.href
 }

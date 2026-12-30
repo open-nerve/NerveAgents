@@ -70,6 +70,9 @@ func (s *Service) CloseProject(projectID string) (reopen func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed[projectID] = true
+	if s.details != nil {
+		s.details.removeProject(projectID)
+	}
 	return func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()

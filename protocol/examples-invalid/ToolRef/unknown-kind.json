@@ -1,0 +1,17 @@
+{
+  "expect": {
+    "keyword": "enum",
+    "path": "/itemType"
+  },
+  "value": {
+    "driver": "codex",
+    "format": 1,
+    "bindingVersion": 1,
+    "state": "confirmed",
+    "scopeId": "scope_1",
+    "threadId": "thread_1",
+    "nativeTurnId": "turn_1",
+    "itemId": "item_1",
+    "itemType": "dynamic"
+  }
+}

@@ -152,3 +152,79 @@ func TestSchema_RemovingAMachine_RemovesAllThatBelongsToIt(t *testing.T) {
 		assert.Equal(t, want, count(t, pool, table), table)
 	}
 }
+
+func TestSchema_ToolHistoryBelongsToOneSessionAndTurn(t *testing.T) {
+	pool := testutil.NewDB(t)
+	insertMachine(t, pool, "m")
+	insertMachine(t, pool, "other")
+	mustExec(t, pool, insertTurn, "t1", 1, "2026-01-01T00:00:00Z")
+	mustExec(t, pool, insertTurn, "t2", 2, nil)
+	mustExec(t, pool, `UPDATE turn SET tool_mode='enabled';
+		INSERT INTO turn(id,session_id,number,status,started_at) VALUES ('o','other-s',1,'running',now());
+		INSERT INTO record(session_id,turn_id,seq,kind,body,body_size,at) VALUES
+		('m-s','t1',1,'approval_requested','{}',2,now()),
+		('m-s','t1',2,'agent_message','{}',2,now()),
+		('m-s','t1',3,'tool_call','{}',2,now()),
+		('m-s','t2',4,'tool_call','{}',2,now()),
+		('other-s','o',1,'tool_call','{}',2,now()),
+		('m-s','t1',5,'tool_call','{}',2,now());
+		INSERT INTO tool_segment(session_id,turn_id,segment_id,after_record_id,closed_at_record_id)
+			VALUES ('m-s','t1',1,NULL,2), ('m-s','t1',3,2,NULL), ('m-s','t2',4,NULL,NULL), ('other-s','o',5,NULL,NULL);
+		INSERT INTO approval(record_id,session_id,turn_id,segment_id,approval_id,status,pending_call_key)
+			VALUES (1,'m-s','t1',1,'a1','pending','first');
+		INSERT INTO tool_scope(session_id,turn_id,scope_id,thread_id)
+			VALUES ('m-s','t1','s','thread'),('m-s','t2','s2','thread');
+		INSERT INTO tool_scope_turn(session_id,turn_id,scope_id,thread_id,native_turn_id)
+			VALUES ('m-s','t1','s','thread','n'),('m-s','t2','s2','thread','n2')`)
+	const newCall = `INSERT INTO tool_call(record_id,session_id,turn_id,segment_id,call_key,action,status,last_seq)
+		VALUES ($1,$2,$3,$4,$5,'run_command','running',3)`
+	mustExec(t, pool, newCall, 3, "m-s", "t1", 3, "first")
+	mustExec(t, pool, newCall, 4, "m-s", "t2", 4, "second")
+	mustExec(t, pool, newCall, 5, "other-s", "o", 5, "other")
+	mustExec(t, pool, `UPDATE approval SET call_key='first', pending_call_key=NULL`)
+	mustExec(t, pool, `INSERT INTO record_receipt(session_id,turn_id,seq,event_id,kind,content_hash,rejection)
+		VALUES ('m-s','missing',6,'ev','tool_update',sha256('x'),'invalid_record')`)
+
+	refused := func(code string, sql string, args ...any) {
+		t.Helper()
+		var e *pgconn.PgError
+		require.ErrorAs(t, exec(pool, sql, args...), &e)
+		assert.Equal(t, code, e.Code)
+	}
+	refused("23505", newCall, 6, "m-s", "t1", 3, "first")
+	refused("23505", newCall, 6, "m-s", "t1", 3, "other")
+	refused("23503", newCall, 6, "m-s", "t2", 4, "unused")
+	refused("23503", newCall, 6, "m-s", "t1", 5, "unused")
+	refused("23503", `UPDATE approval SET call_key='second'`)
+	refused("23503", `UPDATE approval SET call_key='other'`)
+	refused("23503", `UPDATE approval SET segment_id=4`)
+	mustExec(t, pool, `UPDATE tool_call SET scope_id='s',driver='codex',format=1,binding_version=1,
+		ref_state='pending' WHERE record_id=3`)
+	refused("23503", `UPDATE tool_call SET scope_id='s2' WHERE record_id=3`)
+	refused("23503", `UPDATE tool_call SET ref_state='confirmed',thread_id='thread',native_turn_id='n2',
+		item_id='i',item_type='commandExecution' WHERE record_id=3`)
+	refused("23503", `UPDATE tool_scope SET session_id='other-s'`)
+	refused("23503", `UPDATE tool_segment SET closed_at_record_id=5 WHERE segment_id=3`)
+	refused("23505", `INSERT INTO tool_segment(session_id,turn_id,segment_id) VALUES ('m-s','t1',6)`)
+	refused("23514", `UPDATE tool_call SET path='a',file_count=2 WHERE record_id=3`)
+	refused("23514", `UPDATE tool_call SET ref_state='confirmed' WHERE record_id=3`)
+	mustExec(t, pool, `UPDATE tool_call SET ref_state='confirmed',thread_id='thread',native_turn_id='n',
+		item_id='i',item_type='commandExecution' WHERE record_id=3`)
+	refused("23514", `UPDATE record_receipt SET tracking_enabled=true, rejection=NULL`)
+	refused("23514", `UPDATE record_receipt SET tracking_enabled=true, kind='tool_tracking'`)
+	refused("23514", `UPDATE record_receipt SET tracking_enabled=true, kind='tool_tracking', rejection=NULL, event_id=NULL`)
+	refused("23514", `UPDATE record_receipt SET rejected_parent=sha256('key')`)
+	refused("23514", `UPDATE record_receipt SET kind='tool_call', rejected_parent='short'`)
+	refused("23514", `UPDATE record_receipt SET kind='tool_call', rejected_parent=sha256('key'), rejection=NULL`)
+	mustExec(t, pool, `UPDATE record_receipt SET kind='tool_call', rejected_parent=sha256('key')`)
+	refused("23505", `INSERT INTO record_receipt(session_id,turn_id,seq,event_id,kind,content_hash)
+		VALUES ('m-s','t1',7,'ev','tool_call',sha256('x'))`)
+
+	mustExec(t, pool, `DELETE FROM session WHERE id='m-s'`)
+	for _, table := range []string{"tool_segment", "tool_call", "record"} {
+		assert.Equal(t, 1, count(t, pool, table), table)
+	}
+	for _, table := range []string{"tool_scope_turn", "tool_scope", "approval", "record_receipt"} {
+		assert.Zero(t, count(t, pool, table), table)
+	}
+}

@@ -1,12 +1,15 @@
-import type { CenterToWeb, Me, WebToCenter } from '@nerveagents/protocol'
+import type { CenterToWeb, CenterToWebV2, Me, WebToCenter } from '@nerveagents/protocol'
 import { wsUrl } from './base.js'
 import { api, ApiError } from './client.js'
 
-export type LiveStatus = 'connecting' | 'online' | 'reconnecting'
+export type LiveStatus = 'connecting' | 'online' | 'reconnecting' | 'mismatch'
+export type LiveEvent = CenterToWeb | CenterToWebV2
 type Stop = () => void
-type Listener = (event: CenterToWeb) => void
+type Listener = (event: LiveEvent) => void
 
 export interface LiveSocket {
+  mismatch?(): void
+  reconnect?(): void
   start(): Stop
   listen(fn: Listener): Stop
   subscribe(sessionId: string): Stop
@@ -21,11 +24,24 @@ const MAX_RETRY_MS = 30_000
 const id = (value: unknown) => typeof value === 'string' && value.length > 0
 const recordId = (n: number) => Number.isSafeInteger(n) && n > 0
 
+export function isHistoryVersion(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false
+  const { view, epoch, revision } = value as Record<string, unknown>
+  return (
+    view === 2 &&
+    typeof epoch === 'string' &&
+    /^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$/.test(epoch) &&
+    typeof revision === 'string' &&
+    /^(0|[1-9][0-9]{0,18})$/.test(revision) &&
+    BigInt(revision) <= 9223372036854775807n
+  )
+}
+
 // 网页随中心一起发布。这里只检查事件外层，内容的契约由中心保证。
 // 遇到无法辨认的事件要重新订阅、从中心补齐记录，不能默默跳过。
-function read(data: unknown): CenterToWeb | undefined {
+function read(data: unknown, view?: 2): LiveEvent | undefined | 'mismatch' {
   if (typeof data !== 'string') return
-  let e: CenterToWeb
+  let e: LiveEvent
   try {
     e = JSON.parse(data)
   } catch {
@@ -35,6 +51,12 @@ function read(data: unknown): CenterToWeb | undefined {
     case 'keepalive':
       return e
     case 'subscribed':
+      if (view === 2 && !isHistoryVersion(e)) return 'mismatch'
+      return id(e.session?.id) ? e : undefined
+    case 'timeline_changed':
+      if (view !== 2) return
+      if (!isHistoryVersion(e)) return 'mismatch'
+      return id(e.sessionId) ? e : undefined
     case 'session':
       return id(e.session?.id) ? e : undefined
     case 'machine':
@@ -46,8 +68,10 @@ function read(data: unknown): CenterToWeb | undefined {
     case 'machine_removed':
       return id(e.machineId) ? e : undefined
     case 'approval':
+      if (view === 2) return 'mismatch'
       return id(e.sessionId) && recordId(e.recordId) && id(e.state?.status) ? e : undefined
     case 'record':
+      if (view === 2) return 'mismatch'
       return id(e.sessionId) && recordId(e.record?.id) && e.record.body ? e : undefined
     case 'turn':
       return id(e.sessionId) && id(e.turn?.id) ? e : undefined
@@ -66,6 +90,7 @@ function once(stop: Stop): Stop {
 }
 
 export function createLiveSocket(options: {
+  view?: 2
   onUnauthorized(): void
   onReconnected(me: Me): void
 }): LiveSocket {
@@ -101,7 +126,13 @@ export function createLiveSocket(options: {
     previous?.close()
   }
 
+  function mismatch() {
+    clear()
+    transition('mismatch')
+  }
+
   function retry() {
+    if (status === 'mismatch') return
     clear()
     arm(delay, () => void checkLogin())
     delay = Math.min(delay * 2, MAX_RETRY_MS)
@@ -143,7 +174,7 @@ export function createLiveSocket(options: {
   function connect(account?: Me) {
     let socket: WebSocket
     try {
-      socket = new WebSocket(wsUrl())
+      socket = new WebSocket(wsUrl(options.view))
     } catch {
       retry()
       return
@@ -167,7 +198,8 @@ export function createLiveSocket(options: {
     })
     socket.addEventListener('message', ({ data }) => {
       if (line !== socket) return
-      const message = read(data)
+      const message = read(data, options.view)
+      if (message === 'mismatch') return mismatch()
       if (!message) return retry()
       // 握手成功后立即断开的故障也要退避，收到正常推送才重置。
       delay = FIRST_RETRY_MS
@@ -177,6 +209,10 @@ export function createLiveSocket(options: {
   }
 
   return {
+    mismatch,
+    reconnect() {
+      if (owners && line) retry()
+    },
     getStatus: () => status,
     onStatus(fn) {
       const observe = () => fn()

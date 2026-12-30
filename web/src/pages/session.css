@@ -33,8 +33,7 @@
   min-width: 0;
 }
 .chat-head h1,
-.chat-path a,
-.current-tool {
+.chat-path a {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -104,7 +103,6 @@
 .activity > span:first-of-type {
   flex-shrink: 0;
 }
-.current-tool,
 .send-hint {
   color: var(--muted);
 }

@@ -260,16 +260,17 @@ func TestCancel_OvertakesItsPrompt_TheTurnGoesOn(t *testing.T) {
 			assert.Equal(t, "running", s.turn(prompt.TurnID).Status)
 
 			s.done(prompt.CommandID, `{"nativeSessionId":"native"}`)
-			s.report(message(1, prompt.TurnID, "n1"), requested(2, prompt.TurnID, "a1"))
+			s.report(track(1, prompt.TurnID), tracked(message(2, prompt.TurnID, "n1")), tracked(requested(3, prompt.TurnID, "a1")))
 			assert.Equal(t, "awaiting_approval", s.turn(prompt.TurnID).Status)
-			s.done(testutil.Decode[protocol.CommandAccepted](t, s.reply("a1", "yes")).CommandID, `{}`)
-			s.report(answered(3, prompt.TurnID, "a1", "yes"))
+			answer := testutil.Decode[protocol.CommandAccepted](t, s.reply("a1", "yes")).CommandID
+			s.done(answer, `{}`)
+			s.report(identified(answered(4, prompt.TurnID, "a1", "yes"), answer))
 			assert.Equal(t, "answered", s.approval("a1").Status)
 
 			s.done(cancel(), `{}`)
-			s.report(ended(4, prompt.TurnID, "cancelled"))
+			s.report(tracked(ended(5, prompt.TurnID, "cancelled")))
 			assert.Equal(t, "cancelled", s.turn(prompt.TurnID).Status)
-			assert.Equal(t, []string{"- user_message", "1 agent_message n1", "2 approval_requested a1", "3 approval_resolved a1", "4 turn_end cancelled"}, s.stored())
+			assert.Equal(t, []string{"- user_message", "2 agent_message n1", "3 approval_requested a1", "4 approval_resolved a1", "5 turn_end cancelled"}, s.stored())
 			next, params := s.said("the next one")
 			assert.Equal(t, 1, s.machine.times(next.CommandID))
 			assert.Equal(t, ptr("native"), params.NativeSessionID)
@@ -530,4 +531,43 @@ func TestClearTombstones_TheDatabaseFails_IsAnError(t *testing.T) {
 	s.heal("command")
 	s.clear()
 	assert.Len(t, s.machine.sent, 1)
+}
+
+func TestToolHistory_InterruptedBeforePromptOutcome(t *testing.T) {
+	for _, tt := range []struct {
+		code protocol.ErrorCode
+		gap  bool
+	}{{protocol.ErrorCodeCommandUndelivered, false}, {protocol.ErrorCodeCommandResultUnknown, true}, {"", true}} {
+		t.Run(string(tt.code), func(t *testing.T) {
+			s := newSite(t, sessions.Options{})
+			id, prompt := s.prompt()
+			s.Execute("UPDATE turn SET tool_mode='pending' WHERE id=$1", id)
+			s.report(tracked(ended(1, id, "interrupted")))
+			require.False(t, s.turn(id).ToolIncomplete, "the prompt can still prove that it never started")
+			if tt.code == "" {
+				s.done(prompt, `{"nativeSessionId":"thread"}`)
+			} else {
+				s.fail(prompt, because(tt.code))
+			}
+			assert.Equal(t, tt.gap, s.turn(id).ToolIncomplete)
+			assert.Equal(t, 1, s.Number("SELECT count(*) FROM record WHERE kind='turn_end'"))
+		})
+	}
+}
+
+func TestAnswer_ReleasedCommandCannotResumeOrReleaseItsReplacement(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := s.tracking()
+	s.report(tracked(requested(2, id, "card")))
+	old := s.answer("card", "yes")
+	s.reconnect()
+	// Reconstruct two outstanding commands as after restoring an old backup.
+	s.Execute("UPDATE approval SET answer_command_id=NULL")
+	next := s.answer("card", "no")
+	before := s.row().Revision
+	s.unseen(old)
+	assert.Equal(t, 1, s.machine.times(old))
+	assert.Equal(t, "undelivered", s.commandStatus(old))
+	assert.Equal(t, ptr(next), s.approval("card").AnswerCommandID)
+	assert.Equal(t, before, s.row().Revision)
 }

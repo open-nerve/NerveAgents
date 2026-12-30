@@ -1,4 +1,8 @@
 // 一个会话：打开和关掉它的适配器，把回合、改选项一件一件做完。这里不认识 ACP
+import { randomUUID } from 'node:crypto'
+import { Delivery } from './delivery.js'
+import { LateResults } from './late-results.js'
+import type { ToolActivity } from '../driver/types.js'
 import type {
   AgentKind,
   ChosenOptions,
@@ -14,7 +18,8 @@ import type {
 } from '@nerveagents/protocol'
 import type { Clock } from '../clock.js'
 import type { AgentDriver, DriverEvent, DriverSession } from '../driver/types.js'
-import { codeOf, EdgeError } from '../errors.js'
+import { codeOf, EdgeError, PromptDeliveryUnknown } from '../errors.js'
+import type { createRecovery } from '../recovery.js'
 import type { Logger } from '../log.js'
 import { hashPrompt, type RunningTurns } from '../store/running-turns.js'
 import { clean, limitText, MAX_LABEL_BYTES } from './limits.js'
@@ -34,6 +39,7 @@ export type InfoSink = {
 }
 
 export interface SessionManagerDeps {
+  recovery?: ReturnType<typeof createRecovery>
   drivers: Partial<Record<AgentKind, AgentDriver>>
   /** 目录能不能用，真实路径是什么。会话管理不认识允许范围 */
   checkDir(path: string): Promise<{ resolvedPath: string }>
@@ -108,6 +114,11 @@ export class Session {
     { turnId: string; operation: AbortController; deferClear?: DeferClear } | undefined
   /** 交出去了、结尾还没写成的回合 */
   private turn: Turn | undefined
+  private delivery: Delivery | undefined
+  private readonly late: LateResults
+  private readonly afterEnd: ToolActivity[] = []
+  private execution: string | undefined
+  private stopping = false
   private operations: Promise<unknown> = Promise.resolve()
   private waiting = 0
   /** 还能叫停的操作：在排队的，和正在做的。消息交出去以后就归 `turn` 管 */
@@ -115,6 +126,7 @@ export class Session {
   private stopIdle: () => void = () => {}
   /** 最近一次清标记。有值就是还没清掉 */
   private clearing: Promise<void> | undefined
+  private clearingTurnId: string | undefined
   private stopRetry: () => void = () => {}
 
   private watching = false
@@ -128,7 +140,9 @@ export class Session {
     private readonly deps: SessionManagerDeps,
     /** 没人用它了。忘掉的只是最近一次用量 */
     private readonly forget: () => void,
-  ) {}
+  ) {
+    this.late = new LateResults(id, deps, () => this.forgetIfUnused())
+  }
 
   get runningTurnId(): string | undefined {
     return this.current?.turnId
@@ -140,11 +154,20 @@ export class Session {
 
   // ---- 外面来的操作 ----
 
-  async prompt(p: PromptParams, deferClear?: DeferClear): Promise<PromptResult> {
+  async prompt(
+    p: PromptParams,
+    deferClear?: DeferClear,
+    commandId?: string,
+  ): Promise<PromptResult> {
     if (this.current) {
       throw this.turn?.stuck
         ? notRecorded()
         : new EdgeError('turn_in_progress', 'a turn is running')
+    }
+    if (this.late.stalled) throw notRecorded()
+    if (p.trackTools) {
+      if (!commandId) throw new EdgeError('invalid_request', 'missing command identity')
+      this.deps.records.assertReady?.(this.id)
     }
     const operation = new AbortController()
     const current = { turnId: p.turnId, operation, ...(deferClear && { deferClear }) }
@@ -154,7 +177,7 @@ export class Session {
       return await this.enqueue(async () => {
         const checked = await this.checkDir(p, operation.signal)
         return this.withAdapter({ ...checked, operation }, (driver) =>
-          this.handOver(driver, checked, operation),
+          this.handOver(driver, checked, operation, commandId),
         )
       }, operation)
     } catch (error) {
@@ -168,6 +191,7 @@ export class Session {
     if (this.current?.turnId !== turnId) {
       throw new EdgeError('no_turn_in_progress', 'this turn is not running')
     }
+    if (this.delivery) return this.delivery.cancel()
     if (this.turn?.turnId === turnId) {
       // 磁盘一出错就已经在取消了，再取消一次什么也改变不了
       if (this.turn.stuck) throw notRecorded()
@@ -180,9 +204,13 @@ export class Session {
     operation.abort(new EdgeError('no_turn_in_progress', 'cancelled before it was handed over'))
   }
 
-  answer(approvalId: string, optionId: string): void {
+  rejectApproval(turnId: string, approvalId: string): void {
+    if (this.turn?.turnId === turnId) this.turn.rejectApproval(approvalId)
+  }
+
+  answer(approvalId: string, optionId: string, commandId?: string): void | Promise<void> {
     if (!this.turn) throw new EdgeError('approval_not_pending', 'the approval is not pending')
-    this.turn.answer(approvalId, optionId)
+    return this.turn.answer(approvalId, optionId, commandId)
   }
 
   async setOption(p: SetOptionParams): Promise<SetOptionResult> {
@@ -207,6 +235,7 @@ export class Session {
   }
 
   async close(): Promise<void> {
+    this.stopping = true
     const { turn } = this
     turn?.abandon()
     this.current?.operation.abort(new EdgeError('no_turn_in_progress', 'the session was closed'))
@@ -217,6 +246,7 @@ export class Session {
     await this.enqueue(async () => {
       await this.closeAdapter()
       await turn?.settled
+      await this.late.close()
       this.turn = undefined
       await this.clearing
       this.stopRetry()
@@ -226,18 +256,22 @@ export class Session {
   }
 
   async stop(reason: unknown): Promise<void> {
+    this.stopping = true
+    this.delivery?.cancel()
     this.turn?.forceEnd('interrupted')
     this.turn?.hurry()
     this.stopOperations(reason)
     void this.closeAdapter()
     await this.enqueue(async () => {
       await this.closeAdapter()
+      this.turn?.hurry()
       await this.turn?.settled
+      await this.late.close()
       await this.clearing
       if (!this.clearing) return
       // 最后再试一次，还不行就把标记留给下次启动
       this.stopRetry()
-      await this.clearMark(true)
+      await this.clearMark(true, this.clearingTurnId)
       this.stopRetry()
     })
   }
@@ -294,6 +328,7 @@ export class Session {
     input: OpenInput,
     use: (driver: DriverSession) => Promise<T>,
   ): Promise<T> {
+    if (this.deps.recovery?.busy(this.id)) throw notRecorded()
     const adapter = await this.open(input)
     try {
       return await use(adapter.driver)
@@ -365,6 +400,7 @@ export class Session {
     driver: DriverSession,
     p: PromptParams,
     operation: AbortController,
+    commandId?: string,
   ): Promise<PromptResult> {
     const { signal } = operation
     // 刚打开的已经设好了；本来就开着的，这条消息带的选项可能不一样
@@ -375,14 +411,21 @@ export class Session {
     this.reportChange({ options: driver.options })
     await this.clearing
     signal.throwIfAborted()
-    // 上一个标记还没清掉的话，新的会盖掉它。要先停下重试，不然会清掉新的
-    this.stopRetry()
 
     const { nativeSessionId } = driver
     const { turnId, agent, cwd, options, lastSeq } = p
     const mark = { turnId, agent, cwd, nativeSessionId, options, lastSeq }
+    // 旧回合的恢复标记不能被新请求覆盖，也不能在新请求出错时顺手清掉。
+    const previous = this.deps.runningTurns.all().find((t) => t.sessionId === this.id)
+    if (previous && (previous.tracking || previous.legacy || p.trackTools)) throw notRecorded()
+    // 拒绝接活时保留原回合的重试，只有准备写新标记才停止。
+    this.stopRetry()
+    if (p.trackTools && commandId) return this.track(driver, p, operation, commandId)
+    // 旧模式允许用下一轮覆盖已结束的标记。万一写不成，仍需重试上轮的清理。
+    let clearTurn = previous?.turnId ?? turnId
     try {
       await this.deps.runningTurns.mark(this.id, { ...mark, promptHash: hashPrompt(p.text) })
+      clearTurn = turnId
       signal.throwIfAborted()
       const turn = this.newTurn(driver, p)
       driver.prompt(p.text)
@@ -391,30 +434,134 @@ export class Session {
       // 从这里起不能再说没有执行
       this.stoppable.delete(operation)
     } catch (error) {
-      await this.clearMark()
+      await this.clearMark(false, clearTurn)
       throw error
     }
     this.deps.log.info('turn started', { sessionId: this.id, turnId })
     return { nativeSessionId }
   }
 
-  private newTurn(driver: DriverSession, p: PromptParams): Turn {
+  private async track(
+    driver: DriverSession,
+    p: PromptParams,
+    operation: AbortController,
+    commandId: string,
+  ): Promise<PromptResult> {
+    const { turnId, agent, cwd, options, lastSeq } = p
+    const { nativeSessionId } = driver
+    const { runningTurns, records, clock } = this.deps
+    const executionId = randomUUID()
+    const { signal } = operation
+    try {
+      const before = driver.prepareTools ? await driver.prepareTools(executionId, signal) : null
+      signal.throwIfAborted()
+      await runningTurns.mark(this.id, {
+        turnId,
+        agent,
+        cwd,
+        options,
+        lastSeq,
+        nativeSessionId,
+        promptHash: hashPrompt(p.text),
+        tracking: {
+          commandId,
+          executionId,
+          delivery: 'prepared',
+          ...(before !== undefined && { before }),
+        },
+      })
+      signal.throwIfAborted()
+      await runningTurns.advance(this.id, turnId, 'attempting')
+      signal.throwIfAborted()
+    } catch (error) {
+      // 丢弃本次为驱动准备的执行实例，不能串到下一次派活。
+      void this.closeAdapter()
+      await this.clearMark(false, turnId)
+      throw error
+    }
+    const pending = new Delivery(driver, executionId)
+    this.delivery = pending
+    this.stoppable.delete(operation)
+    try {
+      driver.prompt(p.text)
+    } catch {
+      this.delivery = undefined
+      this.recoverAfterClose(turnId, false)
+      // 可能已发出，withAdapter 不能自动再来一次。
+      throw new PromptDeliveryUnknown(nativeSessionId)
+    }
+    try {
+      await runningTurns.advance(this.id, turnId, 'delivered')
+      await records.append(
+        this.id,
+        {
+          kind: 'tool_tracking',
+          eventId: randomUUID(),
+          turnId,
+          at: new Date(clock.now()).toISOString(),
+          body: { mode: 'enabled' },
+        },
+        lastSeq,
+      )
+    } catch (error) {
+      // 接收已知。写失败后停止原执行，保留最后可证实的标记。恢复过程按原指令对账。
+      this.delivery = undefined
+      pending.cancel()
+      this.recoverAfterClose(turnId, true)
+      this.log('turn delivery not stored', { turnId, code: codeOf(error) })
+      this.release()
+      return { nativeSessionId }
+    }
+    this.delivery = undefined
+    if (signal.aborted) return { nativeSessionId }
+    const turn = this.newTurn(driver, p, executionId)
+    this.turn = turn
+    this.execution = executionId
+    this.clearing = undefined
+    this.deps.log.info('turn started', { sessionId: this.id, turnId })
+    if (pending.cancelled) turn.cancel(true)
+    for (const event of pending.events) {
+      if (pending.overflow && event.type === 'turn_end') continue
+      this.handle(event, driver)
+    }
+    if (pending.overflow) {
+      turn.recordingFailed(pending.cancelled)
+      const last = pending.events.at(-1)
+      if (last?.type === 'turn_end') turn.handle(last)
+    }
+    if (this.stopping) turn.forceEnd('interrupted')
+    if (this.adapter?.driver !== driver) turn.adapterGone(undefined)
+    return { nativeSessionId }
+  }
+
+  private recoverAfterClose(turnId: string, received: boolean) {
+    const closed = this.closeAdapter()
+    if (!this.stopping)
+      this.deps.recovery?.schedule(this.id, turnId, received, closed, this.current?.deferClear)
+  }
+
+  private newTurn(driver: DriverSession, p: PromptParams, executionId?: string): Turn {
     const { records, runningTurns, clock, log, cancelGraceMs = CANCEL_GRACE_MS } = this.deps
     return new Turn(
       {
         ...{ records, runningTurns, clock, log, cancelGraceMs },
         live: (event) => this.live(event),
         closeAdapter: () => void this.closeAdapter(),
+        remember: (row: ToolActivity) => this.late.remember(p.turnId, row),
         ended: () => {
+          this.execution = undefined
+          for (const event of this.afterEnd.splice(0)) this.late.receive(event)
           this.turn = undefined
           // 首个回合可能比指令结果写得快。等确认时下一回合可能已经开始，只能清这一个。
-          const clear = () => runningTurns.clear(this.id, p.turnId)
-          if (!this.current?.deferClear?.(clear)) void this.clearMark()
+          const clear = () =>
+            executionId ? this.clearMark(false, p.turnId) : runningTurns.clear(this.id, p.turnId)
+          if (!this.current?.deferClear?.(clear)) void this.clearMark(false, p.turnId)
           this.release()
         },
       },
       driver,
       p,
+      executionId,
     )
   }
 
@@ -424,8 +571,9 @@ export class Session {
   }
 
   /** 清掉标记。清不掉就隔一会儿再试，直到清掉，或者写了新的 */
-  private clearMark(again = false): Promise<void> {
-    this.clearing = this.deps.runningTurns.clear(this.id).then(
+  private clearMark(again = false, turnId?: string): Promise<void> {
+    this.clearingTurnId = turnId
+    this.clearing = this.deps.runningTurns.clear(this.id, turnId).then(
       () => {
         this.clearing = undefined
         this.forgetIfUnused()
@@ -433,7 +581,7 @@ export class Session {
       (error: unknown) => {
         // 重试期间不反复记
         if (!again) this.log('mark not cleared', { code: codeOf(error) })
-        this.stopRetry = this.deps.clock.after(RETRY_MS, () => void this.clearMark(true))
+        this.stopRetry = this.deps.clock.after(RETRY_MS, () => void this.clearMark(true, turnId))
       },
     )
     return this.clearing
@@ -471,7 +619,13 @@ export class Session {
   }
 
   private forgetIfUnused(): void {
-    const busy = this.adapter || this.current || this.turn || this.waiting > 0 || this.clearing
+    const busy =
+      this.adapter ||
+      this.current ||
+      this.turn ||
+      this.waiting > 0 ||
+      this.clearing ||
+      this.late.busy
     if (!busy && !this.watching) this.forget()
   }
 
@@ -499,6 +653,14 @@ export class Session {
   }
 
   private handle(event: DriverEvent, driver: DriverSession): void {
+    if (event.type === 'activity' && event.late) {
+      if (this.delivery?.executionId === event.executionId) return this.delivery.enqueue(event)
+      if (event.executionId === this.execution && this.afterEnd.length < 2048)
+        this.afterEnd.push(structuredClone(event))
+      else this.late.receive(event)
+      return
+    }
+    if (this.delivery?.driver === driver) return this.delivery.enqueue(event)
     switch (event.type) {
       case 'options_changed':
         // 事件可能是积压下来的，以驱动现在的整套为准

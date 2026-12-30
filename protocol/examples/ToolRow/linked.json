@@ -1,0 +1,25 @@
+{
+  "kind": "tool_call",
+  "recordId": "10",
+  "revision": "8",
+  "turnId": "t1",
+  "at": "2026-12-30T00:00:00.000Z",
+  "segmentId": "10",
+  "body": {
+    "callKey": "A",
+    "summary": {
+      "action": "read_file",
+      "status": "running",
+      "runtime": "unknown",
+      "history": "unknown"
+    },
+    "availability": "pending",
+    "approvals": [
+      {
+        "recordId": "109",
+        "segmentId": "10",
+        "approvalId": "target"
+      }
+    ]
+  }
+}

@@ -1,3 +1,6 @@
+import { useLayoutEffect, useRef } from 'react'
+import { useToolDetail } from '../session/useToolDetail.js'
+import { DetailButton, ToolDetail } from '../components/ToolDetail.js'
 import { useReadingPosition } from '../session/useReadingPosition.js'
 import { Link, useParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
@@ -9,7 +12,8 @@ import { useProject } from '../api/projects.js'
 import { codexStatus, useMachine, useMachineConnection } from '../api/machines.js'
 import { projectOptions } from '../api/newSession.js'
 import { useLiveSocket } from '../app/live.js'
-import { useSession, type SessionView } from '../session/useSession.js'
+import { useHistorySession } from '../session/useHistorySession.js'
+import type { HistoryView as SessionView } from '../session/history.js'
 import { useActions } from '../session/useActions.js'
 import { Status } from '../components/MachineStatus.js'
 import { Timeline } from '../components/Timeline.js'
@@ -35,7 +39,8 @@ export function Session() {
 }
 
 function Reader({ id }: { id: string }) {
-  const view = useSession(id)
+  const view = useHistorySession(id)
+  if (view.mismatch && !view.session) return <Back />
   if (view.removed)
     return (
       <>
@@ -108,16 +113,33 @@ function MachineContext({
 }
 
 function History({
+  machine,
   view,
   actions,
   online,
 }: {
   view: SessionView
+  machine: Machine
   actions: ReturnType<typeof useActions>
   online: boolean
 }) {
   const { t } = useTranslation()
   const { pane, scroll, away, review, latest, inspect, remember } = useReadingPosition(view)
+  const detail = useToolDetail(view, machine, online, useLiveSocket())
+  const origin = useRef<{ button: HTMLElement; segment: string; generation: number } | undefined>(
+    undefined,
+  )
+  useLayoutEffect(() => {
+    const saved = origin.current
+    if (!saved || detail.pane) return
+    origin.current = undefined
+    if (saved.generation !== view.generation) return
+    const heading = pane.current?.querySelector<HTMLElement>(
+      `[data-heading="${saved.segment}"] button`,
+    )
+    const target = saved.button.isConnected ? saved.button : (heading ?? pane.current)
+    target?.focus({ preventScroll: true })
+  }, [detail.pane, pane, view.generation])
   function older() {
     remember()
     void view.loadOlder()
@@ -147,19 +169,32 @@ function History({
           </button>
         )}
         {view.olderError && <Feedback error={view.olderError} onRetry={older} />}
-        {view.loading && !view.records.length && !view.messages.length ? (
-          <Loading />
-        ) : (
-          <Timeline
-            records={view.records}
-            messages={view.messages}
-            onAnswer={actions.answer}
-            disabled={!online}
-            currentTurn={view.session?.currentTurn?.id ?? null}
-            waiting={actions.waiting}
-          />
-        )}
+        <Timeline
+          records={view.records}
+          turns={view.turns}
+          detail={(row, label) => (
+            <DetailButton
+              label={label}
+              reason={detail.reason(row)}
+              open={(button) => {
+                origin.current = { button, segment: row.segmentId, generation: view.generation }
+                detail.open(row)
+              }}
+            />
+          )}
+          history={view}
+          online={online}
+          canAnswer={actions.canAnswer}
+          messages={view.messages}
+          onAnswer={actions.answer}
+          disabled={!online}
+          currentTurn={view.session?.currentTurn?.id ?? null}
+          waiting={actions.waiting}
+        />
       </div>
+      {detail.pane && (
+        <ToolDetail pane={detail.pane} refresh={detail.refresh} close={detail.close} />
+      )}
       {(away || review) && (
         <div className="history-nav">
           {review && (
@@ -192,10 +227,10 @@ function Chat({
   const connected = useMachineConnection(machine.id) === 'online'
   const offline = connected && machine.status !== 'online'
   const online = connected && view.subscribed && !offline && !resourceError
-  const ready = online && !view.loading && !view.refreshing && !view.error
+  const ready = online && !view.loading && !!view.confirmed && !view.error
   const { blocked } = codexStatus(machine)
   const actions = useActions({
-    records: view.records,
+    history: view,
     session,
     online,
     socket,
@@ -242,7 +277,7 @@ function Chat({
         </div>
         <Status machine={machine} stale={!connected || !!resourceError} />
       </header>
-      <History view={view} actions={actions} online={ready} />
+      <History machine={machine} view={view} actions={actions} online={online} />
       <div className="conversation-controls">
         {resourceError ? (
           <Feedback error={resourceError} onRetry={retry} />
@@ -253,6 +288,9 @@ function Chat({
             connected={connected}
             canSend={canSend && !invalid && !actions.sending && !actions.changing}
           />
+        )}
+        {view.pendingError && (
+          <Feedback error={view.pendingError} onRetry={() => void view.refresh()} />
         )}
         {view.error && <Feedback error={view.error} onRetry={() => void view.refresh()} />}
         {blocked && connected && !offline && <Feedback error={new ApiError(blocked, 409)} />}
@@ -269,6 +307,8 @@ function Chat({
           running={!!session.currentTurn}
         />
         <Composer
+          pauseSend={view.refreshing}
+          epoch={view.epoch}
           session={session}
           actions={actions}
           options={options}

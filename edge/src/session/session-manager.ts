@@ -16,9 +16,15 @@ export type { RecordSink } from './turn.js'
 
 export interface SessionManager {
   /** 消息交给 agent 之后就返回，不等回合结束 */
-  prompt(p: PromptParams, deferClear?: DeferClear): Promise<PromptResult>
+  prompt(p: PromptParams, deferClear?: DeferClear, commandId?: string): Promise<PromptResult>
   cancel(sessionId: string, turnId: string): Promise<void>
-  answerApproval(sessionId: string, approvalId: string, optionId: string): Promise<void>
+  rejectApproval(sessionId: string, turnId: string, approvalId: string): void
+  answerApproval(
+    sessionId: string,
+    approvalId: string,
+    optionId: string,
+    commandId?: string,
+  ): Promise<void>
   setOption(p: SetOptionParams): Promise<SetOptionResult>
   /** 会话已被删除：不再写它的记录，进程没了才返回 */
   closeSession(sessionId: string): Promise<void>
@@ -53,7 +59,10 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
   function sessionOf(sessionId: string): Session {
     let session = sessions.get(sessionId)
     if (!session) {
-      session = new Session(sessionId, deps, () => sessions.delete(sessionId))
+      session = new Session(sessionId, deps, () => {
+        // 旧指令结果可能在已重开同名会话后才写成。只能释放原来的实例。
+        if (sessions.get(sessionId) === session) sessions.delete(sessionId)
+      })
       sessions.set(sessionId, session)
     }
     return session
@@ -61,11 +70,11 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
 
   // 都写成 async：抛出的错误一律从返回的 Promise 里出来
   return {
-    async prompt(p, deferClear) {
+    async prompt(p, deferClear, commandId) {
       signal.throwIfAborted()
       checkId(p.sessionId)
       refuseBlocked(p.text, driverFor(deps, p.agent).blockedCommands)
-      return sessionOf(p.sessionId).prompt(p, deferClear)
+      return sessionOf(p.sessionId).prompt(p, deferClear, commandId)
     },
 
     async cancel(sessionId, turnId) {
@@ -74,10 +83,14 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
       session.cancel(turnId)
     },
 
-    async answerApproval(sessionId, approvalId, optionId) {
+    rejectApproval(sessionId, turnId, approvalId) {
+      sessions.get(sessionId)?.rejectApproval(turnId, approvalId)
+    },
+
+    async answerApproval(sessionId, approvalId, optionId, commandId) {
       const session = sessions.get(sessionId)
       if (!session) throw new EdgeError('approval_not_pending', 'the approval is not pending')
-      session.answer(approvalId, optionId)
+      await session.answer(approvalId, optionId, commandId)
     },
 
     async setOption(p) {
@@ -89,6 +102,7 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
     async closeSession(sessionId) {
       signal.throwIfAborted()
       checkId(sessionId)
+      if (deps.recovery?.busy(sessionId)) await deps.recovery.drop(sessionId)
       // 上次启动留下的标记也要清掉，不然下次启动又会打开它
       const marked = deps.runningTurns.all().some((turn) => turn.sessionId === sessionId)
       if (marked || sessions.has(sessionId)) await sessionOf(sessionId).close()
@@ -123,6 +137,7 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
         await Promise.all([
           ...[...sessions.values()].map((session) => session.stop(signal.reason)),
           Promise.allSettled(listing),
+          deps.recovery?.stop(),
         ])
         // 问过登录状态和选项的适配器还在后台收拾
         await Promise.all(Object.values(deps.drivers).map((driver) => driver.close()))

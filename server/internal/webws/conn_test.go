@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -293,4 +294,32 @@ func TestPage_EndsTheConnectionItself(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, conn.Close(websocket.StatusNormalClosure, "a secret title"))
 	s.logs("closed by the page with status 1000")
+}
+
+func TestSlowPage_HistoryCannotLoseTheLatestRevision(t *testing.T) {
+	s := newSite(t, webws.Options{WriteTimeout: time.Hour, KeepaliveInterval: time.Hour})
+	s.add("s1", m1)
+	slow := testutil.DialWeb(t, s.slowURL+"?view=2", http.Header{"Login": {"owner"}})
+	slow.Subscribe("s1")
+	snapshot := testutil.Pushed[protocol.SubscribedPushV2](slow)
+	send := func(i int) {
+		s.hub.Publish(push.Event{SessionID: "s1", Message: protocol.TimelineChangedPush{
+			Type: "timeline_changed", View: 2, SessionID: "s1", Epoch: snapshot.Epoch, Revision: protocol.Revision(strconv.Itoa(i)),
+		}})
+	}
+	s.network.Lock()
+	for i := 1; i <= 2048; i++ {
+		send(i)
+	}
+	s.network.Unlock()
+	for i := 1; i <= 2048; i++ {
+		require.Equal(t, protocol.Revision(strconv.Itoa(i)), testutil.Pushed[protocol.TimelineChangedPush](slow).Revision)
+	}
+	s.network.Lock()
+	for i := 2049; i <= 4098; i++ {
+		send(i)
+	}
+	slow.ExpectClosed()
+	s.network.Unlock()
+	s.logs("too slow")
 }

@@ -44,22 +44,24 @@ func TestCenter_AWholeConversation(t *testing.T) {
 	assert.Equal(t, turn, m.stream(page, live).TurnID)
 
 	m.done(prompted, protocol.PromptResult{NativeSessionID: "native"})
-	m.reported(session, message(t, 1, turn), record(t, 2, turn, "approval_requested", protocol.ApprovalRequestedBody{
+	m.reported(session, tracking(t, turn), tracked(message(t, 2, turn)), tracked(record(t, 3, turn, "approval_requested", protocol.ApprovalRequestedBody{
 		ApprovalID: "a1", ToolKind: "execute", Title: "a secret title", Detail: protocol.ApprovalDetail{Command: ptr("cat /secret/place")},
 		Options: []protocol.ApprovalOption{{OptionID: "yes", Kind: "allow_once", Label: "Yes"}},
-	}))
+	})))
 	assert.Equal(t, []string{"record agent_message", "record approval", "turn awaiting_approval", "session awaiting_approval"}, next(t, page, 4))
 
 	require.Equal(t, http.StatusAccepted, b.Send("POST", "/sessions/"+session+"/approvals/a1/answer", `{"optionId":"yes"}`).Code)
 	answered, params := command[protocol.AnswerApprovalParams](m, protocol.CommandKindAnswerApproval)
 	assert.Equal(t, protocol.AnswerApprovalParams{SessionID: session, ApprovalID: "a1", OptionID: "yes"}, params)
 	m.done(answered, struct{}{})
-	m.reported(session, record(t, 3, turn, "approval_resolved", protocol.ApprovalResolvedBody{ApprovalID: "a1", Outcome: "answered", OptionID: ptr("yes")}))
+	resolution := record(t, 4, turn, "approval_resolved", protocol.ApprovalResolvedBody{ApprovalID: "a1", Outcome: "answered", OptionID: ptr("yes")})
+	resolution.EventID = &answered
+	m.reported(session, resolution)
 	assert.Equal(t, []string{"approval answered", "turn running", "session running"}, next(t, page, 3))
 
 	m.Send(&protocol.SessionInfo{Type: protocol.SessionInfoTypeSessionInfo, SessionID: session, Title: ptr("a secret title")})
 	assert.Equal(t, "a secret title", *testutil.Pushed[protocol.SessionPush](page).Session.Title)
-	m.reported(session, turnEnd(t, 4, turn))
+	m.reported(session, tracked(turnEnd(t, 5, turn)))
 	assert.Equal(t, []string{"record turn_end", "turn completed", "session idle"}, next(t, page, 3))
 
 	page.Unsubscribe(session)
@@ -119,7 +121,7 @@ func TestCenter_ASessionPushComesBeforeTheSubscriptionIsInEffect_ThePageStillGet
 	}
 
 	first := c.Lock(`LOCK TABLE record`)
-	m.report(session, turnEnd(t, 1, turn)) // has the session, and waits for the table
+	m.report(session, tracking(t, turn), tracked(turnEnd(t, 2, turn))) // has the session, and waits for the table
 	c.WaitForBlocked(1)
 	second := c.Lock(`LOCK TABLE command`)
 	answer := b.Sending("POST", "/sessions/"+session+"/prompt", `{"text":"a secret question"}`) // is the next one
@@ -203,7 +205,7 @@ func TestCenter_TheMachineConnectsAgain_EverythingIsSettled(t *testing.T) {
 	m.settle(protocol.CommandsState{Seen: []protocol.SeenCommand{{CommandID: prompted, OK: true, Result: &native}}})
 	assert.Equal(t, prompted, testutil.Expect[*protocol.CommandResultAck](m.EdgeClient).CommandID)
 	assert.Equal(t, "done", c.status(prompted))
-	m.reported(session, message(t, 1, turn), turnEnd(t, 2, turn))
+	m.reported(session, tracking(t, turn), tracked(message(t, 2, turn)), tracked(turnEnd(t, 3, turn)))
 	assert.Equal(t, []string{"record agent_message", "record turn_end", "turn completed", "session idle"}, next(t, page, 4))
 
 	// Now the prompt gets lost on the way. It is sent again, once.
@@ -227,7 +229,8 @@ func TestCenter_StartsAgain_TheMachineAndThePagesGoOn(t *testing.T) {
 	m.connect()
 	session := m.addSession(b)
 	turn, prompted := m.prompt(b, session)
-	m.reported(session, message(t, 1, turn))
+	first := tracked(message(t, 2, turn))
+	m.reported(session, tracking(t, turn), first)
 
 	c.stop()
 	c.Execute(`UPDATE command SET status = 'sent' WHERE id = $1`, prompted) // as if it had been killed
@@ -241,7 +244,7 @@ func TestCenter_StartsAgain_TheMachineAndThePagesGoOn(t *testing.T) {
 	m.settle(protocol.CommandsState{Running: []string{prompted}})
 	c.WaitFor(`SELECT status = 'sent' FROM command WHERE id = $1`, prompted)
 	// The confirmation of the first one may have been lost, so all come again.
-	m.reported(session, message(t, 1, turn), message(t, 2, turn), turnEnd(t, 3, turn))
+	m.reported(session, first, tracked(message(t, 3, turn)), tracked(turnEnd(t, 4, turn)))
 	assert.Equal(t, []string{"record agent_message", "record turn_end", "turn completed", "session idle"}, next(t, page, 4))
 	assert.Equal(t, 4, c.Number(`SELECT count(*) FROM record`))
 	m.done(prompted, protocol.PromptResult{NativeSessionID: "native"})
@@ -295,7 +298,7 @@ func TestCenter_ASessionIsRemovedWhileTheMachineIsAway_ItIsClosedLater(t *testin
 	session := m.addSession(b)
 	turn, prompted := m.prompt(b, session) // or the machine would know nothing of the session
 	m.done(prompted, protocol.PromptResult{NativeSessionID: "native"})
-	m.reported(session, turnEnd(t, 1, turn))
+	m.reported(session, tracking(t, turn), tracked(turnEnd(t, 2, turn)))
 	m.disconnect()
 	require.Equal(t, http.StatusNoContent, b.Send("DELETE", "/sessions/"+session, "").Code)
 
@@ -308,7 +311,7 @@ func TestCenter_ASessionIsRemovedWhileTheMachineIsAway_ItIsClosedLater(t *testin
 	m.disconnect()
 	require.Empty(t, m.connect())
 	m.settle(protocol.CommandsState{})
-	m.report(session, message(t, 2, turn))
+	m.report(session, tracked(message(t, 3, turn)))
 	assert.Equal(t, session, testutil.Expect[*protocol.SessionGone](m.EdgeClient).SessionID)
 	assert.Empty(t, m.Unexpected(), "told once")
 }

@@ -1,0 +1,18 @@
+{
+  "expect": {
+    "keyword": "pattern",
+    "path": "/revision"
+  },
+  "value": {
+    "view": 2,
+    "epoch": "old",
+    "revision": "9223372036854775808",
+    "page": {
+      "hasBefore": false,
+      "hasAfter": false
+    },
+    "records": [],
+    "segments": [],
+    "turns": []
+  }
+}

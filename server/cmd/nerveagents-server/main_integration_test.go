@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -21,6 +22,8 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -512,4 +515,103 @@ func TestRun_DoesNotStopInTime_SaysWhyAndEndsAllTheSame(t *testing.T) {
 	// It is cut off now. Whether the answer still gets out is a matter of luck.
 	assert.Contains(t, []int{http.StatusGatewayTimeout, testutil.NoAnswer}, testutil.Receive(t, "the answer", s.waiting).Code)
 	testutil.NothingRunning(t, "internal/commands.") // which only a test can wait for
+}
+
+// The old database is not a startup migration. Exercise the command as an
+// executable without a Redis URL, initial password, downloads or HTTP settings.
+func TestMigrateOnly(t *testing.T) {
+	ctx := t.Context()
+	raw := testutil.EmptyDB(t)
+	admin, err := db.Open(ctx, raw)
+	require.NoError(t, err)
+	defer admin.Close()
+	console := testutil.NewConsole(t, admin)
+	id := console.Text("SELECT replace(gen_random_uuid()::text, '-', '')")
+	source := "na_source_" + id
+	stage := "na_upgrade_" + id
+	console.Execute("CREATE DATABASE old_" + id)
+	addr, err := url.Parse(raw)
+	require.NoError(t, err)
+	addr.Path = "/old_" + id
+	pool, err := db.Open(ctx, addr.String())
+	require.NoError(t, err)
+	defer pool.Close()
+	conn := stdlib.OpenDBFromPool(pool)
+	defer func() { require.NoError(t, conn.Close()) }()
+	p, err := goose.NewProvider(goose.DialectPostgres, conn, os.DirFS("../../internal/db/migrations"))
+	require.NoError(t, err)
+	_, err = p.UpTo(ctx, 2)
+	require.NoError(t, err)
+	old := testutil.NewConsole(t, pool)
+	old.Execute(`INSERT INTO machine (id,name,credential_hash,created_at) VALUES ('m','build','',now());
+		INSERT INTO command(id,machine_id,kind,params,status,created_at,deadline_at)
+		VALUES ('c','m','check_dir','{}','sent',now(),now())`)
+	var stderr testutil.Log
+	require.Equal(t, 1, runServer(t, serverEnv(addr.String(), "invalid", "127.0.0.1:0"), &stderr))
+	assert.Contains(t, stderr.String(), "upgrade.sh")
+	assert.Equal(t, 2, old.Number("SELECT max(version_id) FROM goose_db_version"))
+	assert.Zero(t, old.Number("SELECT count(*) FROM account"))
+	pool.Close()
+
+	console.Execute("ALTER DATABASE old_" + id + " RENAME TO " + source)
+	defer console.Execute("DROP DATABASE " + source)
+	console.Execute("CREATE DATABASE " + stage + " TEMPLATE " + source)
+	defer console.Execute("DROP DATABASE " + stage)
+	sourceOID := console.Text("SELECT oid::text FROM pg_database WHERE datname=$1", source)
+	stageOID := console.Text("SELECT oid::text FROM pg_database WHERE datname=$1", stage)
+	bin := t.TempDir() + "/nerveagents-server"
+	require.NoError(t, exec.CommandContext(ctx, "go", "build", "-o", bin, ".").Run()) //nolint:gosec // fixed package and tool, output only in t.TempDir()
+	migrate := func(name, src, candidate string, success bool) {
+		t.Helper()
+		addr.Path = "/" + name
+		cmd := exec.CommandContext(ctx, bin, "migrate-only")
+		cmd.Env = []string{"NA_DATABASE_URL=" + addr.String(), "NA_SOURCE_OID=" + src, "NA_CANDIDATE_OID=" + candidate}
+		output, err := cmd.CombinedOutput()
+		require.Equal(t, success, err == nil)
+		assert.False(t, strings.Contains(string(output), raw) || strings.Contains(string(output), name))
+		assert.Empty(t, listeningAddress(string(output)))
+	}
+	migrate(source, stageOID, sourceOID, false)
+	migrate(stage, sourceOID, stageOID, false) // source can still accept connections
+	addr.Path = "/" + source
+	writer, err := db.Open(ctx, addr.String())
+	require.NoError(t, err)
+	defer writer.Close()
+	console.Execute("ALTER DATABASE " + source + " ALLOW_CONNECTIONS false")
+	// ALLOW_CONNECTIONS does not disconnect an existing writer.
+	migrate(stage, sourceOID, stageOID, false)
+	writer.Close()
+	console.WaitFor("SELECT NOT EXISTS (SELECT FROM pg_stat_activity WHERE datname=$1 AND backend_type='client backend')", source)
+	migrate(stage, sourceOID, sourceOID, false)
+	migrate(stage, stageOID, sourceOID, false)
+	addr.Path = "/" + stage
+	candidate, err := db.Open(ctx, addr.String())
+	require.NoError(t, err)
+	defer candidate.Close()
+	c := testutil.NewConsole(t, candidate)
+	require.Equal(t, 2, c.Number("SELECT max(version_id) FROM goose_db_version"))
+	c.Execute("UPDATE schema_info SET value='other'")
+	migrate(stage, sourceOID, stageOID, false)
+	c.Execute("UPDATE schema_info SET value='nerveagents'")
+	c.Execute("UPDATE goose_db_version SET is_applied=false WHERE version_id=1")
+	migrate(stage, sourceOID, stageOID, false)
+	c.Execute("UPDATE goose_db_version SET is_applied=true WHERE version_id=1")
+	for range 2 {
+		migrate(stage, sourceOID, stageOID, true)
+		assert.Equal(t, 3, c.Number("SELECT max(version_id) FROM goose_db_version"))
+		assert.Equal(t, 4, c.Number("SELECT count(*) FROM goose_db_version"))
+		assert.Zero(t, c.Number("SELECT count(*) FROM account"))
+		assert.Equal(t, "sent", c.Text("SELECT status FROM command WHERE id='c'"))
+	}
+	var reserved testutil.Log
+	require.Equal(t, 1, runServer(t, serverEnv(addr.String(), "invalid", "127.0.0.1:0"), &reserved))
+	assert.Contains(t, reserved.String(), "upgrade.sh", "a staged database cannot serve even after migration")
+	c.Execute("INSERT INTO goose_db_version(version_id,is_applied) VALUES (4,true)")
+	migrate(stage, sourceOID, stageOID, false)
+	console.Execute("ALTER DATABASE " + source + " ALLOW_CONNECTIONS true")
+	addr.Path = "/" + source
+	unchanged, err := db.Open(ctx, addr.String())
+	require.NoError(t, err)
+	defer unchanged.Close()
+	assert.Equal(t, 2, testutil.NewConsole(t, unchanged).Number("SELECT max(version_id) FROM goose_db_version"))
 }

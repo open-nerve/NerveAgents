@@ -12,6 +12,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/httpx"
 	"github.com/open-nerve/nerveagents/server/internal/idempotency"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/push"
 )
 
 type handler = func(w http.ResponseWriter, r *http.Request, id string) (any, error)
@@ -32,12 +33,21 @@ func (s *Service) Routes(r chi.Router, once func(http.Handler) http.Handler) {
 	r.Patch("/sessions/{id}", session(http.StatusOK, s.handleRename))
 	r.Delete("/sessions/{id}", session(http.StatusNoContent, s.handleRemove))
 	r.Get("/sessions/{id}/records", session(http.StatusOK, s.handleRecords))
+	r.Get("/sessions/{id}/segments/{segmentId}/records", session(http.StatusOK, s.historyHandler(historyMembers)))
+	r.Get("/sessions/{id}/approvals/pending", session(http.StatusOK, s.historyHandler(historyPending)))
+	r.Get("/sessions/{id}/timeline/changes", session(http.StatusOK, s.historyHandler(historyChanges)))
 
-	r = r.With(idempotency.OfSession, once)
-	r.Post("/sessions/{id}/prompt", session(http.StatusAccepted, s.handlePrompt))
-	r.Post("/sessions/{id}/cancel", session(http.StatusAccepted, s.handleCancel))
-	r.Post("/sessions/{id}/approvals/{approvalId}/answer", session(http.StatusAccepted, s.handleAnswer))
-	r.Post("/sessions/{id}/options", session(http.StatusOK, s.handleOption))
+	r.Post("/sessions/{id}/tools/{callKey}/detail", s.handleToolDetail)
+
+	r = r.With(idempotency.OfSession)
+	r.With(checkView(s, "PromptRequestV2", func(v protocol.PromptRequestV2) protocol.ToolIdentifier { return v.Epoch }), once).
+		Post("/sessions/{id}/prompt", session(http.StatusAccepted, s.handlePrompt))
+	r.With(checkView(s, "CancelRequestV2", func(v protocol.CancelRequestV2) protocol.ToolIdentifier { return v.Epoch }), once).
+		Post("/sessions/{id}/cancel", session(http.StatusAccepted, s.handleCancel))
+	r.With(checkView(s, "AnswerApprovalRequestV2", func(v protocol.AnswerApprovalRequestV2) protocol.ToolIdentifier { return v.Epoch }), once).
+		Post("/sessions/{id}/approvals/{approvalId}/answer", session(http.StatusAccepted, s.handleAnswer))
+	r.With(checkView(s, "SetOptionRequestV2", func(v protocol.SetOptionRequestV2) protocol.ToolIdentifier { return v.Epoch }), once).
+		Post("/sessions/{id}/options", session(http.StatusOK, s.handleOption))
 }
 
 func (s *Service) handleList(_ http.ResponseWriter, r *http.Request, projectID string) (any, error) {
@@ -68,7 +78,15 @@ func (s *Service) handleRemove(_ http.ResponseWriter, r *http.Request, id string
 	return nil, s.Remove(r.Context(), id)
 }
 
-func (s *Service) handleRecords(_ http.ResponseWriter, r *http.Request, id string) (any, error) {
+func (s *Service) handleRecords(w http.ResponseWriter, r *http.Request, id string) (any, error) {
+	view, ok := push.RequestedView(r.URL.RawQuery)
+	if ok && view == push.Timeline {
+		return s.historyHandler(historyMain)(w, r, id)
+	}
+	if !ok || r.URL.Query().Has("epoch") || r.URL.Query().Has("around") {
+		// Never fall back to numeric ids when a page requested the new format.
+		return nil, apierr.New(protocol.ErrorCodeInvalidRequest, "unsupported timeline view")
+	}
 	before, after, err := positionOf(r)
 	if err != nil {
 		return nil, err
@@ -97,6 +115,9 @@ func positionOf(r *http.Request) (before, after int64, err error) {
 }
 
 func (s *Service) handlePrompt(w http.ResponseWriter, r *http.Request, id string) (any, error) {
+	if v, ok := r.Context().Value(checkedCommand{}).(protocol.PromptRequestV2); ok {
+		return s.prompt(r.Context(), id, protocol.PromptRequest{Text: v.Text, ExpectedOptions: &v.ExpectedOptions})
+	}
 	req, err := httpx.ReadBody[protocol.PromptRequest](w, r, "PromptRequest")
 	if err != nil {
 		return nil, err
@@ -105,6 +126,9 @@ func (s *Service) handlePrompt(w http.ResponseWriter, r *http.Request, id string
 }
 
 func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request, id string) (any, error) {
+	if v, ok := r.Context().Value(checkedCommand{}).(protocol.CancelRequestV2); ok {
+		return s.cancel(r.Context(), id, &v.ExpectedTurnID)
+	}
 	data, err := httpx.ReadBytes(w, r)
 	if err != nil {
 		return nil, err
@@ -128,11 +152,14 @@ func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request, id string
 }
 
 func (s *Service) handleAnswer(w http.ResponseWriter, r *http.Request, id string) (any, error) {
+	if v, ok := r.Context().Value(checkedCommand{}).(protocol.AnswerApprovalRequestV2); ok {
+		return s.answer(r.Context(), id, approvalID(r), v.OptionID, &v.ExpectedTurnID)
+	}
 	req, err := httpx.ReadBody[protocol.AnswerApprovalRequest](w, r, "AnswerApprovalRequest")
 	if err != nil {
 		return nil, err
 	}
-	return s.answer(r.Context(), id, approvalID(r), req.OptionID)
+	return s.answer(r.Context(), id, approvalID(r), req.OptionID, nil)
 }
 
 // approvalID returns the id of the approval in the path. The machine has made it up,
@@ -151,6 +178,9 @@ func approvalID(r *http.Request) string {
 }
 
 func (s *Service) handleOption(w http.ResponseWriter, r *http.Request, id string) (any, error) {
+	if v, ok := r.Context().Value(checkedCommand{}).(protocol.SetOptionRequestV2); ok {
+		return s.changeOption(r.Context(), id, v.Option, v.Value)
+	}
 	req, err := httpx.ReadBody[protocol.SetOptionRequest](w, r, "SetOptionRequest")
 	if err != nil {
 		return nil, err

@@ -61,7 +61,7 @@ function Navigation() {
             <Brand />
           </Link>
           <span className="spacer" />
-          {status !== 'reconnecting' && (
+          {status !== 'reconnecting' && status !== 'mismatch' && (
             <span className="connection">
               <span className={'dot ' + status} />
               {t(`nav.${status}`)}
@@ -74,10 +74,10 @@ function Navigation() {
           </NavLink>
         </nav>
       </header>
-      {status === 'reconnecting' && (
+      {(status === 'reconnecting' || status === 'mismatch') && (
         <div role="status" className="disconnected">
           <WifiOff size={16} />
-          {t('nav.reconnecting')}
+          {t(`nav.${status}`)}
         </div>
       )}
     </>
@@ -90,6 +90,7 @@ export function Shell({ me, signOut }: { me: Me; signOut: () => void }) {
   const live = useMemo(
     () =>
       createLiveSocket({
+        view: 2,
         onUnauthorized: signOut,
         onReconnected: (latest) => {
           setAccount(latest)

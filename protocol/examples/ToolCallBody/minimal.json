@@ -1,0 +1,9 @@
+{
+  "callKey": "k1",
+  "summary": {
+    "action": "read_file",
+    "status": "running",
+    "runtime": "unknown",
+    "history": "unknown"
+  }
+}

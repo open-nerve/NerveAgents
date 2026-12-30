@@ -11,8 +11,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/open-nerve/nerveagents/server/internal/db"
 	"github.com/open-nerve/nerveagents/server/internal/testutil"
+	"github.com/pressly/goose/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -121,4 +123,89 @@ func TestOpen_NumberOfConnections(t *testing.T) {
 		assert.Equal(t, want, pool.Config().MaxConns, given)
 		pool.Close()
 	}
+}
+
+// Start at the actual previous release, including goose's identity sequence.
+// Interrupt migration 3 after the ALTERs. Neither partial changes nor a new
+// version may survive, and retrying must keep the old record numbers.
+func TestMigrate_FromTwoAfterInterruption(t *testing.T) {
+	ctx, pool := t.Context(), open(t)
+	conn := stdlib.OpenDBFromPool(pool)
+	defer func() { require.NoError(t, conn.Close()) }()
+	provider, err := goose.NewProvider(goose.DialectPostgres, conn, os.DirFS("migrations"))
+	require.NoError(t, err)
+	_, err = provider.UpTo(ctx, 2)
+	require.NoError(t, err)
+	insertMachine(t, pool, "m")
+	mustExec(t, pool, insertTurn, "t1", 1, nil)
+	mustExec(t, pool, insertRecord, "t1", 7, nil, "approval_requested")
+	mustExec(t, pool, insertApproval, "a1")
+	mustExec(t, pool, "UPDATE session SET last_seq=7")
+	mustExec(t, pool, "ALTER SEQUENCE record_id_seq RESTART WITH 83")
+	mustExec(t, pool, "CREATE TABLE tool_call (blocked boolean)")
+	require.Error(t, db.Migrate(ctx, pool))
+	c := testutil.NewConsole(t, pool)
+	assert.Equal(t, 2, c.Number("SELECT max(version_id) FROM goose_db_version"))
+	assert.Zero(t, c.Number("SELECT count(*) FROM information_schema.columns WHERE table_name='turn' AND column_name='tool_mode'"))
+	mustExec(t, pool, "DROP TABLE tool_call")
+	for range 2 {
+		require.NoError(t, db.Migrate(ctx, pool))
+		require.Equal(t, 3, c.Number("SELECT max(version_id) FROM goose_db_version"))
+		assert.Equal(t, 4, count(t, pool, "goose_db_version"))
+		assert.Equal(t, 1, c.Number(`SELECT count(*) FROM session s JOIN turn t ON s.id=t.session_id
+			JOIN record r ON r.turn_id=t.id JOIN approval a ON a.record_id=r.id
+			WHERE s.last_seq=r.seq AND r.seq=7 AND r.id=1 AND a.approval_id='a1'
+				AND t.tool_mode='legacy' AND NOT t.tool_incomplete AND a.call_key IS NULL
+				AND a.segment_id IS NULL AND s.revision=t.revision AND t.revision=r.revision AND r.revision=0`))
+		assert.Equal(t, 83, c.Number("SELECT last_value FROM record_id_seq WHERE NOT is_called"))
+	}
+}
+
+// Create an interrupted first installation with the release's actual goose
+// history, before any identity or user data has been written.
+func incompleteInstall(t *testing.T, version int64) *pgxpool.Pool {
+	t.Helper()
+	pool := open(t)
+	conn := stdlib.OpenDBFromPool(pool)
+	defer func() { require.NoError(t, conn.Close()) }()
+	p, err := goose.NewProvider(goose.DialectPostgres, conn, os.DirFS("migrations"))
+	require.NoError(t, err)
+	_, err = p.UpTo(t.Context(), version)
+	require.NoError(t, err)
+	return pool
+}
+
+func TestMigrate_InterruptedInitialInstall(t *testing.T) {
+	for _, v := range []int64{1, 2} {
+		t.Run(fmt.Sprint(v), func(t *testing.T) {
+			pool := incompleteInstall(t, v)
+			require.NoError(t, db.Initialize(t.Context(), pool))
+			assert.Equal(t, 4, count(t, pool, "goose_db_version"))
+			assert.Zero(t, count(t, pool, "account"))
+		})
+	}
+	for name, change := range map[string]string{
+		"account":               "INSERT INTO account VALUES (1,gen_random_uuid()::text,now())",
+		"no account but in use": "INSERT INTO web_session VALUES ('test','',now(),now())",
+		"corrupt history":       "UPDATE goose_db_version SET is_applied=false WHERE version_id=1",
+		"wrong product":         "UPDATE schema_info SET value='other'",
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := incompleteInstall(t, 2)
+			mustExec(t, pool, change)
+			require.ErrorIs(t, db.Initialize(t.Context(), pool), db.ErrUpgradeRequired)
+			assert.Equal(t, 3, count(t, pool, "goose_db_version"))
+		})
+	}
+}
+
+func TestMigrate_RefusesDifferentSearchPath(t *testing.T) {
+	pool := incompleteInstall(t, 2)
+	mustExec(t, pool, "CREATE SCHEMA other; INSERT INTO account VALUES (1,gen_random_uuid()::text,now())")
+	alternate, err := db.Open(t.Context(), pool.Config().ConnString()+"&search_path=other")
+	require.NoError(t, err)
+	defer alternate.Close()
+	require.ErrorIs(t, db.Initialize(t.Context(), alternate), db.ErrUpgradeRequired)
+	assert.Zero(t, testutil.NewConsole(t, pool).Number("SELECT count(*) FROM pg_class WHERE relnamespace='other'::regnamespace"))
+	assert.Equal(t, 3, count(t, pool, "goose_db_version"))
 }

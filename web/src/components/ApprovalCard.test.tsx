@@ -163,7 +163,7 @@ it('blocks answers when disconnected or pending acknowledgement and shows the ch
   }
   expect(onAnswer).not.toHaveBeenCalled()
   rerender(tree({ ...approval, state: { status: 'answered', optionId: 'r1' } }))
-  expect(screen.getByText(/已回答/)).toBeVisible()
+  expect(screen.getByText(/已拒绝/)).toBeVisible()
   expect(screen.getByText('拒绝')).toBeVisible()
   expect(screen.queryByRole('button')).toBeNull()
   rerender(tree({ ...approval, state: { status: 'expired' } }))

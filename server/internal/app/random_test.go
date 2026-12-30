@@ -148,6 +148,9 @@ type round struct {
 	aim    *aim
 	faults map[int]fault // by the number of the operation with which they come
 
+	positions     map[written]protocol.PositiveLong // original positions, retained for the second check
+	confirmations []ackRange                        // under mu, including acknowledgements lost on the way
+
 	mu         sync.Mutex
 	notes      []*note
 	operations []*operation
@@ -173,7 +176,7 @@ func newRound(t *testing.T, seed uint64, log *roundsLog, tally *tally) *round {
 	r := &round{
 		t: t, seed: seed, log: log, tally: tally, began: time.Now(), wire: &testutil.BreakingNetwork{},
 		outcomes: map[string]protocol.CommandState{}, names: map[string]string{}, removed: map[string]bool{},
-		repeated: map[string]bool{}, gaveUp: map[string]bool{},
+		repeated: map[string]bool{}, gaveUp: map[string]bool{}, positions: map[written]protocol.PositiveLong{},
 	}
 	r.lateness = r.chance(5)
 	var cancel context.CancelFunc
@@ -237,7 +240,8 @@ func (r *round) prepare() {
 			}
 			return r.server.url("/edge/ws")
 		},
-		Plan: r.planTurn, Receive: r.receive, Work: r.work, Answers: r.answers, Interrupted: r.interrupted,
+		ObserveAck: r.observeAck,
+		Plan:       r.planTurn, Receive: r.receive, Work: r.work, Answers: r.answers, Interrupted: r.interrupted,
 	})
 	r.until("the machine is online", func() string {
 		r.users[0].pump()
@@ -260,7 +264,7 @@ func (r *round) planTurn(text string) testutil.SimPlan {
 	plan := testutil.PlanTurn(r.seed, text)
 	if strings.Contains(text, "ask me") {
 		plan.Refuse = ""
-		plan.Steps = append([]testutil.SimStep{testutil.SimSays, testutil.SimAsks}, plan.Steps...)
+		plan.Steps = append([]testutil.SimStep{testutil.SimLinkedTools}, plan.Steps...)
 	}
 	return plan
 }

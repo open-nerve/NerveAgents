@@ -1,6 +1,6 @@
 // 一个回合，从消息交给 agent 起，到结尾写成为止
+import { randomUUID } from 'node:crypto'
 import type {
-  ActivityEvent,
   ApprovalResolvedBody,
   ErrorCode,
   LiveEvent,
@@ -9,17 +9,23 @@ import type {
   Usage,
 } from '@nerveagents/protocol'
 import type { Clock } from '../clock.js'
-import type { DriverEvent, DriverSession } from '../driver/types.js'
+import type { DriverEvent, DriverSession, ToolActivity } from '../driver/types.js'
 import { codeOf, EdgeError } from '../errors.js'
 import type { Fields, Logger } from '../log.js'
 import type { RunningTurns } from '../store/running-turns.js'
 import type { NewRecord } from '../store/spool.js'
 import { PendingApprovals, type Approval } from './approvals.js'
 import { Assembler, type Message } from './assembler.js'
-import { clean, limitApproval, limitText, MAX_LABEL_BYTES } from './limits.js'
+import { clean, limitApproval } from './limits.js'
+import { ToolRecords, type Change } from './tool-records.js'
 
 /** 磁盘出错后隔这么久再试 */
 export const RETRY_MS = 5000
+
+// 限制进入磁盘串行队列之前的积压。并发待审批数也要留足全部失效的收尾空间。
+const MAX_QUEUED = 256
+const MAX_BYTES = 16 * 1024 * 1024
+const notPending = () => new EdgeError('approval_not_pending', 'the approval is not pending')
 
 /** 一条记录为什么写不进去，对应提示里的说明 */
 const FAILURES = {
@@ -31,6 +37,7 @@ type Failure = keyof typeof FAILURES
 
 /** 暂存直接满足它 */
 export interface RecordSink {
+  assertReady?(sessionId: string): void
   append(sessionId: string, record: NewRecord, lastSeq?: number): Promise<number>
 }
 
@@ -45,9 +52,11 @@ export interface TurnDeps {
   closeAdapter(): void
   /** 结尾写成了，可以开始下一个回合 */
   ended(): void
+  /** 仅在该行可靠落盘后，给会话登记迟到结果的原身份。 */
+  remember?(row: ToolActivity): void
 }
 
-type WithoutEnvelope<T> = T extends unknown ? Omit<T, 'turnId' | 'at'> : never
+type WithoutEnvelope<T> = T extends unknown ? Omit<T, 'turnId' | 'at' | 'eventId'> : never
 
 export const isCount = (value: number) => Number.isSafeInteger(value) && value >= 0
 
@@ -79,8 +88,14 @@ export class Turn {
   private readonly startedAt: number
   private readonly texts = new Assembler()
   private readonly approvals = new PendingApprovals()
-  /** 没结束的工具调用 */
-  private readonly tools = new Map<string, ActivityEvent>()
+  private readonly tracking: ToolRecords | undefined
+  private queued = 0
+  private queuedBytes = 0
+  /** 不再接收新事件。已经入队的前缀仍须写完，随后持久化缺口。 */
+  private halted = false
+  private incomplete = false
+  private gapQueued = false
+  private gapRecorded = false
   /** 前一条写完才写下一条 */
   private writes: Promise<void> = Promise.resolve()
   private settle: () => void = () => {}
@@ -100,7 +115,9 @@ export class Turn {
     private readonly deps: TurnDeps,
     private readonly agent: DriverSession,
     params: PromptParams,
+    executionId?: string,
   ) {
+    if (executionId) this.tracking = new ToolRecords(executionId)
     this.sessionId = params.sessionId
     this.turnId = params.turnId
     this.lastSeq = params.lastSeq
@@ -110,6 +127,8 @@ export class Turn {
 
   handle(event: DriverEvent): void {
     if (this.over) return
+    if (this.halted && event.type !== 'turn_end' && event.type !== 'approval_withdrawn') return
+    if (this.tracking && 'replayed' in event && event.replayed) return
     switch (event.type) {
       case 'message_delta': {
         const piece = this.texts.add(event.messageId, event.text)
@@ -121,15 +140,17 @@ export class Turn {
         if (message) this.writeMessage(message)
         return
       }
+      case 'tool_gap':
+        return this.queueGap(event.executionId)
       case 'activity':
-        return this.showActivity(event)
+        return this.recordActivity(event)
       case 'approval_requested':
         return this.requestApproval(event)
       case 'approval_unreadable':
         return this.refuseApproval()
       case 'approval_withdrawn': {
         const approval = this.approvals.findNative(event.approvalNativeId)
-        if (approval) this.resolveApproval(approval, { outcome: 'expired' })
+        if (approval) void this.resolveApproval(approval, { outcome: 'expired' })
         return
       }
       case 'turn_end': {
@@ -145,13 +166,21 @@ export class Turn {
     }
   }
 
-  /** 没说完的文字和没结束的工具调用，给刚开始看的人 */
+  /** 刚开始看时补发没说完的文字。工具调用只走持久记录。 */
   unfinished(): LiveEvent[] {
-    return this.over ? [] : [...this.texts.unfinished(), ...this.tools.values()]
+    return this.over ? [] : [...this.texts.unfinished()]
+  }
+
+  /** 首批事件暂存溢出或慢盘积压。不能在一次缺失之后把后续更新当作一条新调用。 */
+  recordingFailed(alreadyCancelled = false): void {
+    if (!this.tracking || this.halted) return
+    this.halted = true
+    this.queue(() => this.markIncomplete('spool_full'))
+    this.cancel(alreadyCancelled)
   }
 
   /** 让 agent 停下，过了时限就关掉适配器。已经在取消或者已经结束的，返回 false */
-  cancel(): boolean {
+  cancel(alreadyCancelled = false): boolean {
     if (this.over || this.cancelling) return false
     this.cancelling = true
     this.stopGrace = this.deps.clock.after(this.deps.cancelGraceMs, () => {
@@ -159,17 +188,59 @@ export class Turn {
       this.forceEnd('cancelled')
       this.deps.closeAdapter()
     })
-    this.agent.cancel()
+    if (!alreadyCancelled) this.agent.cancel()
     return true
   }
 
-  answer(approvalId: string, optionId: string): void {
+  // 卡的产品编号每次申请都新建。核对和停止在同一次回调内，不取消后来的回合或已经撤回的审批。
+  rejectApproval(approvalId: string): void {
+    if (this.approvals.get(approvalId)) this.cancel()
+  }
+
+  async answer(approvalId: string, optionId: string, commandId?: string): Promise<void> {
     const approval = this.approvals.get(approvalId)
-    if (!approval || this.over)
-      throw new EdgeError('approval_not_pending', 'the approval is not pending')
-    // 驱动不接受就在这里抛出，什么也不记
-    this.agent.answerApproval(approval.nativeId, optionId)
-    this.resolveApproval(approval, { outcome: 'answered', optionId })
+    if (!approval || approval.answering) throw notPending()
+    const check = () => {
+      if (
+        this.approvals.get(approvalId) !== approval ||
+        this.over ||
+        this.forced ||
+        this.cancelling ||
+        this.halted
+      )
+        throw notPending()
+    }
+    check()
+    approval.answering = true
+    try {
+      if (this.tracking && approval.plan && this.agent.prepareApproval) {
+        const snapshot = await this.agent.prepareApproval(approval.nativeId, optionId)
+        check()
+        for (const row of snapshot) this.recordActivity(row)
+      }
+      if (this.tracking && (approval.plan || !approval.recorded)) {
+        // 先前已在队列中的原卡、调用、范围和本次补齐的阶段快照都要写完。
+        for (;;) {
+          const writing = this.writes
+          await writing
+          check()
+          if (writing === this.writes) break
+        }
+        if (!approval.recorded) throw notPending()
+      }
+      // 同步驱动接受后即结算，不在此处插入一个让取消抢先的异步间隙。
+      const response = this.agent.answerApproval(approval.nativeId, optionId)
+      if (response) {
+        await response
+        check()
+      }
+      const saved = this.resolveApproval(approval, { outcome: 'answered', optionId }, commandId)
+      // 答复已经交给驱动。只有原卡的已答记录落盘后才允许中心收到指令成功。
+      if (this.tracking && !(await saved))
+        throw new EdgeError('command_result_unknown', 'the approval result could not be recorded')
+    } finally {
+      approval.answering = false
+    }
   }
 
   /** 接下来由我们关掉适配器，回合按这个原因结束 */
@@ -204,53 +275,76 @@ export class Turn {
 
   // ---- 事件变成记录 ----
 
-  private showActivity(event: Extract<DriverEvent, { type: 'activity' }>): void {
-    const { toolCallId, toolKind, status } = event
-    const title = limitText(clean(event.title), MAX_LABEL_BYTES)
-    const shown: ActivityEvent = { kind: 'activity', toolCallId, toolKind, title, status }
-    if (status === 'completed' || status === 'failed') this.tools.delete(toolCallId)
-    else this.tools.set(toolCallId, shown)
-    this.deps.live(shown)
+  private recordActivity(event: ToolActivity): void {
+    if (!this.tracking || event.late || event.replayed || this.halted) return
+    for (const change of this.tracking.observe(event)) {
+      if (this.halted) return
+      const record = this.record(
+        change.kind === 'tool_call' || change.kind === 'tool_update'
+          ? { kind: change.kind, body: change.body }
+          : change,
+      )
+      this.queue(() => this.saveChange(change, record), record)
+      if (event.countUncertain && 'row' in change) this.queueGap(event.executionId)
+    }
+  }
+
+  private async saveChange(change: Change, record: NewRecord) {
+    if ((await this.store(record)) && 'row' in change) this.deps.remember?.(change.row)
   }
 
   private writeMessage({ messageId, ...body }: Message): void {
     const record = this.record({ kind: 'agent_message', nativeId: messageId, body })
-    this.queue(async () => void (await this.store(record)))
+    this.queue(async () => void (await this.store(record)), record)
   }
 
   private requestApproval(event: Extract<DriverEvent, { type: 'approval_requested' }>): void {
     const { approvalNativeId, toolKind, title, detail, options } = event
-    const approval = this.approvals.add(approvalNativeId)
+    if (this.tracking && this.approvals.size >= MAX_QUEUED) return this.recordingFailed()
+    const approval = this.approvals.add(approvalNativeId, event.plan)
     const { approvalId } = approval
-    const body = limitApproval({ approvalId, toolKind, title, detail, options })
+    const key = this.tracking && event.callKey
+    const body = limitApproval({ approvalId, toolKind, title, detail, options }, key)
     if (!body) {
       this.approvals.settle(approval)
       return this.refuseApproval()
     }
-    const record = this.record({ kind: 'approval_requested', body })
+    const callKey = key && this.tracking?.associate(approvalId, key)
+    const record = this.record({ kind: 'approval_requested', body, ...(callKey && { callKey }) })
     this.queue(async () => {
       approval.recorded = await this.store(record)
-    })
+    }, record)
   }
 
   /** 审批给不了人看：和存不下来的一样，停下回合，说一声 */
   private refuseApproval(): void {
     this.log('warn', 'approval not readable')
-    if (!this.cancel()) return
-    this.queue(() => this.tell('internal'))
+    if (this.over || this.cancelling) return
+    this.queue(() => (this.tracking ? this.markIncomplete('internal') : this.tell('internal')))
+    this.cancel()
   }
 
   private resolveApproval(
     approval: Approval,
     outcome: Omit<ApprovalResolvedBody, 'approvalId'>,
-  ): void {
-    if (!this.approvals.settle(approval)) return
+    commandId?: string,
+  ): Promise<boolean> {
+    if (!this.approvals.settle(approval)) return Promise.resolve(false)
     const { approvalId } = approval
-    const record = this.record({ kind: 'approval_resolved', body: { approvalId, ...outcome } })
+    // 同一选项可被多次提交，中心用本次答复的指令编号核实占用。
+    const record = this.record(
+      { kind: 'approval_resolved', body: { approvalId, ...outcome } },
+      commandId,
+    )
+    let saved = false
     this.queue(async () => {
-      if (approval.recorded && !(await this.store(record))) return
+      if (approval.recorded) {
+        saved = await this.store(record)
+        if (!saved) return
+      }
       await this.note(() => this.deps.runningTurns.resolveApproval(this.sessionId, approvalId))
     })
+    return this.writes.then(() => saved)
   }
 
   private end(
@@ -261,33 +355,65 @@ export class Turn {
     this.over = true
     this.stopGrace()
     for (const message of this.texts.finishAll()) this.writeMessage(message)
+    const tracking = this.tracking
+    if (tracking)
+      this.queue(async () => {
+        for (const change of tracking.finish()) {
+          if (this.incomplete || this.abandoned) break
+          const content = 'row' in change ? { kind: change.kind, body: change.body } : change
+          await this.saveChange(change, this.record(content))
+        }
+      })
     for (const approval of this.approvals.all()) {
-      this.resolveApproval(approval, { outcome: 'expired' })
+      void this.resolveApproval(approval, { outcome: 'expired' })
     }
     if (notice) {
       const record = this.record({ kind: 'notice', body: notice })
-      this.queue(async () => void (await this.store(record)))
+      this.queue(async () => void (await this.store(record)), record)
     }
     const durationMs = Math.max(0, Math.round(this.deps.clock.monotonic() - this.startedAt))
     const record = this.record({ kind: 'turn_end', body: { ...body, durationMs } })
     this.log('info', 'turn ended', { reason: body.reason, durationMs })
     this.queue(async () => {
-      await this.store(record)
-      if (!this.abandoned) this.deps.ended()
+      if ((await this.store(record)) && !this.abandoned) this.deps.ended()
     })
     this.finishWriting()
   }
 
   // ---- 写 ----
 
-  private record(content: WithoutEnvelope<NewRecord>): NewRecord {
+  private record(content: WithoutEnvelope<NewRecord>, eventId?: string): NewRecord {
     const at = new Date(this.deps.clock.now()).toISOString()
+    if (this.tracking)
+      return { turnId: this.turnId, at, ...content, eventId: eventId ?? randomUUID() }
+    if (
+      content.kind === 'tool_tracking' ||
+      content.kind === 'tool_call' ||
+      content.kind === 'tool_scope' ||
+      content.kind === 'tool_update' ||
+      content.kind === 'approval_link'
+    )
+      throw new Error('tracking disabled')
     return { turnId: this.turnId, at, ...content }
   }
 
   /** 任务自己处理错误，不能抛出 */
-  private queue(task: () => Promise<void>): void {
-    this.writes = this.writes.then(() => (this.abandoned ? undefined : task()))
+  private queue(task: () => Promise<void>, ordinary?: NewRecord): void {
+    if (!this.tracking || !ordinary) {
+      this.writes = this.writes.then(() => (this.abandoned ? undefined : task()))
+      return
+    }
+    if (this.halted) return
+    const bytes = Buffer.byteLength(JSON.stringify(ordinary))
+    if (this.queued >= MAX_QUEUED || this.queuedBytes + bytes > MAX_BYTES)
+      return this.recordingFailed()
+    this.queued++
+    this.queuedBytes += bytes
+    this.writes = this.writes.then(async () => {
+      if (!this.abandoned && !this.incomplete) await task()
+      this.queued--
+      this.queuedBytes -= bytes
+    })
   }
 
   private finishWriting(): void {
@@ -299,6 +425,7 @@ export class Turn {
    * 写不进去要让人知道的，在它后面补一条提示
    */
   private async store(record: NewRecord): Promise<boolean> {
+    if (this.tracking) return this.storeTracked(record)
     const isRequest = record.kind === 'approval_requested'
     let notice: Failure | undefined
     let failure = await this.append(record)
@@ -316,6 +443,54 @@ export class Turn {
     return !failure
   }
 
+  private queueGap(executionId: string) {
+    if (executionId !== this.tracking?.executionId || this.gapQueued) return
+    this.gapQueued = true
+    this.queue(() => this.recordGap())
+  }
+
+  /** 撤销冲突行后再写缺口。编号有歧义时仍接收其他调用，真正写盘失败仍须停下。 */
+  private async recordGap() {
+    if (this.gapRecorded || this.abandoned) return
+    this.gapRecorded = await this.storeTracked(
+      this.record({ kind: 'tool_tracking', body: { mode: 'incomplete' } }),
+    )
+  }
+
+  private async markIncomplete(reason: Failure) {
+    if (this.incomplete || this.abandoned) return
+    this.incomplete = this.halted = true
+    this.cancel()
+    await this.recordGap()
+    if (!this.abandoned) await this.tell(reason)
+  }
+
+  /** 可能已经预留了序号时，连审批和结尾也只能原样重试。 */
+  private async storeTracked(record: NewRecord): Promise<boolean> {
+    let failure = await this.append(record)
+    if (failure && failure !== 'storage_error') {
+      // 容量和格式检查在预留之前。只有首次失败有这个保证。
+      if (record.kind === 'turn_end') {
+        const bare = bareEnding(record)
+        if (bare) {
+          record = bare
+          failure = await this.append(record)
+        }
+      } else if (record.kind !== 'tool_tracking' && record.kind !== 'approval_resolved') {
+        await this.markIncomplete(failure)
+        return false
+      }
+    }
+    const stopped = failure && this.cancel()
+    while (failure) {
+      this.stuck = true
+      if (!(await this.pause())) return false
+      failure = await this.append(record)
+    }
+    if (stopped) await this.tell('storage_error')
+    return true
+  }
+
   private async tell(notice: Failure): Promise<void> {
     this.toldFull ||= notice === 'spool_full'
     const body = { code: notice, message: FAILURES[notice] }
@@ -331,7 +506,7 @@ export class Turn {
       const { runningTurns } = this.deps
       if (record.kind === 'approval_requested') {
         await runningTurns.addApproval(this.sessionId, record.body.approvalId)
-      } else if (record.kind === 'agent_message') {
+      } else if (record.kind === 'agent_message' && !this.tracking) {
         await runningTurns.addNativeId(this.sessionId, record.nativeId, record.body.text)
       }
       await this.deps.records.append(this.sessionId, record, this.lastSeq)
@@ -344,6 +519,7 @@ export class Turn {
       if (!again) this.log('warn', 'record not stored', { kind: record.kind, code })
       this.stuck = code === 'storage_error'
       if (code === 'storage_error' || code === 'spool_full') return code
+      if (this.tracking) return 'internal'
       const bare = bareEnding(record)
       return bare ? this.append(bare) : 'internal'
     }

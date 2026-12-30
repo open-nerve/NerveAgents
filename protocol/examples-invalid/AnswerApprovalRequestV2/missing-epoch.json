@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "keyword": "required",
+    "path": ""
+  },
+  "value": {
+    "view": 2,
+    "optionId": "yes",
+    "expectedTurnId": "t1"
+  }
+}

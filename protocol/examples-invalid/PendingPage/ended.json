@@ -1,0 +1,43 @@
+{
+  "expect": {
+    "keyword": "enum",
+    "path": "/records/0/body/state/status"
+  },
+  "value": {
+    "view": 2,
+    "epoch": "old",
+    "revision": "8",
+    "page": {
+      "first": "109",
+      "last": "109",
+      "hasBefore": false,
+      "hasAfter": false
+    },
+    "records": [
+      {
+        "kind": "approval",
+        "recordId": "109",
+        "revision": "8",
+        "turnId": "t1",
+        "at": "2026-12-30T00:00:00.000Z",
+        "body": {
+          "approvalId": "target",
+          "toolKind": "execute",
+          "title": "检查",
+          "detail": {},
+          "options": [
+            {
+              "optionId": "yes",
+              "kind": "allow_once",
+              "label": "批准一次"
+            }
+          ],
+          "state": {
+            "status": "expired"
+          }
+        },
+        "segmentId": "10"
+      }
+    ]
+  }
+}

@@ -89,22 +89,38 @@ func turnView(row dbgen.Turn) (protocol.Turn, error) {
 // be converted. An approval_resolved has no place in the timeline.
 func timelineRecord(row dbgen.ListTimelineRecordsRow) (protocol.TimelineRecord, error) {
 	view := protocol.TimelineRecord{
-		ID: row.ID, TurnID: row.TurnID, At: protocol.FormatTime(row.At), Kind: row.Kind, MessageID: row.NativeID, Body: row.Body,
+		ID: row.ID, TurnID: row.TurnID, At: protocol.FormatTime(row.At), Kind: row.Kind,
 	}
-	if row.ApprovalStatus == nil {
-		return view, nil
+	// Rebuild the public shape. Never forward stored JSON or a private
+	// identifier just because the record's kind is visible.
+	var body any
+	switch row.Kind {
+	case kindUserMessage:
+		body = new(protocol.UserMessageBody)
+	case "agent_message":
+		view.MessageID = row.NativeID
+		body = new(protocol.AgentMessageBody)
+	case kindNotice:
+		body = new(protocol.NoticeBody)
+	case kindTurnEnd:
+		body = new(protocol.TurnEndBody)
+	case kindApprovalRequested:
+		if row.ApprovalStatus == nil {
+			return protocol.TimelineRecord{}, fmt.Errorf("missing approval state")
+		}
+		view.Kind = string(protocol.ApprovalTimelineRecordKindApproval)
+		body = new(protocol.ApprovalBody)
+	default:
+		return protocol.TimelineRecord{}, fmt.Errorf("not a visible timeline record")
 	}
-	view.Kind = string(protocol.ApprovalTimelineRecordKindApproval)
-	fields := map[string]json.RawMessage{}
-	if err := json.Unmarshal(row.Body, &fields); err != nil {
-		return protocol.TimelineRecord{}, fmt.Errorf("decode the body of an approval: %T", err)
+	if err := json.Unmarshal(row.Body, body); err != nil {
+		return protocol.TimelineRecord{}, fmt.Errorf("decode timeline body: %T", err)
 	}
-	state, err := protocol.Marshal(approvalState(*row.ApprovalStatus, row.ApprovalOptionID))
-	if err != nil {
-		return protocol.TimelineRecord{}, err
+	if approval, ok := body.(*protocol.ApprovalBody); ok {
+		approval.State = approvalState(*row.ApprovalStatus, row.ApprovalOptionID)
 	}
-	fields["state"] = state
-	view.Body, err = protocol.Marshal(fields)
+	var err error
+	view.Body, err = protocol.Marshal(body)
 	return view, err
 }
 

@@ -39,9 +39,9 @@ export type LinkState = 'connecting' | 'online' | 'needs_upgrade' | 'replaced' |
 
 export interface LinkEvents {
   /** 握手通过，已经可以发 */
-  online(): void
-  /** 握手之后的每一条，按到达的先后 */
-  message(m: CenterToEdge): void
+  online(source: symbol): void
+  /** 来源只在本机比较。每次重新握手都更换，不能沿用上一次的批次。 */
+  message(m: CenterToEdge, source: symbol): void
   /** 和 `online` 成对。之后不再交出旧连接上的任何东西 */
   offline(): void
   state(state: LinkState): void
@@ -259,9 +259,18 @@ class Line {
     try {
       if (!isBinary) return parseCenterToEdge(data.toString())
     } catch (error) {
+      // 仅隔离能识别的临时读取消息。消息类型不明或可靠回执损坏仍按原规则断线。
+      try {
+        const frame = JSON.parse(data.toString()) as { type?: unknown } | null
+        if (frame?.type === 'tool_detail_read' || frame?.type === 'tool_detail_cancel') return
+      } catch {
+        // 不是完整的 JSON。
+      }
       reason = error instanceof ProtocolError ? error.message : 'unknown'
     }
     this.log.warn('a message of the center cannot be read', { reason })
+    // 一份损坏的拒收确认后若再处理更大的确认，早先的审批就可能永远悬空。
+    if (this.accepted) this.end(lost('an invalid message interrupted the connection'))
     return undefined
   }
 
@@ -350,6 +359,7 @@ export function createConnection(cfg: {
   }
 
   function connect(): void {
+    const source = Symbol()
     const mine = new Line(url, hello, clock, log, {
       accepted() {
         problem = undefined
@@ -358,9 +368,9 @@ export function createConnection(cfg: {
         enter('online')
         if (line !== mine) return // 刚才在 `state` 里停下了
         onlineSince = clock.monotonic()
-        tell('online', () => events.online())
+        tell('online', () => events.online(source))
       },
-      message: (m) => tell('message', () => events.message(m)),
+      message: (m) => tell('message', () => events.message(m, source)),
       ended(ending) {
         line = undefined
         if (onlineSince !== undefined && clock.monotonic() - onlineSince >= STEADY_MS) {

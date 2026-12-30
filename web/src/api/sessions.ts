@@ -1,7 +1,8 @@
 import { useEffect, useMemo } from 'react'
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
-import type { CenterToWeb, Session, SessionList, UpdateSessionRequest } from '@nerveagents/protocol'
+import type { Session, SessionList, UpdateSessionRequest } from '@nerveagents/protocol'
 import { useLiveSocket } from '../app/live.js'
+import type { LiveEvent } from './ws.js'
 import { api, ApiError } from './client.js'
 
 // 保留中心给出的次序。只有新会话和更新时间改变的会话需要重新找位置。
@@ -42,7 +43,7 @@ function source(client: QueryClient, projectId: string) {
       )
   }
 
-  function push(event: CenterToWeb) {
+  function push(event: LiveEvent) {
     if (event.type === 'session_removed') return forget(event.sessionId)
     // 中心在同一会话锁下推送整份会话，包括回合变化。不需要再逐个订阅。
     if (event.type !== 'session' || event.session.projectId !== projectId) return

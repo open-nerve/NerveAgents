@@ -5,14 +5,17 @@ import { constants } from 'node:os'
 import { RequestError } from '@agentclientprotocol/sdk'
 import type { ApprovalDetail, ApprovalOption, Usage } from '@nerveagents/protocol'
 import { segmentId } from '../segments.js'
-import type { ActivityStatus, DriverEvent } from '../types.js'
+import type { DriverEvent, ToolActivity } from '../types.js'
+import { systemEvent } from './tool-summary.js'
+import { ToolTracker, type ToolScope } from './tool-tracker.js'
+import { isRecord } from './wire.js'
+export { isRecord } from './wire.js'
 
 type Diff = NonNullable<ApprovalDetail['diffs']>[number]
 
 type ToolState = {
   kind: string
   title: string
-  status: ActivityStatus
   command?: string
   cwd?: string
   /** 最近一次的 `rawInput`，原样 */
@@ -31,10 +34,6 @@ type ShownApproval = {
 }
 
 export type TurnResult = { response: unknown } | { error: string }
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 const MESSAGE_LIMIT = 500
 // 长度都有上限，很长的文字里找起来也不会慢
@@ -73,9 +72,6 @@ export function agentText(error: unknown): string {
 const text = (value: unknown) => (typeof value === 'string' ? value : undefined)
 const count = (value: unknown) =>
   typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
-
-const isStatus = (value: unknown): value is ActivityStatus =>
-  value === 'pending' || value === 'in_progress' || value === 'completed' || value === 'failed'
 
 const isOptionKind = (value: unknown): value is ApprovalOption['kind'] =>
   value === 'allow_once' ||
@@ -195,10 +191,9 @@ function otherInputOf(input: unknown): string | undefined {
 
 /** 更新里有的字段才覆盖 */
 function merge(before: ToolState | undefined, update: Record<string, unknown>): ToolState {
-  const state: ToolState = { ...(before ?? { kind: 'other', title: '', status: 'pending' }) }
+  const state: ToolState = { ...(before ?? { kind: 'other', title: '' }) }
   state.kind = text(update.kind) ?? state.kind
   state.title = text(update.title) ?? state.title
-  if (isStatus(update.status)) state.status = update.status
   if (isGiven(update.rawInput)) state.input = update.rawInput
   if (isRecord(update.rawInput)) {
     const command = text(update.rawInput.command)
@@ -215,7 +210,7 @@ function merge(before: ToolState | undefined, update: Record<string, unknown>): 
 /** 审批请求和之前的工具调用合起来。用户同意的每一样东西都要在这里面 */
 function shownApproval(
   request: Record<string, unknown>,
-  tools: ReadonlyMap<string, ToolState>,
+  known: ToolState | undefined,
 ): ShownApproval | undefined {
   // 不能让未知选项的编号被过滤掉之后，重号的另一项看起来可以安全选择。
   const options: ApprovalOption[] = []
@@ -228,8 +223,6 @@ function shownApproval(
   if (options.some(({ optionId }) => hidden.has(optionId))) return
 
   const toolCall = isRecord(request.toolCall) ? request.toolCall : {}
-  const id = text(toolCall.toolCallId)
-  const known = id === undefined ? undefined : tools.get(id)
   const { command, cwd, kind, title, input } = merge(known, toolCall)
 
   const content = listOf(toolCall.content)
@@ -284,7 +277,39 @@ export class Translator {
   private message: { base: string; id: string; unnamed: boolean } | undefined
   /** 每个消息编号分过几段 */
   private readonly segments = new Map<string, number>()
+  /** 未完成调用的审批素材，和可持久化的概览分开。 */
   private readonly tools = new Map<string, ToolState>()
+  private readonly tracker: ToolTracker
+  private scope: ToolScope = { executionId: randomUUID(), scopeId: randomUUID() }
+
+  constructor(
+    cwd?: string,
+    emit: (event: ToolActivity) => void = () => {},
+    private readonly progress?: (note: Record<string, unknown>) => void,
+  ) {
+    this.tracker = new ToolTracker(cwd, emit)
+  }
+
+  /** 只在已经核实的执行或阶段边界启动。单凭批准计划不足以切换阶段。 */
+  begin(scope: ToolScope, known: readonly ToolActivity[] = []): void {
+    this.scope = scope
+    this.tracker.restore(scope, known)
+  }
+
+  remember(row: ToolActivity) {
+    this.tracker.remember(row)
+  }
+  targetsChecked() {
+    return this.tracker.targetsChecked()
+  }
+
+  cancelling() {
+    this.tracker.cancelling()
+  }
+
+  late(update: Record<string, unknown>) {
+    return this.tracker.late(update)
+  }
 
   update(update: unknown): DriverEvent[] {
     if (!isRecord(update)) return []
@@ -312,11 +337,28 @@ export class Translator {
    * 一个审批请求。`shown` 是给用户看的内容；写不成文字的没有，比如嵌套几万层、写出来太长的。
    * 请求本身不改攒下的内容
    */
-  approval(request: unknown): { events: DriverEvent[]; shown?: ShownApproval } {
+  approval(request: unknown): {
+    events: DriverEvent[]
+    shown?: ShownApproval
+    callKey?: string
+    plan?: true
+  } {
     const events = this.endMessage()
     try {
-      const shown = shownApproval(isRecord(request) ? request : {}, this.tools)
-      return shown ? { events, shown } : { events }
+      const params = isRecord(request) ? request : {}
+      const tool = isRecord(params.toolCall) ? params.toolCall : {}
+      const id = text(tool.toolCallId)
+      const matches = this.tracker.matchesApproval(tool)
+      const shown = shownApproval(params, matches && id ? this.tools.get(id) : undefined)
+      if (!shown) return { events }
+      const plan =
+        tool.kind === 'switch_mode' &&
+        typeof tool.toolCallId === 'string' &&
+        tool.toolCallId.startsWith('plan-review:') &&
+        shown.options.some((o) => o.kind === 'allow_once' && o.optionId === 'implement_plan') &&
+        shown.options.some((o) => o.kind === 'reject_once' && o.optionId === 'revise_plan')
+      const callKey = matches && this.tracker.reserve(tool)
+      return { events, shown, ...(plan && { plan: true }), ...(callKey && { callKey }) }
     } catch {
       return { events }
     }
@@ -324,9 +366,13 @@ export class Translator {
 
   /** 一个回合到头了：正在说的话结束，工具调用不再累积。重放里靠用户消息和应答认出这里 */
   boundary(): DriverEvent[] {
-    const events = this.endMessage()
+    return [...this.endMessage(), ...this.finishTools()]
+  }
+
+  /** 进程中断只关闭工具，不能把半条文字误作已完成的结论。 */
+  finishTools() {
     this.tools.clear()
-    return events
+    return this.tracker.finish()
   }
 
   turnEnd(result: TurnResult): DriverEvent[] {
@@ -379,17 +425,31 @@ export class Translator {
     return [{ type: 'message_done', messageId: id }]
   }
 
+  private uncertainExecution?: string
+
+  /** 丢失阶段边界也可能挡住真实开始通知。只报一次，不切开正在写的正文。 */
+  toolGap(update: unknown): DriverEvent[] {
+    const { executionId, replayed } = this.scope
+    if (
+      replayed ||
+      this.uncertainExecution === executionId ||
+      !isRecord(update) ||
+      typeof update.toolCallId !== 'string' ||
+      systemEvent(update.toolCallId, update)
+    )
+      return []
+    this.uncertainExecution = executionId
+    return [{ type: 'tool_gap', executionId }]
+  }
+
   private tool(update: Record<string, unknown>): DriverEvent[] {
     const toolCallId = text(update.toolCallId)
     if (!toolCallId) return []
-    const before = this.tools.get(toolCallId)
-    // 已知工具调用的进度更新不打断正在说的话
-    const events = before && update.sessionUpdate === 'tool_call_update' ? [] : this.endMessage()
-    const state = merge(before, update)
-    const { kind, title, status } = state
-    // 结束了就不会再为它要审批，适配器自己这时也只留这几样。改动里是整个文件，不能留到回合结束
-    const finished = status === 'completed' || status === 'failed'
-    this.tools.set(toolCallId, finished ? { kind, title, status } : state)
-    return [...events, { type: 'activity', toolCallId, toolKind: kind, title, status }]
+    const { events, approval, uncertain } = this.tracker.observe(this.scope, update)
+    if (approval === 'keep') this.tools.set(toolCallId, merge(this.tools.get(toolCallId), update))
+    if (approval === 'keep' && !events.length) this.progress?.(update)
+    if (approval === 'drop') this.tools.delete(toolCallId)
+    if (uncertain) return [...events, ...this.toolGap(update)]
+    return events.some((e) => e.first) ? [...this.endMessage(), ...events] : events
   }
 }

@@ -35,8 +35,10 @@ async function sameMachine(s: Stack, before: number) {
   await s.api.until(s.machineId, 'online')
   const greetings = s.link.passed('edge', 'hello').slice(before)
   expect(greetings.length).toBeGreaterThan(0)
+  expect(JSON.stringify(greetings).includes(s.config.credential)).toBe(false)
+  expect(greetings.some((h) => 'credential' in h)).toBe(false)
   expect(
-    greetings.every((h) => h.machineId === s.machineId && h.credential === s.config.credential),
+    greetings.every((h) => h.machineId === s.machineId && h.matches(s.config.credential)),
   ).toBe(true)
   expect(s.homes.size).toBe(1)
   expect(s.edge.home === s.config.home).toBe(true)
@@ -48,30 +50,28 @@ for (const state of ['回合 A 仍在运行', '回合 A 已经结束', '回合 B
   const running = state === '回合 A 仍在运行'
   const approval = state === '回合 B 正等审批'
   const warnings = running ? [] : [gap]
-  if (approval)
-    warnings.push(
-      'a turn that the server did not know has been added: undefined',
-      'a record is skipped: the session has no such approval',
-    )
   scene('恢复备份时' + state + '，取消一次后能继续会话', { scenario, warnings }, async (s) => {
     const { api } = s
     const { id } = await s.newSession()
     expect((await api.finished(id, await api.prompt(id, '留下历史'))).reason).toBe('completed')
     const a = await api.prompt(id, '开始第一件事')
     await api.settled(a.commandId)
-    await api.pushed(
-      'live',
-      (p) =>
-        p.turnId === a.turnId &&
-        p.event.kind === 'activity' &&
-        p.event.toolCallId === 'check' &&
-        p.event.status === 'completed',
-    )
+    await vi.waitFor(async () => {
+      const page = await api.history(id)
+      expect(
+        page.records.find((row) => row.kind === 'segment' && row.turnId === a.turnId)?.body,
+      ).toMatchObject({ calls: 1, succeeded: 1 })
+    }, patient)
     await api.recorded(id, 'agent_message', a.turnId)
     expect((await api.session(id)).currentTurn).toMatchObject({ id: a.turnId, status: 'running' })
     const history = await api.records(id)
     const count = await s.sql<number>('SELECT count(*) FROM record')
-    expect(count).toEqual([history.length])
+    const visible = await s.sql<number>(
+      "SELECT count(*) FROM record WHERE kind IN ('user_message','agent_message','notice','approval_requested','turn_end')",
+    )
+    expect(visible).toEqual([history.length])
+    expect(count[0]).toBeGreaterThan(history.length)
+    const beforeRecords = (await api.history(id)).records
     const saved = await acknowledged(s, id)
     const restore = await s.backup()
 
@@ -97,6 +97,7 @@ for (const state of ['回合 A 仍在运行', '回合 A 已经结束', '回合 B
     await restore()
     await sameMachine(s, before)
     expect(await api.records(id)).toEqual(history)
+    expect((await api.history(id)).records).toEqual(beforeRecords)
     expect(await s.sql('SELECT count(*) FROM record')).toEqual(count)
     expect(await seq(s)).toBe(saved)
     expect((await api.session(id)).currentTurn).toMatchObject({ id: a.turnId, status: 'running' })
@@ -150,10 +151,18 @@ for (const state of ['回合 A 仍在运行', '回合 A 已经结束', '回合 B
     if (!running)
       expect(s.written().includes('there is a gap in the numbers of the records')).toBe(true)
     const all = await page.records(id)
+    if (!running) {
+      expect(s.link.passed('edge', 'records')[sent]?.confirmedSeq).toBe(latest)
+      const lost = all.filter((r) => r.kind === 'notice' && r.body.code === 'storage_error')
+      expect(lost.map((r) => r.turnId)).toEqual([b?.turnId ?? c.turnId])
+    }
+
     if (page !== api) page.close()
     expect(all.slice(0, history.length)).toEqual(history)
     expect(all.filter((r) => r.turnId === c.turnId).map((r) => r.kind)).toEqual([
       'user_message',
+      // 新回合先上报跟踪起点，中心这时就能发现缺口。
+      ...(!running && !approval ? ['notice'] : []),
       'agent_message',
       'turn_end',
     ])

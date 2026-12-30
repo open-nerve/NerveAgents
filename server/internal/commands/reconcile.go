@@ -28,7 +28,9 @@ const maxPending = 1000
 // For one machine, HandleResult, HandleState, Connected and Disconnected must be
 // called one after the other, as the gateway does.
 func (s *Service) HandleResult(ctx context.Context, machineID string, m *protocol.CommandResult) error {
-	return s.settle(ctx, machineID, protocol.SeenCommand{CommandID: m.CommandID, OK: m.OK, Result: m.Result, Error: m.Error})
+	return s.settle(ctx, machineID, protocol.SeenCommand{
+		CommandID: m.CommandID, OK: m.OK, Result: m.Result, Error: m.Error, PromptBinding: m.PromptBinding,
+	})
 }
 
 func (s *Service) settle(ctx context.Context, machineID string, r protocol.SeenCommand) error {

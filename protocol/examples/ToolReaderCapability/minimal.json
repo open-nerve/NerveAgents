@@ -1,0 +1,8 @@
+{
+  "driver": "codex",
+  "version": "0.179.0",
+  "format": 1,
+  "itemType": "commandExecution",
+  "runtime": "input_output",
+  "history": "input_output"
+}

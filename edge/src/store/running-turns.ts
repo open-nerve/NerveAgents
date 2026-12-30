@@ -2,8 +2,10 @@
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import type { AgentKind, ChosenOptions } from '@nerveagents/protocol'
+import { EdgeError } from '../errors.js'
 import {
   checkId,
+  isId,
   guard,
   invalidData,
   keyedQueue,
@@ -16,7 +18,18 @@ import {
 const FORMAT_VERSION = 1
 const WHAT = 'running turn file'
 
+export type Tracking = {
+  commandId: string
+  executionId: string
+  delivery: 'prepared' | 'attempting' | 'delivered'
+  /** 未指定表示确知全新会话，null 表示未能核实旧边界。 */
+  before?: string | null
+}
+
 export interface TurnMark {
+  tracking?: Tracking
+  /** 首版导入的回合没有送达阶段，也不能补录工具。 */
+  legacy?: true
   turnId: string
   agent: AgentKind
   cwd: string
@@ -44,11 +57,21 @@ export type RunningTurn = TurnMark & {
 
 export interface RunningTurns {
   mark(sessionId: string, turn: TurnMark): Promise<void>
+  advance(sessionId: string, turnId: string, delivery: 'attempting' | 'delivered'): Promise<void>
   /** 这个和下面两个：会话没有标记时什么也不做。`text` 是要写进记录的文字，编号已经有了就不改 */
   addNativeId(sessionId: string, nativeId: string, text: string): Promise<void>
   addApproval(sessionId: string, approvalId: string): Promise<void>
   resolveApproval(sessionId: string, approvalId: string): Promise<void>
   clear(sessionId: string, turnId?: string): Promise<void>
+  /** 只给出本回合核对详情所需的身份，不复制其他会话、消息进度和审批。 */
+  binding(
+    sessionId: string,
+    turnId: string,
+  ):
+    | (Pick<RunningTurn, 'agent' | 'cwd' | 'nativeSessionId'> & {
+        tracking?: Pick<Tracking, 'executionId' | 'delivery'>
+      })
+    | undefined
   all(): RunningTurn[]
   readonly damaged: string[]
 }
@@ -74,12 +97,51 @@ const isMessages = (value: unknown) =>
     return isString(nativeId) && isCount(length) && isHash(hash)
   })
 
-function parseTurn(sessionId: string, value: unknown): RunningTurn | undefined {
+const conflict = () => new EdgeError('storage_error', 'the previous turn has not been settled')
+const beforeId = /^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,127}$/
+function validTracking(value: unknown): value is Tracking {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const { commandId, executionId, delivery, before } = value as Tracking
+  return (
+    isId(commandId) &&
+    isId(executionId) &&
+    ['prepared', 'attempting', 'delivered'].includes(delivery) &&
+    (before === undefined ||
+      before === null ||
+      (typeof before === 'string' && beforeId.test(before))) &&
+    Object.keys(value).every((k) => ['commandId', 'executionId', 'delivery', 'before'].includes(k))
+  )
+}
+
+export function parseTurn(sessionId: string, value: unknown): RunningTurn | undefined {
   const file = (value ?? {}) as Record<string, unknown>
   const { version, turnId, agent, cwd, nativeSessionId, options, lastSeq, promptHash } = file
-  const { nativeIds, pendingApprovals } = file
+  const { nativeIds, pendingApprovals, tracking } = file
+  if (
+    tracking !== undefined &&
+    (!validTracking(tracking) ||
+      file.legacy !== undefined ||
+      !isId(turnId) ||
+      !Object.keys(file).every((k) =>
+        [
+          'version',
+          'tracking',
+          'turnId',
+          'agent',
+          'cwd',
+          'nativeSessionId',
+          'options',
+          'lastSeq',
+          'promptHash',
+          'nativeIds',
+          'pendingApprovals',
+        ].includes(k),
+      ))
+  )
+    return
   const valid =
     version === FORMAT_VERSION &&
+    (file.legacy === undefined || file.legacy === true) &&
     [turnId, cwd, nativeSessionId].every(isString) &&
     agent === 'codex' &&
     isOptions(options) &&
@@ -89,11 +151,20 @@ function parseTurn(sessionId: string, value: unknown): RunningTurn | undefined {
     isStrings(pendingApprovals)
   if (!valid) return undefined
   const turn = { turnId, agent, cwd, nativeSessionId, options, lastSeq, promptHash }
-  return { sessionId, ...turn, nativeIds, pendingApprovals } as RunningTurn
+  return {
+    sessionId,
+    ...turn,
+    nativeIds,
+    pendingApprovals,
+    ...(tracking && { tracking }),
+    ...(file.legacy === true && { legacy: true }),
+  } as RunningTurn
 }
 
 export async function openRunningTurns(dir: string): Promise<RunningTurns> {
-  const { entries, damaged } = await guard(WHAT, () => openJsonDir(dir, parseTurn))
+  const { entries, damaged } = await guard(WHAT, () => openJsonDir(dir, parseTurn, 'block'))
+  // 即使报错，也可能已经完成改名，只差目录同步。仅可按原回合清理。
+  const unsynced = new Map<string, string>()
   const queue = keyedQueue()
   const pathOf = (sessionId: string) => join(dir, `${sessionId}.json`)
 
@@ -128,9 +199,36 @@ export async function openRunningTurns(dir: string): Promise<RunningTurns> {
     async mark(sessionId, turn) {
       checkId(sessionId)
       const copy = JSON.parse(toJson(WHAT, turn)) as TurnMark
-      return queue(sessionId, () =>
-        save({ ...copy, sessionId, nativeIds: [], pendingApprovals: [] }),
-      )
+      return queue(sessionId, async () => {
+        const old = entries.get(sessionId)
+        if (
+          old?.tracking ||
+          old?.legacy ||
+          (old && copy.tracking) ||
+          damaged.includes(sessionId) ||
+          unsynced.has(sessionId)
+        )
+          throw conflict()
+        if (copy.tracking && copy.tracking.delivery !== 'prepared') throw invalidData(WHAT)
+        try {
+          await save({ ...copy, sessionId, nativeIds: [], pendingApprovals: [] })
+        } catch (error) {
+          if (copy.tracking && error instanceof EdgeError && error.code === 'storage_error')
+            unsynced.set(sessionId, copy.turnId)
+          throw error
+        }
+      })
+    },
+    async advance(sessionId, turnId, delivery) {
+      checkId(sessionId)
+      return queue(sessionId, async () => {
+        const turn = entries.get(sessionId)
+        if (!turn?.tracking || turn.turnId !== turnId) throw conflict()
+        if (delivery === turn.tracking.delivery) return
+        const expected = delivery === 'attempting' ? 'prepared' : 'attempting'
+        if (turn.tracking.delivery !== expected) throw conflict()
+        await save({ ...turn, tracking: { ...turn.tracking, delivery } })
+      })
     },
 
     addNativeId: (sessionId, nativeId, text) =>
@@ -152,12 +250,31 @@ export async function openRunningTurns(dir: string): Promise<RunningTurns> {
       checkId(sessionId)
       return queue(sessionId, async () => {
         // 恢复时没写进磁盘的结果，现在才写好。下一回合可能已经开始
-        if (turnId !== undefined && entries.get(sessionId)?.turnId !== turnId) return
+        if (
+          turnId !== undefined &&
+          (unsynced.get(sessionId) ?? entries.get(sessionId)?.turnId) !== turnId
+        )
+          return
         await guard(WHAT, () => removeFile(pathOf(sessionId)))
+        unsynced.delete(sessionId)
         entries.delete(sessionId)
       })
     },
 
+    binding(sessionId, turnId) {
+      if (unsynced.has(sessionId) || damaged.includes(sessionId)) throw conflict()
+      const current = entries.get(sessionId)
+      if (!current || current.turnId !== turnId) return
+      const { agent, cwd, nativeSessionId, tracking } = current
+      return {
+        agent,
+        cwd,
+        nativeSessionId,
+        ...(tracking && {
+          tracking: { executionId: tracking.executionId, delivery: tracking.delivery },
+        }),
+      }
+    },
     all: () => structuredClone([...entries.values()]),
   }
 }

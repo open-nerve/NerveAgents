@@ -16,7 +16,8 @@ describe('nerveagents-edge', () => {
   it('prints the version', async () => {
     const c = capture()
     expect(await runCli(['--version'], c.io)).toBe(0)
-    expect(c.out.join('')).toBe(`${pkg.version} (protocol 1)\n`)
+    expect(pkg.version).toBe('0.1.1')
+    expect(c.out.join('')).toBe(`${pkg.version} (protocol 2)\n`)
     expect(c.err).toEqual([])
   })
 
@@ -44,6 +45,8 @@ it('lists every management command on --help and never runs it', async () => {
     'run',
     'logs',
     'upgrade',
+    'run --confirm-upgrade',
+    'upgrade --manual --yes',
     'status',
     'uninstall',
   ]) {
@@ -56,6 +59,10 @@ it.each([
   ['--version', 'more'],
   ['--help', 'extra'],
   ['run', 'invalid'],
+  ['run', '--confirm-upgrade', '--confirm-upgrade'],
+  ['upgrade', '--manual'],
+  ['upgrade', '--manual', '--yes', '--yes'],
+  ['upgrade', '--manual', '--other'],
   ['status', '--more'],
   ['logs', '--more'],
   ['uninstall', '--all'],

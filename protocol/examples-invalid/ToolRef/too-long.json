@@ -1,0 +1,13 @@
+{
+  "expect": {
+    "keyword": "pattern",
+    "path": "/scopeId"
+  },
+  "value": {
+    "driver": "codex",
+    "format": 1,
+    "bindingVersion": 1,
+    "state": "pending",
+    "scopeId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

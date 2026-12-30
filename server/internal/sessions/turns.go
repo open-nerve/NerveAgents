@@ -25,8 +25,13 @@ type turn struct {
 	dbgen.Turn
 	// Whether it has its turn_end. Without one it can have ended all the same, see
 	// addTurn.
-	hasEnd  bool
-	changed bool
+	segment       int64
+	coverage      bool
+	checkedThread bool
+	thread        *string
+	unstarted     bool
+	hasEnd        bool
+	changed       bool
 }
 
 // skipped is why a record is not stored, although the database works: it does not
@@ -125,6 +130,12 @@ func (c *change) addRecord(ctx context.Context, t *turn, r dbgen.CreateRecordPar
 		return 0, fmt.Errorf("store a record: %w", err)
 	}
 	c.records = append(c.records, id)
+	if r.Kind == "agent_message" || r.Kind == kindTurnEnd {
+		t.coverage = true
+		if err := c.closeSegment(ctx, t, id); err != nil {
+			return 0, err
+		}
+	}
 	return id, nil
 }
 
@@ -134,17 +145,27 @@ func (c *change) written(kind string, body any) (dbgen.CreateRecordParams, error
 	return dbgen.CreateRecordParams{Kind: kind, Body: encoded, At: c.now}, err
 }
 
-func (c *change) requestApproval(ctx context.Context, t *turn, r dbgen.CreateRecordParams) error {
+func (c *change) requestApproval(ctx context.Context, t *turn, r dbgen.CreateRecordParams, callKey *string) error {
 	var body protocol.ApprovalRequestedBody
 	if err := json.Unmarshal(r.Body, &body); err != nil {
 		return skipped("its body cannot be read")
 	}
-	_, err := c.approval(ctx, body.ApprovalID)
+	// The delivery id and call key belong to the envelope. Only the
+	// independently validated approval is part of the timeline body.
+	var err error
+	r.Body, err = protocol.Marshal(body)
+	if err != nil {
+		return err
+	}
+	existing, err := c.approval(ctx, body.ApprovalID)
 	if err == nil {
-		return skipped("the session has this approval already")
+		return c.sameRequest(ctx, existing, t.ID, body, callKey)
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return err
+	}
+	if t.ToolMode == "enabled" && t.hasEnd {
+		return skipped("approval after turn end")
 	}
 	id, err := c.addRecord(ctx, t, r)
 	if err != nil {
@@ -152,34 +173,55 @@ func (c *change) requestApproval(ctx context.Context, t *turn, r dbgen.CreateRec
 	}
 	params := dbgen.CreateApprovalParams{
 		RecordID: id, SessionID: c.sessionID, TurnID: t.ID, ApprovalID: body.ApprovalID,
-		Status: string(protocol.ApprovalStateStatusPending),
+		Status: string(protocol.ApprovalStateStatusPending), PendingCallKey: callKey,
 	}
 	if t.EndedAt != nil {
 		params.Status, params.ResolvedAt = string(protocol.ApprovalStateStatusExpired), &c.now
 	}
+	if t.ToolMode == "enabled" {
+		segment, err := c.segment(ctx, t, id)
+		if err != nil {
+			return err
+		}
+		params.SegmentID = &segment
+		delta := c.segmentCounts(segment)
+		delta.Approvals++
+		if params.Status == "pending" {
+			delta.Awaiting++
+		} else {
+			delta.Expired++
+		}
+	}
 	if err := c.tx.CreateApproval(ctx, params); err != nil {
 		return fmt.Errorf("store an approval: %w", err)
+	}
+	c.changed.Cards = append(c.changed.Cards, id)
+	if callKey != nil && t.ToolMode == "enabled" {
+		if err := c.linkReserved(ctx, t, *callKey); err != nil {
+			return err
+		}
 	}
 	return c.setStatus(ctx, t, protocol.TurnStatusAwaitingApproval)
 }
 
 // occupyApproval has the command give the answer to an approval. If it is not
 // pending, or another command is answering it, the error is approval_not_pending.
-// The pages see no change until the machine says that the answer has been given; if
-// the command fails, answerEnded releases the approval.
+// Only the new timeline sees the claim itself. Both views wait for the
+// actual decision. A failed command releases only its own claim.
 func (c *change) occupyApproval(ctx context.Context, approvalID, commandID string) error {
-	occupied, err := c.tx.OccupyApproval(ctx, dbgen.OccupyApprovalParams{SessionID: c.sessionID, ApprovalID: approvalID, CommandID: commandID})
+	id, err := c.tx.OccupyApproval(ctx, dbgen.OccupyApprovalParams{SessionID: c.sessionID, ApprovalID: approvalID, CommandID: commandID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return apierr.New(protocol.ErrorCodeApprovalNotPending, "the approval is not pending")
+	}
 	if err != nil {
 		return fmt.Errorf("occupy an approval: %w", err)
 	}
-	if occupied == 0 {
-		return apierr.New(protocol.ErrorCodeApprovalNotPending, "the approval is not pending")
-	}
+	c.changed.Cards = append(c.changed.Cards, id)
 	return nil
 }
 
 // resolveApproval keeps the record only to know it again when it comes twice.
-func (c *change) resolveApproval(ctx context.Context, t *turn, r dbgen.CreateRecordParams) error {
+func (c *change) resolveApproval(ctx context.Context, t *turn, r dbgen.CreateRecordParams, event *string, restored bool) error {
 	var body protocol.ApprovalResolvedBody
 	if err := json.Unmarshal(r.Body, &body); err != nil {
 		return skipped("its body cannot be read")
@@ -191,19 +233,63 @@ func (c *change) resolveApproval(ctx context.Context, t *turn, r dbgen.CreateRec
 	if err != nil {
 		return err
 	}
-	if approval.Status != string(protocol.ApprovalStateStatusPending) {
-		return skipped("the approval is not pending any more")
+	if approval.ApprovalID != body.ApprovalID {
+		return ErrRecordConflict
+	}
+	// A confirmed answer and a recovery expiry may arrive in either
+	// order. Neither changes the decision or contributes to counts twice.
+	pending := approval.Status == string(protocol.ApprovalStateStatusPending)
+	if !pending && (approval.Status == "expired" || body.Outcome == "expired" ||
+		(approval.OptionID != nil && body.OptionID != nil && *approval.OptionID == *body.OptionID)) {
+		return nil
+	}
+	if approval.SegmentID != nil {
+		if event == nil {
+			return ErrRecordConflict
+		}
+		if body.Outcome == "answered" {
+			// Check ownership before treating a different decision as a
+			// conflict. A released command can arrive after the next won.
+			current, err := c.answerIsCurrent(ctx, approval, *event, body.OptionID, restored)
+			if err != nil || !current {
+				return err
+			}
+		}
+	}
+	if !pending {
+		return ErrRecordConflict
+	}
+	// The envelope may identify another turn in this session. Use the
+	// original card's turn for the record, counters and status.
+	if t == nil || t.ID != approval.TurnID {
+		if t, err = c.turn(ctx, approval.TurnID); err != nil {
+			return err
+		}
+		if t == nil {
+			return ErrRecordConflict
+		}
 	}
 	if _, err := c.addRecord(ctx, t, r); err != nil {
 		return err
 	}
-	err = c.tx.ResolveApproval(ctx, dbgen.ResolveApprovalParams{
+	n, err := c.tx.ResolveApproval(ctx, dbgen.ResolveApprovalParams{
+		Expected: approval.AnswerCommandID,
 		RecordID: approval.RecordID, Status: string(body.Outcome), OptionID: body.OptionID, Now: c.now,
 	})
 	if err != nil {
 		return fmt.Errorf("resolve an approval: %w", err)
 	}
+	if n != 1 {
+		return ErrRecordConflict
+	}
 	c.approvals = append(c.approvals, approval.RecordID)
+	c.changed.Cards = append(c.changed.Cards, approval.RecordID)
+	t.coverage = true
+	if approval.SegmentID != nil {
+		if err := c.countAnswer(ctx, approval, body); err != nil {
+			return err
+		}
+	}
 
 	left, err := c.tx.HasPendingApprovals(ctx, approval.TurnID)
 	if err != nil {
@@ -212,11 +298,7 @@ func (c *change) resolveApproval(ctx context.Context, t *turn, r dbgen.CreateRec
 	if left {
 		return nil
 	}
-	waiting, err := c.turn(ctx, approval.TurnID) // the approval knows better than the record
-	if err != nil {
-		return err
-	}
-	return c.setStatus(ctx, waiting, protocol.TurnStatusRunning)
+	return c.setStatus(ctx, t, protocol.TurnStatusRunning)
 }
 
 // approval returns pgx.ErrNoRows as it is.
@@ -267,6 +349,17 @@ func (c *change) endTurn(ctx context.Context, t *turn, end dbgen.CreateRecordPar
 	if end.Body, err = protocol.Marshal(fields); err != nil {
 		return err
 	}
+	if t.ToolMode == "pending" && !t.unstarted {
+		waiting, err := c.tx.WaitingForPrompt(ctx, dbgen.WaitingForPromptParams{SessionID: c.sessionID, TurnID: t.ID})
+		if err != nil {
+			return fmt.Errorf("check for pending prompt evidence: %w", err)
+		}
+		if !waiting {
+			if err := c.markGap(ctx, t.ID); err != nil {
+				return err
+			}
+		}
+	}
 	if _, err := c.addRecord(ctx, t, end); err != nil {
 		return err
 	}
@@ -274,7 +367,18 @@ func (c *change) endTurn(ctx context.Context, t *turn, end dbgen.CreateRecordPar
 	if err != nil {
 		return fmt.Errorf("expire the approvals of a turn: %w", err)
 	}
-	c.approvals = append(c.approvals, expired...)
+	for _, a := range expired {
+		c.approvals = append(c.approvals, a.RecordID)
+		c.changed.Cards = append(c.changed.Cards, a.RecordID)
+		if a.SegmentID != nil {
+			delta := c.segmentCounts(*a.SegmentID)
+			delta.Awaiting--
+			delta.Expired++
+		}
+	}
+	if err := c.endCalls(ctx, t); err != nil {
+		return err
+	}
 	row, err := c.tx.EndTurn(ctx, dbgen.EndTurnParams{ID: t.ID, Status: reason, Now: c.now, Usage: usage})
 	if err != nil {
 		return fmt.Errorf("end a turn: %w", err)

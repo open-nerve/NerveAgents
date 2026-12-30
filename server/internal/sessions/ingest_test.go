@@ -161,14 +161,13 @@ func TestRecords_TextWithRareCharacters_IsShown(t *testing.T) {
 	const text, want = `"\u0000\ud800\u2028\u0001\ufffe\"\\<\ud83d\ude00"`, "\ufffd\u2028\u0001\ufffe\"\\<\U0001f600"
 	r := message(1, turn, "n1")
 	r.Body = json.RawMessage(`{"text":` + text + `}`)
-	r.NativeID = new(string)
-	require.NoError(t, json.Unmarshal([]byte(text), r.NativeID))
+	// 清理仅用于正文，身份字段不能经过有损清理。
 	s.report(r)
 	shown := last[protocol.RecordPush](s).Record
 	var body protocol.AgentMessageBody
 	require.NoError(t, json.Unmarshal(shown.Body, &body))
 	assert.Equal(t, want, body.Text)
-	assert.Equal(t, want, *shown.MessageID)
+	assert.Equal(t, "n1", *shown.MessageID)
 }
 
 func TestRecords_AfterTheEndOfTheTurn_AreStoredAndChangeNothing(t *testing.T) {
@@ -211,9 +210,6 @@ func TestRecords_Twice_AreStoredOnceAndConfirmedTwice(t *testing.T) {
 	assert.Empty(t, s.pushes(func() { s.report(batch...) }))
 	assert.Equal(t, stored, s.stored())
 	assert.Equal(t, row, s.turn(turn))
-	// What is stored counts, not whether it is the same.
-	assert.Empty(t, s.pushes(func() { s.report(message(3, turn, "other"), message(4, ids.New(), "another")) }))
-	assert.Equal(t, stored, s.stored())
 	for _, level := range []string{"WARN", "ERROR"} {
 		assert.NotContains(t, s.log.String(), level, "it is nothing unusual")
 	}
@@ -230,134 +226,89 @@ func TestRecords_OldAndNewTogether_OnlyTheNewAreStored(t *testing.T) {
 	assert.NotContains(t, s.log.String(), `"level":"WARN"`)
 }
 
-func TestRecords_NumbersAreMissing_AreStoredAndLogged(t *testing.T) {
-	for name, tt := range map[string]struct {
-		first, second []int
-		gaps          int
-	}{
-		"between two messages": {[]int{1, 2}, []int{7, 8}, 1},
-		"within a message":     {[]int{1}, []int{2, 5, 6}, 1},
-		"at the beginning":     {nil, []int{3}, 1},
-		"none":                 {[]int{1}, []int{2, 3}, 0},
-	} {
-		t.Run(name, func(t *testing.T) {
-			s := newSite(t, sessions.Options{})
-			turn := s.startTurn()
-			want := []string{}
-			for _, seqs := range [][]int{tt.first, tt.second} {
-				batch := []protocol.DurableRecord{}
-				for _, seq := range seqs {
-					batch = append(batch, notice(seq, turn))
-					want = append(want, fmt.Sprintf("%d notice adapter_exited", seq))
-				}
-				if len(batch) > 0 {
-					s.report(batch...)
-				}
-			}
-			assert.Equal(t, want, s.stored())
-			assert.Equal(t, tt.gaps, strings.Count(s.log.String(), `"level":"WARN"`), s.log)
-		})
+func TestRecords_VerifiedPrefixIsOneVisibleGap(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	s.report(message(1, turn, "first"))
+	prefix := 1 << 40
+	batch := &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix, Records: []protocol.DurableRecord{notice(prefix+1, turn)}}
+	for range 2 {
+		answer, err := s.sessions.Records(t.Context(), s.machine.id, batch)
+		require.NoError(t, err)
+		assert.Equal(t, prefix+1, answer.(*protocol.RecordsAck).AckedSeq)
+	}
+	assert.Equal(t, 1, strings.Count(s.log.String(), "there is a gap"))
+	assert.Equal(t, prefix+1, s.lastSeq())
+	assert.True(t, s.turn(turn).ToolIncomplete)
+	assert.Equal(t, 2, s.Number("SELECT count(*) FROM record_receipt"))
+	assert.Equal(t, 1, s.Number("SELECT count(*) FROM record WHERE kind='notice' AND seq IS NULL"))
+	s.report(message(1, turn, "first"), notice(prefix+2, turn))
+	assert.Equal(t, prefix+2, s.lastSeq())
+	_, err := s.records(s.machine.id, s.session, notice(2, turn))
+	assert.ErrorIs(t, err, sessions.ErrRecordConflict, "a restored gap is not a receipt")
+}
+
+func TestRecords_ConfirmedPrefixCannotCoverConflict(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	s.report(notice(1, turn), notice(2, turn))
+	s.Execute("UPDATE session SET last_seq=1")
+	for _, prefix := range []int{0, 1, 2, 3, 4} {
+		answer, err := s.sessions.Records(t.Context(), s.machine.id, &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix, Records: []protocol.DurableRecord{notice(4, turn)}})
+		assert.Nil(t, answer)
+		assert.ErrorIs(t, err, sessions.ErrRecordConflict)
+		assert.Equal(t, 1, s.lastSeq())
+		assert.False(t, s.turn(turn).ToolIncomplete)
 	}
 }
 
-// The line about a gap is the only sign of lost records, so it must mean that.
-func TestRecords_ThatAreNotStored_LeaveNoGap(t *testing.T) {
-	gaps := func(s *site) int { return strings.Count(s.log.String(), "there is a gap") }
-	for name, tt := range map[string]struct {
-		refused int // the seq that the database refuses
-		batch   func(turn string) []protocol.DurableRecord
-	}{
-		"skipped in the middle": {0, func(turn string) []protocol.DurableRecord {
-			return []protocol.DurableRecord{message(1, turn, "n1"), message(2, turn, "n1"), message(3, turn, "n3")}
-		}},
-		"skipped at the end": {0, func(turn string) []protocol.DurableRecord {
-			return []protocol.DurableRecord{message(1, turn, "n1"), message(2, turn, "n2"), message(3, turn, "n1")}
-		}},
-		"refused in the middle": {2, func(turn string) []protocol.DurableRecord {
-			return []protocol.DurableRecord{notice(1, turn), notice(2, turn), notice(3, turn)}
-		}},
-		"refused at the end": {3, func(turn string) []protocol.DurableRecord {
-			return []protocol.DurableRecord{notice(1, turn), notice(2, turn), notice(3, turn)}
-		}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			s := newSite(t, sessions.Options{})
-			turn := s.startTurn()
-			s.refuse("record", fmt.Sprintf(`NEW.seq = %d`, tt.refused))
-			batch := tt.batch(turn)
-			s.report(batch...)
-			s.heal("record")
-			assert.Len(t, s.stored(), 2)
-			assert.Equal(t, 3, s.lastSeq())
-			s.report(notice(4, turn), notice(5, turn))
-			assert.Zero(t, gaps(s), s.log)
-
-			s.report(batch...) // again, as the confirmation was lost
-			assert.Equal(t, 5, s.lastSeq(), "it never goes down")
-			s.report(batch[0], notice(6, turn)) // an old one does not make the new one a gap
-			assert.Zero(t, gaps(s), s.log)
-
-			s.report(notice(9, turn))
-			assert.Equal(t, 1, gaps(s), s.log)
-			assert.Contains(t, s.log.String(), `"last":6,"next":9`)
-		})
-	}
-	t.Run("lost before the one that is refused", func(t *testing.T) {
-		s := newSite(t, sessions.Options{})
-		turn := s.startTurn()
-		s.report(notice(1, turn))
-		s.refuse("record", `NEW.seq = 4`)
-		s.report(notice(4, turn), notice(5, turn))
-		assert.Equal(t, 1, gaps(s), s.log)
-		assert.Contains(t, s.log.String(), `"last":1,"next":4`)
-	})
+func TestRecords_OrphanCorrectionDoesNotStartTurn(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := ids.New()
+	link := identified(record(1, turn, "approval_link", protocol.ApprovalLinkBody{ApprovalID: "a", CallKey: "k"}), "link")
+	_, err := s.records(s.machine.id, s.session, link)
+	require.ErrorIs(t, err, sessions.ErrRecordConflict)
+	assert.Zero(t, s.Number("SELECT count(*) FROM turn"))
+	prefix := 3
+	link.Seq = 4
+	answer, err := s.sessions.Records(t.Context(), s.machine.id, &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix, Records: []protocol.DurableRecord{link}})
+	require.NoError(t, err)
+	require.Equal(t, []protocol.RecordRejection{{Seq: 4, Reason: "invalid_record"}}, answer.(*protocol.RecordsAck).Rejected)
+	assert.Equal(t, "interrupted", s.turn(turn).Status)
+	assert.True(t, s.turn(turn).ToolIncomplete)
+	assert.Equal(t, []string{"- notice storage_error"}, s.stored())
 }
 
-// What cannot be right is left out, and confirmed all the same: the machine would
-// report it for ever.
-func TestRecords_ThatConflict_AreSkippedAndConfirmed(t *testing.T) {
+func TestRecords_WrongOwnerOrChangedNativeObjectStopsAck(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	other := s.addSession(s.machine.id)
 	elsewhere := ids.New()
 	s.Execute(`INSERT INTO turn (id, session_id, number, status, started_at) VALUES ($1, $2, 1, 'running', now())`, elsewhere, other)
 	turn := s.startTurn()
-	s.report(message(1, turn, "n1"), requested(2, turn, "a1"), answered(3, turn, "a1", "yes"), requested(4, turn, "a2"))
+	s.report(message(1, turn, "m"), requested(2, turn, "a"))
+	changed := message(3, turn, "m")
+	changed.Body = json.RawMessage(`{"text":"different"}`)
+	altered := requested(3, turn, "a")
+	altered.Body = json.RawMessage(strings.Replace(string(altered.Body), "allow_once", "reject_once", 1))
+	for _, r := range []protocol.DurableRecord{message(3, elsewhere, "m"), ended(3, elsewhere, "completed"), message(3, "invalid", "m"), changed, altered} {
+		_, err := s.records(s.machine.id, s.session, r)
+		assert.ErrorIs(t, err, sessions.ErrRecordConflict)
+		assert.Equal(t, 2, s.lastSeq())
+	}
+	s.report(message(3, turn, "m"), requested(4, turn, "a"))
+	assert.Equal(t, 2, len(s.stored()))
+}
 
-	conflicts := map[string]protocol.DurableRecord{
-		"a message that is there":                message(5, turn, "n1"),
-		"an approval that is there":              requested(5, turn, "a2"),
-		"an approval that is unknown":            answered(5, turn, "a9", "yes"),
-		"an approval that is resolved":           expired(5, turn, "a1"),
-		"a turn of another session":              message(5, elsewhere, "n5"),
-		"the end of a turn of another session":   ended(5, elsewhere, "completed"),
-		"a turn with an id that nobody gave out": message(5, "secret\n"+strings.Repeat("x", 5000), "n5"),
-	}
-	before := s.stored()
-	for name, r := range conflicts {
-		t.Run(name, func(t *testing.T) {
-			logged := strings.Count(s.log.String(), "a record is skipped")
-			assert.Empty(t, s.pushes(func() { s.report(r) }))
-			assert.Equal(t, before, s.stored())
-			assert.Equal(t, logged+1, strings.Count(s.log.String(), "a record is skipped"))
-		})
-	}
-	assert.Equal(t, "answered", s.approval("a1").Status)
-	assert.Equal(t, "pending", s.approval("a2").Status)
-	assert.Equal(t, 2, s.Number(`SELECT count(*) FROM turn`))
-
-	// They do not keep the others of the same message from being stored.
-	batch := []protocol.DurableRecord{message(6, turn, "n6")}
-	for _, r := range conflicts {
-		r.Seq = 6 + len(batch)
-		batch = append(batch, r)
-	}
-	batch = append(batch, ended(20, turn, "completed"), ended(21, turn, "failed"), message(22, turn, "n7"))
-	s.report(batch...)
-	assert.Equal(t, append(before, "6 agent_message n6", "20 turn_end completed", "22 agent_message n7"), s.stored())
-	assert.Equal(t, "completed", s.turn(turn).Status)
-	assert.Empty(t, s.pushes(func() { s.report(ended(23, turn, "failed")) }), "one turn_end is all that a turn has")
-	assert.Equal(t, "running", s.turn(elsewhere).Status)
-	assert.NotContains(t, s.log.String(), "ERROR", "the database had nothing to refuse")
+func TestRecords_OneMiBTextBudgetIsTheEncodedString(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	a := identified(message(1, turn, "a"), "one")
+	b := identified(message(2, turn, "b"), "two")
+	text := strings.Repeat("x", (1<<20)-8) + "\u2028\u2029"
+	a.Body = json.RawMessage(`{"text":"` + text + `"}`)
+	b.Body = json.RawMessage(`{"text":"` + text + `x"}`)
+	s.rejected([]protocol.RecordRejection{{Seq: 2, Reason: "record_too_large"}}, a, b)
+	assert.Equal(t, []string{"1 agent_message a", "- notice storage_error"}, s.stored())
 }
 
 func TestRecords_OneThatTheDatabaseRefuses_CostsOnlyItself(t *testing.T) {
@@ -368,7 +319,6 @@ func TestRecords_OneThatTheDatabaseRefuses_CostsOnlyItself(t *testing.T) {
 		"a message":                    {"record", `NEW.seq = 2`, 2},
 		"the approval of a request":    {"approval", `NEW.approval_id = 'a1'`, 3},
 		"the turn that a request sets": {"turn", `NEW.status = 'awaiting_approval'`, 3},
-		"the end of the turn":          {"session", `NEW.updated_at > OLD.updated_at`, 5},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newSite(t, sessions.Options{})
@@ -377,12 +327,16 @@ func TestRecords_OneThatTheDatabaseRefuses_CostsOnlyItself(t *testing.T) {
 			s.refuse(tt.table, tt.condition)
 			batch := []protocol.DurableRecord{message(1, turn, "n1"), message(2, turn, "n2"), requested(3, turn, "a1"),
 				message(4, turn, "n4"), ended(5, turn, "completed")}
-			s.report(batch...)
+			reason := protocol.RecordRejectionReasonInvalidRecord
+			if tt.skipped == 3 {
+				reason = protocol.RecordRejectionReasonApprovalUnavailable
+			}
+			s.rejected([]protocol.RecordRejection{{Seq: tt.skipped, Reason: reason}}, batch...)
 			want := []string{"1 agent_message n1", "2 agent_message n2", "3 approval_requested a1", "4 agent_message n4", "5 turn_end completed"}
-			want = append(want[:tt.skipped-1], want[tt.skipped:]...)
+			want[tt.skipped-1] = "- notice storage_error"
 			assert.Equal(t, want, s.stored())
 
-			// Nothing is missing: what follows the one that is skipped is no gap.
+			// The missing item is visible and was not a sequence jump.
 			assert.Contains(t, s.log.String(), fmt.Sprintf(`"seq":%d,"kind":%q,"error":"`, tt.skipped, batch[tt.skipped-1].Kind))
 			assert.Contains(t, s.log.String(), "SQLSTATE 22000")
 			assert.NotContains(t, s.log.String(), "gap")
@@ -437,10 +391,10 @@ func TestRecords_TheDatabaseBreaksOffWhileTheyAreStoredOneByOne_EachIsStoredOnce
 		`IF NEW.seq = 2 THEN RAISE EXCEPTION 'refused' USING ERRCODE = '22000'; ELSE PERFORM pg_terminate_backend(pg_backend_pid()); END IF`)
 	_, err := s.records(s.machine.id, s.session, batch...)
 	require.Error(t, err)
-	assert.Equal(t, []string{"1 agent_message n1"}, s.stored())
+	assert.Equal(t, []string{"1 agent_message n1", "- notice storage_error"}, s.stored())
 	s.heal("record")
-	s.report(batch...)
-	assert.Equal(t, []string{"1 agent_message n1", "2 agent_message n2", "3 agent_message n3", "4 agent_message n4"}, s.stored())
+	s.rejected([]protocol.RecordRejection{{Seq: 2, Reason: "invalid_record"}}, batch...)
+	assert.Equal(t, []string{"1 agent_message n1", "- notice storage_error", "3 agent_message n3", "4 agent_message n4"}, s.stored())
 }
 
 func TestRecords_OfATurnThatIsUnknown_AddThatTurn(t *testing.T) {
@@ -542,7 +496,7 @@ func TestRecords_TimeThatDoesNotExist_IsReplacedByTheOneOfTheServer(t *testing.T
 		assert.Equal(t, protocol.FormatTime(s.clock()), last[protocol.RecordPush](s).Record.At, at)
 	}
 	for i, at := range []string{"0000-01-01T00:00:00.000Z", "9999-12-31T23:59:59.999Z", "2028-02-29T00:00:00.001Z"} {
-		r := notice(i+10, turn)
+		r := notice(i+5, turn)
 		r.At = at
 		s.report(r)
 		assert.Equal(t, at, last[protocol.RecordPush](s).Record.At)
@@ -600,7 +554,7 @@ func TestRecords_TheLimitIsReached_IsNotConfirmed(t *testing.T) {
 type deadlines struct{ of []time.Time }
 
 func (d *deadlines) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
-	if strings.Contains(q.SQL, "INSERT INTO record") {
+	if strings.Contains(q.SQL, "INSERT INTO record (") {
 		deadline, _ := ctx.Deadline()
 		d.of = append(d.of, deadline)
 	}
@@ -621,10 +575,10 @@ func TestRecords_StoredOneByOne_EachHasTheFullLimit(t *testing.T) {
 	s := newSiteOn(t, pool, traced, sessions.Options{})
 	turn := s.startTurn()
 	s.refuse("record", `NEW.seq = 1`)
-	s.report(notice(1, turn), notice(2, turn), notice(3, turn), notice(4, turn))
-	require.Len(t, s.stored(), 3)
+	s.rejected([]protocol.RecordRejection{{Seq: 1, Reason: "invalid_record"}}, notice(1, turn), notice(2, turn), notice(3, turn), notice(4, turn))
+	require.Len(t, s.stored(), 4)
 
-	require.Len(t, seen.of, 5, "the first attempt ends at the first record, then each has its own")
+	require.Len(t, seen.of, 6, "the first attempt, one for each record, and a separate gap")
 	for i := 1; i < len(seen.of); i++ {
 		assert.True(t, seen.of[i].After(seen.of[i-1]), "the limit starts anew for each: %v", seen.of)
 	}
@@ -663,7 +617,7 @@ func TestSessions_OneConnectionToTheDatabase_IsEnough(t *testing.T) {
 	turn, prompt := s.prompt()
 	s.done(prompt, `{"nativeSessionId":"n"}`)
 	s.refuse("record", `NEW.seq = 2`)
-	s.report(message(1, turn, "n1"), message(2, turn, "n2"), requested(3, turn, "a1"))
+	s.rejected([]protocol.RecordRejection{{Seq: 2, Reason: "invalid_record"}}, message(1, turn, "n1"), message(2, turn, "n2"), requested(3, turn, "a1"))
 	s.fail(s.answer("a1", "yes"), because(protocol.ErrorCodeApprovalNotPending))
 	s.fail(s.cancel(turn), because(protocol.ErrorCodeNoTurnInProgress))
 	title := "a secret title"
@@ -718,4 +672,464 @@ func TestSessions_EverythingAtOnce_EndsEachTurnOnce(t *testing.T) {
 func (s *site) result(commandID string, detail protocol.ErrorDetail) error {
 	return s.commands.HandleResult(context.Background(), s.machine.id,
 		&protocol.CommandResult{Type: protocol.CommandResultTypeCommandResult, CommandID: commandID, Error: &detail})
+}
+
+func identified(r protocol.DurableRecord, id string) protocol.DurableRecord {
+	r.EventID = &id
+	return r
+}
+
+func (s *site) rejected(expected []protocol.RecordRejection, records ...protocol.DurableRecord) {
+	s.t.Helper()
+	answer, err := s.records(s.machine.id, s.session, records...)
+	require.NoError(s.t, err)
+	require.Equal(s.t, &protocol.RecordsAck{Type: "records_ack", SessionID: s.session, AckedSeq: records[len(records)-1].Seq, Rejected: expected}, answer)
+}
+
+func TestRecords_RejectionSurvivesReconnect(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	s.report(identified(message(1, turn, "m"), "e1"))
+	s.refuse("approval", "true")
+	batch := []protocol.DurableRecord{identified(requested(2, turn, "a"), "e2"), identified(notice(3, turn), "e3")}
+	expected := []protocol.RecordRejection{{Seq: 2, Reason: "approval_unavailable"}}
+	s.rejected(expected, batch...)
+	s.heal("approval")
+	s.reconnect()
+	assert.Empty(t, s.pushes(func() { s.rejected(expected, batch...) }))
+	assert.True(t, s.turn(turn).ToolIncomplete)
+	assert.Equal(t, []string{"1 agent_message m", "- notice storage_error", "3 notice adapter_exited"}, s.stored())
+	assert.Equal(t, 3, s.lastSeq())
+	assert.Equal(t, 3, s.Number("SELECT count(*) FROM record_receipt"))
+	assert.Zero(t, s.Number("SELECT count(*) FROM approval"))
+	broken := batch[0]
+	broken.Body = requested(2, turn, "different").Body
+	_, err := s.records(s.machine.id, s.session, broken)
+	assert.Error(t, err)
+	s.rejected(expected, batch...)
+}
+
+func TestRecords_ConflictStopsAck(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	good := identified(message(1, turn, "m"), "event")
+	s.report(good)
+	for field, change := range map[string]func(*protocol.DurableRecord){
+		"turn":                               func(r *protocol.DurableRecord) { r.TurnID = ids.New() },
+		"kind":                               func(r *protocol.DurableRecord) { *r = identified(notice(1, turn), "event") },
+		"event":                              func(r *protocol.DurableRecord) { *r = identified(*r, "different") },
+		"missing event":                      func(r *protocol.DurableRecord) { r.EventID = nil },
+		"native":                             func(r *protocol.DurableRecord) { *r = identified(message(1, turn, "different"), "event") },
+		"time":                               func(r *protocol.DurableRecord) { r.At = "2026-01-01T01:02:03.001Z" },
+		"text":                               func(r *protocol.DurableRecord) { r.Body = json.RawMessage(`{"text":"other"}`) },
+		"another sequence with reused event": func(r *protocol.DurableRecord) { r.Seq = 2; r.Body = json.RawMessage(`{"text":"other"}`) },
+	} {
+		t.Run(field, func(t *testing.T) {
+			r := good
+			change(&r)
+			_, err := s.records(s.machine.id, s.session, r, notice(r.Seq+1, turn))
+			assert.Error(t, err)
+			assert.Equal(t, 1, s.lastSeq())
+			assert.Equal(t, 1, s.Number("SELECT count(*) FROM record_receipt"))
+			assert.Equal(t, []string{"1 agent_message m"}, s.stored())
+		})
+	}
+	s.report(good)
+	again := good
+	again.Seq = 2
+	s.report(again, notice(3, turn))
+	s.report(again)
+	assert.Equal(t, []string{"1 agent_message m", "3 notice adapter_exited"}, s.stored())
+	assert.Equal(t, 3, s.Number("SELECT count(*) FROM record_receipt"))
+}
+
+func TestRecords_MigratedLegacyChecksStoredBody(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	card := requested(2, turn, "a")
+	s.report(message(1, turn, "m"), card)
+	s.Execute("DELETE FROM record_receipt")
+	for _, r := range []protocol.DurableRecord{requested(2, turn, "b"), identified(card, "event"), message(1, turn, "other")} {
+		_, err := s.records(s.machine.id, s.session, r)
+		assert.Error(t, err)
+	}
+	s.report(card)
+	assert.Equal(t, 1, s.Number("SELECT count(*) FROM record_receipt"))
+	s.Execute("UPDATE session SET last_seq=3")
+	_, err := s.records(s.machine.id, s.session, notice(3, turn))
+	assert.Error(t, err, "an unknown legacy outcome is not an acknowledgement")
+}
+
+func TestRecords_StopsOnNonIncreasingOrUnprovenGap(t *testing.T) {
+	for _, seqs := range [][]int{{1, 1}, {1, 3}, {3}, {1, 2, 1}, {2, 1}} {
+		s := newSite(t, sessions.Options{})
+		turn := s.startTurn()
+		var batch []protocol.DurableRecord
+		for _, seq := range seqs {
+			batch = append(batch, notice(seq, turn))
+		}
+		_, err := s.records(s.machine.id, s.session, batch...)
+		assert.Error(t, err)
+		assert.Zero(t, s.lastSeq())
+		assert.Empty(t, s.stored())
+	}
+}
+
+func TestRecords_RefusalOfCriticalRecordStopsTheBatch(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	s.refuse("record", `NEW.kind='turn_end'`)
+	_, err := s.records(s.machine.id, s.session, ended(1, turn, "completed"), notice(2, turn))
+	assert.Error(t, err)
+	assert.Zero(t, s.lastSeq())
+	assert.Empty(t, s.stored())
+	assert.False(t, s.turn(turn).ToolIncomplete)
+	s.heal("record")
+	s.report(ended(1, turn, "completed"))
+}
+
+func TestRecords_ReceiptWriteRefusedNeverBecomesRejection(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	s.refuse("record_receipt", "true")
+	_, err := s.records(s.machine.id, s.session, notice(1, turn))
+	assert.Error(t, err)
+	assert.Zero(t, s.lastSeq())
+	assert.Empty(t, s.stored())
+	s.heal("record_receipt")
+	s.report(notice(1, turn))
+}
+
+func TestRecords_ExpiredAfterAnsweredIsAlreadyHandled(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	s.report(requested(1, turn, "a"), answered(2, turn, "a", "yes"))
+	s.report(expired(3, turn, "a"))
+	assert.Equal(t, 2, len(s.stored()))
+	assert.False(t, s.turn(turn).ToolIncomplete)
+	assert.Equal(t, "answered", s.approval("a").Status)
+	assert.Equal(t, 3, s.lastSeq())
+}
+
+func TestRecords_UnknownResolutionHasNoPhantomActiveTurn(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := ids.New()
+	s.rejected([]protocol.RecordRejection{{Seq: 1, Reason: "invalid_record"}}, expired(1, id, "a"))
+	assert.Equal(t, "interrupted", s.turn(id).Status)
+	assert.NotNil(t, s.turn(id).EndedAt)
+}
+
+func TestRecords_OrphanScopeCannotBeRejected(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := ids.New()
+	prefix := 4
+	scope := identified(record(5, turn, "tool_scope", protocol.ToolScopeBody{ScopeID: "scope", ThreadID: "thread", TurnIDs: []protocol.ToolIdentifier{"native"}}), "event")
+	batch := &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix, Records: []protocol.DurableRecord{scope, notice(6, turn)}}
+	for range 2 {
+		answer, err := s.sessions.Records(t.Context(), s.machine.id, batch)
+		require.Nil(t, answer)
+		require.ErrorIs(t, err, sessions.ErrRecordConflict)
+		assert.Zero(t, s.lastSeq())
+		assert.Zero(t, s.Number("SELECT count(*) FROM record_receipt"))
+		require.Equal(t, []string{"- notice storage_error"}, s.stored())
+		assert.Equal(t, "interrupted", s.turn(turn).Status)
+	}
+}
+
+func TestRecords_ConstraintFailureCannotBecomeRejection(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	s.fault("record", "NEW.seq=1", `RAISE EXCEPTION 'invalid constraint' USING ERRCODE = '23514'`)
+	_, err := s.records(s.machine.id, s.session, notice(1, turn), notice(2, turn))
+	require.Error(t, err)
+	assert.Zero(t, s.lastSeq())
+	assert.Empty(t, s.stored())
+}
+
+func TestRecords_UpdatesWaitForTheOriginalTurn(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := ids.New()
+	body := protocol.ToolCallBody{CallKey: "call", Summary: protocol.ToolSummary{Action: "read_file", Status: "succeeded", Runtime: "unknown", History: "unknown"}}
+	for kind, b := range map[string]any{
+		"tool_update":   body,
+		"tool_scope":    protocol.ToolScopeBody{ScopeID: "scope", ThreadID: "thread", TurnIDs: []protocol.ToolIdentifier{"native"}},
+		"approval_link": protocol.ApprovalLinkBody{ApprovalID: "a", CallKey: "call"},
+	} {
+		_, err := s.records(s.machine.id, s.session, identified(record(1, turn, kind, b), "event"))
+		require.ErrorIs(t, err, sessions.ErrRecordConflict)
+		assert.Zero(t, s.Number("SELECT count(*) FROM turn"))
+		assert.Zero(t, s.lastSeq())
+	}
+}
+
+func TestRecords_ConflictsCheckOwnershipAndReceiptIdentity(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	r := identified(notice(1, turn), "first")
+	other := ids.New()
+	s.addMachine(other)
+	answer, err := s.records(other, s.session, r, r)
+	require.NoError(t, err)
+	require.IsType(t, &protocol.SessionGone{}, answer)
+	s.report(r)
+	s.Execute("UPDATE record_receipt SET event_id='another' WHERE seq=1")
+	_, err = s.records(s.machine.id, s.session, r)
+	assert.ErrorIs(t, err, sessions.ErrRecordConflict)
+	assert.Equal(t, 1, s.lastSeq())
+}
+func TestRecords_OneMiBApproval(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	card := identified(requested(1, turn, "q"), "event")
+	base := `{"approvalId":"q","toolKind":"execute","title":"title","detail":{"command":"cmd"},"options":[{"optionId":"yes","kind":"allow_once","label":"Yes"}]}`
+	raw := strings.Replace(base, "cmd", strings.Repeat("x", (1<<20)-len(base)-3)+"\u2028\u2029", 1)
+	require.Equal(t, 1<<20, len(raw))
+	card.Body = []byte(raw)
+	answer, err := s.records(s.machine.id, s.session, card)
+	require.NoError(t, err)
+	require.Empty(t, answer.(*protocol.RecordsAck).Rejected)
+}
+func TestRecords_GapAndLaterCorrection(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	link := identified(record(5, ids.New(), "approval_link", protocol.ApprovalLinkBody{ApprovalID: "a", CallKey: "k"}), "link")
+	prefix := 3
+	m := &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix, Records: []protocol.DurableRecord{notice(4, turn), link}}
+	answer, err := s.sessions.Records(t.Context(), s.machine.id, m)
+	require.NoError(t, err)
+	require.Len(t, answer.(*protocol.RecordsAck).Rejected, 1)
+}
+
+func TestRecords_VerifiedPrefixSurvivesDatabaseFallback(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	prefix := 3
+	s.refuse("record", "NEW.seq = 4")
+	link := func(seq int) protocol.DurableRecord {
+		return identified(record(seq, ids.New(), "approval_link", protocol.ApprovalLinkBody{ApprovalID: "a", CallKey: "k"}), ids.New())
+	}
+	batch := &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix, Records: []protocol.DurableRecord{notice(4, turn), link(5)}}
+	for range 2 {
+		answer, err := s.sessions.Records(t.Context(), s.machine.id, batch)
+		require.NoError(t, err)
+		require.Len(t, answer.(*protocol.RecordsAck).Rejected, 2)
+		require.Equal(t, 5, s.lastSeq())
+	}
+	s.heal("record")
+	s.rejected([]protocol.RecordRejection{{Seq: 6, Reason: "invalid_record"}}, link(6))
+	require.Equal(t, 1, strings.Count(s.log.String(), "there is a gap"))
+	require.Equal(t, 3, s.Number("SELECT count(*) FROM record WHERE kind='notice' AND seq IS NULL"))
+}
+
+func TestRecords_EscapedSeparatorIsNotASeparator(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	a := identified(message(1, turn, "m1"), "a")
+	text := strings.Repeat("x", (1<<20)-8) + `\\u2028`
+	a.Body = json.RawMessage(`{"text":"` + text + `"}`)
+	s.rejected([]protocol.RecordRejection{{Seq: 1, Reason: "record_too_large"}}, a)
+}
+
+func TestRecords_LateMissingScope(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	prev := s.startTurn()
+	turn := ids.New()
+	prefix := 4
+	scope := identified(record(6, turn, "tool_scope", protocol.ToolScopeBody{ScopeID: "scope", ThreadID: "thread", TurnIDs: []protocol.ToolIdentifier{"native"}}), "event")
+	batch := &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix, Records: []protocol.DurableRecord{notice(5, prev), scope}}
+	for range 2 {
+		answer, err := s.sessions.Records(t.Context(), s.machine.id, batch)
+		require.Nil(t, answer)
+		require.ErrorIs(t, err, sessions.ErrRecordConflict)
+		require.Zero(t, s.lastSeq())
+		require.Zero(t, s.Number("SELECT count(*) FROM record_receipt"))
+		require.Equal(t, []string{"- notice storage_error"}, s.stored())
+		require.Equal(t, "interrupted", s.turn(turn).Status)
+	}
+}
+
+func TestRecords_MissingOwnerInSameBatch(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := ids.New()
+	prefix := 4
+	link := identified(record(5, turn, "approval_link", protocol.ApprovalLinkBody{ApprovalID: "a", CallKey: "k"}), "link")
+	scope := identified(record(6, turn, "tool_scope", protocol.ToolScopeBody{ScopeID: "scope", ThreadID: "thread", TurnIDs: []protocol.ToolIdentifier{"native"}}), "event")
+	m := &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix, Records: []protocol.DurableRecord{link, scope}}
+	for range 2 {
+		answer, err := s.sessions.Records(t.Context(), s.machine.id, m)
+		require.Nil(t, answer)
+		require.ErrorIs(t, err, sessions.ErrRecordConflict)
+		require.Zero(t, s.lastSeq())
+		require.Zero(t, s.Number("SELECT count(*) FROM record_receipt"))
+		require.Equal(t, []string{"- notice storage_error"}, s.stored())
+		require.Equal(t, "interrupted", s.turn(turn).Status)
+	}
+}
+
+func TestToolHistory_MissingOwnerAndWrongScope(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := s.tracking()
+	for _, r := range []protocol.DurableRecord{update(2, id, "missing", "failed"), linked(2, id, "missing", "call"), bound(2, id, "call", "scope", "thread", "native", 1, "running")} {
+		_, err := s.records(s.machine.id, s.session, r)
+		assert.ErrorIs(t, err, sessions.ErrRecordConflict)
+	}
+	assert.Equal(t, 1, s.lastSeq())
+	assert.Zero(t, s.Number("SELECT count(*) FROM tool_scope"))
+	s.report(scope(2, id, "plan", "thread", "native"))
+	for _, name := range []string{"plan", "another"} {
+		_, err := s.records(s.machine.id, s.session, scope(3, id, name, "other", "native"))
+		assert.ErrorIs(t, err, sessions.ErrRecordConflict)
+	}
+	assert.Equal(t, 1, s.Number("SELECT count(*) FROM tool_scope"))
+	assert.EqualValues(t, 1, s.row().Revision)
+}
+func TestToolHistory_ClaimIsRequiredBeforeAnAnswer(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := s.tracking()
+	s.report(tracked(requested(2, id, "card")))
+	_, err := s.records(s.machine.id, s.session, identified(answered(3, id, "card", "no"), ids.New()))
+	assert.ErrorIs(t, err, sessions.ErrRecordConflict)
+	assert.Equal(t, "pending", s.approval("card").Status)
+	assert.Equal(t, 2, s.lastSeq())
+}
+func TestToolHistory_StaleSummaryCannotEraseANewerTarget(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := s.tracking()
+	body := protocol.ToolCallBody{CallKey: "a", Summary: protocol.ToolSummary{Status: "succeeded", Action: "read_file", Path: ptr(protocol.ToolPath("dir/file")), Runtime: "unsupported", History: "input_output"}}
+	s.report(tracked(record(2, id, "tool_call", body)))
+	s.report(update(3, id, "a", "running"))
+	assert.EqualValues(t, 2, s.row().Revision)
+	assert.Equal(t, "dir/file", s.Text("SELECT coalesce(path,'') FROM tool_call"))
+	assert.Equal(t, "succeeded", s.Text("SELECT status FROM tool_call"))
+}
+func TestToolHistory_BindingContradictionRevokesOriginalScope(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id, cmd := s.prompt()
+	s.Execute("UPDATE turn SET tool_mode='pending' WHERE id=$1", id)
+	s.report(track(1, id), scope(2, id, "phase", "thread", "first"), bound(3, id, "a", "phase", "thread", "first", 1, "running"))
+	s.done(cmd, `{"nativeSessionId":"other"}`)
+	assert.Equal(t, "conflict", s.Text("SELECT ref_state FROM tool_call"))
+	assert.Equal(t, "first", s.Text("SELECT native_turn_id FROM tool_call"))
+	assert.Equal(t, 2, s.Number("SELECT revision FROM tool_segment"))
+	assert.Equal(t, 2, s.Number("SELECT binding_version FROM tool_call"))
+}
+
+func TestToolHistory_SameMissingOwnerAcrossBatches(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := ids.New()
+	prefix := 3
+	first := &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix, Records: []protocol.DurableRecord{update(4, id, "call", "failed")}}
+	answer, err := s.sessions.Records(t.Context(), s.machine.id, first)
+	require.NoError(t, err)
+	require.Len(t, answer.(*protocol.RecordsAck).Rejected, 1)
+	s.rejected([]protocol.RecordRejection{{Seq: 5, Reason: "invalid_record"}, {Seq: 6, Reason: "invalid_record"}}, linked(5, id, "card", "call"), update(6, id, "call", "failed"))
+	assert.Nil(t, s.get().CurrentTurn)
+	assert.True(t, s.turn(id).ToolIncomplete)
+	assert.Equal(t, 1, s.Number("SELECT count(*) FROM record WHERE kind='notice'"))
+	_, err = s.records(s.machine.id, s.session, scope(7, id, "scope", "thread", "native"))
+	assert.ErrorIs(t, err, sessions.ErrRecordConflict)
+	assert.Equal(t, 6, s.lastSeq())
+	assert.Zero(t, s.Number("SELECT count(*) FROM tool_scope"))
+}
+
+func TestToolHistory_LateGapAfterRestore(t *testing.T) {
+	for _, delivery := range []string{"together", "split", "marker only"} {
+		t.Run(delivery, func(t *testing.T) {
+			s := newSite(t, sessions.Options{})
+			id := ids.New()
+			prefix := 3
+			revoke := update(4, id, "missing", "failed")
+			gap := tracked(record(5, id, "tool_tracking", protocol.ToolTrackingBody{Mode: "incomplete"}))
+			batch := &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix}
+			switch delivery {
+			case "together":
+				batch.Records = []protocol.DurableRecord{revoke, gap}
+			case "split":
+				batch.Records = []protocol.DurableRecord{revoke}
+			case "marker only":
+				prefix = 4
+				batch.Records = []protocol.DurableRecord{gap}
+			}
+			for range 2 {
+				reply, err := s.recordBatch(s.machine.id, batch)
+				require.NoError(t, err)
+				ack := reply.(*protocol.RecordsAck)
+				if delivery == "marker only" {
+					require.Empty(t, ack.Rejected)
+				} else {
+					require.Equal(t, []protocol.RecordRejection{{Seq: 4, Reason: "invalid_record"}}, ack.Rejected)
+				}
+				if delivery == "split" {
+					s.report(gap)
+				}
+				require.Equal(t, 5, s.lastSeq())
+				require.Nil(t, s.get().CurrentTurn)
+				require.True(t, s.turn(id).ToolIncomplete)
+				require.Equal(t, "interrupted", s.turn(id).Status)
+				require.Equal(t, 1, s.Number("SELECT count(*) FROM record WHERE kind='notice'"))
+				require.Zero(t, s.Number("SELECT count(*) FROM tool_call"))
+			}
+			_, err := s.records(s.machine.id, s.session, track(6, id))
+			require.ErrorIs(t, err, sessions.ErrRecordConflict)
+			require.Equal(t, 5, s.lastSeq())
+		})
+	}
+}
+
+func TestToolHistory_UnprovenGapCannotStartATurn(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := ids.New()
+	gap := tracked(record(1, id, "tool_tracking", protocol.ToolTrackingBody{Mode: "incomplete"}))
+	_, err := s.records(s.machine.id, s.session, gap)
+	require.ErrorIs(t, err, sessions.ErrRecordConflict)
+	require.Zero(t, s.Number("SELECT count(*) FROM turn"))
+	require.Zero(t, s.lastSeq())
+}
+
+func TestToolHistory_LateGapAfterRestoredEnd(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := ids.New()
+	prefix := 2
+	batch := &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix, Records: []protocol.DurableRecord{tracked(ended(3, id, "completed"))}}
+	_, err := s.recordBatch(s.machine.id, batch)
+	require.NoError(t, err)
+	open := s.startTurn()
+	before := s.stored()
+	gap := tracked(record(5, id, "tool_tracking", protocol.ToolTrackingBody{Mode: "incomplete"}))
+	s.rejected([]protocol.RecordRejection{{Seq: 4, Reason: "invalid_record"}}, update(4, id, "missing", "failed"), gap)
+	require.Equal(t, "completed", s.turn(id).Status)
+	require.True(t, s.turn(id).ToolIncomplete)
+	require.Equal(t, before, s.stored())
+	require.Equal(t, "running", s.turn(open).Status)
+	require.False(t, s.turn(open).ToolIncomplete)
+	_, err = s.records(s.machine.id, s.session, tracked(record(6, open, "tool_tracking", protocol.ToolTrackingBody{Mode: "incomplete"})))
+	require.ErrorIs(t, err, sessions.ErrRecordConflict)
+	require.Equal(t, 5, s.lastSeq())
+}
+
+func TestToolHistory_PartialTrackingAloneIsNotEvidenceOfLostPrefix(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := s.tracking()
+	s.report(tracked(record(2, id, "tool_tracking", protocol.ToolTrackingBody{Mode: "incomplete"})))
+	assert.True(t, s.turn(id).ToolIncomplete)
+	assert.Zero(t, s.Number("SELECT count(*) FROM record WHERE kind='notice'"))
+	for _, r := range []protocol.DurableRecord{linked(3, id, "missing", "call"), update(3, id, "missing", "failed")} {
+		_, err := s.records(s.machine.id, s.session, r)
+		assert.ErrorIs(t, err, sessions.ErrRecordConflict)
+	}
+	assert.Equal(t, 2, s.lastSeq())
+}
+func TestToolHistory_RestoredTrackedPromptKeepsTheSurvivingTail(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	started, _ := s.said("one")
+	id := started.TurnID
+	prefix := 3
+	batch := &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix, Records: []protocol.DurableRecord{tool(4, id, "call", "succeeded"), tracked(ended(5, id, "completed"))}}
+	answer, err := s.sessions.Records(t.Context(), s.machine.id, batch)
+	require.NoError(t, err)
+	require.Empty(t, answer.(*protocol.RecordsAck).Rejected)
+	assert.Equal(t, "enabled", s.turn(id).ToolMode)
+	assert.True(t, s.turn(id).ToolIncomplete)
+	assert.Equal(t, []int{1, 0, 0}, s.segmentCounts())
+	assert.Nil(t, s.get().CurrentTurn)
 }

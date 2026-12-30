@@ -1,0 +1,15 @@
+{
+  "expect": {
+    "keyword": "pattern",
+    "path": "/promptBinding"
+  },
+  "value": {
+    "commandId": "c1",
+    "ok": false,
+    "error": {
+      "code": "command_result_unknown",
+      "message": "prompt delivery is uncertain"
+    },
+    "promptBinding": "/work/thread"
+  }
+}

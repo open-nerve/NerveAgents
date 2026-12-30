@@ -202,7 +202,7 @@ async function start(opts: Options = {}) {
     /** 连上了，中心还没有问 */
     dial() {
       connected.yes = true
-      uplink.online()
+      uplink.online(Symbol())
     },
     /** 连上，中心问起这些 */
     connect(...asked: string[]) {
@@ -1479,3 +1479,76 @@ describe('stopping', () => {
     },
   )
 })
+
+it('新模式续用会话也保存原派活指令号和启用记录', async () => {
+  const s = await online()
+  const id = s.send('prompt', {
+    sessionId: 's1',
+    turnId: 't1',
+    cwd: '/work',
+    text: TEXT,
+    agent: 'codex',
+    nativeSessionId: 'native-1',
+    options: {},
+    lastSeq: 3,
+    trackTools: true,
+  })
+  expect(await s.result(id)).toMatchObject({ ok: true })
+  expect(s.marks.all()[0]?.tracking).toMatchObject({ commandId: id, delivery: 'delivered' })
+  expect(s.spool.pending('s1')[0]).toMatchObject({
+    seq: 4,
+    kind: 'tool_tracking',
+    body: { mode: 'enabled' },
+  })
+  const approvalId = await s.approval()
+  const answer = s.send('answer_approval', { sessionId: 's1', approvalId, optionId: 'yes' })
+  expect(await s.result(answer)).toEqual(OK)
+  await vi.waitFor(
+    () =>
+      expect(s.spool.pending('s1')).toContainEqual(
+        expect.objectContaining({ kind: 'approval_resolved', eventId: answer }),
+      ),
+    soon,
+  )
+  s.end()
+})
+
+it.each([
+  ['thread_1', 'thread_1'],
+  ['/work/thread', undefined],
+  ['x'.repeat(129), undefined],
+])(
+  '只在尝试派活后结果未知时通过内部回执保留可核实的原生编号 %s',
+  async (nativeSessionId, binding) => {
+    const s = await online()
+    const open = s.agent.driver.open
+    const prompt = vi.fn(() => {
+      throw new EdgeError('adapter_exited', 'lost')
+    })
+    s.agent.driver.open = async (input) =>
+      Object.assign(await open(input), { nativeSessionId, prompt })
+    const commandId = s.send('prompt', {
+      sessionId: 's1',
+      turnId: 't1',
+      text: TEXT,
+      agent: 'codex',
+      cwd: '/work',
+      nativeSessionId: null,
+      options: {},
+      lastSeq: 0,
+      trackTools: true,
+    })
+    const expected = {
+      ...refused('command_result_unknown'),
+      ...(binding && { promptBinding: binding }),
+    }
+    await s.result(commandId)
+    expect(s.sent.filter((m) => m.type === 'command_result')).toEqual([
+      { type: 'command_result', commandId, ...expected },
+    ])
+    expect(s.store.get(commandId)).toMatchObject({ state: 'done', result: expected })
+    expect((await s.again(commandId)).seen).toEqual([{ commandId, ...expected }])
+    expect(prompt).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(s.lines)).not.toContain(nativeSessionId)
+  },
+)

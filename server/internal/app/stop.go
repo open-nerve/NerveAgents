@@ -29,6 +29,7 @@ import (
 // Calling it again waits for the same.
 func (a *App) Close(ctx context.Context) error {
 	slog.Info("the server ends its work", "open", a.requests.refuse())
+	a.details.Stop()
 	a.endSweeps()
 	inTime := time.AfterFunc(a.limits.grace, func() {
 		slog.Warn("what is still going on is cut off", "open", a.requests.count())

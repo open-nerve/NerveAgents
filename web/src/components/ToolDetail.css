@@ -1,0 +1,93 @@
+.na-detail > .na-detail-read {
+  position: absolute;
+  clip-path: inset(50%);
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+}
+.na-detail button[aria-disabled='true'] {
+  opacity: 0.6;
+  cursor: wait;
+}
+.na-detail-open,
+.na-detail-refresh,
+.na-detail-reading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.na-detail-open {
+  margin-inline-start: auto;
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: var(--accent-strong);
+  font-size: 0.85rem;
+}
+.na-detail-open:hover {
+  background: var(--weak);
+}
+.na-detail-reason {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  font-size: 0.82rem;
+}
+.dialog:has(.na-detail) {
+  width: min(780px, calc(100vw - 32px));
+  max-height: 90dvh;
+  overflow-y: auto;
+}
+.na-detail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+.na-detail > :not(button) {
+  width: 100%;
+  min-width: 0;
+}
+.na-detail > .na-detail-refresh {
+  margin-inline-start: auto;
+}
+.na-detail-meta {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+.na-detail-meta strong {
+  color: var(--accent-strong);
+}
+.na-detail-warning {
+  color: var(--warning);
+  font-size: 0.9rem;
+}
+.na-detail-fields section + section {
+  margin-top: 12px;
+}
+.na-detail-fields h3 {
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+.na-detail-fields small {
+  color: var(--muted);
+}
+.na-detail-fields pre {
+  max-height: min(40dvh, 360px);
+  margin-top: 5px;
+  padding: 12px 14px;
+  overflow: auto;
+  border-radius: 10px;
+  background: #172e31;
+  color: #eef9f6;
+  font-size: 0.86rem;
+  line-height: 1.6;
+  tab-size: 4;
+  white-space: pre;
+  direction: ltr;
+  unicode-bidi: isolate;
+}

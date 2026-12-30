@@ -1,0 +1,11 @@
+{
+  "kind": "agent_message",
+  "recordId": "305",
+  "revision": "18",
+  "turnId": "t1",
+  "at": "2026-12-30T00:00:00.000Z",
+  "messageId": "m1",
+  "body": {
+    "text": "完成"
+  }
+}

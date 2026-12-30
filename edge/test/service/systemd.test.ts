@@ -187,7 +187,7 @@ it('enables a private, escaped service for the enrolled Codex and Node with no c
     'loginctl show-user --property=Linger --value ' + process.getuid!(),
   )
   expect(status).toHaveBeenCalledWith(home)
-  expect(status).toHaveBeenCalledTimes(3)
+  expect(status).toHaveBeenCalledTimes(4)
 })
 
 it.each(['enable-linger', 'show-user', 'disabled'])(
@@ -488,4 +488,14 @@ it('allows removing a failed enrollment before any program was selected', async 
   await rm(join(home, 'releases'), { recursive: true })
   expect(await uninstall(io)).toBe(0)
   expect(await commands()).toEqual([])
+})
+
+it('服务仅回准备就绪后退出，安装命令必须在维护锁释放后复核并报告失败', async () => {
+  status
+    .mockResolvedValueOnce({ version: '0.1.0', awaitingActivation: true })
+    .mockResolvedValue(undefined)
+  expect(await installService(io)).toBe(2)
+  expect(out).toBe('')
+  expect(err).toMatch(/logs/)
+  expect(status).toHaveBeenCalledTimes(2)
 })

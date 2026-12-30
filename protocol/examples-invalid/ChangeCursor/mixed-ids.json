@@ -1,0 +1,12 @@
+{
+  "expect": {
+    "keyword": "false schema",
+    "path": "/turnId"
+  },
+  "value": {
+    "revision": "9",
+    "kind": "segment",
+    "recordId": "4",
+    "turnId": "t1"
+  }
+}

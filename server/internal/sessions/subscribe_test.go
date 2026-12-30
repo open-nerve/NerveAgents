@@ -15,6 +15,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/push"
 	"github.com/open-nerve/nerveagents/server/internal/sessions"
 	"github.com/open-nerve/nerveagents/server/internal/testutil"
 )
@@ -24,7 +25,10 @@ func TestSubscribe_AnswersWithTheSessionAsItIs(t *testing.T) {
 	s.startTurn()
 	defer s.sessions.CloseProject(s.machine.id)() // its sessions are still there until each is removed
 	answers := 0
-	require.NoError(t, s.sessions.Subscribe(t.Context(), s.session, func(view protocol.Session, machineID string) {
+	require.NoError(t, s.sessions.Subscribe(t.Context(), s.session, func(snapshot push.Subscription) {
+		view, machineID := snapshot.Session, snapshot.MachineID
+		assert.NotEmpty(t, snapshot.Epoch)
+		assert.Equal(t, protocol.Revision("0"), snapshot.Revision)
 		answers++
 		expected, err := s.sessions.Get(t.Context(), s.session)
 		assert.NoError(t, err)
@@ -39,7 +43,7 @@ func TestSubscribe_AnswersWithTheSessionAsItIs(t *testing.T) {
 func TestSubscribe_NobodyWritesToTheSessionWhileItIsAnswered(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	written := make(chan error, 1)
-	require.NoError(t, s.sessions.Subscribe(t.Context(), s.session, func(protocol.Session, string) {
+	require.NoError(t, s.sessions.Subscribe(t.Context(), s.session, func(push.Subscription) {
 		go func() {
 			written <- s.byUser(func(ctx context.Context, c *sessions.Change) error { return c.SetTitle(ctx, "a secret title") })
 		}()
@@ -53,7 +57,7 @@ func TestSubscribe_NobodyWritesToTheSessionWhileItIsAnswered(t *testing.T) {
 func TestSubscribe_TheMachineIsNotDeletedWhileItIsAnswered(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	deleted := make(chan struct{})
-	require.NoError(t, s.sessions.Subscribe(t.Context(), s.session, func(protocol.Session, string) {
+	require.NoError(t, s.sessions.Subscribe(t.Context(), s.session, func(push.Subscription) {
 		go func() {
 			defer close(deleted)
 			_, err := s.pool.Exec(context.Background(), `DELETE FROM machine WHERE id = $1`, s.machine.id)
@@ -66,7 +70,7 @@ func TestSubscribe_TheMachineIsNotDeletedWhileItIsAnswered(t *testing.T) {
 
 func TestSubscribe_NoSuchSession(t *testing.T) {
 	s := newSite(t, sessions.Options{})
-	none := func(protocol.Session, string) { t.Error("there is nothing to answer") }
+	none := func(push.Subscription) { t.Error("there is nothing to answer") }
 	for _, id := range []string{"", "secret\x00", ids.New()} {
 		requireCode(t, protocol.ErrorCodeSessionNotFound, s.sessions.Subscribe(t.Context(), id, none))
 	}
@@ -83,7 +87,7 @@ func TestSubscribe_NoSuchSession(t *testing.T) {
 
 func TestSubscribe_ItCannotBeFoundOut_IsAnotherError(t *testing.T) {
 	s := newSite(t, sessions.Options{Timeout: 50 * time.Millisecond})
-	none := func(protocol.Session, string) { t.Error("nobody knows the answer") }
+	none := func(push.Subscription) { t.Error("nobody knows the answer") }
 	fails := func() {
 		t.Helper()
 		err := s.sessions.Subscribe(t.Context(), s.session, none)
@@ -99,4 +103,38 @@ func TestSubscribe_ItCannotBeFoundOut_IsAnotherError(t *testing.T) {
 	release := s.Lock(`SELECT FROM session WHERE id = $1 FOR UPDATE`, s.session)
 	fails()
 	release()
+}
+
+// The snapshot is taken in the same critical section as the publication
+// that can supersede it. An update queued while the page joins must follow
+// the subscription, even if it only changes a row already on an old page.
+func TestSubscribe_HistoryRegistrationFence(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := s.tracking()
+	s.report(tool(2, id, "key", "running"))
+	before := len(s.recorder.Events())
+	done := make(chan error, 1)
+	var epoch protocol.ToolIdentifier
+	require.NoError(t, s.sessions.Subscribe(t.Context(), s.session, func(snapshot push.Subscription) {
+		epoch = snapshot.Epoch
+		assert.Equal(t, protocol.Revision("2"), snapshot.Revision)
+		go func() {
+			_, err := s.records(s.machine.id, s.session, update(3, id, "key", "succeeded"))
+			done <- err
+		}()
+		testutil.MustWait(t, done)
+		assert.Len(t, s.recorder.Events(), before)
+	}))
+	require.NoError(t, testutil.Receive(t, "update", done))
+	after := s.recorder.Events()[before:]
+	require.Len(t, after, 1)
+	assert.Equal(t, protocol.TimelineChangedPush{Type: "timeline_changed", View: 2, SessionID: s.session, Revision: "3", Epoch: epoch}, after[0].Message)
+	before++
+	_, err := s.records(s.machine.id, s.session, tool(4, id, "second", "running"), update(5, id, "missing", "failed"))
+	require.Error(t, err)
+	assert.Len(t, s.recorder.Events(), before)
+	require.NoError(t, s.sessions.Subscribe(t.Context(), s.session, func(snapshot push.Subscription) {
+		assert.Equal(t, epoch, snapshot.Epoch)
+		assert.Equal(t, protocol.Revision("3"), snapshot.Revision)
+	}))
 }

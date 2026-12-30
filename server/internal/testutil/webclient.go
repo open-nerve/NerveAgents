@@ -3,7 +3,9 @@ package testutil
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	neturl "net/url"
 	"testing"
 
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
@@ -21,6 +23,17 @@ var pushes = map[string]func([]byte) (any, error){
 	"machine": into[protocol.MachinePush], "session_removed": into[protocol.SessionRemovedPush],
 	"machine_removed": into[protocol.MachineRemovedPush], "keepalive": into[protocol.KeepalivePush],
 }
+
+// The negotiated view is fixed when connecting. A wrong-view push must
+// still fail the test even if it is valid in the other view.
+var pushesV2 = func() map[string]func([]byte) (any, error) {
+	current := maps.Clone(pushes)
+	delete(current, "record")
+	delete(current, "approval")
+	current["subscribed"] = into[protocol.SubscribedPushV2]
+	current["timeline_changed"] = into[protocol.TimelineChangedPush]
+	return current
+}()
 
 func into[T any](data []byte) (any, error) {
 	var m T
@@ -49,22 +62,31 @@ func TryDialWeb(t *testing.T, url string, header http.Header) (*WebClient, *http
 
 func tryDialWeb(t *testing.T, from *http.Client, url string, header http.Header) (*WebClient, *http.Response, error) {
 	t.Helper()
-	c, res, err := dial(t, from, url, header, -1, decodePush)
+	u, err := neturl.Parse(url)
+	if err != nil {
+		return nil, nil, err
+	}
+	view := u.Query()["view"]
+	definition, types := "CenterToWeb", pushes
+	if len(view) == 1 && view[0] == "2" {
+		definition, types = "CenterToWebV2", pushesV2
+	}
+	c, res, err := dial(t, from, url, header, -1, func(data []byte) (any, error) { return decodePush(definition, types, data) })
 	if err != nil {
 		return nil, res, err
 	}
 	return &WebClient{c}, nil, nil
 }
 
-func decodePush(data []byte) (any, error) {
-	if err := protocol.Validate("CenterToWeb", data); err != nil {
+func decodePush(definition string, types map[string]func([]byte) (any, error), data []byte) (any, error) {
+	if err := protocol.Validate(definition, data); err != nil {
 		return nil, err
 	}
 	var m struct{ Type string }
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, err
 	}
-	decode := pushes[m.Type]
+	decode := types[m.Type]
 	if decode == nil {
 		return nil, fmt.Errorf("the tests do not know the type %q", m.Type)
 	}

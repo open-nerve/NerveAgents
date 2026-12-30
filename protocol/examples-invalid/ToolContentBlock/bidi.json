@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "keyword": "pattern",
+    "path": "/text"
+  },
+  "value": {
+    "kind": "output",
+    "state": "present",
+    "text": "a\u202eb"
+  }
+}

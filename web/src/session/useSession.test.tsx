@@ -74,16 +74,6 @@ const delta: LivePush = {
   turnId: 'turn',
   event: { kind: 'message_delta', messageId: 'm', offset: 0, text: 'half' },
 }
-const activity: LivePush = {
-  ...delta,
-  event: {
-    kind: 'activity',
-    toolCallId: 'tool',
-    toolKind: 'run',
-    title: 'check',
-    status: 'in_progress',
-  },
-}
 const page = (records: TimelineRecord[] = [], hasMore = false): RecordPage => ({ records, hasMore })
 const gate = () => {
   let release!: () => void
@@ -213,11 +203,10 @@ it('only starts on subscribed, reads each time and ignores other sessions', asyn
   await app.settled()
   expect(app.view.subscribed).toBe(true)
   app.emit(
-    { ...activity, sessionId: 'other' },
+    { ...delta, sessionId: 'other' },
     { type: 'record', sessionId: 'other', record: message(11) },
     { type: 'session_removed', sessionId: 'other' },
   )
-  expect(app.view.activities).toEqual([])
   expect(app.ids).toEqual([7])
   app.ack()
   await app.settled()
@@ -237,7 +226,6 @@ it('merges a slow page with pushed records and early answers; replaces live text
   app.ack()
   app.emit(
     delta,
-    activity,
     { ...delta, event: { kind: 'usage', used: 2, size: 7 } },
     { type: 'record', sessionId: 's', record: message(9) },
     {
@@ -248,7 +236,6 @@ it('merges a slow page with pushed records and early answers; replaces live text
     },
   )
   expect(app.view.messages[0]?.text).toBe('half')
-  expect(app.view.activities[0]?.title).toBe('check')
   expect(app.view.usage?.size).toBe(7)
   slow.release()
   await app.settled()
@@ -328,10 +315,9 @@ it('refreshes from before the oldest pending approval to the last page after a d
   )
   app.ack()
   await app.settled()
-  app.emit(delta, activity)
+  app.emit(delta)
   app.status('reconnecting')
   expect(app.view.subscribed).toBe(false)
-  expect(app.view.activities).toEqual([])
   expect(app.ids).toEqual([3, 8, 10])
   app.status('online')
   app.emit({ type: 'session', session: { ...session, title: 'not subscribed' } })
@@ -453,40 +439,34 @@ it('never moves past a gap if a pushed record arrives during recovery, even afte
   expect(app.searches.at(-1)).toBe('?after=10')
 })
 
-it('ends a turn on a durable end, rejects late activity and does not close a subsequent turn', async () => {
+it('ends a turn on a durable end, rejects late text and does not close a subsequent turn', async () => {
   const app = open(() => page([message(1)]))
   app.ack()
   await app.settled()
   app.emit(
     delta,
-    activity,
     { type: 'record', sessionId: 's', record: end },
-    activity,
     delta,
     { type: 'turn', sessionId: 's', turn },
     { type: 'session', session },
   )
   expect(app.view.session?.currentTurn).toBeNull()
   expect(app.view.messages).toEqual([])
-  expect(app.view.activities).toEqual([])
   const next = { ...turn, id: 'next', index: 2 }
   app.emit(
     { type: 'turn', sessionId: 's', turn: next },
     { ...delta, turnId: 'next' },
     { type: 'turn', sessionId: 's', turn: { ...turn, status: 'failed', endedAt: at } },
     { type: 'record', sessionId: 's', record: end },
-    activity,
   )
   expect(app.view.session?.currentTurn).toEqual(next)
   expect(app.view.messages[0]?.turnId).toBe('next')
-  expect(app.view.activities).toEqual([])
   app.emit(
     { type: 'turn', sessionId: 's', turn: { ...next, status: 'completed', endedAt: at } },
-    { ...activity, turnId: 'next' },
+    { ...delta, turnId: 'next' },
   )
   expect(app.view.session?.currentTurn).toBeNull()
   expect(app.view.messages).toEqual([])
-  expect(app.view.activities).toEqual([])
 })
 
 it('treats repeated subscribed as new reads, cancelling a previous first page even before it answered', async () => {
@@ -652,9 +632,7 @@ it('does not revive a completed turn after a session snapshot shows that no turn
     delta,
     { type: 'session', session: { ...session, currentTurn: null } },
     { type: 'turn', sessionId: 's', turn },
-    activity,
   )
-  expect(app.view.activities).toEqual([])
   expect(app.view.session?.currentTurn).toBeNull()
 })
 
@@ -830,41 +808,19 @@ it('still fills a gap below the latest page if a second disconnect interrupts th
   expect(app.view.hasMore).toBe(false)
 })
 
-it('remembers completed tool calls across reconnects of the same turn without displaying stale progress', async () => {
+it('drops usage and partial text on disconnect, keeping the next turn separate', async () => {
   const app = open((q) => (q ? page() : page([message(1)])))
   app.ack()
   await app.settled()
-  const done: LivePush = {
-    ...activity,
-    event: {
-      kind: 'activity',
-      toolCallId: 'tool',
-      toolKind: 'run',
-      title: 'check',
-      status: 'completed',
-    },
-  }
-  const other: LivePush = {
-    ...activity,
-    event: {
-      kind: 'activity',
-      toolCallId: 'other',
-      toolKind: 'run',
-      title: 'other',
-      status: 'pending',
-    },
-  }
-  app.emit(activity, done, other, delta, { ...delta, event: { kind: 'usage', used: 2, size: 7 } })
+  app.emit(delta, { ...delta, event: { kind: 'usage', used: 2, size: 7 } })
   app.status('reconnecting')
-  expect(app.view.activities).toEqual([])
   expect(app.view.messages).toEqual([])
   expect(app.view.usage).toBeUndefined()
   app.status('online')
   app.ack()
   await app.settled()
-  app.emit(activity, other)
-  expect(app.view.activities).toEqual([other.event])
   const next = { ...turn, id: 'next', index: 2 }
-  app.emit({ type: 'turn', sessionId: 's', turn: next }, { ...activity, turnId: 'next' })
-  expect(app.view.activities).toEqual([activity.event])
+  app.emit({ type: 'turn', sessionId: 's', turn: next }, { ...delta, turnId: 'next' })
+  expect(app.view.messages[0]?.turnId).toBe('next')
+  expect(app.view.usage).toBeUndefined()
 })

@@ -52,7 +52,7 @@ var answers = []struct {
 	{route(`POST /enroll-codes`), http.StatusCreated, "CreatedEnrollCode"},
 	{route(`DELETE /enroll-codes/[^/]+`), http.StatusNoContent, ""},
 	{route(`POST /edge/enroll`), http.StatusCreated, "EnrollResponse"},
-	{route(`GET /machines`), http.StatusOK, "MachineList"},
+	{route(`GET /machines(\?view=2)?`), http.StatusOK, "MachineList"},
 	{route(`GET /machines/[^/]+`), http.StatusOK, "Machine"},
 	{route(`PATCH /machines/[^/]+`), http.StatusOK, "Machine"},
 	{route(`DELETE /machines/[^/]+`), http.StatusNoContent, ""},
@@ -68,7 +68,15 @@ var answers = []struct {
 	{route(`PATCH /sessions/[^/]+`), http.StatusOK, "Session"},
 	{route(`DELETE /sessions/[^/]+`), http.StatusNoContent, ""},
 	{route(`GET /sessions/[^/]+/records(\?.*)?`), http.StatusOK, "RecordPage"},
+	{route(`GET /sessions/[^/]+/segments/[^/]+/records\?.*`), http.StatusOK, "SegmentPage"},
+	{route(`GET /sessions/[^/]+/approvals/pending\?.*`), http.StatusOK, "PendingPage"},
+	{route(`GET /sessions/[^/]+/timeline/changes\?.*`), http.StatusOK, "ChangesPage"},
+	{route(`POST /sessions/[^/]+/tools/[^/]+/detail`), http.StatusOK, "ToolDetailResponse"},
 	{route(`POST /sessions/[^/]+/prompt`), http.StatusAccepted, "PromptResponse"},
+	{route(`POST /sessions/[^/]+/prompt\?view=2`), http.StatusAccepted, "PromptResponse"},
+	{route(`POST /sessions/[^/]+/cancel\?view=2`), http.StatusAccepted, "CommandAccepted"},
+	{route(`POST /sessions/[^/]+/options\?view=2`), http.StatusOK, "Session"},
+	{route(`POST /sessions/[^/]+/approvals/[^/]+/answer\?view=2`), http.StatusAccepted, "AnswerApprovalResponseV2"},
 	{route(`POST /sessions/[^/]+/cancel`), http.StatusAccepted, "CommandAccepted"},
 	{route(`POST /sessions/[^/]+/approvals/[^/]+/answer`), http.StatusAccepted, "CommandAccepted"},
 	{route(`POST /sessions/[^/]+/options`), http.StatusOK, "Session"},
@@ -96,6 +104,9 @@ func (p *Page) Send(method, path, body string, options ...RequestOption) *httpte
 			if a.route.MatchString(method + " " + path) {
 				assert.Equal(p.t, a.status, res.Code, "%s %s", method, path)
 				definition = a.definition
+				if definition == "RecordPage" && r.URL.Query().Get("view") == "2" {
+					definition = "HistoryPage"
+				}
 			}
 		}
 	}

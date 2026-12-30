@@ -40,9 +40,21 @@ async function unfinished(s: Stack): Promise<unknown[]> {
     UNION ALL SELECT json_build_array('removed session') FROM session WHERE removed_at IS NOT NULL`)
   const left: string[] = []
   for (const home of s.homes) {
+    const root = stateDir({ ...s.config, home }, '..')
+    expect(await readdir(root)).toEqual(expect.arrayContaining(['.complete', 'spool', 'v2']))
     for (const name of ['spool', 'commands', 'turns']) {
       const dir = stateDir({ ...s.config, home }, name)
       for (const file of await readdir(dir)) {
+        // 已确认的恢复进度可以保留。事务必须没有尚未完成的追加或拒收处置。
+        if (name === 'spool' && file.endsWith('.progress')) continue
+        if (name === 'spool' && file.endsWith('.txn')) {
+          const txn = JSON.parse(await readFile(join(dir, file), 'utf8')) as {
+            state: { work?: unknown; ackedSeq: number; verifyThrough?: number }
+          }
+          if (txn.state.work || (txn.state.verifyThrough ?? 0) > txn.state.ackedSeq)
+            left.push(join(name, file))
+          continue
+        }
         // 暂存的第一行不是记录
         const isEmpty =
           name === 'spool' && (await readFile(join(dir, file), 'utf8')).split('\n').length <= 2
@@ -65,7 +77,7 @@ interface Said {
  * 等到网页手里的和重新取的一样。中心停下来之前也要核对：没有推送的，下次连上时会重新取到，
  * 那以后就看不出来了
  */
-export async function caughtUp({ api, sql }: Stack): Promise<void> {
+export async function caughtUp({ api, sql, afterBackup }: Stack): Promise<void> {
   const machines = await sql<string>('SELECT to_json(id) FROM machine')
   await vi.waitFor(async () => {
     const now = await Promise.all(machines.map((id) => api.machine(id)))
@@ -77,7 +89,16 @@ export async function caughtUp({ api, sql }: Stack): Promise<void> {
       const page = pageOf(api, id)
       const records = await api.records(id)
       expect(page.records.map(short)).toEqual(records.map(short))
-      expect(page.reasons).toEqual(reasonsOf(records))
+      const reasons = reasonsOf(records)
+      // 备份缺回合时，收到单独补正只能补一条告警，推送仍应告知回合已中止。
+      if (
+        afterBackup?.sessionId === id &&
+        afterBackup.correctionOnly &&
+        records.some((r) => r.turnId === afterBackup.prompt.turnId && r.kind === 'notice')
+      ) {
+        reasons.set(afterBackup.prompt.turnId, 'interrupted')
+      }
+      expect(page.reasons).toEqual(reasons)
       expect(page.session).toEqual(await api.session(id))
     }, patient)
   }
@@ -88,7 +109,8 @@ async function checkTimelines(s: Stack): Promise<string[]> {
   const prompts = (await s.agent.log())
     .filter(({ kind, method }) => kind === 'request' && method === 'session/prompt')
     .map(({ params }) => (params as { prompt: { text: string }[] }).prompt[0]!.text)
-  expect(prompts, 'a message has reached the agent twice').toEqual([...new Set(prompts)])
+  if (s.sameText) expect(prompts).toEqual(s.sameText.delivered)
+  else expect(prompts, 'a message has reached the agent twice').toEqual([...new Set(prompts)])
 
   const sessions = await s.sql<{ id: string; native: string | null }>(
     `SELECT json_build_object('id', id, 'native', native_session_id) FROM session ORDER BY id`,
@@ -100,21 +122,36 @@ async function checkTimelines(s: Stack): Promise<string[]> {
     if (lost) {
       // 只有恢复到旧备份时才会出现一个没有开头的回合。逐项核对它，其余回合照常检查。
       expect(records.filter((r) => r.turnId === lost.turnId)).toMatchObject([
-        { kind: 'turn_end', body: { reason: 'interrupted' } },
+        { kind: 'notice', body: { code: 'storage_error' } },
+        ...(s.afterBackup?.correctionOnly
+          ? []
+          : [{ kind: 'turn_end', body: { reason: 'interrupted' } }]),
       ])
       checkTurns(records.filter((r) => r.turnId !== lost.turnId))
     } else checkTurns(records)
-    checkPushed(s.api, id, records)
+    const split = s.afterBackup?.sessionId === id ? s.afterBackup.correctionOnly : undefined
+    if (split) {
+      // 恢复到旧库会重用物理记录号。分别对照换库前的原记录和换库后的新记录，不能混查。
+      const { pushes, fetched } = s.api
+      checkPushed({ pushes: pushes.slice(0, split.boundary), fetched }, id, split.before)
+      checkPushed({ pushes: pushes.slice(split.boundary), fetched }, id, records)
+    } else checkPushed(s.api, id, records)
     const reasons = reasonsOf(records)
     /** 没有交到 agent 手里，它的历史里也就没有：没做成，或者正要交的时候边缘程序被杀 */
     const isLost = ({ turnId }: TimelineRecord, text: string) => {
+      if (s.sameText?.unsent === turnId) return true
       if (prompts.includes(text)) return false
       const hasAnswer = records.some((r) => r.turnId === turnId && r.kind === 'agent_message')
       const reason = reasons.get(turnId)!
       return /^(failed|cancelled)$/.test(reason) || (reason === 'interrupted' && !hasAnswer)
     }
     const shown = records.flatMap((record): Said[] => {
-      if (lost && record.turnId === lost.turnId) return [{ who: 'user', text: lost.body.text }]
+      if (
+        lost &&
+        record.turnId === lost.turnId &&
+        record.kind === (s.afterBackup?.correctionOnly ? 'notice' : 'turn_end')
+      )
+        return [{ who: 'user', text: lost.body.text }]
       if (record.kind === 'agent_message') {
         const interrupted = reasons.get(record.turnId) === 'interrupted'
         return [{ who: 'agent', messageId: record.messageId, interrupted, ...record.body }]
@@ -180,7 +217,8 @@ function machinesOf({ pushes, connections }: Api): Machine[] {
 }
 
 /** 每次订阅这个会话：取到的记录，和到下一次订阅为止的推送。没来得及取的不算 */
-const watchesOf = ({ pushes, fetched }: Api, id: string) => {
+type WatchFeed = Pick<Api, 'pushes' | 'fetched'>
+const watchesOf = ({ pushes, fetched }: WatchFeed, id: string) => {
   const starts = pushes.flatMap((push, i) =>
     push.type === 'subscribed' && push.session.id === id ? [i] : [],
   )
@@ -213,7 +251,7 @@ function pageOf(api: Api, id: string) {
 }
 
 /** 推送过的和最后的时间线对得上，中心被杀之前的也是 */
-function checkPushed(api: Api, id: string, records: TimelineRecord[]): void {
+function checkPushed(api: WatchFeed, id: string, records: TimelineRecord[]): void {
   for (const watch of watchesOf(api, id)) {
     // 被杀的时候，最后几条可能还没推送，但是中间不能缺
     const pushed = watch.pushes.flatMap((p) =>

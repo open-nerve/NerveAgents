@@ -1,0 +1,23 @@
+{
+  "expect": {
+    "keyword": "additionalProperties",
+    "path": ""
+  },
+  "value": {
+    "type": "subscribed",
+    "session": {
+      "id": "s1",
+      "projectId": "p1",
+      "agent": "codex",
+      "title": null,
+      "chosenOptions": {},
+      "options": null,
+      "currentTurn": null,
+      "createdAt": "2026-12-30T00:00:00.000Z",
+      "updatedAt": "2026-12-30T00:00:00.000Z"
+    },
+    "view": 2,
+    "epoch": "old",
+    "revision": "8"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "expect": {
+    "keyword": "not",
+    "path": ""
+  },
+  "value": {
+    "action": "read_file",
+    "status": "running",
+    "runtime": "unknown",
+    "history": "unknown",
+    "path": "a",
+    "fileCount": 3
+  }
+}

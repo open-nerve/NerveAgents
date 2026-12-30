@@ -197,7 +197,7 @@ func TestDecode_HelloFromNewerVersion(t *testing.T) {
 	m, err := protocol.DecodeEdgeToCenter(data)
 	require.NoError(t, err)
 	require.IsType(t, &protocol.Hello{}, m)
-	assert.Equal(t, 2, m.(*protocol.Hello).ProtocolVersion)
+	assert.Greater(t, m.(*protocol.Hello).ProtocolVersion, protocol.Version)
 }
 
 func TestDecode_HelloRejectedFromNewerVersion(t *testing.T) {
@@ -205,7 +205,10 @@ func TestDecode_HelloRejectedFromNewerVersion(t *testing.T) {
 	m, err := protocol.DecodeCenterToEdge(data)
 	require.NoError(t, err)
 	require.IsType(t, &protocol.HelloRejected{}, m)
-	assert.Equal(t, protocol.HelloRejectedReasonProtocolMismatch, m.(*protocol.HelloRejected).Reason)
+	rejected := m.(*protocol.HelloRejected)
+	assert.Equal(t, protocol.HelloRejectedReasonProtocolMismatch, rejected.Reason)
+	require.NotNil(t, rejected.RequiredProtocolVersion)
+	assert.Greater(t, *rejected.RequiredProtocolVersion, protocol.Version)
 }
 
 func TestDecode_EveryMemberOfTheUnionIsRegistered(t *testing.T) {
@@ -426,7 +429,7 @@ func TestDecode_TooManyItemsBeforeAnOutsizedNumber(t *testing.T) {
 // The largest message the server reads, made of bad items, took more than 9 GB
 // before the limit.
 func TestDecode_RefusesAHugeListCheaply(t *testing.T) {
-	data := []byte(`{"type":"records","sessionId":"s1","records":[` + joined("0", 2<<20) + `]}`)
+	data := []byte(`{"type":"records","sessionId":"s1","records":[` + joined("0", (2<<20)-64) + `]}`)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	_, err := protocol.DecodeEdgeToCenter(data)
@@ -515,6 +518,9 @@ func TestValidate_UnknownDefinition(t *testing.T) {
 func TestVersion_MatchesTheFile(t *testing.T) {
 	text := strings.TrimSpace(string(readFile(t, "PROTOCOL_VERSION")))
 	assert.Equal(t, text, strconv.Itoa(protocol.Version))
+	hello, err := protocol.Decode[protocol.Hello]("Hello", readFile(t, "examples/Hello/minimal.json"))
+	require.NoError(t, err)
+	assert.Equal(t, protocol.Version, hello.ProtocolVersion)
 }
 
 // The generated type of the body or the params of each kind.
@@ -525,6 +531,11 @@ var (
 		"approval_resolved":  protocol.ApprovalResolvedBody{},
 		"turn_end":           protocol.TurnEndBody{},
 		"notice":             protocol.NoticeBody{},
+		"tool_tracking":      protocol.ToolTrackingBody{},
+		"tool_call":          protocol.ToolCallBody{},
+		"tool_update":        protocol.ToolCallBody{},
+		"tool_scope":         protocol.ToolScopeBody{},
+		"approval_link":      protocol.ApprovalLinkBody{},
 	}
 	timelineBodies = map[string]any{
 		"user_message":  protocol.UserMessageBody{},
@@ -590,7 +601,36 @@ func TestUnionPayloads_DecodeIntoTheirGeneratedTypes(t *testing.T) {
 // goTypes names the Go type of every object definition. Those without a type of
 // their own, the forms of a command and of a record, go through their carrier.
 var goTypes = map[string]any{
-	"ActivityEvent":              protocol.ActivityEvent{},
+	"PageWindow":                 protocol.PageWindow{},
+	"HistoryQuery":               protocol.HistoryQuery{},
+	"WindowQuery":                protocol.WindowQuery{},
+	"ToolLocation":               protocol.ToolLocation{},
+	"ApprovalLocation":           protocol.ApprovalLocation{},
+	"ToolOverview":               protocol.ToolOverview{},
+	"HistoryUserMessage":         protocol.HistoryUserMessage{},
+	"HistoryAgentMessage":        protocol.HistoryAgentMessage{},
+	"HistoryNotice":              protocol.HistoryNotice{},
+	"HistoryTurnEnd":             protocol.HistoryTurnEnd{},
+	"ToolRow":                    protocol.ToolRow{},
+	"ApprovalRow":                protocol.ApprovalRow{},
+	"SegmentSummary":             protocol.SegmentSummary{},
+	"SegmentRow":                 protocol.SegmentRow{},
+	"TurnOutcome":                protocol.TurnOutcome{},
+	"TurnCoverage":               protocol.TurnCoverage{},
+	"ChangeCursor":               protocol.ChangeCursor{},
+	"ChangesQuery":               protocol.ChangesQuery{},
+	"HistoryPage":                protocol.HistoryPage{},
+	"SegmentPage":                protocol.SegmentPage{},
+	"PendingPage":                protocol.PendingPage{},
+	"ChangesPage":                protocol.ChangesPage{},
+	"PromptRequestV2":            protocol.PromptRequestV2{},
+	"CancelRequestV2":            protocol.CancelRequestV2{},
+	"AnswerApprovalRequestV2":    protocol.AnswerApprovalRequestV2{},
+	"AnswerApprovalResponseV2":   protocol.AnswerApprovalResponseV2{},
+	"SetOptionRequestV2":         protocol.SetOptionRequestV2{},
+	"ToolDetailReadRequest":      protocol.ToolDetailReadRequest{},
+	"SubscribedPushV2":           protocol.SubscribedPushV2{},
+	"TimelineChangedPush":        protocol.TimelineChangedPush{},
 	"AgentMessageBody":           protocol.AgentMessageBody{},
 	"AgentMessageRecord":         protocol.DurableRecord{},
 	"AgentMessageTimelineRecord": protocol.TimelineRecord{},
@@ -600,6 +640,8 @@ var goTypes = map[string]any{
 	"AnswerApprovalRequest":      protocol.AnswerApprovalRequest{},
 	"ApprovalBody":               protocol.ApprovalBody{},
 	"ApprovalDetail":             protocol.ApprovalDetail{},
+	"ApprovalLinkBody":           protocol.ApprovalLinkBody{},
+	"ApprovalLinkRecord":         protocol.DurableRecord{},
 	"ApprovalOption":             protocol.ApprovalOption{},
 	"ApprovalPush":               protocol.ApprovalPush{},
 	"ApprovalRequestedBody":      protocol.ApprovalRequestedBody{},
@@ -667,8 +709,10 @@ var goTypes = map[string]any{
 	"PromptResult":               protocol.PromptResult{},
 	"RecordPage":                 protocol.RecordPage{},
 	"RecordPush":                 protocol.RecordPush{},
+	"RecordRejection":            protocol.RecordRejection{},
 	"Records":                    protocol.Records{},
 	"RecordsAck":                 protocol.RecordsAck{},
+	"RecordsPaused":              protocol.RecordsPaused{},
 	"RenameRequest":              protocol.RenameRequest{},
 	"SeenCommand":                protocol.SeenCommand{},
 	"Session":                    protocol.Session{},
@@ -684,6 +728,23 @@ var goTypes = map[string]any{
 	"SetOptionResult":            protocol.SetOptionResult{},
 	"Subscribe":                  protocol.Subscribe{},
 	"SubscribedPush":             protocol.SubscribedPush{},
+	"ToolContentBlock":           protocol.ToolContentBlock{},
+	"ToolDetail":                 protocol.ToolDetail{},
+	"ToolDetailCancel":           protocol.ToolDetailCancel{},
+	"ToolDetailRead":             protocol.ToolDetailRead{},
+	"ToolDetailResponse":         protocol.ToolDetailResponse{},
+	"ToolDetailResult":           protocol.ToolDetailResult{},
+	"ToolReader":                 protocol.ToolReader{},
+	"ToolReaderCapability":       protocol.ToolReaderCapability{},
+	"ToolCallBody":               protocol.ToolCallBody{},
+	"ToolCallRecord":             protocol.DurableRecord{},
+	"ToolRef":                    protocol.ToolRef{},
+	"ToolScopeBody":              protocol.ToolScopeBody{},
+	"ToolScopeRecord":            protocol.DurableRecord{},
+	"ToolSummary":                protocol.ToolSummary{},
+	"ToolTrackingBody":           protocol.ToolTrackingBody{},
+	"ToolTrackingRecord":         protocol.DurableRecord{},
+	"ToolUpdateRecord":           protocol.DurableRecord{},
 	"Turn":                       protocol.Turn{},
 	"TurnEndBody":                protocol.TurnEndBody{},
 	"TurnEndRecord":              protocol.DurableRecord{},
@@ -744,4 +805,229 @@ func FuzzDecodeEdgeToCenter(f *testing.F) {
 		require.Nil(t, m)
 		require.IsType(t, &protocol.Error{}, err)
 	})
+}
+
+func TestDecode_LimitsUTF8FrameBytes(t *testing.T) {
+	for i, raw := range []string{
+		`{"type":"session_info","sessionId":"s1","title":"中"}`,
+		`{"type":"session_gone","sessionId":"中"}`,
+	} {
+		frame := raw + strings.Repeat(" ", (4<<20)-len(raw))
+		require.NoError(t, directions[i].decode([]byte(frame)))
+		assert.EqualError(t, directions[i].decode([]byte(frame+" ")), "invalid_message at /: bytes")
+	}
+}
+
+func TestDecode_ToolSummaryPathBytes(t *testing.T) {
+	path := strings.Repeat("中", 170) + "ab"
+	for _, kind := range []string{"tool_call", "tool_update"} {
+		t.Run(kind, func(t *testing.T) {
+			summary := func(file string) string {
+				return `{"action":"read_file","status":"running","runtime":"unknown","history":"unknown","path":"` + file + `"}`
+			}
+			record := func(file string) string {
+				return `{"seq":1,"turnId":"t1","eventId":"event_01","at":"2026-01-01T00:00:00.000Z","kind":"` + kind +
+					`","body":{"callKey":"call_01","summary":` + summary(file) + `}}`
+			}
+			message := func(file string) string {
+				return `{"type":"records","sessionId":"s1","records":[` + record(file) + `]}`
+			}
+			require.NoError(t, decodeEdge(message(path)))
+			for _, bad := range []string{path + "x", `a\u0000b`, `a\u202eb`, "../a", "/a", "a//b", "a\\ud800", "a\\ufffd"} {
+				assert.Equal(t, "/records/0/body/summary/path", protocolError(t, decodeEdge(message(bad))).At)
+				assert.Error(t, protocol.Validate("DurableRecord", []byte(record(bad))))
+				assert.Error(t, protocol.Validate("ToolSummary", []byte(summary(bad))))
+			}
+		})
+	}
+	// Earlier paths are unrelated to summaries.
+	assert.NoError(t, protocol.Validate("FileDiff", []byte(`{"path":"/`+path+`","oldText":null,"newText":""}`)))
+	assert.NoError(t, protocol.Validate("CheckDirParams", []byte(`{"path":"/`+path+`"}`)))
+}
+
+func TestDecode_RecordsAckBoundsAndOrder(t *testing.T) {
+	ack := func(acked string, seqs ...string) []byte {
+		var rejected []string
+		for _, seq := range seqs {
+			rejected = append(rejected, `{"seq":`+seq+`,"reason":"invalid_record"}`)
+		}
+		data := `{"type":"records_ack","sessionId":"s1","ackedSeq":` + acked
+		if len(rejected) != 0 {
+			data += `,"rejected":[` + strings.Join(rejected, ",") + `]`
+		}
+		return []byte(data + `}`)
+	}
+	for _, data := range [][]byte{ack("3"), ack("3", "1", "3")} {
+		_, out, err := directions[1].roundTrip(data)
+		require.NoError(t, err)
+		assert.JSONEq(t, string(data), string(out))
+	}
+	for _, tc := range []struct {
+		data []byte
+		at   string
+	}{
+		{ack("0"), "/ackedSeq"}, {ack("1.0"), "/ackedSeq"}, {ack("1e3"), "/ackedSeq"},
+		{ack("9007199254740992"), "/ackedSeq"},
+		{ack("3", "0"), "/rejected/0/seq"}, {ack("3", "2.0"), "/rejected/0/seq"},
+		{ack("3", "1", "4"), "/rejected/1/seq"}, {ack("3", "2", "1"), "/rejected/1/seq"},
+		{ack("3", "2", "2"), "/rejected/1/seq"},
+	} {
+		for _, err := range []error{directions[1].decode(tc.data), protocol.Validate("RecordsAck", tc.data)} {
+			assert.Equal(t, tc.at, protocolError(t, err).At)
+		}
+	}
+}
+
+func TestDecodeEncode_ApprovalKeepsEventIDAndCallKey(t *testing.T) {
+	data := []byte(`{"type":"records","sessionId":"s1","records":[{"seq":1,"turnId":"t","at":"2026-01-01T00:00:00.000Z",` +
+		`"eventId":"event_1","callKey":"call_1","kind":"approval_requested","body":{"approvalId":"a1",` +
+		`"toolKind":"edit","title":"x\u0000y","options":[],"detail":{"truncated":true}}}]}`)
+	for range 2 {
+		m, out, err := directions[0].roundTrip(data)
+		require.NoError(t, err)
+		record := m.(*protocol.Records).Records[0]
+		require.Equal(t, new("event_1"), record.EventID)
+		require.Equal(t, new("call_1"), record.CallKey)
+		assert.JSONEq(t, `{"approvalId":"a1","toolKind":"edit","title":"xy","options":[],"detail":{"truncated":true}}`, string(record.Body))
+		data = out
+	}
+}
+
+func TestDecode_RejectedApprovalReplayAndConflictAreSyntacticallyValid(t *testing.T) {
+	frame := func(title string) []byte {
+		return []byte(`{"type":"records","sessionId":"s1","records":[{"seq":1,"turnId":"t1","at":"2026-01-01T00:00:00.000Z",` +
+			`"eventId":"event_1","callKey":"k1","kind":"approval_requested","body":{"approvalId":"a1",` +
+			`"toolKind":"edit","title":"` + title + `","options":[],"detail":{"paths":[]}}}]}`)
+	}
+	first, err := protocol.DecodeEdgeToCenter(frame(""))
+	require.NoError(t, err)
+	ack, err := protocol.DecodeCenterToEdge(readFile(t, "examples/RecordsAck/partial.json"))
+	require.NoError(t, err)
+	require.Equal(t, "s1", ack.(*protocol.RecordsAck).SessionID)
+	require.Equal(t, 1, ack.(*protocol.RecordsAck).Rejected[0].Seq)
+	require.Equal(t, "approval_unavailable", string(ack.(*protocol.RecordsAck).Rejected[0].Reason))
+	retry, err := protocol.DecodeEdgeToCenter(frame(""))
+	require.NoError(t, err)
+	assert.Equal(t, first, retry)
+	_, out, err := directions[0].roundTrip(frame("changed"))
+	require.NoError(t, err)
+	assert.JSONEq(t, string(frame("changed")), string(out))
+}
+
+func TestDecode_RecordSequenceSyntax(t *testing.T) {
+	for _, seq := range []string{"1.0", "1e3", "1E+0", "1.0000000000000001", "9007199254740992"} {
+		t.Run(seq, func(t *testing.T) {
+			record := `{"\u0073eq": ` + seq + `,"turnId":"t1","at":"2026-01-01T00:00:00.000Z",` +
+				`"kind":"approval_requested","body":{"approvalId":"a1","toolKind":"edit","title":"","options":[],"detail":{}}}`
+			frame := []byte(`{"type":"records","sessionId":"s1","records":[` + record + `]}`)
+			for _, err := range []error{directions[0].decode(frame), protocol.Validate("EdgeToCenter", frame)} {
+				found := protocolError(t, err)
+				assert.Equal(t, "invalid_message", found.Reason)
+				assert.Equal(t, "/records/0/seq", found.At)
+				assert.NotContains(t, found.Error(), seq)
+			}
+			for _, name := range []string{"ApprovalRequestedRecord", "DurableRecord"} {
+				assert.Equal(t, "/seq", protocolError(t, protocol.Validate(name, []byte(record))).At)
+			}
+		})
+	}
+}
+
+func TestDecode_ToolBodyIntegerSyntax(t *testing.T) {
+	for _, tc := range []struct{ field, number, at, definition string }{
+		{"fileCount", "1.0", "/summary/fileCount", "ToolSummary"},
+		{"format", "1e0", "/ref/format", "ToolRef"},
+		{"bindingVersion", "1E+0", "/ref/bindingVersion", "ToolRef"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			body := `{"callKey":"k1","summary":{"action":"read_file","status":"running","runtime":"unknown","history":"unknown","fileCount":1},` +
+				`"ref":{"driver":"codex","format":1,"bindingVersion":1,"scopeId":"s","state":"pending"}}`
+			body = strings.Replace(body, `"`+tc.field+`":1`, `"`+tc.field+`":`+tc.number+` `, 1)
+			for _, kind := range []string{"tool_call", "tool_update"} {
+				record := `{"seq":1,"turnId":"t1","at":"2026-01-01T00:00:00.000Z","eventId":"event_1","kind":"` + kind + `","body":` + body + `}`
+				raw := `{"type":"records","sessionId":"s1","records":[` + record + `]}`
+				assert.Equal(t, "/records/0/body"+tc.at, protocolError(t, decodeEdge(raw)).At)
+				assert.Equal(t, "/body"+tc.at, protocolError(t, protocol.Validate("DurableRecord", []byte(record))).At)
+			}
+			assert.Equal(t, tc.at, protocolError(t, protocol.Validate("ToolCallBody", []byte(body))).At)
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal([]byte(body), &fields))
+			value := fields[strings.Split(tc.at, "/")[1]]
+			assert.Equal(t, "/"+tc.field, protocolError(t, protocol.Validate(tc.definition, value)).At)
+		})
+	}
+}
+
+func TestDecode_PromptLastSeqSyntax(t *testing.T) {
+	for _, seq := range []string{"-0", "1.0", "1e3", "9007199254740992", "0", "9007199254740991"} {
+		t.Run(seq, func(t *testing.T) {
+			params := []byte(`{"sessionId":"s1","turnId":"t1","text":"x","agent":"codex","cwd":".","nativeSessionId":null,"options":{},"lastSeq":` + seq + `}`)
+			frame := []byte(`{"type":"command","kind":"prompt","commandId":"c1","params":` + string(params) + `}`)
+			if seq == "0" || seq == "9007199254740991" {
+				require.NoError(t, directions[1].decode(frame))
+				return
+			}
+			for _, err := range []error{directions[1].decode(frame), protocol.Validate("Command", frame),
+				protocol.Validate("CenterToEdge", frame), protocol.Validate("PromptCommand", frame)} {
+				assert.Equal(t, "/params/lastSeq", protocolError(t, err).At)
+			}
+			assert.Equal(t, "/lastSeq", protocolError(t, protocol.Validate("PromptParams", params)).At)
+		})
+	}
+}
+
+func TestView2_UnionFieldsSurvive(t *testing.T) {
+	bodies := map[string]any{
+		"user_message":  protocol.UserMessageBody{},
+		"agent_message": protocol.AgentMessageBody{},
+		"notice":        protocol.NoticeBody{},
+		"turn_end":      protocol.TurnEndBody{},
+		"approval":      protocol.ApprovalBody{},
+		"segment":       protocol.SegmentSummary{},
+		"turn":          protocol.TurnOutcome{},
+		"tool_call":     protocol.ToolOverview{},
+	}
+	for union, carrier := range map[string]any{
+		"HistoryRecord":  protocol.HistoryRecord{},
+		"SegmentMember":  protocol.SegmentMember{},
+		"TimelineChange": protocol.TimelineChange{},
+	} {
+		for _, member := range leaves(t, union) {
+			for _, s := range samplesOf(t, member) {
+				require.NoError(t, protocol.Validate(union, s.data), s.name)
+				assertKeeps(t, carrier, s.data, s.name)
+				var item protocol.TimelineChange
+				require.NoError(t, json.Unmarshal(s.data, &item), s.name)
+				require.Contains(t, bodies, item.Kind, s.name)
+				assertKeeps(t, bodies[item.Kind], item.Body, s.name)
+			}
+		}
+	}
+}
+
+func TestView2_UsesExactDecimalStrings(t *testing.T) {
+	data := readFile(t, "examples/HistoryPage/bigint.json")
+	page, err := protocol.Decode[protocol.HistoryPage]("HistoryPage", data)
+	require.NoError(t, err)
+	require.Len(t, page.Records, 1)
+	assert.Equal(t, protocol.PositiveLong("9007199254740993"), page.Records[0].RecordID)
+	assert.Equal(t, protocol.Revision("9223372036854775807"), page.Revision)
+	for _, name := range []string{"Revision", "PositiveLong"} {
+		for _, bad := range []string{`1`, `"01"`, `"-1"`, `"+1"`, `"1e1"`, `"1.0"`, `"1\u0000"`, `"1\n"`, `"9223372036854775808"`} {
+			assert.Error(t, protocol.Validate(name, []byte(bad)), name)
+		}
+	}
+	assert.NoError(t, protocol.Validate("Revision", []byte(`"0"`)))
+	assert.Error(t, protocol.Validate("PositiveLong", []byte(`"0"`)))
+}
+
+func TestView2_SegmentSummaryByteLimit(t *testing.T) {
+	data := string(readFile(t, "examples/SegmentPage/old-epoch.json"))
+	withPath := func(path string) []byte {
+		return []byte(strings.Replace(data, `"summary": {`, `"summary": {"path":"`+path+`",`, 1))
+	}
+	path := strings.Repeat("中", 170) + "ab"
+	require.NoError(t, protocol.Validate("SegmentPage", withPath(path)))
+	err := protocol.Validate("SegmentPage", withPath(path+"x"))
+	assert.Equal(t, "/records/0/body/summary/path", protocolError(t, err).At)
 }

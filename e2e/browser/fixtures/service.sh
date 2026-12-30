@@ -10,6 +10,10 @@ case "${0##*/}:$*" in
     "systemctl:--user show --property=ActiveState --value $unit")
         if [ -f "$HOME/enable" ]; then echo active; else echo inactive; fi ;;
     "systemctl:--user daemon-reload") test -s "$file" ;;
+    "systemctl:--user start $unit")
+        test -s "$file"
+        : > "$HOME/enable"
+        : > "$HOME/restart" ;;
     "systemctl:--user enable --now $unit")
         test -s "$file"
         : > "$HOME/enable" ;;

@@ -31,7 +31,7 @@ func TestPrompt_StartsATurnAndTellsTheMachine(t *testing.T) {
 	})
 	assert.Equal(t, []string{"record user_message", "turn running", "session running"}, pushed)
 	assert.Equal(t, protocol.PromptParams{
-		SessionID: s.session, TurnID: response.TurnID, Text: text, Agent: "codex", Cwd: "/secret/place",
+		SessionID: s.session, TurnID: response.TurnID, Text: text, Agent: "codex", Cwd: "/secret/place", TrackTools: ptr(true),
 	}, paramsOf[protocol.PromptParams](s, response.CommandID))
 	assert.Contains(t, string(s.machine.commands(protocol.CommandKindPrompt)[0].Params), `"nativeSessionId":null`)
 
@@ -634,4 +634,41 @@ func TestTitle_IsThatOfTheUserFromThenOn(t *testing.T) {
 	require.NotNil(t, session.CurrentTurn)
 	assert.Equal(t, turn, session.CurrentTurn.ID)
 	assert.Equal(t, s.get(), session)
+}
+
+func TestToolHistory_PromptChoosesTrackingBeforeSending(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	response, params := s.said("go")
+	require.Equal(t, ptr(true), params.TrackTools)
+	require.Equal(t, "pending", s.turn(response.TurnID).ToolMode)
+	assert.EqualValues(t, 1, s.turn(response.TurnID).Revision)
+	s.report(track(1, response.TurnID), tool(2, response.TurnID, "call", "pending"))
+	require.Equal(t, "enabled", s.turn(response.TurnID).ToolMode)
+	assert.EqualValues(t, 2, s.turn(response.TurnID).Revision)
+	assert.Equal(t, 1, s.Number("SELECT count(*) FROM tool_call WHERE revision=2"))
+	assert.Equal(t, 2, s.Number("SELECT count(*) FROM record WHERE revision>0"))
+}
+
+func TestToolHistory_OnlyTheNewTurnOfALegacySessionIsTracked(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	// The pre-upgrade command has no trackTools property. It can still
+	// arrive on a new connection, together with its original records.
+	old, cmd := s.prompt()
+	require.Nil(t, paramsOf[protocol.PromptParams](s, cmd).TrackTools)
+	s.done(cmd, `{"nativeSessionId":"thread"}`)
+	s.report(message(1, old, "previous"), ended(2, old, "completed"))
+	next, params := s.said("continue")
+	require.Equal(t, ptr(true), params.TrackTools)
+	assert.Equal(t, ptr("thread"), params.NativeSessionID)
+	assert.Equal(t, 2, params.LastSeq)
+	s.done(next.CommandID, `{"nativeSessionId":"thread"}`)
+	s.report(track(3, next.TurnID), tool(4, next.TurnID, "one", "succeeded"), tracked(ended(5, next.TurnID, "completed")))
+
+	coverage := map[string]protocol.TurnOutcomeCoverage{}
+	for _, row := range s.history().Turns {
+		coverage[row.TurnID] = row.Body.Coverage
+	}
+	assert.Equal(t, map[string]protocol.TurnOutcomeCoverage{old: "legacy", next.TurnID: "complete"}, coverage)
+	assert.Equal(t, next.TurnID, s.Text("SELECT turn_id FROM tool_call"))
+	assert.Zero(t, s.Number("SELECT count(*) FROM tool_segment WHERE turn_id=$1", old))
 }

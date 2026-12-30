@@ -16,10 +16,11 @@ const batch = 20
 // simLine is a connection that the server has accepted.
 type simLine struct {
 	queue   []protocol.EdgeToCenter
-	more    chan struct{}   // has an element when the queue has grown
-	watched map[string]bool // the sessions that a page looks at
-	records map[string]int  // the last number that was sent, by session
-	results map[string]bool // that were sent, by command
+	more    chan struct{}                  // has an element when the queue has grown
+	watched map[string]bool                // the sessions that a page looks at
+	records map[string]int                 // the last number that was sent, by session
+	results map[string]bool                // that were sent, by command
+	batches map[string][]*protocol.Records // only while observing acknowledgements
 }
 
 // connect returns when the connection has ended, and whether the server had accepted
@@ -41,6 +42,9 @@ func (p *simProgram) connect() (accepted bool) {
 	conn.SetReadLimit(maxEdgeMessage)
 
 	l := &simLine{more: make(chan struct{}, 1), watched: map[string]bool{}, records: map[string]int{}, results: map[string]bool{}}
+	if p.e.o.ObserveAck != nil {
+		l.batches = map[string][]*protocol.Records{}
+	}
 	half := false
 	defer func() { p.hangUp(l, half) }() // also if the program is killed
 	p.goroutines.Go(func() {
@@ -67,6 +71,19 @@ func (p *simProgram) connect() (accepted bool) {
 		if err != nil {
 			p.e.t.Errorf("the server sent an edge program a message that is not in the protocol: %v", err)
 			return accepted
+		}
+		if ack, ok := m.(*protocol.RecordsAck); ok && p.e.o.ObserveAck != nil {
+			var batch *protocol.Records
+			p.do(func() {
+				if q := l.batches[ack.SessionID]; len(q) > 0 {
+					batch, l.batches[ack.SessionID] = q[0], q[1:]
+				}
+			})
+			if batch == nil {
+				p.e.t.Error("a confirmation arrived without a batch on this connection")
+			} else {
+				p.e.o.ObserveAck(batch, ack)
+			}
 		}
 		switch p.e.o.Receive(m) {
 		case Lost:
@@ -197,6 +214,9 @@ func (l *simLine) sending(m protocol.EdgeToCenter) {
 	switch m := m.(type) {
 	case *protocol.Records:
 		l.records[m.SessionID] = m.Records[len(m.Records)-1].Seq
+		if l.batches != nil {
+			l.batches[m.SessionID] = append(l.batches[m.SessionID], m)
+		}
 	case *protocol.CommandResult:
 		l.results[m.CommandID] = true
 	case *protocol.CommandsState:

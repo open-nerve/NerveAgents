@@ -4,14 +4,40 @@ import { submit, type Action } from '../api/actions.js'
 import { ApiError } from '../api/client.js'
 import { unavailable } from '../components/OptionsBar.js'
 import type { LiveSocket } from '../api/ws.js'
+import { decimal, newer } from './history-pages.js'
+import type { HistoryView } from './history.js'
 
-interface Context {
+type ActionHistory = Pick<
+  HistoryView,
+  | 'epoch'
+  | 'generation'
+  | 'subscribed'
+  | 'mismatch'
+  | 'pendingRevision'
+  | 'pendingPreview'
+  | 'currentPendingIssued'
+  | 'pendingRead'
+  | 'cards'
+  | 'pending'
+>
+
+type Context = {
   session: Session
   socket: LiveSocket
   online: boolean
   refresh(): Promise<void>
-  records: readonly TimelineRecord[]
   applyOptions(session: Session): boolean
+} & (
+  | { history: ActionHistory; records?: never }
+  | { history?: never; records: readonly TimelineRecord[] }
+)
+
+interface Answer {
+  action: Extract<Action, { kind: 'answer_approval' }>
+  confirmed?: boolean
+  claimedRevision?: string
+  failed?: boolean
+  rereadAfter?: number
 }
 
 interface Failure {
@@ -19,12 +45,13 @@ interface Failure {
   dismiss?(): void
   status: 'unknown' | 'undelivered'
   action: Action['kind']
-  approval?: { id: number; title: string; approvalId: string }
+  approval?: { id: number | string; title: string; approvalId: string }
   text?: string
   retry?(): void
   valid?(): boolean
 }
 interface Snapshot {
+  invalidatedGeneration?: number
   draft: string
   error: ApiError | undefined
   changing: OptionId | undefined
@@ -41,7 +68,47 @@ function mode(session: Session) {
   return session.chosenOptions.mode ?? session.options?.mode?.current
 }
 
+function ready(ctx: Context, snapshot: Snapshot) {
+  const h = ctx.history
+  return (
+    ctx.online &&
+    (!h ||
+      (h.generation !== snapshot.invalidatedGeneration &&
+        h.subscribed &&
+        !h.mismatch &&
+        !!h.epoch &&
+        ctx.socket.getStatus() === 'online'))
+  )
+}
+
+function canAnswer(ctx: Context, snapshot: Snapshot, id: string) {
+  if (!ready(ctx, snapshot) || snapshot.waiting.has(id)) return false
+  const h = ctx.history
+  if (!h) return true
+  const row = h.cards.get(id)
+  return (
+    !!row &&
+    !!h.pendingRevision &&
+    !h.pendingPreview.has(id) &&
+    new Set(row.body.options.map((o) => o.optionId)).size === row.body.options.length &&
+    !row.answerCommandId &&
+    row.body.state.status === 'pending' &&
+    row.turnId === ctx.session.currentTurn?.id &&
+    h.pending.some((card) => card.body.approvalId === id && card.recordId === row.recordId)
+  )
+}
+
 function pendingApproval(ctx: Context, approvalId: string) {
+  if (ctx.history) {
+    const row = ctx.history.cards.get(approvalId)
+    return (
+      !!row &&
+      row.turnId === ctx.session.currentTurn?.id &&
+      row.body.state.status === 'pending' &&
+      (!ctx.history.pendingRevision ||
+        ctx.history.pending.some((card) => card.body.approvalId === approvalId))
+    )
+  }
   return ctx.records.some(
     (row) =>
       row.kind === 'approval' &&
@@ -65,10 +132,11 @@ class Actions {
   }
   private requests = 0
   private localId = 0
+  private sending: { text: string; retryId: string | undefined } | undefined
   private lifetime!: AbortController
   private connection = 0
   private revision = 0
-  private answering = new Map<string, Action | 'confirmed'>()
+  private answering = new Map<string, Answer>()
   private stopping: Action | undefined
   private early = new Map<string, CommandState>()
   private tracked = new Map<string, Action>()
@@ -86,14 +154,12 @@ class Actions {
     this.ctx = ctx
     if (previous?.online && !ctx.online) this.revision++
     if (
-      previous?.records !== ctx.records ||
-      previous?.session.currentTurn?.id !== ctx.session.currentTurn?.id
-    ) {
-      for (const [id, state] of this.answering)
-        if (state === 'confirmed' && !pendingApproval(ctx, id)) this.answering.delete(id)
-      if (this.answering.size !== this.view.waiting.size)
-        this.patch({ waiting: new Set(this.answering.keys()) })
-    }
+      previous?.history &&
+      (previous.history.generation !== ctx.history?.generation ||
+        previous.history.epoch !== ctx.history?.epoch)
+    )
+      this.disconnect()
+    this.reconcileAnswers()
     if (this.stopping?.kind === 'cancel' && this.stopping.turnId !== ctx.session.currentTurn?.id)
       this.release(this.stopping)
     // 另一页已经回答了审批，或者这个回合已经结束，就不能再操作它。
@@ -105,6 +171,37 @@ class Actions {
     if (failures.length !== this.view.failures.length) this.patch({ failures })
   }
 
+  private reconcileAnswers() {
+    const h = this.ctx.history
+    for (const [id, attempt] of this.answering) {
+      if (!pendingApproval(this.ctx, id)) {
+        if (h || attempt.confirmed) this.release(attempt.action)
+        continue
+      }
+      if (!h || !h.pendingRevision || attempt.confirmed) continue
+      const row = h.cards.get(id)!
+      if (row.answerCommandId) continue
+      // 只看原卡自身的修订。其他行使页面版本变大，不能作为这次占用已释放的证据。
+      if (attempt.failed && attempt.claimedRevision && newer(row.revision, attempt.claimedRevision))
+        this.release(attempt.action)
+      // 没有 HTTP 答复时，等待失败之后才发起的完整待办重读。
+      if (attempt.rereadAfter !== undefined && h.pendingRead > attempt.rereadAfter)
+        this.release(attempt.action)
+    }
+  }
+
+  // 与中心字符串编号分开。用户可以继续编辑草稿，确认发送结果后逐条收起。
+  private retained(text: string, status: Failure['status'] = 'unknown'): Failure {
+    const id = ++this.localId
+    return {
+      id,
+      text,
+      status,
+      action: 'prompt',
+      dismiss: () => this.patch({ failures: this.view.failures.filter((row) => row.id !== id) }),
+    }
+  }
+
   private disconnect() {
     // 断线期间的指令不会重放。不能把旧等待带到新连接，也不能
     // 把断线后才到的 HTTP 回信当作新连接上一定还会推送的指令。
@@ -112,8 +209,26 @@ class Actions {
     this.revision++
     this.previous?.finish(false)
     this.previous = undefined
-    // 已确认送达的回答仍占用审批。其余指令断线后可能收不到结果，允许重新核对。
-    for (const [id, state] of this.answering) if (state !== 'confirmed') this.answering.delete(id)
+    if (this.ctx.history) {
+      // 新订阅按整份待办恢复。即使数据代号没变，旧 HTTP 也不能写回或重试。
+      this.lifetime?.abort()
+      if (this.notify) this.lifetime = new AbortController()
+      this.tracked.clear()
+      this.early.clear()
+      this.answering.clear()
+      this.changing = undefined
+      this.agreed = undefined
+      // 原指令不再关联新连接，仍保留核对所需的原文。手动重发在途时结果也变成未知。
+      const failures = this.view.failures.flatMap((f) => {
+        if (f.action !== 'prompt' || f.id === this.sending?.retryId || !f.text) return []
+        return [typeof f.id === 'number' ? f : this.retained(f.text, f.status)]
+      })
+      if (this.sending) failures.push(this.retained(this.sending.text))
+      this.sending = undefined
+      this.patch({ sending: false, changing: undefined, error: undefined, failures })
+    } else {
+      for (const [id, state] of this.answering) if (!state.confirmed) this.answering.delete(id)
+    }
     this.stopping = undefined
     this.patch({ waiting: new Set(this.answering.keys()), cancelling: false })
   }
@@ -122,7 +237,10 @@ class Actions {
     this.notify = notify
     this.lifetime = new AbortController()
     const status = this.socket.onStatus(() => {
-      if (this.socket.getStatus() !== 'online') this.disconnect()
+      if (this.socket.getStatus() !== 'online') {
+        if (this.ctx.history) this.patch({ invalidatedGeneration: this.ctx.history.generation })
+        this.disconnect()
+      }
     })
     const stop = this.socket.listen((event) => {
       if (event.type !== 'command' || event.command.sessionId !== this.id) return
@@ -153,8 +271,14 @@ class Actions {
   dismiss = () => this.patch({ error: undefined })
 
   private release(action: Action) {
-    if (action.kind === 'answer_approval' && this.answering.get(action.approvalId) === action) {
+    if (
+      action.kind === 'answer_approval' &&
+      this.answering.get(action.approvalId)?.action === action
+    ) {
       this.answering.delete(action.approvalId)
+      if (this.ctx.history) {
+        for (const [key, entry] of this.tracked) if (entry === action) this.tracked.delete(key)
+      }
       this.patch({ waiting: new Set(this.answering.keys()) })
     } else if (action.kind === 'cancel' && this.stopping === action) {
       this.stopping = undefined
@@ -192,13 +316,14 @@ class Actions {
     }
     this.tracked.delete(state.id)
     // 指令结果和审批记录分别到达。中心收到 done 后不会释放这条审批，不能再让人回答。
-    if (
-      state.status === 'done' &&
-      action.kind === 'answer_approval' &&
-      this.stillRelevant(action)
-    ) {
-      this.answering.set(action.approvalId, 'confirmed')
-      this.patch({ waiting: new Set(this.answering.keys()) })
+    if (action.kind === 'answer_approval' && this.stillRelevant(action)) {
+      const answer = this.answering.get(action.approvalId)
+      if (!answer || answer.action !== action) return
+      if (state.status === 'done') answer.confirmed = true
+      else if (this.ctx.history) {
+        answer.failed = true
+        this.reconcileAnswers()
+      } else this.release(action)
     } else this.release(action)
     if (state.status === 'undelivered' && this.stillRelevant(action)) {
       const failure: Failure = {
@@ -209,11 +334,17 @@ class Actions {
       }
       if (action.kind === 'answer_approval') {
         // 不能把“允许”和“拒绝”都变成“重新发送”。回原卡片重新核对后选择。
-        const row = this.ctx.records.find(
-          (r) => r.kind === 'approval' && r.body.approvalId === action.approvalId,
-        )
+        const row =
+          this.ctx.history?.cards.get(action.approvalId) ??
+          this.ctx.records?.find(
+            (r) => r.kind === 'approval' && r.body.approvalId === action.approvalId,
+          )
         if (row?.kind === 'approval')
-          failure.approval = { id: row.id, approvalId: action.approvalId, title: row.body.title }
+          failure.approval = {
+            id: 'recordId' in row ? row.recordId : row.id,
+            approvalId: action.approvalId,
+            title: row.body.title,
+          }
       } else {
         if (action.kind === 'prompt') failure.text = action.text
         failure.retry = () => this.retry(state.id, action)
@@ -253,14 +384,38 @@ class Actions {
     return false
   }
   private async post(action: Action, retryId?: string) {
-    if (!this.notify || !this.ctx.online) return false
+    if (!this.notify || !ready(this.ctx, this.view)) return false
     this.requests++
     const { signal } = this.lifetime
-    const { applyOptions, session } = this.ctx
+    const { applyOptions, session, history } = this.ctx
     const connection = this.connection
+    if (history && action.kind === 'prompt') this.sending = { text: action.text, retryId }
     try {
-      const reply = await submit(this.id, action, signal)
+      const reply = await submit(
+        this.id,
+        action,
+        signal,
+        history?.epoch ? { epoch: history.epoch, turnId: session.currentTurn?.id } : undefined,
+      )
       if (signal.aborted) return false
+      if (history && action.kind === 'answer_approval') {
+        if (
+          !reply ||
+          !('claimedRevision' in reply) ||
+          reply.epoch !== history.epoch ||
+          reply.view !== 2 ||
+          !decimal(reply.claimedRevision) ||
+          !newer(reply.claimedRevision, history.cards.get(action.approvalId)!.revision) ||
+          typeof reply.commandId !== 'string' ||
+          !/^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$/.test(reply.commandId)
+        ) {
+          this.socket.mismatch?.()
+          return false
+        }
+        const attempt = this.answering.get(action.approvalId)
+        if (attempt?.action !== action) return false
+        attempt.claimedRevision = reply.claimedRevision
+      }
       this.forgetRetry(retryId)
       const interrupted = this.connection !== connection
       if ('commandId' in reply) {
@@ -296,17 +451,7 @@ class Actions {
       if (!signal.aborted) {
         const reason = problem(error)
         if (reason.code === 'command_result_unknown' && action.kind === 'prompt') {
-          // 两次请求都没有回信，既不能按未送达重发，也不能把可能仅存的原文清掉。
-          // 本地编号与中心字符串编号分开，用户核对后可以逐条收起。
-          const id = ++this.localId
-          const notice: Failure = {
-            id,
-            status: 'unknown',
-            action: 'prompt',
-            text: action.text,
-            dismiss: () =>
-              this.patch({ failures: this.view.failures.filter((row) => row.id !== id) }),
-          }
+          const notice = this.retained(action.text)
           this.patch({
             failures: [...this.view.failures.filter((row) => row.id !== retryId), notice],
             ...(!retryId && this.view.draft === action.text && { draft: '' }),
@@ -315,10 +460,19 @@ class Actions {
           if (reason.code === 'command_result_unknown') this.forgetRetry(retryId)
           this.patch({ error: reason })
         }
-        void this.ctx.refresh()
+        if (history && action.kind === 'answer_approval') {
+          const attempt = this.answering.get(action.approvalId)
+          if (attempt?.action === action) {
+            // 其他窗口可能很慢，独立等待办成功，不把整个历史刷新当作前提。
+            attempt.rereadAfter = history.currentPendingIssued()
+            void this.ctx.refresh()
+            return true
+          }
+        } else void this.ctx.refresh()
       }
       return false
     } finally {
+      if (action.kind === 'prompt' && this.connection === connection) this.sending = undefined
       if (--this.requests === 0) this.early.clear()
     }
   }
@@ -352,7 +506,8 @@ class Actions {
     return this.post(action, retryId)
   }
   private begin(action: Action, retryId?: string) {
-    if (!this.ctx.online || !this.notify) return
+    if (!ready(this.ctx, this.view) || !this.notify) return
+    const connection = this.connection
     this.dismiss()
     switch (action.kind) {
       case 'set_option': {
@@ -362,6 +517,7 @@ class Actions {
         const result = this.afterChanges(action)
         this.changing = result
         void result.then(() => {
+          if (this.ctx.history && connection !== this.connection) return
           this.changing = undefined
           this.patch({ changing: undefined })
         })
@@ -371,6 +527,7 @@ class Actions {
         if (this.view.sending || !action.text.trim()) return
         this.patch({ sending: true })
         void this.afterChanges(action, retryId).then((accepted) => {
+          if (this.ctx.history && connection !== this.connection) return
           if (!retryId && accepted && action.text === this.view.draft) this.patch({ draft: '' })
           this.patch({ sending: false })
         })
@@ -386,11 +543,13 @@ class Actions {
         break
       }
       case 'answer_approval': {
-        if (this.view.waiting.has(action.approvalId)) return
+        if (!canAnswer(this.ctx, this.view, action.approvalId)) return
+        const card = this.ctx.history?.cards.get(action.approvalId)
+        if (card && !card.body.options.some((option) => option.optionId === action.optionId)) return
         this.patch({
           failures: this.view.failures.filter((f) => f.approval?.approvalId !== action.approvalId),
         })
-        this.answering.set(action.approvalId, action)
+        this.answering.set(action.approvalId, { action })
         this.patch({ waiting: new Set(this.answering.keys()) })
         void this.post(action, retryId).then((accepted) => {
           if (!accepted) this.release(action)
@@ -409,8 +568,15 @@ class Actions {
     const turn = this.ctx.session.currentTurn
     if (turn) this.begin({ kind: 'cancel', turnId: turn.id })
   }
-  answer = (approvalId: string, optionId: string) =>
+  answer = (approvalId: string, optionId: string, source?: ActionHistory) => {
+    if (
+      source &&
+      (source.generation !== this.ctx.history?.generation ||
+        source.epoch !== this.ctx.history?.epoch)
+    )
+      return
     this.begin({ kind: 'answer_approval', approvalId, optionId })
+  }
   choose = (option: OptionId, value: string) => this.begin({ kind: 'set_option', option, value })
 }
 
@@ -421,13 +587,19 @@ export function useActions(context: Context) {
   )
   useLayoutEffect(() => actions.update(context))
   const snapshot = useSyncExternalStore(actions.observe, actions.current)
+  const waiting = new Set(snapshot.waiting)
+  for (const card of context.history?.pending ?? []) {
+    if (card.answerCommandId) waiting.add(card.body.approvalId)
+  }
   return {
     ...snapshot,
+    waiting: waiting as ReadonlySet<string>,
+    canAnswer: (id: string) => canAnswer(context, snapshot, id),
     setDraft: actions.setDraft,
     dismiss: actions.dismiss,
     send: actions.send,
     cancel: actions.cancel,
     choose: actions.choose,
-    answer: actions.answer,
+    answer: (id: string, choice: string) => actions.answer(id, choice, context.history),
   }
 }

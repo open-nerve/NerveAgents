@@ -1,0 +1,11 @@
+{
+  "kind": "notice",
+  "recordId": "200",
+  "revision": "8",
+  "turnId": "t1",
+  "at": "2026-12-30T00:00:00.000Z",
+  "body": {
+    "code": "agent_not_signed_in",
+    "message": "需登录"
+  }
+}

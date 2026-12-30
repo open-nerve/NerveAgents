@@ -3,12 +3,14 @@ package edgegw
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/logsafe"
+	"github.com/open-nerve/nerveagents/server/internal/names"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 )
 
@@ -25,10 +28,12 @@ import (
 // writes, and one looks for signs of life, so that none of them waits for a
 // callback.
 type conn struct {
-	gateway *Gateway
-	options Options
-	id      string // for the log
-	machine *machine
+	gateway     *Gateway
+	options     Options
+	id          string // for the log
+	machine     *machine
+	edgeVersion string                          // from the accepted hello, fixed before takeTurn
+	readers     []protocol.ToolReaderCapability // guarded by Gateway.mu, only for this connection
 
 	ctx    context.Context // ends with the connection; the cause is the reason
 	cancel context.CancelCauseFunc
@@ -36,6 +41,8 @@ type conn struct {
 	ws     *websocket.Conn
 	others sync.WaitGroup // the goroutines besides that of the request
 
+	waiters  map[protocol.ToolIdentifier]*Detail // guarded by Gateway.mu
+	details  chan detailWrite
 	incoming chan protocol.EdgeToCenter // read, and not handled yet
 	queue    chan []byte                // encoded, and not written yet; made once the machine is accepted
 	pongs    chan []byte                // the answer to the latest ping of the machine
@@ -51,6 +58,7 @@ func newConn(g *Gateway) *conn {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	return &conn{
 		gateway: g, options: g.options, id: ids.New(), ctx: ctx, cancel: cancel,
+		waiters: make(map[protocol.ToolIdentifier]*Detail), details: make(chan detailWrite, detailQueue),
 		incoming: make(chan protocol.EdgeToCenter), pongs: make(chan []byte, 1), turn: make(chan struct{}),
 		readOver: make(chan struct{}), began: time.Now(),
 	}
@@ -82,6 +90,7 @@ func (c *conn) run(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	c.edgeVersion = strings.Clone(names.Fit(hello.EdgeVersion))
 	c.machine = c.gateway.machine(hello.MachineID)
 	slog.Info("a machine has connected", "machine", c.machine.id, "connection", c.id)
 	defer func() {
@@ -217,11 +226,26 @@ func (c *conn) serve() {
 	g.setOnline(c)
 	seen := time.NewTicker(c.options.SeenInterval)
 	defer seen.Stop()
+	paused := make(map[string]bool)
+	ctx := context.WithValue(c.ctx, connectionKey{}, c.id)
 	for !c.ended() {
 		select {
 		case <-c.ctx.Done():
 		case m := <-c.incoming:
-			if err := g.call(func() error { return g.handler.Handle(c.ctx, id, m) }); err != nil {
+			if reply, ok := m.(*protocol.ToolDetailResult); ok {
+				c.detailResult(reply)
+				continue
+			}
+			batch, records := m.(*protocol.Records)
+			if records && paused[batch.SessionID] {
+				continue
+			}
+			err := g.call(func() error { return g.handler.Handle(ctx, id, m) })
+			if records && errors.Is(err, ErrRecordsPaused) {
+				paused[batch.SessionID] = true
+				continue
+			}
+			if err != nil {
 				c.fail("cannot handle a message of a machine", err, "message", fmt.Sprintf("%T", m))
 			}
 		case <-seen.C:
@@ -243,7 +267,7 @@ func (c *conn) fail(what string, err error, about ...any) {
 // read hands over one message after the other, until the connection ends.
 func (c *conn) read() {
 	defer close(c.readOver)
-	c.ws.SetReadLimit(maxDiscarded)
+	c.ws.SetReadLimit(maxMessage + 1)
 	for {
 		var m protocol.EdgeToCenter
 		err := guarded(func() (err error) {
@@ -273,32 +297,37 @@ func (c *conn) receive() (protocol.EdgeToCenter, error) {
 	if err != nil {
 		return nil, err
 	}
-	keep := int64(maxMessage + 1)
 	if kind != websocket.MessageText {
-		keep = 0
+		return nil, errors.New("binary machine message")
 	}
-	data, err := io.ReadAll(io.LimitReader(r, keep))
+	data, err := io.ReadAll(io.LimitReader(r, maxMessage+1))
 	if err != nil {
 		return nil, err
 	}
-	rest, err := io.Copy(io.Discard, r)
-	if err != nil {
-		return nil, err
+	if len(data) > maxMessage {
+		return nil, errors.New("machine message is too long")
 	}
-	// It may have arrived long ago and waited in a buffer.
 	c.hear()
-
-	size := int64(len(data)) + rest
-	switch {
-	case kind != websocket.MessageText:
-		c.ignore(data, size, "binary")
-		return nil, nil
-	case size > maxMessage:
-		c.ignore(data, size, "too long")
+	size := int64(len(data))
+	name := kindOf(data)
+	if name == "unknown" {
+		return nil, errors.New("unidentified machine message")
+	}
+	// Duplicate keys could name two recipients. Never interpret the last
+	// one as a valid route, even to report a failure.
+	if name == "tool_detail_result" && !jsontext.Value(data).IsValid() {
+		c.ignore(data, size, "ambiguous detail result")
 		return nil, nil
 	}
 	m, err := protocol.DecodeEdgeToCenter(data)
 	if err != nil {
+		if name == "records" {
+			return nil, errors.New("invalid records message")
+		}
+		if name == "tool_detail_result" {
+			c.ignore(data, size, "invalid detail result")
+			return failedDetail(data), nil
+		}
 		c.ignore(data, size, err.Error())
 		return nil, nil
 	}
@@ -327,20 +356,42 @@ func (c *conn) ignore(data []byte, size int64, reason string) {
 func (c *conn) write() {
 	ping := time.NewTicker(c.options.PingInterval)
 	defer ping.Stop()
+	// Once a detail is ready, drain higher-priority traffic before starting
+	// it. Do not even encode a queued request until it can be sent.
+	var pending *detailWrite
 	for !c.ended() {
 		var err error
-		select {
-		case <-c.ctx.Done():
-		case data := <-c.queue:
+		var data []byte
+		if pending == nil {
+			select {
+			case <-c.ctx.Done():
+			case data = <-c.queue:
+			case <-ping.C:
+				err = c.writeControl(opPing, nil)
+			case payload := <-c.pongs:
+				err = c.writeControl(opPong, payload)
+			case detail := <-c.details:
+				pending = &detail
+			}
+		} else {
+			select {
+			case <-c.ctx.Done():
+			case data = <-c.queue:
+			case <-ping.C:
+				err = c.writeControl(opPing, nil)
+			case payload := <-c.pongs:
+				err = c.writeControl(opPong, payload)
+			default:
+				data = pending.frame(c)
+				pending = nil
+			}
+		}
+		if len(data) > 0 {
 			c.writing.Lock()
 			start := time.Now()
 			err = c.writeText(data)
 			c.pause(time.Since(start))
 			c.writing.Unlock()
-		case <-ping.C:
-			err = c.writeControl(opPing, nil)
-		case payload := <-c.pongs:
-			err = c.writeControl(opPong, payload)
 		}
 		if err != nil {
 			c.end(fmt.Errorf("cannot write to the machine: %w", err))

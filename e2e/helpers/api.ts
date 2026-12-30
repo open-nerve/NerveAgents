@@ -79,7 +79,8 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
         // 中心重启之后，旧的连接上发不出去
         connection: 'close',
         ...(body && { 'content-type': 'application/json' }),
-        ...(method === 'POST' && { 'idempotency-key': randomUUID() }),
+        ...(method === 'POST' &&
+          answer !== 'ToolDetailResponse' && { 'idempotency-key': randomUUID() }),
       },
       ...(body && { body: JSON.stringify(body) }),
       // 中心自己最多等一条指令 30 秒
@@ -174,6 +175,7 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
       return made
     },
 
+    machineView: (id: string) => ask<P.Machine>('GET', `/machines/${id}?view=2`, 'Machine'),
     machine: (id: string) => ask<P.Machine>('GET', `/machines/${id}`, 'Machine'),
     removeMachine: (id: string) => ask<void>('DELETE', `/machines/${id}`),
     createProject(machineId: string, path: string) {
@@ -193,6 +195,21 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
       return ask<P.Session>('PATCH', `/sessions/${id}`, 'Session', { title })
     },
     removeSession: (id: string) => ask<void>('DELETE', `/sessions/${id}`),
+    history: (id: string) =>
+      ask<P.HistoryPage>('GET', `/sessions/${id}/records?view=2`, 'HistoryPage'),
+    members: (id: string, segment: string, epoch: string) =>
+      ask<P.SegmentPage>(
+        'GET',
+        `/sessions/${id}/segments/${segment}/records?view=2&epoch=${encodeURIComponent(epoch)}`,
+        'SegmentPage',
+      ),
+    detail: (id: string, key: string, epoch: string) =>
+      ask<P.ToolDetailResponse>(
+        'POST',
+        `/sessions/${id}/tools/${key}/detail`,
+        'ToolDetailResponse',
+        { view: 2, epoch },
+      ),
     records,
     prompt(id: string, text: string) {
       keepText(secrets, text)

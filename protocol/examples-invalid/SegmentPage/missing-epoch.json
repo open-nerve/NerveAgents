@@ -1,0 +1,38 @@
+{
+  "expect": {
+    "keyword": "required",
+    "path": ""
+  },
+  "value": {
+    "view": 2,
+    "revision": "8",
+    "page": {
+      "hasBefore": false,
+      "hasAfter": false
+    },
+    "segment": {
+      "kind": "segment",
+      "recordId": "10",
+      "revision": "8",
+      "turnId": "t1",
+      "at": "2026-12-30T00:00:00.000Z",
+      "body": {
+        "lastRecordId": "300",
+        "calls": 287,
+        "queued": 0,
+        "running": 1,
+        "succeeded": 284,
+        "failed": 0,
+        "cancelled": 1,
+        "unknown": 1,
+        "approvals": 3,
+        "pending": 2,
+        "approved": 0,
+        "refused": 1,
+        "answered": 0,
+        "expired": 0
+      }
+    },
+    "records": []
+  }
+}

@@ -10,12 +10,15 @@ import type {
   MachineStatus,
   RecordsAck,
   SessionInfo,
+  ToolDetailResult,
 } from '@nerveagents/protocol'
 import type { Clock } from '../clock.js'
 import { codeOf } from '../errors.js'
 import type { Logger } from '../log.js'
 import type { InfoSink, LiveSink, RecordSink } from '../session/session-manager.js'
-import type { Spool } from '../store/spool.js'
+import { invalidates } from '../store/tool-evidence.js'
+import { InvalidReceipt, type RejectApproval } from '../store/tool-journal.js'
+import type { Spool, NewRecord } from '../store/spool.js'
 import { MAX_RECORDS, toBatches } from './batches.js'
 import type { Connection } from './connection.js'
 
@@ -25,17 +28,29 @@ const MAX_BUFFERED_BYTES = 4 * 1024 * 1024
 const MAX_LIVE_BUFFERED_BYTES = 1024 * 1024
 
 export interface Uplink extends RecordSink {
+  /** 详情优先级最低，只交给原线一次。真正发出前同步复核，队满返回 false。 */
+  detail(
+    source: symbol,
+    sessionId: string,
+    signal: AbortSignal,
+    build: () => ToolDetailResult | undefined,
+  ): boolean
+  canRead(source: symbol, sessionId: string): boolean
+  toolEvidence: Spool['toolEvidence']
   readonly live: LiveSink
   readonly info: InfoSink
   /** 排在当时已有的记录后面发。没在线就丢掉，由对账补 */
   send(m: CommandResult | CommandsState | MachineStatus): void
-  online(): void
+  appendTracked: Spool['appendTracked']
+  assertReady: Spool['assertReady']
+  online(source: symbol): void
   /** 对账答完之后，把标题和选项补报一遍 */
   reportInfo(changing?: ReadonlySet<string>): void
   /** 指令改完选项后，驱动又报过更新的选项，就把新的排在指令结果后面 */
   reportNewerOptions(sessionId: string, sent: unknown): void
   offline(): void
-  acked(m: RecordsAck): void
+  acked(m: RecordsAck, source: symbol): void
+  pause(sessionId: string, source: symbol): void
   /** 这个会话已经删除：不再发它的，等 `drop` */
   gone(sessionId: string): void
   drop(sessionId: string): Promise<void>
@@ -52,7 +67,24 @@ interface Queued {
 }
 
 /** 一条连接上的进度，断了就整个不要 */
+interface Sent {
+  batches: number[][]
+  receipts: { ack: RecordsAck; batch: number[] }[]
+  clearing: boolean
+  cancel?: () => void
+}
+interface Reply {
+  sessionId: string
+  build(): ToolDetailResult | undefined
+  remove(): void
+}
 interface Line {
+  readonly details: Set<Reply>
+  /** 原连接不再接受已清理会话的迟到读取。 */
+  readonly removed: Set<string>
+  sendingDetails: boolean
+  readonly source: symbol
+  readonly outstanding: Map<string, Sent>
   /** 每个会话发到了几号 */
   readonly sent: Map<string, number>
   /** 暂存里还有没发的会话，排在最前面的先发一批 */
@@ -61,6 +93,7 @@ interface Line {
   queue: Queued[]
   /** 补发一批时出了错的会话。后面的记录不能直接发，不然中间缺一段 */
   readonly failed: Set<string>
+  readonly blocked: Set<string>
   /** 丢过实时内容、还没有从头报过的会话 */
   readonly dropped: Set<string>
   /** 会话的记录正在写盘时，它之后的实时内容 */
@@ -75,6 +108,9 @@ const letOthersRun = () => new Promise<void>((resolve) => setImmediate(resolve))
 export function createUplink(deps: {
   connection: Pick<Connection, 'send' | 'buffered' | 'drained'>
   spool: Spool
+  rejectApproval?: RejectApproval
+  /** 断线或会话作废立即取消。写入修正时先使受影响的读取失效。 */
+  invalidateDetails?(sessionId?: string, record?: NewRecord): void
   /** 积压时丢过实时内容的会话，消了之后从头报一遍 */
   rewatch(sessionId: string): void
   isOpen(sessionId: string): boolean
@@ -85,10 +121,15 @@ export function createUplink(deps: {
   /** 每个会话最新的标题和选项 */
   const infos = new Map<string, Info>()
   const deleted = new Set<string>()
+  // 仅引用 append 已有的概览，覆盖调用进入异步磁盘队列到可以从暂存查询的间隙。
+  const changing = new Map<string, Set<NewRecord>>()
+  // 断线只解除发送限制，核实待发项之后再允许接新任务。
+  let pausing = 0
   /** 每个会话有几条记录正在写盘 */
   const writing = new Map<string, number>()
-  /** 正在从暂存里清掉确认过的会话。值是这期间又确认到了几号，0 是没有 */
-  const clearing = new Map<string, number>()
+  // 旧连接已经交给磁盘的确认先做完，新的连接再从实际剩余的第一条补发。
+  const saving = new Set<string>()
+  const retrying = new Map<string, () => void>()
   /** `settled` 还没返回的，情况变了都叫一声 */
   const settling = new Set<() => void>()
   let line: Line | undefined
@@ -103,6 +144,13 @@ export function createUplink(deps: {
   const lookAgain = () => [...settling].forEach((look) => look())
 
   function offline(): void {
+    if (line) {
+      deps.invalidateDetails?.()
+      for (const task of line.details) task.remove()
+      for (const sent of line.outstanding.values()) sent.cancel?.()
+    }
+    for (const stop of retrying.values()) stop()
+    retrying.clear()
     line = undefined
     lookAgain()
   }
@@ -116,8 +164,18 @@ export function createUplink(deps: {
   }
 
   function giveRecords(on: Line, sessionId: string, records: DurableRecord[]): void {
-    const taken = give({ type: 'records', sessionId, records })
-    if (taken) on.sent.set(sessionId, records.at(-1)!.seq)
+    // 文件头只描述下一个编号。只有已落盘、紧邻本批的确认才能证明前缀已处理。
+    const confirmedSeq = spool.confirmed(sessionId)
+    const proof = confirmedSeq > 0 && confirmedSeq === records[0]!.seq - 1 ? { confirmedSeq } : {}
+    const taken = give({ type: 'records', sessionId, ...proof, records })
+    if (taken) {
+      on.sent.set(sessionId, records.at(-1)!.seq)
+      const sent =
+        on.outstanding.get(sessionId) ??
+        ({ batches: [], receipts: [], clearing: false } satisfies Sent)
+      sent.batches.push(records.map((r) => r.seq))
+      on.outstanding.set(sessionId, sent)
+    }
   }
 
   function giveQueued({ m, sent }: Queued): void {
@@ -125,6 +183,33 @@ export function createUplink(deps: {
   }
 
   const isFree = (on: Line) => !on.busy && connection.buffered <= MAX_BUFFERED_BYTES
+
+  // 不占用普通发送的 busy 标记，避免一条慢查询挡住控制消息。每次让出事件循环，
+  // 等已经交出的内容写完，再从队首重新取。等待期间取消会立即解除对正文的引用。
+  async function sendDetails(on: Line) {
+    if (on.sendingDetails || on.busy) return
+    on.sendingDetails = true
+    while (line === on && !on.busy && on.details.size) {
+      await connection.drained()
+      await letOthersRun()
+      if (line !== on || on.busy) break
+      if (connection.buffered > 0) continue
+      const [task] = on.details
+      if (!task) break
+      task.remove()
+      try {
+        const result = task.build()
+        if (result && line === on) give(result)
+      } catch {
+        // 详情的业务错误不记正文和异常，也不影响正常消息。
+      }
+    }
+    on.sendingDetails = false
+  }
+
+  function canRead(source: symbol, id: string) {
+    return !!line && line.source === source && !deleted.has(id) && !line.removed.has(id)
+  }
 
   /** 一样出了错，后面的照常 */
   function attempt(step: () => void): void {
@@ -154,6 +239,7 @@ export function createUplink(deps: {
       attempt(() => next(on))
     }
     on.busy = false
+    void sendDetails(on)
     lookAgain()
   }
 
@@ -179,6 +265,8 @@ export function createUplink(deps: {
   /** 每次只发一批，剩下的排到别的会话后面：一个积压很多的不会挡住别人 */
   function nextBatch(on: Line, sessionId: string): void {
     on.backlog.delete(sessionId)
+    if (on.blocked.has(sessionId)) return
+    if ((saving.has(sessionId) && !on.outstanding.has(sessionId)) || retrying.has(sessionId)) return
     // 下面出了错就留在里面，等这个会话有了新的记录再试
     on.failed.add(sessionId)
     // 多要一条，才知道后面还有没有
@@ -192,6 +280,12 @@ export function createUplink(deps: {
   /** 已经在暂存里了。排着队的会话从暂存里读，可能在这之前就读到并且发了 */
   function stored(sessionId: string, record: DurableRecord): void {
     if (!line || deleted.has(sessionId) || record.seq <= (line.sent.get(sessionId) ?? 0)) return
+    if (
+      line.blocked.has(sessionId) ||
+      retrying.has(sessionId) ||
+      (saving.has(sessionId) && !line.outstanding.has(sessionId))
+    )
+      return
     if (isFree(line) && !line.failed.has(sessionId)) {
       const on = line
       // 已经写好了，发送出错不能算成写失败。下一条要从暂存里连这条一起发
@@ -233,35 +327,93 @@ export function createUplink(deps: {
     lookAgain()
   }
 
-  /** 每清一次都要重写整个文件。所以一个会话同时只清一次，这期间来的只留最大的，接着清 */
-  async function clear(sessionId: string, ackedSeq: number): Promise<void> {
-    const waiting = clearing.get(sessionId)
-    if (waiting !== undefined) {
-      return void clearing.set(sessionId, Math.max(waiting, ackedSeq))
-    }
-    for (let seq = ackedSeq; seq > 0; seq = clearing.get(sessionId)!) {
-      clearing.set(sessionId, 0)
-      try {
-        await spool.ack(sessionId, seq)
-      } catch (error) {
-        log.warn('confirmed records not cleared', { sessionId, code: codeOf(error) })
+  function resend(id: string) {
+    if (!line || deleted.has(id)) return
+    line.backlog.add(id)
+    void work(line)
+  }
+
+  function retry(id: string) {
+    const on = line
+    if (!on || deleted.has(id) || retrying.has(id)) return
+    retrying.set(
+      id,
+      clock.after(5000, () => {
+        void spool.retry(id).then(
+          () => {
+            if (line !== on) return
+            retrying.delete(id)
+            resend(id)
+          },
+          () => {
+            if (line !== on) return
+            retrying.delete(id)
+            retry(id)
+          },
+        )
+      }),
+    )
+  }
+
+  async function clear(on: Line, id: string, sent: Sent): Promise<void> {
+    if (sent.clearing) return
+    sent.clearing = true
+    saving.add(id)
+    try {
+      while (line === on && on.outstanding.get(id) === sent && sent.receipts.length) {
+        const { ack, batch } = sent.receipts[0]!
+        try {
+          if (spool.confirmed(id) >= ack.ackedSeq) await spool.retry(id)
+          else await spool.applyAck(ack, batch, deps.rejectApproval)
+        } catch (error) {
+          log.warn('confirmed records not cleared', { sessionId: id, code: codeOf(error) })
+          if (line === on && on.outstanding.get(id) === sent) {
+            if (error instanceof InvalidReceipt) {
+              on.blocked.add(id)
+              deps.invalidateDetails?.(id)
+              on.outstanding.delete(id)
+              return
+            }
+            sent.cancel = clock.after(5000, () => {
+              sent.clearing = false
+              void clear(on, id, sent)
+            })
+          }
+          return
+        }
+        sent.receipts.shift()
       }
+      sent.clearing = false
+    } finally {
+      saving.delete(id)
+      if (line !== on) {
+        if (spool.paused().includes(id)) retry(id)
+        else resend(id)
+      }
+      lookAgain()
     }
-    clearing.delete(sessionId)
-    lookAgain()
   }
 
   /** 都交出去了，记录也都写了盘、确认了。断线了就没有什么可等 */
   function isSettled(): boolean {
-    const open = [...writing.keys(), ...spool.sessions()].some((id) => !deleted.has(id))
-    return !line || !(line.busy || open)
+    const open = [...writing.keys(), ...spool.sessions(), ...spool.paused()].some(
+      (id) => !deleted.has(id),
+    )
+    return pausing === 0 && (!line || !(line.busy || open))
   }
 
   function gone(sessionId: string): void {
     deleted.add(sessionId)
+    line?.removed.add(sessionId)
+    deps.invalidateDetails?.(sessionId)
+    if (line) for (const reply of line.details) if (reply.sessionId === sessionId) reply.remove()
     infos.delete(sessionId)
     // 删掉之后编号从头来，等着的不能再用
-    if (clearing.has(sessionId)) clearing.set(sessionId, 0)
+    retrying.get(sessionId)?.()
+    retrying.delete(sessionId)
+    line?.outstanding.get(sessionId)?.cancel?.()
+    line?.outstanding.delete(sessionId)
+    line?.blocked.delete(sessionId)
     if (line) {
       for (const waiting of [line.backlog, line.dropped, line.held]) waiting.delete(sessionId)
       line.queue = line.queue.filter(({ m }) => !('sessionId' in m) || m.sessionId !== sessionId)
@@ -269,16 +421,73 @@ export function createUplink(deps: {
     lookAgain()
   }
 
+  const append: Spool['append'] = async (sessionId, record, lastSeq) => {
+    const original = structuredClone(record)
+    if (
+      original.kind === 'tool_update' ||
+      original.kind === 'tool_call' ||
+      original.kind === 'turn_end'
+    ) {
+      const changes = changing.get(sessionId) ?? new Set()
+      changes.add(original)
+      changing.set(sessionId, changes)
+      deps.invalidateDetails?.(sessionId, original)
+    }
+    writing.set(sessionId, (writing.get(sessionId) ?? 0) + 1)
+    try {
+      const seq = await spool.append(sessionId, original, lastSeq)
+      if (seq > spool.confirmed(sessionId)) stored(sessionId, { ...original, seq })
+      return seq
+    } catch (error) {
+      if (spool.paused().includes(sessionId)) retry(sessionId)
+      throw error
+    } finally {
+      const changes = changing.get(sessionId)
+      if (changes?.delete(original) && !changes.size) changing.delete(sessionId)
+      written(sessionId)
+    }
+  }
   return {
-    async append(sessionId, record, lastSeq) {
-      writing.set(sessionId, (writing.get(sessionId) ?? 0) + 1)
-      try {
-        const seq = await spool.append(sessionId, record, lastSeq)
-        stored(sessionId, { ...record, seq })
-        return seq
-      } finally {
-        written(sessionId)
+    append,
+    canRead,
+    toolEvidence(q) {
+      const id = q.sessionId
+      const local = spool.toolEvidence(q)
+      const sent = line?.outstanding.get(id)
+      // 拒收不能等清队成功才生效。若进度已轮换，最后一条待发修正也可能
+      // 刚被清掉，须等此批回执完整收尾。旧连接仍在清队时同样拒读。
+      if (
+        !line ||
+        line.blocked.has(id) ||
+        retrying.has(id) ||
+        (saving.has(id) && (!sent?.clearing || !local.latest)) ||
+        sent?.receipts.some(({ ack }) => ack.rejected?.length)
+      )
+        local.blocked = true
+      for (const record of changing.get(id) ?? []) if (invalidates(q, record)) local.blocked = true
+      return local
+    },
+    detail(source, sessionId, signal, build) {
+      const on = line
+      // 两项正文，加两个忙碌或失败响应。再多直接丢弃，中心自有总时限。
+      if (!on || !canRead(source, sessionId) || signal.aborted || on.details.size >= 4) return false
+      const reply: Reply = {
+        sessionId,
+        build,
+        remove() {
+          on.details.delete(reply)
+          signal.removeEventListener('abort', reply.remove)
+        },
       }
+      on.details.add(reply)
+      signal.addEventListener('abort', reply.remove, { once: true })
+      void sendDetails(on)
+      return true
+    },
+    assertReady: (id) => spool.assertReady(id),
+    async appendTracked(sessionId, record, lastSeq) {
+      if (!record.eventId) throw new Error('missing event identity')
+      return append(sessionId, record, lastSeq)
     },
 
     live: {
@@ -304,17 +513,25 @@ export function createUplink(deps: {
 
     send: (m) => enqueue({ m }),
 
-    online() {
+    online(source) {
+      if (line) offline()
       const waiting = spool.sessions().filter((sessionId) => !deleted.has(sessionId))
       line = {
+        source,
+        details: new Set(),
+        removed: new Set(),
+        sendingDetails: false,
+        outstanding: new Map(),
         sent: new Map(),
         backlog: new Set(waiting),
         queue: [],
         failed: new Set(),
+        blocked: new Set(),
         dropped: new Set(),
         held: new Map(),
         busy: false,
       }
+      for (const id of spool.paused()) retry(id)
       void work(line)
     },
 
@@ -340,14 +557,55 @@ export function createUplink(deps: {
 
     offline,
 
-    acked({ sessionId, ackedSeq }) {
-      const sent = line?.sent.get(sessionId)
-      if (sent === undefined || deleted.has(sessionId)) return
+    pause(sessionId, source) {
+      const on = line
+      if (
+        !on ||
+        source !== on.source ||
+        on.blocked.has(sessionId) ||
+        !on.outstanding.get(sessionId)?.batches.length
+      )
+        return
+      on.blocked.add(sessionId)
+      deps.invalidateDetails?.(sessionId)
+      pausing++
+      const through = on.sent.get(sessionId)!
+      void spool
+        .requireVerification(sessionId, through)
+        .catch((error: unknown) => {
+          log.warn('session pause not stored', { sessionId, code: codeOf(error) })
+          if (spool.paused().includes(sessionId)) retry(sessionId)
+        })
+        .finally(() => {
+          pausing--
+          lookAgain()
+        })
+      log.warn('record conflict, session sync paused', { sessionId })
+    },
+
+    acked(m, source) {
+      const { sessionId, ackedSeq } = m
+      const on = line
+      if (
+        !source ||
+        !on ||
+        source !== on.source ||
+        deleted.has(sessionId) ||
+        on.blocked.has(sessionId)
+      )
+        return
+      const sent = on.sent.get(sessionId)
+      if (sent === undefined) return
       if (ackedSeq > sent) {
         log.warn('the center has confirmed more than was sent', { sessionId, ackedSeq, sent })
+        return
       }
-      // 没发过的中心不可能有，不能跟着清掉
-      void clear(sessionId, Math.min(ackedSeq, sent))
+      const pending = on.outstanding.get(sessionId)
+      const batch = pending?.batches[0]
+      if (!pending || !batch || batch.at(-1) !== ackedSeq) return
+      pending.batches.shift()
+      pending.receipts.push({ ack: structuredClone(m), batch })
+      void clear(on, sessionId, pending)
     },
 
     gone,

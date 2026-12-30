@@ -1,0 +1,28 @@
+{
+  "expect": {
+    "keyword": "not",
+    "path": "/blocks/1/state"
+  },
+  "value": {
+    "source": "history",
+    "capturedAt": "2026-12-30T00:00:00.000Z",
+    "nativeCoverage": "partial",
+    "truncated": false,
+    "blocks": [
+      {
+        "kind": "output",
+        "state": "present",
+        "text": "first"
+      },
+      {
+        "kind": "output",
+        "state": "omitted"
+      },
+      {
+        "kind": "output",
+        "state": "present",
+        "text": "last"
+      }
+    ]
+  }
+}

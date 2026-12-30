@@ -9,7 +9,7 @@ import type {
   SeenCommand,
 } from '@nerveagents/protocol'
 import type { Clock } from '../clock.js'
-import { codeOf, EdgeError } from '../errors.js'
+import { codeOf, EdgeError, PromptDeliveryUnknown } from '../errors.js'
 import type { Logger } from '../log.js'
 import type { SessionManager, SessionManagerDeps } from '../session/session-manager.js'
 import { RETRY_MS } from '../session/turn.js'
@@ -80,6 +80,13 @@ export const UNKNOWN_RESULT = failure(
   'command_result_unknown',
   'the edge program cannot tell whether this was carried out',
 )
+
+/** 普通回执与重启对账共用。只在内部回执上携带符合 ToolIdentifier 的编号。 */
+export function unknownPromptResult(nativeSessionId: string): StoredResult {
+  return /^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$/.test(nativeSessionId)
+    ? { ...UNKNOWN_RESULT, promptBinding: nativeSessionId }
+    : UNKNOWN_RESULT
+}
 
 export function createCommandHandler(deps: {
   uplink: Pick<Uplink, 'send' | 'gone' | 'drop' | 'reportInfo' | 'reportNewerOptions'>
@@ -156,7 +163,12 @@ export function createCommandHandler(deps: {
       const value = await perform(mine)
       result = { ok: true, ...(value && { result: { ...value } }) }
     } catch (error) {
-      result = failureOf(error)
+      result =
+        error instanceof PromptDeliveryUnknown &&
+        mine.command.kind === 'prompt' &&
+        mine.command.params.trackTools
+          ? unknownPromptResult(error.nativeSessionId)
+          : failureOf(error)
     }
     // 会话管理按顺序改完，中心按收到的顺序更新整套选项。写盘也要排队，否则旧结果会盖掉
     // 新结果，甚至在重连时新结果已经报了 seen，旧的还在 running。取消和关闭不等它们。
@@ -174,20 +186,25 @@ export function createCommandHandler(deps: {
       case 'list_options':
         return listOptions(command.params)
       case 'prompt':
-        if (command.params.nativeSessionId !== null) return sessions.prompt(command.params)
-        // 这是唯一带回原生编号的指令。结果还没存好也没收到确认之前，标记是唯一的副本。
-        return sessions.prompt(command.params, (clear) => {
-          if (active.get(command.commandId) !== mine) return false
-          mine.settled = clear
-          return true
-        })
+        if (!command.params.trackTools && command.params.nativeSessionId !== null)
+          return sessions.prompt(command.params)
+        // 首轮靠标记保留原生编号。新模式的每一轮还要凭它核对指令的送达阶段。
+        return sessions.prompt(
+          command.params,
+          (clear) => {
+            if (active.get(command.commandId) !== mine) return false
+            mine.settled = clear
+            return true
+          },
+          command.commandId,
+        )
       case 'set_option':
         return sessions.setOption(command.params)
       case 'cancel':
         return sessions.cancel(command.params.sessionId, command.params.turnId)
       case 'answer_approval': {
         const { sessionId, approvalId, optionId } = command.params
-        return sessions.answerApproval(sessionId, approvalId, optionId)
+        return sessions.answerApproval(sessionId, approvalId, optionId, command.commandId)
       }
       case 'close_session':
         return forget(command.params.sessionId)

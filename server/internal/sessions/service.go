@@ -31,10 +31,15 @@ type Options struct {
 	// For deleting the data of a removed session, 10 minutes: with a long history it
 	// takes long.
 	DeleteTimeout time.Duration
+	// Upper bounds for view 2. A single large item still gets its own page.
+	HistoryRecords int // at most 200
+	HistoryBytes   int // at most 8 MiB
 }
 
 // Service is the sessions.
 type Service struct {
+	details  *Details
+	epoch    protocol.ToolIdentifier
 	store    *store.Store
 	commands *commands.Service
 	now      func() time.Time
@@ -49,7 +54,7 @@ type Service struct {
 func New(st *store.Store, cmds *commands.Service, now func() time.Time, o Options) *Service {
 	o.Timeout = cmp.Or(o.Timeout, 10*time.Second)
 	o.DeleteTimeout = cmp.Or(o.DeleteTimeout, 10*time.Minute)
-	s := &Service{store: st, commands: cmds, now: now, options: o, closed: map[string]bool{}}
+	s := &Service{epoch: protocol.ToolIdentifier(ids.New()), store: st, commands: cmds, now: now, options: o, closed: map[string]bool{}}
 	s.followCommands()
 	return s
 }
@@ -74,6 +79,8 @@ func (s *Service) Get(ctx context.Context, id string) (protocol.Session, error) 
 // gathers what the pages have to be told; publish does that at the end, so that
 // each object is pushed once, in its final state.
 type change struct {
+	details *Details
+	timelineChanges
 	tx        *store.Tx
 	sessionID string
 	now       time.Time
@@ -87,7 +94,7 @@ type change struct {
 }
 
 func (s *Service) change(tx *store.Tx, sessionID string) *change {
-	return &change{tx: tx, sessionID: sessionID, now: s.now(), turns: map[string]*turn{}}
+	return &change{details: s.details, timelineChanges: timelineChanges{epoch: s.epoch}, tx: tx, sessionID: sessionID, now: s.now(), turns: map[string]*turn{}}
 }
 
 // writeFunc changes a session. It gets the session as it was before.
@@ -163,6 +170,8 @@ func (s *Service) run(ctx context.Context, tx *store.Tx, before dbgen.Session, f
 // publish reads what has changed as it is now, and has it pushed once the
 // transaction is committed: the records first, then what follows from them.
 func (c *change) publish(ctx context.Context) error {
+	// RecordPush and ApprovalPush go to legacy subscribers only. The
+	// queries apply the same projection as a page fetched over HTTP.
 	if len(c.records) > 0 {
 		rows, err := c.tx.ListTimelineRecords(ctx, c.records)
 		if err != nil {
@@ -212,6 +221,9 @@ func (c *change) publish(ctx context.Context) error {
 		c.tx.Publish(push.Event{Message: protocol.TurnPush{Type: protocol.TurnPushTypeTurn, SessionID: c.sessionID, Turn: view}})
 	}
 
+	if err := c.publishRevision(ctx); err != nil {
+		return err
+	}
 	if !c.session {
 		return nil
 	}

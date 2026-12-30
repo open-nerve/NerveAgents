@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "keyword": "enum",
+    "path": "/reason"
+  },
+  "value": {
+    "type": "records_paused",
+    "sessionId": "s1",
+    "reason": "other"
+  }
+}

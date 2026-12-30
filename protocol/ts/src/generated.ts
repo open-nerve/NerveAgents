@@ -1,6 +1,6 @@
 // 由 make gen 生成，不要手改。
 
-export const PROTOCOL_VERSION = 1
+export const PROTOCOL_VERSION = 2
 
 export const ERROR_CODES: readonly ErrorCode[] = [
   'machine_offline',
@@ -108,12 +108,32 @@ export interface MachineStatus {
   type: 'machine_status'
   os: MachineOS
   agents: AgentStatus[]
+  /**
+   * 本次完整的可读能力。省略表示没有可用能力。
+   *
+   * @minItems 1
+   * @maxItems 64
+   */
+  toolReaders?: ToolReaderCapability[]
+}
+export interface ToolReaderCapability {
+  driver: 'codex'
+  version: string
+  format: 1
+  itemType: 'commandExecution' | 'fileChange' | 'mcpToolCall'
+  runtime: 'unknown' | 'unsupported' | 'input' | 'output' | 'input_output' | 'changes' | 'result'
+  history: 'unknown' | 'unsupported' | 'input' | 'output' | 'input_output' | 'changes' | 'result'
 }
 export interface Records {
   type: 'records'
   sessionId: string
   /**
+   * Edge 已经落盘的连续确认，仅紧邻本批第一条时提供。旧队列不能按文件头推断。
+   */
+  confirmedSeq?: number
+  /**
    * @minItems 1
+   * @maxItems 500
    */
   records: (
     | AgentMessageRecord
@@ -121,6 +141,11 @@ export interface Records {
     | ApprovalResolvedRecord
     | TurnEndRecord
     | NoticeRecord
+    | ToolTrackingRecord
+    | ToolCallRecord
+    | ToolUpdateRecord
+    | ToolScopeRecord
+    | ApprovalLinkRecord
   )[]
 }
 export interface AgentMessageRecord {
@@ -139,6 +164,10 @@ export interface AgentMessageRecord {
   nativeId: string
   kind: 'agent_message'
   body: AgentMessageBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId?: string
 }
 export interface AgentMessageBody {
   text: string
@@ -159,6 +188,14 @@ export interface ApprovalRequestedRecord {
   at: string
   kind: 'approval_requested'
   body: ApprovalRequestedBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId?: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  callKey?: string
 }
 export interface ApprovalRequestedBody {
   /**
@@ -223,6 +260,10 @@ export interface ApprovalResolvedRecord {
   at: string
   kind: 'approval_resolved'
   body: ApprovalResolvedBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId?: string
 }
 export interface ApprovalResolvedBody {
   /**
@@ -244,6 +285,10 @@ export interface TurnEndRecord {
   at: string
   kind: 'turn_end'
   body: TurnEndBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId?: string
 }
 export interface TurnEndBody {
   /**
@@ -274,6 +319,10 @@ export interface NoticeRecord {
   at: string
   kind: 'notice'
   body: NoticeBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId?: string
 }
 export interface NoticeBody {
   /**
@@ -325,13 +374,196 @@ export interface NoticeBody {
      */
     'model' | 'effort' | 'mode'
 }
+export interface ToolTrackingRecord {
+  /**
+   * 边缘按会话从 1 递增的编号
+   */
+  seq: number
+  turnId: string
+  /**
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
+   */
+  at: string
+  kind: 'tool_tracking'
+  body: ToolTrackingBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId: string
+}
+export interface ToolTrackingBody {
+  mode: 'enabled' | 'incomplete'
+}
+export interface ToolCallRecord {
+  /**
+   * 边缘按会话从 1 递增的编号
+   */
+  seq: number
+  turnId: string
+  /**
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
+   */
+  at: string
+  kind: 'tool_call'
+  body: ToolCallBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId: string
+}
+export interface ToolCallBody {
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  callKey: string
+  summary: ToolSummary
+  ref?: ToolRef
+}
+export interface ToolSummary {
+  action:
+    | 'read_file'
+    | 'change_file'
+    | 'run_command'
+    | 'run_test'
+    | 'git_status'
+    | 'search'
+    | 'external'
+    | 'delegate'
+    | 'wait'
+    | 'other'
+  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'unknown'
+  runtime: 'unknown' | 'unsupported' | 'input' | 'output' | 'input_output' | 'changes' | 'result'
+  history: 'unknown' | 'unsupported' | 'input' | 'output' | 'input_output' | 'changes' | 'result'
+  /**
+   * 单个项目内文件的相对路径，另核 UTF-8 不超过 512 字节
+   */
+  path?: string
+  fileCount?: number
+}
+export interface ToolRef {
+  driver: 'codex'
+  format: 1
+  bindingVersion: number
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  scopeId: string
+  state: 'pending' | 'confirmed' | 'unavailable' | 'conflict'
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  threadId?: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  nativeTurnId?: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  itemId?: string
+  itemType?: 'commandExecution' | 'fileChange' | 'mcpToolCall'
+}
+export interface ToolUpdateRecord {
+  /**
+   * 边缘按会话从 1 递增的编号
+   */
+  seq: number
+  turnId: string
+  /**
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
+   */
+  at: string
+  kind: 'tool_update'
+  body: ToolCallBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId: string
+}
+export interface ToolScopeRecord {
+  /**
+   * 边缘按会话从 1 递增的编号
+   */
+  seq: number
+  turnId: string
+  /**
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
+   */
+  at: string
+  kind: 'tool_scope'
+  body: ToolScopeBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId: string
+}
+export interface ToolScopeBody {
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  scopeId: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  threadId: string
+  /**
+   * @minItems 1
+   * @maxItems 200
+   *
+   * Items: 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  turnIds: string[]
+}
+export interface ApprovalLinkRecord {
+  /**
+   * 边缘按会话从 1 递增的编号
+   */
+  seq: number
+  turnId: string
+  /**
+   * 只用来显示：边缘上传的记录用边缘的时间，中心写的用中心的时间
+   */
+  at: string
+  kind: 'approval_link'
+  body: ApprovalLinkBody
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  eventId: string
+}
+export interface ApprovalLinkBody {
+  approvalId: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  callKey: string
+}
 export interface RecordsAck {
   type: 'records_ack'
   sessionId: string
   /**
-   * 中心已经收到的最大 seq
+   * 该会话连续处理至此，含已明确拒收的项
    */
   ackedSeq: number
+  /**
+   * 逐项按序号严格递增，不得超过本次确认。Edge 持久化处置后才可清队
+   *
+   * @minItems 1
+   * @maxItems 500
+   */
+  rejected?: RecordRejection[]
+}
+export interface RecordRejection {
+  seq: number
+  reason: 'invalid_record' | 'record_too_large' | 'approval_unavailable'
+}
+/**
+ * 仅暂停本连接上的该会话。无确认号，不得清队。重连后从落盘的待发项重新核对。
+ */
+export interface RecordsPaused {
+  type: 'records_paused'
+  sessionId: string
+  reason: 'record_conflict'
 }
 export interface SessionGone {
   type: 'session_gone'
@@ -367,7 +599,7 @@ export interface Live {
   type: 'live'
   sessionId: string
   turnId: string
-  event: MessageDeltaEvent | ActivityEvent | UsageEvent
+  event: MessageDeltaEvent | UsageEvent
 }
 export interface MessageDeltaEvent {
   kind: 'message_delta'
@@ -377,13 +609,6 @@ export interface MessageDeltaEvent {
    */
   offset: number
   text: string
-}
-export interface ActivityEvent {
-  kind: 'activity'
-  toolCallId: string
-  toolKind: string
-  title: string
-  status: 'pending' | 'in_progress' | 'completed' | 'failed'
 }
 export interface UsageEvent {
   kind: 'usage'
@@ -426,6 +651,10 @@ export interface PromptParams {
    * 中心处理到的最大 seq，跳过的也算，没有则为 0。边缘给新记录编的号，是本机记得的最大号和它两者中较大的那个加一
    */
   lastSeq: number
+  /**
+   * 由中心按产品回合选择，旧指令缺失时沿用旧模式
+   */
+  trackTools?: boolean
 }
 /**
  * 用户选定的值；没有的项沿用 CLI 自己的当前值
@@ -533,6 +762,10 @@ export interface CommandResult {
     [k: string]: unknown
   }
   error?: ErrorDetail
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  promptBinding?: string
 }
 export interface ErrorDetail {
   code:
@@ -599,6 +832,10 @@ export interface SeenCommand {
     [k: string]: unknown
   }
   error?: ErrorDetail
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  promptBinding?: string
 }
 export interface CommandsState {
   type: 'commands_state'
@@ -608,6 +845,114 @@ export interface CommandsState {
    */
   running: string[]
   unseen: string[]
+}
+export interface ToolDetailResult {
+  type: 'tool_detail_result'
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  requestId: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  sessionId: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  turnId: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  callKey: string
+  bindingVersion: number
+  ok: boolean
+  detail?: ToolDetail
+  reason?:
+    | 'unsupported'
+    | 'offline'
+    | 'upgrade_required'
+    | 'busy'
+    | 'timeout'
+    | 'unavailable'
+    | 'not_found'
+    | 'deleted'
+    | 'ambiguous'
+    | 'stale'
+    | 'finished'
+    | 'cancelled'
+}
+export interface ToolDetail {
+  source: 'runtime' | 'history'
+  /**
+   * UTC、带毫秒的 ISO 时间
+   */
+  capturedAt: string
+  nativeCoverage: 'unknown' | 'partial' | 'complete'
+  truncated: boolean
+  /**
+   * @minItems 1
+   * @maxItems 10000
+   */
+  blocks: ToolContentBlock[]
+  exitCode?: number
+  durationMs?: number
+}
+export interface ToolContentBlock {
+  kind: 'command' | 'arguments' | 'output' | 'change' | 'result' | 'error'
+  state: 'present' | 'empty' | 'not_received' | 'not_supported' | 'missing' | 'omitted'
+  text?: string
+}
+export interface ToolDetailRead {
+  type: 'tool_detail_read'
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  requestId: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  sessionId: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  turnId: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  callKey: string
+  bindingVersion: number
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  projectId: string
+  cwd: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  machineId: string
+  ref: ToolRef
+  phase: 'runtime' | 'history'
+  remainingMs: number
+}
+export interface ToolDetailCancel {
+  type: 'tool_detail_cancel'
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  requestId: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  sessionId: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  turnId: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  callKey: string
+  bindingVersion: number
 }
 export interface ErrorBody {
   error: ErrorDetail
@@ -650,6 +995,14 @@ export interface CreatedEnrollCode {
   expiresAt: string
   installCommand: string
 }
+/**
+ * 网页按概览上的类型和阶段，核对本次连接的可读能力。省略的类型不可读。
+ */
+export interface ToolReader {
+  kind: 'command' | 'changes' | 'integration'
+  runtime: 'unknown' | 'unsupported' | 'input' | 'output' | 'input_output' | 'changes' | 'result'
+  history: 'unknown' | 'unsupported' | 'input' | 'output' | 'input_output' | 'changes' | 'result'
+}
 export interface Machine {
   id: string
   name: string
@@ -660,6 +1013,12 @@ export interface Machine {
   lastSeenAt: string | null
   edgeVersion: string | null
   os: MachineOS | null
+  /**
+   * 仅新版网页可见。缺省即本次连接未确认任何能力。
+   *
+   * @maxItems 3
+   */
+  toolReaders?: ToolReader[]
   agents: AgentStatus[]
 }
 export interface EnrollCodeList {
@@ -915,7 +1274,7 @@ export interface LivePush {
   type: 'live'
   sessionId: string
   turnId: string
-  event: MessageDeltaEvent | ActivityEvent | UsageEvent
+  event: MessageDeltaEvent | UsageEvent
 }
 export interface SessionPush {
   type: 'session'
@@ -939,6 +1298,572 @@ export interface MachineRemovedPush {
 }
 export interface KeepalivePush {
   type: 'keepalive'
+}
+/**
+ * 按 recordId 升序。非空页回送首末编号，只计算 records 中的行。
+ */
+export interface PageWindow {
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  first?: string
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  last?: string
+  hasBefore: boolean
+  hasAfter: boolean
+}
+/**
+ * 主列表首次读取可只带 view。分页和按原编号定位必须先取得 epoch。
+ */
+export interface HistoryQuery {
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch?: string
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  before?: string
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  after?: string
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  around?: string
+}
+/**
+ * 段成员、待审批查询共用。按 before、after 翻页或按 around 定位，只能指定一种位置。
+ */
+export interface WindowQuery {
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch: string
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  before?: string
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  after?: string
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  around?: string
+}
+export interface ToolLocation {
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  segmentId: string
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  recordId: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  callKey: string
+}
+export interface ApprovalLocation {
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  segmentId: string
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  recordId: string
+  approvalId: string
+}
+/**
+ * 仅含网页可见的概览、当前阶段的可读性和已核实的审批位置。
+ */
+export interface ToolOverview {
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  callKey: string
+  summary: ToolSummary
+  reader?: 'command' | 'changes' | 'integration'
+  availability:
+    | 'available'
+    | 'pending'
+    | 'unsupported'
+    | 'offline'
+    | 'upgrade_required'
+    | 'unavailable'
+    | 'ambiguous'
+    | 'deleted'
+  /**
+   * 只在定位列表未全部返回时给出原调用关联的审批总数。各张审批卡仍可从原段独立读取。
+   */
+  approvalCount?: number
+  /**
+   * @maxItems 10000
+   */
+  approvals: ApprovalLocation[]
+}
+export interface HistoryUserMessage {
+  kind: 'user_message'
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  recordId: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  revision: string
+  turnId: string
+  /**
+   * UTC、带毫秒的 ISO 时间
+   */
+  at: string
+  body: UserMessageBody
+}
+export interface HistoryAgentMessage {
+  kind: 'agent_message'
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  recordId: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  revision: string
+  turnId: string
+  /**
+   * UTC、带毫秒的 ISO 时间
+   */
+  at: string
+  messageId: string
+  body: AgentMessageBody
+}
+export interface HistoryNotice {
+  kind: 'notice'
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  recordId: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  revision: string
+  turnId: string
+  /**
+   * UTC、带毫秒的 ISO 时间
+   */
+  at: string
+  body: NoticeBody
+}
+export interface HistoryTurnEnd {
+  kind: 'turn_end'
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  recordId: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  revision: string
+  turnId: string
+  /**
+   * UTC、带毫秒的 ISO 时间
+   */
+  at: string
+  body: TurnEndBody
+}
+export interface ToolRow {
+  kind: 'tool_call'
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  recordId: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  revision: string
+  turnId: string
+  /**
+   * UTC、带毫秒的 ISO 时间
+   */
+  at: string
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  segmentId: string
+  body: ToolOverview
+}
+/**
+ * 旧卡没有所属段。仅待处理的卡可有 answerCommandId，表示已有答复等待确认。
+ */
+export interface ApprovalRow {
+  kind: 'approval'
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  recordId: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  revision: string
+  turnId: string
+  /**
+   * UTC、带毫秒的 ISO 时间
+   */
+  at: string
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  segmentId?: string
+  call?: ToolLocation
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  answerCommandId?: string
+  body: ApprovalBody
+}
+/**
+ * 整段累计。closedBy 为关闭本段的正式结论或回合结尾编号。queued 为尚未开始的调用，pending 为待审批，answered 为已答复但不能判定同意或拒绝。
+ */
+export interface SegmentSummary {
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  lastRecordId: string
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  closedBy?: string
+  calls: number
+  queued: number
+  running: number
+  succeeded: number
+  failed: number
+  cancelled: number
+  unknown: number
+  approvals: number
+  pending: number
+  approved: number
+  refused: number
+  answered: number
+  expired: number
+}
+/**
+ * recordId 取首个成员的记录编号，revision 随任一成员的可见变化推进。
+ */
+export interface SegmentRow {
+  kind: 'segment'
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  recordId: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  revision: string
+  turnId: string
+  /**
+   * UTC、带毫秒的 ISO 时间
+   */
+  at: string
+  body: SegmentSummary
+}
+/**
+ * 按整个回合判断覆盖范围、最终正文和可归因的拒绝。未开始和未启用跟踪的回合不显示零次调用。
+ */
+export interface TurnOutcome {
+  coverage: 'legacy' | 'pending' | 'unstarted' | 'complete' | 'incomplete'
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  finalRecordId?: string
+  rejectedApprovalId?: string
+}
+export interface TurnCoverage {
+  kind: 'turn'
+  turnId: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  revision: string
+  body: TurnOutcome
+}
+/**
+ * 上页最后一个对象的位置。同一修订可有多项，回合以 turnId 定位，其他行以 recordId 定位。
+ */
+export interface ChangeCursor {
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  revision: string
+  kind: 'user_message' | 'agent_message' | 'notice' | 'turn_end' | 'approval' | 'segment' | 'turn'
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  recordId?: string
+  turnId?: string
+}
+/**
+ * after 是已确认的修订号。续页必须保持 after 和上界 upper 不变，并附带上页的 next。
+ */
+export interface ChangesQuery {
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  after: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  upper?: string
+  next?: ChangeCursor
+}
+/**
+ * 主列表及其涉及的回合。segments 另附相交但首成员在页外的段，不计入 page。
+ */
+export interface HistoryPage {
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  revision: string
+  page: PageWindow
+  /**
+   * @maxItems 200
+   */
+  segments: SegmentRow[]
+  /**
+   * @maxItems 200
+   */
+  turns: TurnCoverage[]
+  /**
+   * @maxItems 200
+   */
+  records: (
+    | HistoryUserMessage
+    | HistoryAgentMessage
+    | HistoryNotice
+    | HistoryTurnEnd
+    | ApprovalRow
+    | SegmentRow
+  )[]
+}
+/**
+ * 单段成员。segment 带整段统计与本段修订，页面 revision 只表示本次数据库快照。
+ */
+export interface SegmentPage {
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  revision: string
+  page: PageWindow
+  segment: SegmentRow
+  /**
+   * @maxItems 200
+   */
+  records: (ToolRow | ApprovalRow)[]
+}
+/**
+ * 当前待处理的审批，含已占用待确认的卡。
+ */
+export interface PendingPage {
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  revision: string
+  page: PageWindow
+  /**
+   * @maxItems 200
+   */
+  records: ApprovalRow[]
+}
+/**
+ * 按修订、对象类型、稳定编号升序。upper 为本轮固定上界，可能早于快照 revision。无 next 才表示本轮读完。
+ */
+export interface ChangesPage {
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  revision: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  upper: string
+  /**
+   * @maxItems 200
+   */
+  changes: (
+    | HistoryUserMessage
+    | HistoryAgentMessage
+    | HistoryNotice
+    | HistoryTurnEnd
+    | ApprovalRow
+    | SegmentRow
+    | TurnCoverage
+  )[]
+  next?: ChangeCursor
+}
+export interface PromptRequestV2 {
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch: string
+  /**
+   * 网页发送时确认的会话选项。中心将其与实际准备下发的选项逐项核对。旧客户端可省略。
+   */
+  expectedOptions: ChosenOptions
+  text: string
+}
+export interface CancelRequestV2 {
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch: string
+  expectedTurnId: string
+}
+export interface AnswerApprovalRequestV2 {
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch: string
+  expectedTurnId: string
+  optionId: string
+}
+/**
+ * 本次指令占用这张审批卡时的修订号。指令完成不能替代卡片终态。
+ */
+export interface AnswerApprovalResponseV2 {
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  commandId: string
+  /**
+   * 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。
+   */
+  claimedRevision: string
+}
+export interface SetOptionRequestV2 {
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch: string
+  /**
+   * 会话上可改的三项：模型、强度、档位
+   */
+  option: 'model' | 'effort' | 'mode'
+  value: string
+}
+/**
+ * 详情查询的请求正文。会话和调用只由路径指定。
+ */
+export interface ToolDetailReadRequest {
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch: string
+}
+/**
+ * view=2 连接的订阅回显。
+ */
+export interface SubscribedPushV2 {
+  type: 'subscribed'
+  session: Session
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  revision: string
+}
+export interface TimelineChangedPush {
+  type: 'timeline_changed'
+  sessionId: string
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch: string
+  /**
+   * 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。
+   */
+  revision: string
+}
+/**
+ * 仅返回给发起网页。详情与失败原因互斥，不暴露内部请求号和原生定位。
+ */
+export interface ToolDetailResponse {
+  view: 2
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  epoch: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  sessionId: string
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  callKey: string
+  ok: boolean
+  detail?: ToolDetail
+  reason?:
+    | 'unsupported'
+    | 'offline'
+    | 'upgrade_required'
+    | 'busy'
+    | 'timeout'
+    | 'unavailable'
+    | 'not_found'
+    | 'deleted'
+    | 'ambiguous'
+    | 'stale'
+    | 'finished'
+    | 'cancelled'
 }
 
 export type CommandKind =
@@ -967,16 +1892,34 @@ export type EdgeToCenter =
   | Live
   | CommandResult
   | CommandsState
+  | ToolDetailResult
 
 export type CenterToEdge =
   | HelloOK
   | HelloRejected
   | RecordsAck
+  | RecordsPaused
   | SessionGone
   | Watch
   | Command
   | CommandResultAck
   | CommandsPending
+  | ToolDetailRead
+  | ToolDetailCancel
+
+export type ToolReadFailure =
+  | 'unsupported'
+  | 'offline'
+  | 'upgrade_required'
+  | 'busy'
+  | 'timeout'
+  | 'unavailable'
+  | 'not_found'
+  | 'deleted'
+  | 'ambiguous'
+  | 'stale'
+  | 'finished'
+  | 'cancelled'
 
 export type ErrorCode =
   | 'machine_offline'
@@ -1015,6 +1958,11 @@ export type ErrorCode =
   | 'origin_mismatch'
   | 'session_in_use'
 
+export type RecordRejectionReason =
+  | 'invalid_record'
+  | 'record_too_large'
+  | 'approval_unavailable'
+
 export type AgentKind = 'codex'
 
 /** 会话上可改的三项：模型、强度、档位 */
@@ -1047,17 +1995,66 @@ export type DurableRecord =
   | ApprovalResolvedRecord
   | TurnEndRecord
   | NoticeRecord
+  | ToolTrackingRecord
+  | ToolCallRecord
+  | ToolUpdateRecord
+  | ToolScopeRecord
+  | ApprovalLinkRecord
 
 export type LiveEvent =
   | MessageDeltaEvent
-  | ActivityEvent
   | UsageEvent
+
+/** 产品标识或经过驱动核实的原生标识，不接受路径和任意文字 */
+export type ToolIdentifier = string
+
+/** 单个项目内文件的相对路径，另核 UTF-8 不超过 512 字节 */
+export type ToolPath = string
+
+export type ToolAction =
+  | 'read_file'
+  | 'change_file'
+  | 'run_command'
+  | 'run_test'
+  | 'git_status'
+  | 'search'
+  | 'external'
+  | 'delegate'
+  | 'wait'
+  | 'other'
+
+export type ToolStatus =
+  | 'pending'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+  | 'unknown'
+
+export type ToolCapability =
+  | 'unknown'
+  | 'unsupported'
+  | 'input'
+  | 'output'
+  | 'input_output'
+  | 'changes'
+  | 'result'
+
+export type ToolItemType =
+  | 'commandExecution'
+  | 'fileChange'
+  | 'mcpToolCall'
 
 /** needs_upgrade：边缘的协议版本和中心不一致，升级前不能工作 */
 export type MachineState =
   | 'online'
   | 'offline'
   | 'needs_upgrade'
+
+export type ReaderKind =
+  | 'command'
+  | 'changes'
+  | 'integration'
 
 export type TimelineRecord =
   | UserMessageTimelineRecord
@@ -1084,6 +2081,40 @@ export type CenterToWeb =
   | RecordPush
   | TurnPush
   | ApprovalPush
+  | LivePush
+  | SessionPush
+  | CommandPush
+  | MachinePush
+  | SessionRemovedPush
+  | MachineRemovedPush
+  | KeepalivePush
+
+/** 十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。 */
+export type Revision = string
+
+/** 记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。 */
+export type PositiveLong = string
+
+export type HistoryRecord =
+  | HistoryUserMessage
+  | HistoryAgentMessage
+  | HistoryNotice
+  | HistoryTurnEnd
+  | ApprovalRow
+  | SegmentRow
+
+export type SegmentMember =
+  | ToolRow
+  | ApprovalRow
+
+export type TimelineChange =
+  | HistoryRecord
+  | TurnCoverage
+
+export type CenterToWebV2 =
+  | SubscribedPushV2
+  | TimelineChangedPush
+  | TurnPush
   | LivePush
   | SessionPush
   | CommandPush

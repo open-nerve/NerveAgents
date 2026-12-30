@@ -1,0 +1,16 @@
+{
+  "expect": {
+    "keyword": "required",
+    "path": ""
+  },
+  "value": {
+    "seq": 5,
+    "turnId": "t1",
+    "at": "2026-12-30T00:00:00.000Z",
+    "kind": "approval_link",
+    "body": {
+      "callKey": "k1",
+      "approvalId": "ap1"
+    }
+  }
+}

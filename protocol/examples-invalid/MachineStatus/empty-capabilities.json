@@ -1,0 +1,21 @@
+{
+  "expect": {
+    "keyword": "minItems",
+    "path": "/toolReaders"
+  },
+  "value": {
+    "type": "machine_status",
+    "os": {
+      "platform": "linux",
+      "arch": "arm64",
+      "hostname": "devbox"
+    },
+    "agents": [
+      {
+        "kind": "codex",
+        "installed": false
+      }
+    ],
+    "toolReaders": []
+  }
+}

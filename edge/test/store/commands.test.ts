@@ -1,8 +1,18 @@
-import { readdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { openCommandStore, type StoredResult } from '../../src/store/commands.js'
-import { breakDir, cleanup, expectSyncOrder, fillDiskMidWrite, modes, tempDir } from './helpers.js'
+import * as files from '../../src/store/files.js'
+import { inspectActive } from '../../src/store/legacy.js'
+import {
+  breakDir,
+  ioError,
+  cleanup,
+  expectSyncOrder,
+  fillDiskMidWrite,
+  modes,
+  tempDir,
+} from './helpers.js'
 
 afterEach(cleanup)
 
@@ -196,4 +206,45 @@ describe('the command store', () => {
     expect(await readFile(join(dir, 'c1.json'), 'utf8')).toBe(before)
     expect(await readdir(dir)).toEqual(['c1.json'])
   })
+})
+
+it('结果写成后仍保留原回合关联，不能以不同内容覆盖', async () => {
+  const dir = await tempDir()
+  const store = await openCommandStore(dir)
+  await store.begin('c1', 't1')
+  await store.finish('c1', done)
+  await store.finish('c1', done)
+  const again = await openCommandStore(dir)
+  expect(again.turnOf('c1')).toBe('t1')
+  await expect(again.finish('c1', failed)).rejects.toMatchObject({ code: 'storage_error' })
+  expect(again.get('c1')).toEqual({ state: 'done', result: done })
+  await again.ack('c1')
+  expect(again.turnOf('c1')).toBeUndefined()
+})
+
+it('备份损坏的指令后立刻退出，不让同一文件多个硬链接阻拦下一次启动', async () => {
+  const dir = await tempDir()
+  for (const folder of ['spool', 'commands', 'turns'])
+    await mkdir(join(dir, folder), { recursive: true, mode: 0o700 })
+  const path = join(dir, 'commands')
+  await writeFile(join(path, 'c1.json'), '{}', { mode: 0o600 })
+  expect((await openCommandStore(path)).damaged).toEqual(['c1'])
+  await expect(inspectActive(dir, new AbortController().signal)).resolves.toBe(0)
+})
+
+it('结果已改名未同步时，只能重试原值', async () => {
+  const dir = await tempDir()
+  const store = await openCommandStore(dir)
+  await store.begin('c1', 't1')
+  const write = files.writeWhole
+  const spy = vi.spyOn(files, 'writeWhole').mockImplementationOnce(async (...args) => {
+    await write(...args)
+    throw ioError('EIO')
+  })
+  await expect(store.finish('c1', done)).rejects.toMatchObject({ code: 'storage_error' })
+  spy.mockRestore()
+  expect((await openCommandStore(dir)).get('c1')).toEqual({ state: 'done', result: done })
+  await expect(store.finish('c1', failed)).rejects.toMatchObject({ code: 'storage_error' })
+  await store.finish('c1', done)
+  expect(store.get('c1')).toEqual({ state: 'done', result: done })
 })

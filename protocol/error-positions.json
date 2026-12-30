@@ -403,5 +403,257 @@
     },
     "reason": "invalid_message",
     "at": "/params/text"
+  },
+  {
+    "name": "identity cannot normalize to another session",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s\u0000a",
+      "records": [
+        {
+          "seq": 1,
+          "turnId": "t1",
+          "at": "2026-12-28T09:30:00.000Z",
+          "kind": "agent_message",
+          "body": {
+            "text": "改好了。"
+          },
+          "nativeId": "msg-1"
+        },
+        {
+          "seq": 2,
+          "turnId": "t1",
+          "at": "2026-12-28T09:30:00.000Z",
+          "kind": "approval_requested",
+          "body": {
+            "approvalId": "ap1",
+            "toolKind": "execute",
+            "title": "Run npm test",
+            "detail": {},
+            "options": [
+              {
+                "optionId": "allow",
+                "kind": "allow_once",
+                "label": "Allow"
+              },
+              {
+                "optionId": "always",
+                "kind": "allow_always",
+                "label": "Always allow"
+              },
+              {
+                "optionId": "no",
+                "kind": "reject_once",
+                "label": "Reject"
+              },
+              {
+                "optionId": "never",
+                "kind": "reject_always",
+                "label": "Always reject"
+              }
+            ]
+          }
+        },
+        {
+          "seq": 3,
+          "turnId": "t1",
+          "at": "2026-12-28T09:30:00.000Z",
+          "kind": "approval_resolved",
+          "body": {
+            "approvalId": "ap1",
+            "outcome": "expired"
+          }
+        },
+        {
+          "seq": 4,
+          "turnId": "t1",
+          "at": "2026-12-28T09:30:00.000Z",
+          "kind": "turn_end",
+          "body": {
+            "reason": "completed"
+          }
+        },
+        {
+          "seq": 5,
+          "turnId": "t1",
+          "at": "2026-12-28T09:30:00.000Z",
+          "kind": "notice",
+          "body": {
+            "code": "agent_not_signed_in",
+            "message": "Codex is not signed in"
+          }
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/sessionId"
+  },
+  {
+    "name": "unsafe byte length in summary",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "records",
+      "sessionId": "s1",
+      "records": [
+        {
+          "seq": 3,
+          "turnId": "t1",
+          "at": "2026-12-30T00:00:00.000Z",
+          "eventId": "event_3",
+          "kind": "tool_call",
+          "body": {
+            "callKey": "k1",
+            "summary": {
+              "action": "read_file",
+              "status": "running",
+              "runtime": "unknown",
+              "history": "unknown",
+              "path": "甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲"
+            }
+          }
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/records/0/body/summary/path"
+  },
+  {
+    "name": "repeated rejected sequence",
+    "direction": "CenterToEdge",
+    "message": {
+      "type": "records_ack",
+      "sessionId": "s1",
+      "ackedSeq": 2,
+      "rejected": [
+        {
+          "seq": 1,
+          "reason": "approval_unavailable"
+        },
+        {
+          "seq": 1,
+          "reason": "approval_unavailable"
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/rejected/1/seq"
+  },
+  {
+    "name": "rejection beyond acknowledgement",
+    "direction": "CenterToEdge",
+    "message": {
+      "type": "records_ack",
+      "sessionId": "s1",
+      "ackedSeq": 2,
+      "rejected": [
+        {
+          "seq": 3,
+          "reason": "approval_unavailable"
+        }
+      ]
+    },
+    "reason": "invalid_message",
+    "at": "/rejected/0/seq"
+  },
+  {
+    "name": "request for a different reference version",
+    "direction": "CenterToEdge",
+    "message": {
+      "type": "tool_detail_read",
+      "requestId": "request_1",
+      "sessionId": "s1",
+      "turnId": "t1",
+      "callKey": "k1",
+      "bindingVersion": 2,
+      "projectId": "p1",
+      "cwd": "/workspace",
+      "machineId": "m1",
+      "ref": {
+        "driver": "codex",
+        "format": 1,
+        "bindingVersion": 1,
+        "state": "confirmed",
+        "scopeId": "scope_1",
+        "threadId": "thread_1",
+        "nativeTurnId": "turn_1",
+        "itemId": "item_1",
+        "itemType": "commandExecution"
+      },
+      "phase": "history",
+      "remainingMs": 8000
+    },
+    "reason": "invalid_message",
+    "at": "/bindingVersion"
+  },
+  {
+    "name": "history request with unresolved scope",
+    "direction": "CenterToEdge",
+    "message": {
+      "type": "tool_detail_read",
+      "requestId": "request_1",
+      "sessionId": "s1",
+      "turnId": "t1",
+      "callKey": "k1",
+      "bindingVersion": 1,
+      "projectId": "p1",
+      "cwd": "/workspace",
+      "machineId": "m1",
+      "ref": {
+        "driver": "codex",
+        "format": 1,
+        "bindingVersion": 1,
+        "state": "pending",
+        "scopeId": "scope_1"
+      },
+      "phase": "history",
+      "remainingMs": 8000
+    },
+    "reason": "invalid_message",
+    "at": "/ref/state"
+  },
+  {
+    "name": "identity in a cancellation",
+    "direction": "CenterToEdge",
+    "message": {
+      "type": "tool_detail_cancel",
+      "requestId": "request_1",
+      "sessionId": "s1",
+      "turnId": "t1",
+      "callKey": "secr\u0000et",
+      "bindingVersion": 1
+    },
+    "reason": "invalid_message",
+    "at": "/callKey"
+  },
+  {
+    "name": "raw control in a block",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "tool_detail_result",
+      "requestId": "request_1",
+      "sessionId": "s1",
+      "turnId": "t1",
+      "callKey": "k1",
+      "bindingVersion": 1,
+      "ok": true,
+      "detail": {
+        "source": "history",
+        "capturedAt": "2026-12-30T00:00:00.000Z",
+        "nativeCoverage": "unknown",
+        "truncated": false,
+        "blocks": [
+          {
+            "kind": "output",
+            "state": "present",
+            "text": "secret\u0000"
+          }
+        ],
+        "exitCode": 0,
+        "durationMs": 5
+      }
+    },
+    "reason": "invalid_message",
+    "at": "/detail/blocks/0/text"
   }
 ]

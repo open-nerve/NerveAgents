@@ -1,6 +1,13 @@
 import { memo, useId, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ShieldQuestion, ShieldCheck, ShieldAlert, TriangleAlert } from 'lucide-react'
+import {
+  ShieldQuestion,
+  ShieldCheck,
+  ShieldAlert,
+  ShieldX,
+  Shield,
+  TriangleAlert,
+} from 'lucide-react'
 import type { ApprovalBody, ApprovalOption, FileDiff } from '@nerveagents/protocol'
 import { TimelineText, visibleText, previewLength } from './TimelineText.js'
 import { answeredOption, approvalChoice } from './approvalChoice.js'
@@ -247,13 +254,22 @@ export const ApprovalCard = memo(function ApprovalCard({
     pending && new Set(options.map((option) => option.optionId)).size !== options.length
   const warnings = useWarnings(details, duplicate)
   const chosen = answeredOption(body)
-  const Icon = pending ? ShieldQuestion : state.status === 'answered' ? ShieldCheck : ShieldAlert
+  const refused = chosen?.kind.startsWith('reject_')
+  const Icon = pending
+    ? ShieldQuestion
+    : state.status === 'expired'
+      ? ShieldAlert
+      : refused
+        ? ShieldX
+        : chosen?.kind.startsWith('allow_')
+          ? ShieldCheck
+          : Shield
   const id = useId()
   return (
     <article className={'approval-card ' + state.status}>
       <header>
         <Icon size={21} />
-        <h3>{t(`approval.${state.status}`)}</h3>
+        <h3>{refused ? t('approval.refused') : t(`approval.${state.status}`)}</h3>
         <code dir="ltr">{visibleText(body.toolKind)}</code>
       </header>
       <Details {...details} />

@@ -1,4 +1,6 @@
 // 收到的指令和它们的结果，一条指令一个文件。用来保证同一条指令不执行两遍
+import { isDeepStrictEqual } from 'node:util'
+import { EdgeError } from '../errors.js'
 import { join } from 'node:path'
 import type { CommandResult } from '@nerveagents/protocol'
 import { parseEdgeToCenter } from '@nerveagents/protocol/validate'
@@ -29,6 +31,7 @@ export interface CommandStore {
   noteOptionChange(commandId: string): void
   readonly optionOrder: ReadonlyMap<string, number>
   finish(commandId: string, result: StoredResult): Promise<void>
+  turnOf(commandId: string): string | undefined
   get(commandId: string): State | undefined
   /** 打开时还是“正在执行”、到现在也没有结果的 */
   interrupted(): { commandId: string; turnId?: string }[]
@@ -38,7 +41,7 @@ export interface CommandStore {
   readonly damaged: string[]
 }
 
-function parseEntry(commandId: string, value: unknown): Entry | undefined {
+export function parseEntry(commandId: string, value: unknown): Entry | undefined {
   const file = (value ?? {}) as Record<string, unknown>
   const { version, state, turnId, result, optionOrder } = file
   if (version !== FORMAT_VERSION) return undefined
@@ -70,6 +73,8 @@ export async function openCommandStore(dir: string): Promise<CommandStore> {
   const queue = keyedQueue()
   const pathOf = (commandId: string) => join(dir, `${commandId}.json`)
   const optionOrder = new Map<string, number>()
+  // 改名完成后目录同步失败，原结果仍有可能已经生效，重试不能换值。
+  const saving = new Map<string, StoredResult>()
   let lastOrder = 0
   for (const [id, entry] of entries) {
     if (entry.optionOrder === undefined) continue
@@ -117,8 +122,28 @@ export async function openCommandStore(dir: string): Promise<CommandStore> {
         result,
         ...(order && { optionOrder: order }),
       })
-      return queue(commandId, () => save(commandId, content))
+      return queue(commandId, async () => {
+        const current = entries.get(commandId)
+        const intended = parseEntry(commandId, JSON.parse(content))!
+        const existing = current?.state === 'done' ? current.result : saving.get(commandId)
+        if (
+          intended.state !== 'done' ||
+          (existing && !isDeepStrictEqual(existing, intended.result))
+        )
+          throw new EdgeError(
+            'storage_error',
+            'a different command result has already been recorded',
+          )
+        if (current?.state === 'done') return
+        saving.set(commandId, intended.result)
+        await save(
+          commandId,
+          current?.turnId ? encode(commandId, { ...intended, turnId: current.turnId }) : content,
+        )
+        saving.delete(commandId)
+      })
     },
+    turnOf: (commandId) => entries.get(commandId)?.turnId,
 
     get(commandId) {
       checkId(commandId)
@@ -147,6 +172,7 @@ export async function openCommandStore(dir: string): Promise<CommandStore> {
       return queue(commandId, async () => {
         if (!resultInMemory && entries.get(commandId)?.state !== 'done') return
         await guard(WHAT, () => removeFile(pathOf(commandId)))
+        saving.delete(commandId)
         entries.delete(commandId)
         optionOrder.delete(commandId)
       })

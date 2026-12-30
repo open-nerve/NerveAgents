@@ -1,0 +1,12 @@
+{
+  "expect": {
+    "keyword": "false schema",
+    "path": "/promptBinding"
+  },
+  "value": {
+    "type": "command_result",
+    "commandId": "c1",
+    "ok": true,
+    "promptBinding": "thread_1"
+  }
+}

@@ -181,10 +181,14 @@ func (p *simProgram) prompt(s *simSession, waiting *simPrompt, c *protocol.Comma
 func (p *simProgram) handOver(s *simSession, c *protocol.Command, params protocol.PromptParams, native string, plan SimPlan) {
 	spool := p.e.disk.spool(s.id)
 	spool.next = max(spool.next, params.LastSeq+1)
-	mark := &simMark{turnID: params.TurnID, nativeSessionID: native}
+	mark := &simMark{turnID: params.TurnID, nativeSessionID: native, tracked: params.TrackTools != nil && *params.TrackTools}
 	p.e.disk.marks[s.id] = mark
 	p.e.journal.add(c) // at once: if there is a mark, the turn has begun
-	p.written()
+	if mark.tracked {
+		p.record(s.id, mark.turnID, "tool_tracking", "", protocol.ToolTrackingBody{Mode: "enabled"})
+	} else {
+		p.written()
+	}
 	s.title, s.open = "a secret title", true
 	s.turn = newSimTurn(p, s, mark, plan)
 	p.goroutines.Go(s.turn.run)
@@ -212,7 +216,7 @@ func (p *simProgram) answer(c *protocol.Command, params protocol.AnswerApprovalP
 		return
 	}
 	p.done(c)
-	p.resolve(s.id, s.turn.mark, params.ApprovalID, protocol.ApprovalResolvedBody{
+	p.resolve(s.id, s.turn.mark, params.ApprovalID, c.CommandID, protocol.ApprovalResolvedBody{
 		Outcome: protocol.ApprovalResolvedBodyOutcomeAnswered, OptionID: &params.OptionID,
 	})
 	close(s.turn.asked[params.ApprovalID])

@@ -15,6 +15,9 @@ type Outcome struct {
 	Status protocol.CommandStatus // done, failed or undelivered
 	Result json.RawMessage        // only when done, and not for every kind
 	Err    *apierr.Error          // unless done
+	// Private hand-off for a prompt whose delivery was uncertain. The session
+	// hook sees it in this transaction. It is not a result or an API error.
+	PromptBinding string `json:"-"`
 }
 
 // failure is the outcome of a command for which the user could do nothing.
@@ -31,7 +34,11 @@ func undelivered() Outcome {
 // protocol leaves the form of the result open, as it depends on the kind.
 func outcomeOf(c dbgen.Command, r protocol.SeenCommand) Outcome {
 	if r.Error != nil {
-		return Outcome{Status: protocol.CommandStatusFailed, Err: apierr.FromDetail(*r.Error)}
+		outcome := Outcome{Status: protocol.CommandStatusFailed, Err: apierr.FromDetail(*r.Error)}
+		if !r.OK && r.PromptBinding != nil && r.Error.Code == protocol.ErrorCodeCommandResultUnknown && c.Kind == string(protocol.CommandKindPrompt) {
+			outcome.PromptBinding = string(*r.PromptBinding)
+		}
+		return outcome
 	}
 	if err := checkResult(protocol.CommandKind(c.Kind), r.Result); err != nil {
 		slog.Error("the result of a command is not valid", "command", c.ID, "machine", c.MachineID, "kind", c.Kind, "reason", err)

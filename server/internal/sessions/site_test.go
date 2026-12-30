@@ -338,7 +338,12 @@ func notice(seq int, turnID string) protocol.DurableRecord {
 // records has the machine report records the way they pass the gateway.
 func (s *site) records(machineID, sessionID string, records ...protocol.DurableRecord) (protocol.CenterToEdge, error) {
 	s.t.Helper()
-	data, err := protocol.EncodeEdgeToCenter(&protocol.Records{Type: protocol.RecordsTypeRecords, SessionID: sessionID, Records: records})
+	return s.recordBatch(machineID, &protocol.Records{Type: protocol.RecordsTypeRecords, SessionID: sessionID, Records: records})
+}
+
+func (s *site) recordBatch(machineID string, batch *protocol.Records) (protocol.CenterToEdge, error) {
+	s.t.Helper()
+	data, err := protocol.EncodeEdgeToCenter(batch)
 	require.NoError(s.t, err)
 	m, err := protocol.DecodeEdgeToCenter(data)
 	require.NoError(s.t, err)

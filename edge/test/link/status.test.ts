@@ -225,3 +225,47 @@ describe('stopping', () => {
     expect(s.clock.pending()).toBe(0)
   })
 })
+
+it('只在重新核对驱动和 CLI 版本后报告对应读取能力，探测失败不沿用旧能力', async () => {
+  const clock = manualClock()
+  const sent: EdgeToCenter[] = []
+  const { log } = memoryLog()
+  let status = fine
+  const tools = vi.fn(async (current: AgentStatus) => {
+    if (current.version !== fine.version) throw new Error()
+    return [
+      {
+        driver: 'codex',
+        format: 1,
+        version: current.version!,
+        itemType: 'fileChange',
+        runtime: 'unsupported',
+        history: 'changes',
+      },
+    ] as const
+  })
+  const reporter = createStatusReporter({
+    clock,
+    log,
+    drivers: { codex: { ...stubDriver(() => {}), detect: async () => status, toolReaders: tools } },
+    uplink: {
+      send(m) {
+        parseEdgeToCenter(JSON.stringify(m))
+        sent.push(m)
+      },
+    },
+  })
+  await vi.waitFor(() => expect(reporter.latest?.toolReaders?.[0]?.history).toBe('changes'))
+  status = { ...fine, version: '0.151.0' }
+  reporter.online()
+  expect(sent.at(-1)).not.toHaveProperty('toolReaders')
+  await vi.waitFor(() => expect(reporter.latest?.agents).toEqual([status]))
+  expect(tools).toHaveBeenCalledTimes(2)
+  expect(reporter.latest).not.toHaveProperty('toolReaders')
+  status = fine
+  reporter.online()
+  await vi.waitFor(() => expect(reporter.latest?.toolReaders?.[0]?.runtime).toBe('unsupported'))
+  expect(tools).toHaveBeenCalledTimes(3)
+  await reporter.stop()
+  expect(clock.pending()).toBe(0)
+})

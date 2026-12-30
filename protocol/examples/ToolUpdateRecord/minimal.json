@@ -1,0 +1,16 @@
+{
+  "seq": 4,
+  "turnId": "t1",
+  "at": "2026-12-30T00:00:00.000Z",
+  "eventId": "event_4",
+  "kind": "tool_update",
+  "body": {
+    "callKey": "k1",
+    "summary": {
+      "action": "read_file",
+      "status": "running",
+      "runtime": "unknown",
+      "history": "unknown"
+    }
+  }
+}

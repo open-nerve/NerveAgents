@@ -24,6 +24,10 @@ type Approval struct {
 	OptionID        *string
 	AnswerCommandID *string
 	ResolvedAt      *time.Time
+	SegmentID       *int64
+	CallKey         *string
+	PendingCallKey  *string
+	Revision        int64
 }
 
 type Command struct {
@@ -88,6 +92,20 @@ type Record struct {
 	Body      json.RawMessage
 	BodySize  int32
 	At        time.Time
+	Revision  int64
+}
+
+type RecordReceipt struct {
+	SessionID       string
+	Seq             int64
+	TurnID          string
+	Kind            string
+	EventID         *string
+	ContentHash     []byte
+	Rejection       *string
+	GapBefore       bool
+	TrackingEnabled bool
+	RejectedParent  []byte
 }
 
 type SchemaInfo struct {
@@ -108,6 +126,7 @@ type Session struct {
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 	RemovedAt       *time.Time
+	Revision        int64
 }
 
 type SessionTombstone struct {
@@ -116,14 +135,77 @@ type SessionTombstone struct {
 	CreatedAt time.Time
 }
 
-type Turn struct {
-	ID        string
+type ToolCall struct {
+	RecordID       int64
+	SessionID      string
+	TurnID         string
+	SegmentID      int64
+	CallKey        string
+	Action         string
+	Status         string
+	Path           *string
+	FileCount      *int64
+	Runtime        string
+	History        string
+	Driver         *string
+	Format         *int32
+	BindingVersion *int64
+	ScopeID        *string
+	RefState       *string
+	ThreadID       *string
+	NativeTurnID   *string
+	ItemID         *string
+	ItemType       *string
+	LastSeq        int64
+	Revision       int64
+}
+
+type ToolScope struct {
 	SessionID string
-	Number    int32
-	Status    string
-	StartedAt time.Time
-	EndedAt   *time.Time
-	Usage     *json.RawMessage
+	TurnID    string
+	ScopeID   string
+	ThreadID  *string
+}
+
+type ToolScopeTurn struct {
+	SessionID    string
+	TurnID       string
+	ScopeID      string
+	ThreadID     string
+	NativeTurnID string
+}
+
+type ToolSegment struct {
+	SegmentID        int64
+	SessionID        string
+	TurnID           string
+	AfterRecordID    *int64
+	ClosedAtRecordID *int64
+	Calls            int32
+	Pending          int32
+	Running          int32
+	Failed           int32
+	Cancelled        int32
+	Unknown          int32
+	Approvals        int32
+	Awaiting         int32
+	Approved         int32
+	Rejected         int32
+	Expired          int32
+	Revision         int64
+}
+
+type Turn struct {
+	ID             string
+	SessionID      string
+	Number         int32
+	Status         string
+	StartedAt      time.Time
+	EndedAt        *time.Time
+	Usage          *json.RawMessage
+	ToolMode       string
+	ToolIncomplete bool
+	Revision       int64
 }
 
 type WebSession struct {

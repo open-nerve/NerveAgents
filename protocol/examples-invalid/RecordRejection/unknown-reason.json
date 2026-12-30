@@ -1,0 +1,10 @@
+{
+  "expect": {
+    "keyword": "enum",
+    "path": "/reason"
+  },
+  "value": {
+    "seq": 1,
+    "reason": "other"
+  }
+}

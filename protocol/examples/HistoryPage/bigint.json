@@ -1,0 +1,25 @@
+{
+  "view": 2,
+  "epoch": "old",
+  "revision": "9223372036854775807",
+  "page": {
+    "first": "9007199254740993",
+    "last": "9007199254740993",
+    "hasBefore": false,
+    "hasAfter": false
+  },
+  "records": [
+    {
+      "kind": "user_message",
+      "recordId": "9007199254740993",
+      "revision": "9223372036854775807",
+      "turnId": "t1",
+      "at": "2026-12-30T00:00:00.000Z",
+      "body": {
+        "text": "继续"
+      }
+    }
+  ],
+  "segments": [],
+  "turns": []
+}

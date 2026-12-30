@@ -1,0 +1,15 @@
+{
+  "expect": {
+    "keyword": "false schema",
+    "path": "/promptBinding"
+  },
+  "value": {
+    "commandId": "c1",
+    "ok": false,
+    "error": {
+      "code": "adapter_exited",
+      "message": "prompt delivery is uncertain"
+    },
+    "promptBinding": "thread_1"
+  }
+}

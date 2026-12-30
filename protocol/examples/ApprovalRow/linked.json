@@ -1,0 +1,29 @@
+{
+  "kind": "approval",
+  "recordId": "109",
+  "revision": "8",
+  "turnId": "t1",
+  "at": "2026-12-30T00:00:00.000Z",
+  "body": {
+    "approvalId": "target",
+    "toolKind": "execute",
+    "title": "检查",
+    "detail": {},
+    "options": [
+      {
+        "optionId": "yes",
+        "kind": "allow_once",
+        "label": "批准一次"
+      }
+    ],
+    "state": {
+      "status": "pending"
+    }
+  },
+  "segmentId": "10",
+  "call": {
+    "recordId": "10",
+    "segmentId": "10",
+    "callKey": "A"
+  }
+}

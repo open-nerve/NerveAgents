@@ -103,6 +103,27 @@
       "type": "string",
       "enum": ["online", "offline", "needs_upgrade"]
     },
+    "ReaderKind": {
+      "type": "string",
+      "enum": ["command", "changes", "integration"]
+    },
+    "ToolReader": {
+      "type": "object",
+      "description": "网页按概览上的类型和阶段，核对本次连接的可读能力。省略的类型不可读。",
+      "additionalProperties": false,
+      "required": ["kind", "runtime", "history"],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ReaderKind"
+        },
+        "runtime": {
+          "$ref": "records.schema.json#/$defs/ToolCapability"
+        },
+        "history": {
+          "$ref": "records.schema.json#/$defs/ToolCapability"
+        }
+      }
+    },
     "Machine": {
       "type": "object",
       "additionalProperties": false,
@@ -136,6 +157,14 @@
               "type": "null"
             }
           ]
+        },
+        "toolReaders": {
+          "type": "array",
+          "description": "仅新版网页可见。缺省即本次连接未确认任何能力。",
+          "maxItems": 3,
+          "items": {
+            "$ref": "#/$defs/ToolReader"
+          }
         },
         "agents": {
           "type": "array",
@@ -973,6 +1002,1323 @@
           "$ref": "#/$defs/KeepalivePush"
         }
       ]
+    },
+    "Revision": {
+      "description": "十进制字符串，范围为 0 至 9223372036854775807。网页按整数比较，初始快照可为 0。",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[01][0-9]{17}|92[01][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[01][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-7])$"
+    },
+    "PositiveLong": {
+      "description": "记录编号、段编号和已占用的修订号均从 1 开始，范围不超过有符号 64 位整数。",
+      "type": "string",
+      "pattern": "^[1-9]",
+      "allOf": [
+        {
+          "$ref": "#/$defs/Revision"
+        }
+      ]
+    },
+    "PageWindow": {
+      "type": "object",
+      "description": "按 recordId 升序。非空页回送首末编号，只计算 records 中的行。",
+      "additionalProperties": false,
+      "required": ["hasBefore", "hasAfter"],
+      "properties": {
+        "first": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "last": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "hasBefore": {
+          "type": "boolean"
+        },
+        "hasAfter": {
+          "type": "boolean"
+        }
+      },
+      "if": {
+        "properties": {
+          "first": true
+        },
+        "required": ["first"]
+      },
+      "then": {
+        "properties": {
+          "last": true
+        },
+        "required": ["last"]
+      },
+      "else": {
+        "properties": {
+          "last": false
+        }
+      }
+    },
+    "HistoryQuery": {
+      "type": "object",
+      "description": "主列表首次读取可只带 view。分页和按原编号定位必须先取得 epoch。",
+      "additionalProperties": false,
+      "required": ["view"],
+      "properties": {
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "before": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "after": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "around": {
+          "$ref": "#/$defs/PositiveLong"
+        }
+      },
+      "not": {
+        "anyOf": [
+          {
+            "properties": {
+              "before": true,
+              "after": true
+            },
+            "required": ["before", "after"]
+          },
+          {
+            "properties": {
+              "before": true,
+              "around": true
+            },
+            "required": ["before", "around"]
+          },
+          {
+            "properties": {
+              "after": true,
+              "around": true
+            },
+            "required": ["after", "around"]
+          }
+        ]
+      },
+      "if": {
+        "anyOf": [
+          {
+            "properties": {
+              "before": true
+            },
+            "required": ["before"]
+          },
+          {
+            "properties": {
+              "after": true
+            },
+            "required": ["after"]
+          },
+          {
+            "properties": {
+              "around": true
+            },
+            "required": ["around"]
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "epoch": true
+        },
+        "required": ["epoch"]
+      }
+    },
+    "WindowQuery": {
+      "type": "object",
+      "description": "段成员、待审批查询共用。按 before、after 翻页或按 around 定位，只能指定一种位置。",
+      "additionalProperties": false,
+      "required": ["view", "epoch"],
+      "properties": {
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "before": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "after": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "around": {
+          "$ref": "#/$defs/PositiveLong"
+        }
+      },
+      "not": {
+        "anyOf": [
+          {
+            "properties": {
+              "before": true,
+              "after": true
+            },
+            "required": ["before", "after"]
+          },
+          {
+            "properties": {
+              "before": true,
+              "around": true
+            },
+            "required": ["before", "around"]
+          },
+          {
+            "properties": {
+              "after": true,
+              "around": true
+            },
+            "required": ["after", "around"]
+          }
+        ]
+      }
+    },
+    "ToolLocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["segmentId", "recordId", "callKey"],
+      "properties": {
+        "segmentId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "recordId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "callKey": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        }
+      }
+    },
+    "ApprovalLocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["segmentId", "recordId", "approvalId"],
+      "properties": {
+        "segmentId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "recordId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "approvalId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ToolOverview": {
+      "type": "object",
+      "description": "仅含网页可见的概览、当前阶段的可读性和已核实的审批位置。",
+      "additionalProperties": false,
+      "required": ["callKey", "summary", "availability", "approvals"],
+      "properties": {
+        "callKey": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "summary": {
+          "$ref": "records.schema.json#/$defs/ToolSummary"
+        },
+        "reader": {
+          "$ref": "#/$defs/ReaderKind"
+        },
+        "availability": {
+          "type": "string",
+          "enum": [
+            "available",
+            "pending",
+            "unsupported",
+            "offline",
+            "upgrade_required",
+            "unavailable",
+            "ambiguous",
+            "deleted"
+          ]
+        },
+        "approvalCount": {
+          "description": "只在定位列表未全部返回时给出原调用关联的审批总数。各张审批卡仍可从原段独立读取。",
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 9007199254740991
+        },
+        "approvals": {
+          "type": "array",
+          "maxItems": 10000,
+          "items": {
+            "$ref": "#/$defs/ApprovalLocation"
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "approvalCount": true
+        },
+        "required": ["approvalCount"]
+      },
+      "then": {
+        "properties": {
+          "approvals": {
+            "type": "array",
+            "minItems": 1
+          }
+        }
+      }
+    },
+    "HistoryUserMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "recordId", "revision", "turnId", "at", "body"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["user_message"]
+        },
+        "recordId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "body": {
+          "$ref": "#/$defs/UserMessageBody"
+        }
+      }
+    },
+    "HistoryAgentMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "recordId", "revision", "turnId", "at", "messageId", "body"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["agent_message"]
+        },
+        "recordId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "messageId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "body": {
+          "$ref": "records.schema.json#/$defs/AgentMessageBody"
+        }
+      }
+    },
+    "HistoryNotice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "recordId", "revision", "turnId", "at", "body"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["notice"]
+        },
+        "recordId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "body": {
+          "$ref": "records.schema.json#/$defs/NoticeBody"
+        }
+      }
+    },
+    "HistoryTurnEnd": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "recordId", "revision", "turnId", "at", "body"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["turn_end"]
+        },
+        "recordId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "body": {
+          "$ref": "records.schema.json#/$defs/TurnEndBody"
+        }
+      }
+    },
+    "ToolRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "recordId", "revision", "turnId", "at", "segmentId", "body"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["tool_call"]
+        },
+        "recordId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "segmentId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "body": {
+          "$ref": "#/$defs/ToolOverview"
+        }
+      }
+    },
+    "ApprovalRow": {
+      "type": "object",
+      "description": "旧卡没有所属段。仅待处理的卡可有 answerCommandId，表示已有答复等待确认。",
+      "additionalProperties": false,
+      "required": ["kind", "recordId", "revision", "turnId", "at", "body"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["approval"]
+        },
+        "recordId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "segmentId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "call": {
+          "$ref": "#/$defs/ToolLocation"
+        },
+        "answerCommandId": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "body": {
+          "$ref": "#/$defs/ApprovalBody"
+        }
+      },
+      "dependentRequired": {
+        "call": ["segmentId"]
+      },
+      "if": {
+        "type": "object",
+        "properties": {
+          "body": {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": ["pending"]
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "answerCommandId": false
+        }
+      }
+    },
+    "SegmentSummary": {
+      "type": "object",
+      "description": "整段累计。closedBy 为关闭本段的正式结论或回合结尾编号。queued 为尚未开始的调用，pending 为待审批，answered 为已答复但不能判定同意或拒绝。",
+      "additionalProperties": false,
+      "required": [
+        "lastRecordId",
+        "calls",
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "unknown",
+        "approvals",
+        "pending",
+        "approved",
+        "refused",
+        "answered",
+        "expired"
+      ],
+      "properties": {
+        "lastRecordId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "closedBy": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "calls": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "queued": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "running": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "succeeded": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "cancelled": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "unknown": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "approvals": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "pending": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "approved": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "refused": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "answered": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "expired": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "SegmentRow": {
+      "type": "object",
+      "description": "recordId 取首个成员的记录编号，revision 随任一成员的可见变化推进。",
+      "additionalProperties": false,
+      "required": ["kind", "recordId", "revision", "turnId", "at", "body"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["segment"]
+        },
+        "recordId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "body": {
+          "$ref": "#/$defs/SegmentSummary"
+        }
+      }
+    },
+    "TurnOutcome": {
+      "type": "object",
+      "description": "按整个回合判断覆盖范围、最终正文和可归因的拒绝。未开始和未启用跟踪的回合不显示零次调用。",
+      "additionalProperties": false,
+      "required": ["coverage"],
+      "properties": {
+        "coverage": {
+          "type": "string",
+          "enum": ["legacy", "pending", "unstarted", "complete", "incomplete"]
+        },
+        "finalRecordId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "rejectedApprovalId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "TurnCoverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "turnId", "revision", "body"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["turn"]
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "body": {
+          "$ref": "#/$defs/TurnOutcome"
+        }
+      }
+    },
+    "HistoryRecord": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/HistoryUserMessage"
+        },
+        {
+          "$ref": "#/$defs/HistoryAgentMessage"
+        },
+        {
+          "$ref": "#/$defs/HistoryNotice"
+        },
+        {
+          "$ref": "#/$defs/HistoryTurnEnd"
+        },
+        {
+          "$ref": "#/$defs/ApprovalRow"
+        },
+        {
+          "$ref": "#/$defs/SegmentRow"
+        }
+      ]
+    },
+    "SegmentMember": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ToolRow"
+        },
+        {
+          "$ref": "#/$defs/ApprovalRow"
+        }
+      ]
+    },
+    "TimelineChange": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/HistoryRecord"
+        },
+        {
+          "$ref": "#/$defs/TurnCoverage"
+        }
+      ]
+    },
+    "ChangeCursor": {
+      "type": "object",
+      "description": "上页最后一个对象的位置。同一修订可有多项，回合以 turnId 定位，其他行以 recordId 定位。",
+      "additionalProperties": false,
+      "required": ["revision", "kind"],
+      "properties": {
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "user_message",
+            "agent_message",
+            "notice",
+            "turn_end",
+            "approval",
+            "segment",
+            "turn"
+          ]
+        },
+        "recordId": {
+          "$ref": "#/$defs/PositiveLong"
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "if": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["turn"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "turnId": true,
+          "recordId": false
+        },
+        "required": ["turnId"]
+      },
+      "else": {
+        "properties": {
+          "recordId": true,
+          "turnId": false
+        },
+        "required": ["recordId"]
+      }
+    },
+    "ChangesQuery": {
+      "type": "object",
+      "description": "after 是已确认的修订号。续页必须保持 after 和上界 upper 不变，并附带上页的 next。",
+      "additionalProperties": false,
+      "required": ["view", "epoch", "after"],
+      "properties": {
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "after": {
+          "$ref": "#/$defs/Revision"
+        },
+        "upper": {
+          "$ref": "#/$defs/Revision"
+        },
+        "next": {
+          "$ref": "#/$defs/ChangeCursor"
+        }
+      },
+      "if": {
+        "properties": {
+          "next": true
+        },
+        "required": ["next"]
+      },
+      "then": {
+        "properties": {
+          "upper": true
+        },
+        "required": ["upper"]
+      },
+      "else": {
+        "properties": {
+          "upper": false
+        }
+      }
+    },
+    "HistoryPage": {
+      "type": "object",
+      "description": "主列表及其涉及的回合。segments 另附相交但首成员在页外的段，不计入 page。",
+      "additionalProperties": false,
+      "required": ["view", "epoch", "revision", "page", "segments", "turns", "records"],
+      "properties": {
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "page": {
+          "$ref": "#/$defs/PageWindow"
+        },
+        "segments": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/SegmentRow"
+          }
+        },
+        "turns": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/TurnCoverage"
+          }
+        },
+        "records": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/HistoryRecord"
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "records": {
+            "type": "array",
+            "minItems": 1
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "page": {
+            "type": "object",
+            "properties": {
+              "first": true,
+              "last": true
+            },
+            "required": ["first", "last"]
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "segmentId": false
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "page": {
+            "type": "object",
+            "properties": {
+              "first": false,
+              "last": false
+            }
+          }
+        }
+      }
+    },
+    "SegmentPage": {
+      "type": "object",
+      "description": "单段成员。segment 带整段统计与本段修订，页面 revision 只表示本次数据库快照。",
+      "additionalProperties": false,
+      "required": ["view", "epoch", "revision", "page", "segment", "records"],
+      "properties": {
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "page": {
+          "$ref": "#/$defs/PageWindow"
+        },
+        "segment": {
+          "$ref": "#/$defs/SegmentRow"
+        },
+        "records": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/SegmentMember"
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "records": {
+            "type": "array",
+            "minItems": 1
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "page": {
+            "type": "object",
+            "properties": {
+              "first": true,
+              "last": true
+            },
+            "required": ["first", "last"]
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "segmentId": true
+              },
+              "required": ["segmentId"]
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "page": {
+            "type": "object",
+            "properties": {
+              "first": false,
+              "last": false
+            }
+          }
+        }
+      }
+    },
+    "PendingPage": {
+      "type": "object",
+      "description": "当前待处理的审批，含已占用待确认的卡。",
+      "additionalProperties": false,
+      "required": ["view", "epoch", "revision", "page", "records"],
+      "properties": {
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "page": {
+          "$ref": "#/$defs/PageWindow"
+        },
+        "records": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/ApprovalRow"
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "records": {
+            "type": "array",
+            "minItems": 1
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "page": {
+            "type": "object",
+            "properties": {
+              "first": true,
+              "last": true
+            },
+            "required": ["first", "last"]
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "body": {
+                  "type": "object",
+                  "properties": {
+                    "state": {
+                      "type": "object",
+                      "properties": {
+                        "status": {
+                          "type": "string",
+                          "enum": ["pending"]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "page": {
+            "type": "object",
+            "properties": {
+              "first": false,
+              "last": false
+            }
+          }
+        }
+      }
+    },
+    "ChangesPage": {
+      "type": "object",
+      "description": "按修订、对象类型、稳定编号升序。upper 为本轮固定上界，可能早于快照 revision。无 next 才表示本轮读完。",
+      "additionalProperties": false,
+      "required": ["view", "epoch", "revision", "upper", "changes"],
+      "properties": {
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        },
+        "upper": {
+          "$ref": "#/$defs/Revision"
+        },
+        "changes": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/TimelineChange"
+          }
+        },
+        "next": {
+          "$ref": "#/$defs/ChangeCursor"
+        }
+      },
+      "if": {
+        "properties": {
+          "changes": {
+            "type": "array",
+            "minItems": 1
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "segmentId": false
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "next": false
+        }
+      }
+    },
+    "PromptRequestV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["view", "epoch", "expectedOptions", "text"],
+      "properties": {
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "expectedOptions": {
+          "description": "网页发送时确认的会话选项。中心将其与实际准备下发的选项逐项核对。旧客户端可省略。",
+          "$ref": "options.schema.json#/$defs/ChosenOptions"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "CancelRequestV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["view", "epoch", "expectedTurnId"],
+      "properties": {
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "expectedTurnId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "AnswerApprovalRequestV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["view", "epoch", "expectedTurnId", "optionId"],
+      "properties": {
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "expectedTurnId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "optionId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "AnswerApprovalResponseV2": {
+      "type": "object",
+      "description": "本次指令占用这张审批卡时的修订号。指令完成不能替代卡片终态。",
+      "additionalProperties": false,
+      "required": ["view", "epoch", "commandId", "claimedRevision"],
+      "properties": {
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "commandId": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "claimedRevision": {
+          "$ref": "#/$defs/PositiveLong"
+        }
+      }
+    },
+    "SetOptionRequestV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["view", "epoch", "option", "value"],
+      "properties": {
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "option": {
+          "$ref": "options.schema.json#/$defs/OptionId"
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ToolDetailReadRequest": {
+      "type": "object",
+      "description": "详情查询的请求正文。会话和调用只由路径指定。",
+      "additionalProperties": false,
+      "required": ["view", "epoch"],
+      "properties": {
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        }
+      }
+    },
+    "SubscribedPushV2": {
+      "type": "object",
+      "description": "view=2 连接的订阅回显。",
+      "additionalProperties": false,
+      "required": ["type", "session", "view", "epoch", "revision"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["subscribed"]
+        },
+        "session": {
+          "$ref": "#/$defs/Session"
+        },
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        }
+      }
+    },
+    "TimelineChangedPush": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sessionId", "view", "epoch", "revision"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["timeline_changed"]
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "revision": {
+          "$ref": "#/$defs/Revision"
+        }
+      }
+    },
+    "CenterToWebV2": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/SubscribedPushV2"
+        },
+        {
+          "$ref": "#/$defs/TimelineChangedPush"
+        },
+        {
+          "$ref": "#/$defs/TurnPush"
+        },
+        {
+          "$ref": "#/$defs/LivePush"
+        },
+        {
+          "$ref": "#/$defs/SessionPush"
+        },
+        {
+          "$ref": "#/$defs/CommandPush"
+        },
+        {
+          "$ref": "#/$defs/MachinePush"
+        },
+        {
+          "$ref": "#/$defs/SessionRemovedPush"
+        },
+        {
+          "$ref": "#/$defs/MachineRemovedPush"
+        },
+        {
+          "$ref": "#/$defs/KeepalivePush"
+        }
+      ]
+    },
+    "ToolDetailResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["view", "epoch", "sessionId", "callKey", "ok"],
+      "properties": {
+        "view": {
+          "type": "integer",
+          "const": 2
+        },
+        "epoch": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "sessionId": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "callKey": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "detail": {
+          "$ref": "edge-messages.schema.json#/$defs/ToolDetail"
+        },
+        "reason": {
+          "$ref": "edge-messages.schema.json#/$defs/ToolReadFailure"
+        }
+      },
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": ["detail"],
+        "properties": {
+          "detail": {},
+          "reason": false
+        }
+      },
+      "else": {
+        "required": ["reason"],
+        "properties": {
+          "reason": {},
+          "detail": false
+        }
+      },
+      "description": "仅返回给发起网页。详情与失败原因互斥，不暴露内部请求号和原生定位。"
     }
   }
 }

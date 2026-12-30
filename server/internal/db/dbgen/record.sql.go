@@ -46,9 +46,221 @@ func (q *Queries) CreateRecord(ctx context.Context, arg CreateRecordParams) (int
 	return id, err
 }
 
+const createRecordReceipt = `-- name: CreateRecordReceipt :exec
+INSERT INTO record_receipt (session_id, seq, turn_id, kind, event_id, content_hash, rejection, gap_before, tracking_enabled, rejected_parent)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+`
+
+type CreateRecordReceiptParams struct {
+	SessionID       string
+	Seq             int64
+	TurnID          string
+	Kind            string
+	EventID         *string
+	ContentHash     []byte
+	Rejection       *string
+	GapBefore       bool
+	TrackingEnabled bool
+	RejectedParent  []byte
+}
+
+func (q *Queries) CreateRecordReceipt(ctx context.Context, arg CreateRecordReceiptParams) error {
+	_, err := q.db.Exec(ctx, createRecordReceipt,
+		arg.SessionID,
+		arg.Seq,
+		arg.TurnID,
+		arg.Kind,
+		arg.EventID,
+		arg.ContentHash,
+		arg.Rejection,
+		arg.GapBefore,
+		arg.TrackingEnabled,
+		arg.RejectedParent,
+	)
+	return err
+}
+
+const getRecordByNativeID = `-- name: GetRecordByNativeID :one
+SELECT turn_id, kind, native_id, body FROM record
+WHERE session_id = $1 AND md5(native_id) = md5($2::text) AND native_id IS NOT NULL
+`
+
+type GetRecordByNativeIDParams struct {
+	SessionID string
+	NativeID  string
+}
+
+type GetRecordByNativeIDRow struct {
+	TurnID   string
+	Kind     string
+	NativeID *string
+	Body     json.RawMessage
+}
+
+func (q *Queries) GetRecordByNativeID(ctx context.Context, arg GetRecordByNativeIDParams) (GetRecordByNativeIDRow, error) {
+	row := q.db.QueryRow(ctx, getRecordByNativeID, arg.SessionID, arg.NativeID)
+	var i GetRecordByNativeIDRow
+	err := row.Scan(
+		&i.TurnID,
+		&i.Kind,
+		&i.NativeID,
+		&i.Body,
+	)
+	return i, err
+}
+
+const hasReceiptInRange = `-- name: HasReceiptInRange :one
+SELECT EXISTS (
+   SELECT 1 FROM record_receipt
+   WHERE record_receipt.session_id = $1 AND record_receipt.seq > $2 AND record_receipt.seq <= $3
+   UNION ALL
+   SELECT 1 FROM record
+   WHERE record.session_id = $1 AND record.seq > $2 AND record.seq <= $3
+)
+`
+
+type HasReceiptInRangeParams struct {
+	SessionID  string
+	LowerBound int64
+	UpperBound int64
+}
+
+func (q *Queries) HasReceiptInRange(ctx context.Context, arg HasReceiptInRangeParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasReceiptInRange, arg.SessionID, arg.LowerBound, arg.UpperBound)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const hasRestoredPrefix = `-- name: HasRestoredPrefix :one
+SELECT EXISTS(SELECT 1 FROM record_receipt WHERE session_id = $1 AND gap_before)
+`
+
+func (q *Queries) HasRestoredPrefix(ctx context.Context, sessionID string) (bool, error) {
+	row := q.db.QueryRow(ctx, hasRestoredPrefix, sessionID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const legacyRecord = `-- name: LegacyRecord :one
+SELECT turn_id, kind, native_id, body, at FROM record
+WHERE session_id = $1 AND seq = $2
+`
+
+type LegacyRecordParams struct {
+	SessionID string
+	Seq       *int64
+}
+
+type LegacyRecordRow struct {
+	TurnID   string
+	Kind     string
+	NativeID *string
+	Body     json.RawMessage
+	At       time.Time
+}
+
+// Before the receipt table existed only the original record could prove
+// what was stored. Do not load an entire history to verify a repeated batch.
+func (q *Queries) LegacyRecord(ctx context.Context, arg LegacyRecordParams) (LegacyRecordRow, error) {
+	row := q.db.QueryRow(ctx, legacyRecord, arg.SessionID, arg.Seq)
+	var i LegacyRecordRow
+	err := row.Scan(
+		&i.TurnID,
+		&i.Kind,
+		&i.NativeID,
+		&i.Body,
+		&i.At,
+	)
+	return i, err
+}
+
+const listReceiptEvents = `-- name: ListReceiptEvents :many
+SELECT session_id, seq, turn_id, kind, event_id, content_hash, rejection, gap_before, tracking_enabled, rejected_parent FROM record_receipt
+WHERE session_id = $1 AND event_id = ANY($2::text[])
+`
+
+type ListReceiptEventsParams struct {
+	SessionID string
+	Events    []string
+}
+
+func (q *Queries) ListReceiptEvents(ctx context.Context, arg ListReceiptEventsParams) ([]RecordReceipt, error) {
+	rows, err := q.db.Query(ctx, listReceiptEvents, arg.SessionID, arg.Events)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []RecordReceipt
+	for rows.Next() {
+		var i RecordReceipt
+		if err := rows.Scan(
+			&i.SessionID,
+			&i.Seq,
+			&i.TurnID,
+			&i.Kind,
+			&i.EventID,
+			&i.ContentHash,
+			&i.Rejection,
+			&i.GapBefore,
+			&i.TrackingEnabled,
+			&i.RejectedParent,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRecordReceipts = `-- name: ListRecordReceipts :many
+SELECT session_id, seq, turn_id, kind, event_id, content_hash, rejection, gap_before, tracking_enabled, rejected_parent FROM record_receipt
+WHERE session_id = $1 AND seq = ANY($2::bigint[]) ORDER BY seq
+`
+
+type ListRecordReceiptsParams struct {
+	SessionID string
+	Seqs      []int64
+}
+
+func (q *Queries) ListRecordReceipts(ctx context.Context, arg ListRecordReceiptsParams) ([]RecordReceipt, error) {
+	rows, err := q.db.Query(ctx, listRecordReceipts, arg.SessionID, arg.Seqs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []RecordReceipt
+	for rows.Next() {
+		var i RecordReceipt
+		if err := rows.Scan(
+			&i.SessionID,
+			&i.Seq,
+			&i.TurnID,
+			&i.Kind,
+			&i.EventID,
+			&i.ContentHash,
+			&i.Rejection,
+			&i.GapBefore,
+			&i.TrackingEnabled,
+			&i.RejectedParent,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRecordSizesAfter = `-- name: ListRecordSizesAfter :many
 SELECT id, body_size FROM record
-WHERE session_id >= $1 AND session_id <= $1 AND id > $2 AND kind <> 'approval_resolved'
+WHERE session_id >= $1 AND session_id <= $1 AND id > $2 AND kind IN ('user_message', 'agent_message', 'notice', 'approval_requested', 'turn_end')
 ORDER BY session_id, id LIMIT $3
 `
 
@@ -85,7 +297,7 @@ func (q *Queries) ListRecordSizesAfter(ctx context.Context, arg ListRecordSizesA
 
 const listRecordSizesBefore = `-- name: ListRecordSizesBefore :many
 SELECT id, body_size FROM record
-WHERE session_id >= $1 AND session_id <= $1 AND id < $2 AND kind <> 'approval_resolved'
+WHERE session_id >= $1 AND session_id <= $1 AND id < $2 AND kind IN ('user_message', 'agent_message', 'notice', 'approval_requested', 'turn_end')
 ORDER BY session_id DESC, id DESC LIMIT $3
 `
 
@@ -127,39 +339,10 @@ func (q *Queries) ListRecordSizesBefore(ctx context.Context, arg ListRecordSizes
 	return items, nil
 }
 
-const listStoredSeqs = `-- name: ListStoredSeqs :many
-SELECT seq::bigint FROM record WHERE session_id = $1 AND seq = ANY($2::bigint[])
-`
-
-type ListStoredSeqsParams struct {
-	SessionID string
-	Seqs      []int64
-}
-
-func (q *Queries) ListStoredSeqs(ctx context.Context, arg ListStoredSeqsParams) ([]int64, error) {
-	rows, err := q.db.Query(ctx, listStoredSeqs, arg.SessionID, arg.Seqs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []int64
-	for rows.Next() {
-		var seq int64
-		if err := rows.Scan(&seq); err != nil {
-			return nil, err
-		}
-		items = append(items, seq)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listTimelineRecords = `-- name: ListTimelineRecords :many
 SELECT r.id, r.turn_id, r.native_id, r.kind, r.body, r.at, a.status AS approval_status, a.option_id AS approval_option_id
 FROM record r LEFT JOIN approval a ON a.record_id = r.id
-WHERE r.id = ANY($1::bigint[]) AND r.kind <> 'approval_resolved' ORDER BY r.id
+WHERE r.id = ANY($1::bigint[]) AND r.kind IN ('user_message', 'agent_message', 'notice', 'approval_requested', 'turn_end') ORDER BY r.id
 `
 
 type ListTimelineRecordsRow struct {
@@ -173,7 +356,8 @@ type ListTimelineRecordsRow struct {
 	ApprovalOptionID *string
 }
 
-// Those of the records that the timeline shows, with the state of the approvals.
+// Legacy timeline. Use the same allowlist before fetching bodies and before
+// either pagination limit. Updates, references and future kinds stay private.
 func (q *Queries) ListTimelineRecords(ctx context.Context, ids []int64) ([]ListTimelineRecordsRow, error) {
 	rows, err := q.db.Query(ctx, listTimelineRecords, ids)
 	if err != nil {
@@ -201,4 +385,31 @@ func (q *Queries) ListTimelineRecords(ctx context.Context, ids []int64) ([]ListT
 		return nil, err
 	}
 	return items, nil
+}
+
+const rejectedParent = `-- name: RejectedParent :one
+SELECT EXISTS (
+    SELECT 1 FROM record_receipt
+    WHERE session_id = $1 AND turn_id = $2 AND kind = $3
+        AND rejected_parent IS NOT NULL AND rejected_parent = $4
+)
+`
+
+type RejectedParentParams struct {
+	SessionID      string
+	TurnID         string
+	Kind           string
+	RejectedParent []byte
+}
+
+func (q *Queries) RejectedParent(ctx context.Context, arg RejectedParentParams) (bool, error) {
+	row := q.db.QueryRow(ctx, rejectedParent,
+		arg.SessionID,
+		arg.TurnID,
+		arg.Kind,
+		arg.RejectedParent,
+	)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }

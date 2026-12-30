@@ -1,0 +1,18 @@
+{
+  "callKey": "A",
+  "summary": {
+    "action": "read_file",
+    "status": "running",
+    "runtime": "unknown",
+    "history": "unknown"
+  },
+  "availability": "pending",
+  "approvals": [
+    {
+      "recordId": "109",
+      "segmentId": "10",
+      "approvalId": "target"
+    }
+  ],
+  "approvalCount": 12000
+}

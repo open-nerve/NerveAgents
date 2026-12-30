@@ -73,6 +73,9 @@ func (s *Service) markRemoved(ctx context.Context, c *change, machineID string) 
 		return false, fmt.Errorf("forget the answers about the session: %w", err)
 	}
 	publishRemoved(c.tx, c.sessionID)
+	if s.details != nil {
+		c.tx.AfterCommit(func() { s.details.removeSession(c.sessionID) })
+	}
 	c.logLater(slog.LevelInfo, "a session has been removed", "machine", machineID)
 
 	known, err := c.tx.HasTurns(ctx, c.sessionID)

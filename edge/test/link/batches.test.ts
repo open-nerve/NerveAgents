@@ -77,9 +77,19 @@ describe('splitting records into messages', () => {
   })
 
   it('fills a message up to the limit', () => {
-    const rest = 4 * MiB - weigh([message(1, 'x'), message(2, 'x')]).bytes
+    const confirmedSeq = Number.MAX_SAFE_INTEGER - 2
+    const one = message(confirmedSeq + 1, 'x')
+    const two = message(confirmedSeq + 2, 'x')
+    const rest =
+      4 * MiB -
+      measure({
+        type: 'records',
+        sessionId: 's'.repeat(64),
+        confirmedSeq,
+        records: [one, two],
+      }).bytes
     // 逗号每条都算了一个，所以最多差一个字节
-    const pair = (excess: number) => [message(1, 'x'), message(2, 'x'.repeat(rest + excess))]
+    const pair = (excess: number) => [one, message(two.seq, 'x'.repeat(rest + excess))]
     expect(split(pair(0))).toEqual([2])
     expect(split(pair(2))).toEqual([1, 1])
   })
@@ -95,6 +105,11 @@ describe('splitting records into messages', () => {
     const room = 10_000 - 100 - 1 - 1
     expect(split([...filler, approval(101, room)])).toEqual([101])
     expect(split([...filler, approval(101, room + 1)])).toEqual([100, 1])
+  })
+
+  it('一件就超过列表或帧上限，整批停止，不能跳过它继续推高确认号', () => {
+    expect(() => toBatches([message(1, 'one'), approval(2, 9999), message(3, 'three')])).toThrow()
+    expect(() => toBatches([message(1, 'x'.repeat(4 * MiB))])).toThrow()
   })
 
   it('gives a large approval a message of its own', () => {

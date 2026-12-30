@@ -118,7 +118,7 @@ func (q *Queries) GetOptionsForCommand(ctx context.Context, arg GetOptionsForCom
 
 const getSession = `-- name: GetSession :one
 
-SELECT id, project_id, agent, title, title_by_user, chosen_options, options, native_session_id, last_seq, created_at, updated_at, removed_at FROM session WHERE id = $1 AND removed_at IS NULL
+SELECT id, project_id, agent, title, title_by_user, chosen_options, options, native_session_id, last_seq, created_at, updated_at, removed_at, revision FROM session WHERE id = $1 AND removed_at IS NULL
 `
 
 // A session with a removed_at is gone, although its data is still being deleted:
@@ -139,6 +139,7 @@ func (q *Queries) GetSession(ctx context.Context, id string) (Session, error) {
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.RemovedAt,
+		&i.Revision,
 	)
 	return i, err
 }
@@ -161,7 +162,7 @@ func (q *Queries) GetSessionPlace(ctx context.Context, id string) (GetSessionPla
 }
 
 const getSessionWithTurn = `-- name: GetSessionWithTurn :one
-SELECT s.id, s.project_id, s.agent, s.title, s.title_by_user, s.chosen_options, s.options, s.native_session_id, s.last_seq, s.created_at, s.updated_at, s.removed_at, t.id AS turn_id, t.number AS turn_number, t.status AS turn_status, t.started_at AS turn_started_at
+SELECT s.id, s.project_id, s.agent, s.title, s.title_by_user, s.chosen_options, s.options, s.native_session_id, s.last_seq, s.created_at, s.updated_at, s.removed_at, s.revision, t.id AS turn_id, t.number AS turn_number, t.status AS turn_status, t.started_at AS turn_started_at
 FROM session s LEFT JOIN turn t ON t.session_id = s.id AND t.ended_at IS NULL
 WHERE s.id = $1 AND s.removed_at IS NULL
 `
@@ -192,6 +193,7 @@ func (q *Queries) GetSessionWithTurn(ctx context.Context, id string) (GetSession
 		&i.Session.CreatedAt,
 		&i.Session.UpdatedAt,
 		&i.Session.RemovedAt,
+		&i.Session.Revision,
 		&i.TurnID,
 		&i.TurnNumber,
 		&i.TurnStatus,
@@ -285,7 +287,7 @@ func (q *Queries) ListSessionIDs(ctx context.Context, projectID string) ([]strin
 }
 
 const listSessionsWithTurn = `-- name: ListSessionsWithTurn :many
-SELECT s.id, s.project_id, s.agent, s.title, s.title_by_user, s.chosen_options, s.options, s.native_session_id, s.last_seq, s.created_at, s.updated_at, s.removed_at, t.id AS turn_id, t.number AS turn_number, t.status AS turn_status, t.started_at AS turn_started_at
+SELECT s.id, s.project_id, s.agent, s.title, s.title_by_user, s.chosen_options, s.options, s.native_session_id, s.last_seq, s.created_at, s.updated_at, s.removed_at, s.revision, t.id AS turn_id, t.number AS turn_number, t.status AS turn_status, t.started_at AS turn_started_at
 FROM session s LEFT JOIN turn t ON t.session_id = s.id AND t.ended_at IS NULL
 WHERE s.project_id = $1 AND s.removed_at IS NULL ORDER BY s.updated_at DESC, s.id DESC
 `
@@ -320,6 +322,7 @@ func (q *Queries) ListSessionsWithTurn(ctx context.Context, projectID string) ([
 			&i.Session.CreatedAt,
 			&i.Session.UpdatedAt,
 			&i.Session.RemovedAt,
+			&i.Session.Revision,
 			&i.TurnID,
 			&i.TurnNumber,
 			&i.TurnStatus,
@@ -336,7 +339,7 @@ func (q *Queries) ListSessionsWithTurn(ctx context.Context, projectID string) ([
 }
 
 const lockSession = `-- name: LockSession :one
-SELECT id, project_id, agent, title, title_by_user, chosen_options, options, native_session_id, last_seq, created_at, updated_at, removed_at FROM session WHERE id = $1 AND removed_at IS NULL FOR NO KEY UPDATE
+SELECT id, project_id, agent, title, title_by_user, chosen_options, options, native_session_id, last_seq, created_at, updated_at, removed_at, revision FROM session WHERE id = $1 AND removed_at IS NULL FOR NO KEY UPDATE
 `
 
 // Later changes to the session wait until the transaction has ended. The deletion
@@ -359,6 +362,7 @@ func (q *Queries) LockSession(ctx context.Context, id string) (Session, error) {
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.RemovedAt,
+		&i.Revision,
 	)
 	return i, err
 }
@@ -394,16 +398,19 @@ func (q *Queries) SetLastSeq(ctx context.Context, arg SetLastSeqParams) error {
 }
 
 const setNativeSessionID = `-- name: SetNativeSessionID :exec
-UPDATE session SET native_session_id = $1::text WHERE id = $2
+UPDATE session SET native_session_id = $1::text WHERE session.id = $2
+    AND NOT EXISTS (SELECT 1 FROM command c WHERE c.session_id = $2
+        AND c.kind = 'prompt' AND c.id > $3::text)
 `
 
 type SetNativeSessionIDParams struct {
 	NativeSessionID string
 	ID              string
+	CommandID       string
 }
 
 func (q *Queries) SetNativeSessionID(ctx context.Context, arg SetNativeSessionIDParams) error {
-	_, err := q.db.Exec(ctx, setNativeSessionID, arg.NativeSessionID, arg.ID)
+	_, err := q.db.Exec(ctx, setNativeSessionID, arg.NativeSessionID, arg.ID, arg.CommandID)
 	return err
 }
 

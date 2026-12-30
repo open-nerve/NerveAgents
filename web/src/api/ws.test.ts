@@ -1,6 +1,6 @@
 import type { CenterToWeb, Session, WebToCenter } from '@nerveagents/protocol'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { createLiveSocket } from './ws.js'
+import { createLiveSocket, type LiveEvent } from './ws.js'
 import { api, ApiError } from './client.js'
 
 const session: Session = {
@@ -31,7 +31,7 @@ class Wire extends EventTarget {
   open() {
     this.dispatchEvent(new Event('open'))
   }
-  push(message: CenterToWeb) {
+  push(message: LiveEvent) {
     this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }))
   }
   end(code = 1006) {
@@ -373,7 +373,7 @@ it('does not keep a stale 30 second timeout from the previous socket', async () 
 
 it('forwards all eleven kinds in wire order, including repeats', () => {
   const { live, start } = setup()
-  const received: CenterToWeb[] = []
+  const received: LiveEvent[] = []
   live.listen((message) => received.push(message))
   start()
   const line = sockets[0]!
@@ -453,4 +453,95 @@ it('shares a subscription made twice on a connection that is already online', ()
     { type: 'subscribe', sessionId: 'one' },
     { type: 'unsubscribe', sessionId: 'one' },
   ])
+})
+
+it.each([
+  {
+    type: 'approval',
+    sessionId: 'one',
+    recordId: '9007199254740993',
+    state: { status: 'pending' },
+  },
+  { type: 'timeline_changed', view: 2, epoch: 'epoch', sessionId: 'one', revision: '11' },
+])('a legacy socket reconnects exactly once on a new $type frame', async (message) => {
+  const { live, start, onReconnected, me } = setup()
+  const got = vi.fn()
+  live.listen(got)
+  start()
+  live.subscribe('one')
+  sockets[0]!.open()
+  sockets[0]!.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }))
+  expect(got).not.toHaveBeenCalled()
+  expect(sockets[0]!.close).toHaveBeenCalledOnce()
+  await tick(1000)
+  expect(me).toHaveBeenCalledOnce()
+  expect(sockets).toHaveLength(2)
+  sockets[1]!.open()
+  expect(sockets[1]!.sent).toEqual([{ type: 'subscribe', sessionId: 'one' }])
+  await tick(2000)
+  expect(sockets).toHaveLength(2)
+  expect(onReconnected).toHaveBeenCalledOnce()
+})
+
+function historySocket() {
+  const live = createLiveSocket({ view: 2, onUnauthorized: vi.fn(), onReconnected: vi.fn() })
+  const received: LiveEvent[] = []
+  live.listen((message) => received.push(message))
+  live.subscribe(session.id)
+  stops.push(live.start())
+  const line = sockets.at(-1)!
+  line.open()
+  return { line, live, received }
+}
+
+it('uses the requested history view and preserves exact revisions', () => {
+  const { line, live, received } = historySocket()
+  expect(new URL(line.url).search).toBe('?view=2')
+  const version = { view: 2, epoch: 'one', revision: '9007199254740993' } as const
+  const subscribed = { type: 'subscribed', session, ...version } as const
+  const changed = { type: 'timeline_changed', sessionId: session.id, ...version } as const
+  line.push(subscribed)
+  line.push(changed)
+  expect(received).toEqual([subscribed, changed])
+  expect(live.getStatus()).toBe('online')
+})
+
+it.each([
+  {},
+  { view: 2 },
+  { view: 2, epoch: 'one', revision: 1 },
+  ...['01', '9223372036854775808', '1.2', '-1', ''].map((revision) => ({
+    view: 2,
+    epoch: 'one',
+    revision,
+  })),
+])('stops all retries on an incompatible subscription %j', async (fields) => {
+  const { line, live, received } = historySocket()
+  line.push({ type: 'subscribed', session, ...fields } as LiveEvent)
+  expect(live.getStatus()).toBe('mismatch')
+  line.end()
+  live.reconnect?.()
+  line.push({ type: 'session', session })
+  await tick(300_000)
+  expect(line.close).toHaveBeenCalledOnce()
+  expect(received).toHaveLength(0)
+  expect(sockets).toHaveLength(1)
+})
+
+it('can invalidate in-flight login verification after an incompatible snapshot', async () => {
+  let finish!: () => void
+  vi.spyOn(api, 'request').mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        finish = () => resolve({})
+      }),
+  )
+  const { live } = historySocket()
+  live.reconnect?.()
+  await tick(1000)
+  live.mismatch?.()
+  finish()
+  await tick(300_000)
+  expect(live.getStatus()).toBe('mismatch')
+  expect(sockets).toHaveLength(1)
 })

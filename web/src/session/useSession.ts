@@ -1,15 +1,7 @@
 import { useMemo, useSyncExternalStore } from 'react'
-import type {
-  ActivityEvent,
-  CenterToWeb,
-  RecordPage,
-  Session,
-  TimelineRecord,
-  Turn,
-  UsageEvent,
-} from '@nerveagents/protocol'
+import type { RecordPage, Session, TimelineRecord, Turn, UsageEvent } from '@nerveagents/protocol'
 import { api, ApiError } from '../api/client.js'
-import type { LiveSocket } from '../api/ws.js'
+import type { LiveEvent, LiveSocket } from '../api/ws.js'
 import { useLiveSocket } from '../app/live.js'
 import { LiveTurn, type PartialMessage } from './live.js'
 import { Timeline } from './timeline.js'
@@ -18,7 +10,6 @@ export interface SessionView {
   session: Session | undefined
   records: TimelineRecord[]
   messages: PartialMessage[]
-  activities: ActivityEvent[]
   usage: UsageEvent | undefined
   subscribed: boolean
   loading: boolean
@@ -70,7 +61,6 @@ class Reader {
       session: undefined,
       records: [],
       messages: [],
-      activities: [],
       usage: undefined,
       subscribed: false,
       loading: valid,
@@ -118,7 +108,6 @@ class Reader {
       records: this.timeline.records,
       hasMore: this.more,
       messages: this.turn?.messages ?? [],
-      activities: this.turn?.activities ?? [],
       usage: this.turn?.usage,
       applyOptions:
         selected === this.view.session
@@ -211,7 +200,7 @@ class Reader {
     }
   }
 
-  private event = (event: CenterToWeb) => {
+  private event = (event: LiveEvent) => {
     if (this.view.removed) return
     if (event.type === 'session_removed' && event.sessionId === this.id) return this.remove()
     if (event.type === 'subscribed' && event.session.id === this.id) {

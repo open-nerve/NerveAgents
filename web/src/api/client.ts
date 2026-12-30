@@ -25,6 +25,7 @@ export function onUnauthorized(fn: () => void): () => void {
 
 interface Options {
   idempotent?: boolean
+  retry?: boolean
   signal?: AbortSignal
 }
 
@@ -37,21 +38,29 @@ function key(): string {
 function timeoutMs(method: string, url: URL): number {
   if (method === 'DELETE') return 660_000
   // 一页记录可能有 8 MiB，网速 50 KiB/s 时要传近 3 分钟。
-  if (method === 'GET' && url.pathname.endsWith('/records')) return 200_000
+  if (method === 'GET' && /\/(records|approvals\/pending|timeline\/changes)$/.test(url.pathname))
+    return 200_000
   if (method === 'GET' && !url.pathname.endsWith('/options')) return 30_000
   return 100_000
 }
 
-async function send(url: URL, init: RequestInit, signal?: AbortSignal) {
+async function send(url: URL, init: RequestInit, signal: AbortSignal | undefined, detail: boolean) {
   const controller = new AbortController()
   const abort = () => controller.abort()
   signal?.addEventListener('abort', abort, { once: true })
-  const timer = setTimeout(abort, timeoutMs(init.method!, url))
+  const timer = detail
+    ? setTimeout(() => controller.abort(new DOMException('timeout', 'TimeoutError')), 12_000)
+    : setTimeout(abort, timeoutMs(init.method!, url))
   try {
     const response = await fetch(url, { ...init, signal: controller.signal })
     // 正文也算在时限里。失败的状态码已经收到，读不到说明也不能当成未收到应答。
     const text = response.ok ? await response.text() : await response.text().catch(() => '')
+    if (detail) controller.signal.throwIfAborted()
     return { response, text }
+  } catch (error) {
+    // 浏览器读取正文时可能只抛 AbortError，仍要保留详情超时这一原因。
+    if (detail) controller.signal.throwIfAborted()
+    throw error
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', abort)
@@ -89,7 +98,7 @@ async function request<T>(
   method: string,
   path: string,
   body?: unknown,
-  { idempotent = false, signal }: Options = {},
+  { idempotent = false, retry: allowRetry = true, signal }: Options = {},
 ): Promise<T> {
   signal?.throwIfAborted()
   method = method.toUpperCase()
@@ -103,6 +112,9 @@ async function request<T>(
   }
 
   const endpoint = path.split('?', 1)[0]!
+  // 工具详情使用 POST 防止预取。只读且低频，不进入指令重试、编号或结果提示。
+  const detail = method === 'POST' && /^\/sessions\/[^/]+\/tools\/[^/]+\/detail$/.test(endpoint)
+  if (detail) idempotent = false
   const listeners = endpoint === '/login' || endpoint === '/me' ? [] : [...unauthorized]
   // 这些接口不支持按编号去重，误传 idempotent 也不能重做。
   const retryable =
@@ -110,7 +122,7 @@ async function request<T>(
   // 第一次请求可能根本没送到。发起操作的登录已经结束时，不能带着
   // 新登录的 Cookie 重发旧操作。没有注册登录监听的独立客户端照常工作。
   const sameLogin = () => listeners.every((listener) => unauthorized.has(listener))
-  const fallback = method === 'GET' ? 'internal' : 'command_result_unknown'
+  const fallback = method === 'GET' || detail ? 'internal' : 'command_result_unknown'
   const init: RequestInit = {
     method,
     credentials: 'same-origin',
@@ -131,12 +143,14 @@ async function request<T>(
     !endpoint.endsWith('/options')
   // 有编号的操作，只有网络没有应答、中心答复 500 时才重试一次。
   // 编号、路径和正文在循环外定格，避免期间的编辑改变请求。
-  for (let retry = retryable || read; ; retry = false) {
+  for (let retry = allowRetry && (retryable || read); ; retry = false) {
     let answer
     try {
-      answer = await send(url, init, signal)
+      answer = await send(url, init, signal, detail)
     } catch (error) {
       signal?.throwIfAborted()
+      if (detail && error instanceof DOMException && error.name === 'TimeoutError')
+        throw new DOMException('timeout', 'TimeoutError')
       if (retry && (retryable || error instanceof TypeError) && sameLogin()) continue
       throw new ApiError(fallback)
     }

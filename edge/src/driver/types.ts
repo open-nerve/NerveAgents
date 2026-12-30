@@ -1,5 +1,9 @@
 import type {
-  ActivityEvent,
+  ToolRef,
+  ToolDetailResult,
+  ToolReaderCapability,
+  ToolScopeBody,
+  ToolSummary,
   AgentKind,
   AgentStatus,
   ApprovalDetail,
@@ -11,9 +15,43 @@ import type {
   Usage,
 } from '@nerveagents/protocol'
 
-export type ActivityStatus = ActivityEvent['status']
+/** 只有可持久化的概览与编号。执行实例跨阶段不变，重放时沿用已经核实的调用键。 */
+export type ToolActivity = {
+  type: 'activity'
+  first: boolean
+  executionId: string
+  callKey: string
+  summary: ToolSummary
+  ref: ToolRef
+  scope?: ToolScopeBody
+  replayed?: true
+  late?: true
+  /** 收到互斥的结束证据，原回合可能漏记另一次执行。 */
+  countUncertain?: true
+}
 
+export type ReadTarget = {
+  /** 运行片段必须同时属于此执行实例。 */
+  executionId?: string
+  callKey: string
+  phase: 'runtime' | 'history'
+  /** 原调用的工作目录。只由本机核实，不从当前会话推断。 */
+  cwd: string
+}
+export type ReadState = ReadTarget & {
+  authorized(signal: AbortSignal): Promise<boolean>
+}
+export type ReadResult = Pick<ToolDetailResult, 'ok' | 'reason' | 'detail'>
 export interface AgentDriver {
+  toolReaders?(status: AgentStatus, signal: AbortSignal): Promise<readonly ToolReaderCapability[]>
+  /** 最后一次同步复核，覆盖查完至真正发送之间的变动。 */
+  checkToolDetail?(ref: ToolRef, state: ReadTarget): ReadResult['reason']
+  readToolDetail?(
+    ref: ToolRef,
+    state: ReadState,
+    deadline: number,
+    signal: AbortSignal,
+  ): Promise<ReadResult>
   /** 见 `AgentProfile` 里的同名字段 */
   readonly blockedCommands: readonly string[]
   detect(): Promise<AgentStatus>
@@ -39,9 +77,13 @@ export interface DriverSession {
   readonly nativeSessionId: string
   /** 打开后的整套选项，之后跟着变化更新 */
   readonly options: SessionOptions
+  /** 派活前核实旧边界。只有确定的新会话能从空目录开始。 */
+  prepareTools?(executionId: string, signal: AbortSignal): Promise<string | null | undefined>
+  /** 计划审批调用者须先将返回的范围及更新可靠落盘，再答复原卡。 */
+  prepareApproval?(approvalNativeId: string, optionId: string): Promise<ToolActivity[]>
   prompt(text: string): void
   cancel(): void
-  answerApproval(approvalNativeId: string, optionId: string): void
+  answerApproval(approvalNativeId: string, optionId: string): void | Promise<void>
   setOption(id: OptionId, value: string): Promise<SessionOptions>
   /** 只能有一个消费者；close 或 error 之后结束 */
   readonly events: AsyncIterable<DriverEvent>
@@ -56,17 +98,14 @@ export type DriverEvent =
   | { type: 'turn_started'; replayed: true; text: string }
   | { type: 'message_delta'; messageId: string; text: string; replayed?: true }
   | { type: 'message_done'; messageId: string; replayed?: true }
-  | {
-      type: 'activity'
-      toolCallId: string
-      toolKind: string
-      title: string
-      status: ActivityStatus
-      replayed?: true
-    }
+  | ToolActivity
+  /** 有工具开始通知不能唯一归属。仅标记该次执行的记录不完整，其他调用继续。 */
+  | { type: 'tool_gap'; executionId: string }
   | {
       type: 'approval_requested'
       approvalNativeId: string
+      callKey?: string
+      plan?: true
       toolKind: string
       title: string
       detail: ApprovalDetail

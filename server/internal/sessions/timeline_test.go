@@ -5,12 +5,14 @@ package sessions_test
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
 	"github.com/open-nerve/nerveagents/server/internal/sessions"
 	"github.com/open-nerve/nerveagents/server/internal/testutil"
@@ -203,4 +205,121 @@ func TestRecords_InvalidPosition(t *testing.T) {
 		testutil.RequireError(t, s.Send("GET", s.path("/records?"+query), ""), 400, protocol.ErrorCodeInvalidRequest)
 	}
 	assert.Empty(t, s.page("?after=9223372036854775807&other=1").Records)
+}
+
+func TestLegacyView_OnlyVisibleRecordsCountTowardsPagination(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	original := s.session
+	s.session = s.addSession(s.machine.id)
+	s.fill(1, 1)
+	s.session = original
+	turn := s.startTurn()
+	// Deliberately put a not-yet-known kind into the hidden set, too.
+	s.Execute(`INSERT INTO record (session_id,turn_id,kind,body,body_size,at)
+ SELECT $1,$2,CASE WHEN i IN (1,403) THEN 'user_message'
+ ELSE (ARRAY['tool_tracking','tool_call','tool_update','tool_scope','approval_link','future'])[1+i%6] END,
+ CASE WHEN i IN (1,403) THEN '{"text":"visible"}'::jsonb ELSE '{}'::jsonb END,
+ CASE WHEN i IN (1,403) THEN 18 ELSE 1000000 END,now()
+ FROM generate_series(1,804) i ORDER BY i`, s.session, turn)
+	want := []int64{int64(s.Number("SELECT min(id) FROM record WHERE session_id=$1", s.session)), int64(s.Number("SELECT max(id) FROM record WHERE session_id=$1 AND kind='user_message'", s.session))}
+	hidden := int64(s.Number("SELECT min(id) FROM record WHERE session_id=$1 AND kind='tool_call'", s.session))
+	rows, err := dbgen.New(s.pool).ListTimelineRecords(t.Context(), []int64{hidden})
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+	page := s.page("")
+	require.Equal(t, want, idsOf(page))
+	assert.False(t, page.HasMore)
+	assert.Equal(t, [][]int64{want}, s.backwards())
+	assert.Equal(t, [][]int64{want}, s.forwards())
+}
+
+func TestLegacyView_SameApprovalUntilItsResult(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	first, second := requested(1, turn, "a1"), requested(2, turn, "a2")
+	key, event := "call_2", "event_2"
+	second.CallKey, second.EventID = &key, &event
+	s.report(first, second)
+	require.Equal(t, &key, s.approval("a2").PendingCallKey)
+	assert.Zero(t, s.Number(`SELECT count(*) FROM record WHERE body ?| array['eventId','callKey'] AND session_id=$1`, s.session))
+	// Even if a newer writer stores extra information it cannot reach the old page.
+	s.Execute(`UPDATE record SET body=body || '{"callKey":"private","ref":{}}'::jsonb WHERE session_id=$1 AND body->>'approvalId'='a2'`, s.session)
+	check := func(status string) {
+		t.Helper()
+		page := s.page("")
+		require.Len(t, page.Records, 2)
+		r := page.Records[1]
+		assert.Equal(t, "approval", r.Kind)
+		assert.NotContains(t, string(r.Body), "callKey")
+		assert.NotContains(t, string(r.Body), "ref")
+		var body protocol.ApprovalBody
+		require.NoError(t, json.Unmarshal(r.Body, &body))
+		assert.Equal(t, "a2", body.ApprovalID)
+		require.Len(t, body.Options, 2)
+		assert.Equal(t, "no", body.Options[1].OptionID)
+		assert.Equal(t, status, string(body.State.Status))
+	}
+	check("pending")
+	command := testutil.Decode[protocol.CommandAccepted](t, s.reply("a2", "no"))
+	s.done(command.CommandID, `{}`)
+	check("pending")
+	testutil.RequireError(t, s.reply("a2", "yes"), 409, protocol.ErrorCodeApprovalNotPending)
+	assert.Equal(t, "pending", s.approval("a1").Status)
+	s.report(answered(3, turn, "a2", "no"))
+	check("answered")
+}
+
+func TestLegacyView_NoAmbiguousView(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	for _, query := range []string{"view=", "view=02", "view=2&view=1", "view=1&view=2", "view=other"} {
+		testutil.RequireError(t, s.Send("GET", s.path("/records?"+query), ""), 400, protocol.ErrorCodeInvalidRequest)
+	}
+}
+
+func TestLegacyView_MixedKindsAndBodyProjection(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	prompt, _ := s.said("hi")
+	turn := prompt.TurnID
+	hidden := func() {
+		s.Execute(`INSERT INTO record(session_id,turn_id,kind,at,body,body_size)
+      SELECT $1,$2,kind,now(),'{"private":1}'::jsonb,13
+      FROM unnest(ARRAY['tool_call','tool_scope','tool_update','approval_link']) AS kind`, s.session, turn)
+	}
+	hidden()
+	s.report(message(1, turn, "m1"), requested(2, turn, "a1"))
+	hidden()
+	s.report(notice(3, turn), answered(4, turn, "a1", "yes"), ended(5, turn, "completed"))
+	hidden()
+	s.Execute(`UPDATE record SET body=body || '{"private":true,"callKey":"internal"}'::jsonb,
+    native_id=coalesce(native_id,'private-'||id) WHERE session_id=$1`, s.session)
+	page := s.page("")
+	kinds := []string{}
+	for _, r := range page.Records {
+		kinds = append(kinds, r.Kind)
+		assert.NotContains(t, string(r.Body), "private")
+		assert.NotContains(t, string(r.Body), "callKey")
+		if r.Kind != "agent_message" {
+			assert.Nil(t, r.MessageID)
+		}
+	}
+	assert.Equal(t, []string{"user_message", "agent_message", "approval", "notice", "turn_end"}, kinds)
+	assert.NoError(t, protocol.Validate("RecordPage", []byte(encoded(page))))
+}
+
+func TestLegacyView_MissingApprovalStateNeverReturnsRawBody(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	turn := s.startTurn()
+	s.Execute(`INSERT INTO record(session_id,turn_id,kind,body,body_size,at)
+ VALUES($1,$2,'approval_requested','{"callKey":"private"}',21,now())`, s.session, turn)
+	response := s.Send("GET", s.path("/records"), "")
+	testutil.RequireError(t, response, 500, protocol.ErrorCodeInternal)
+	assert.NotContains(t, response.Body.String(), "private")
+}
+
+func TestLegacyView_NeverAnswersViewTwoWithAnOldPage(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	response := s.Send("GET", s.path("/records?view=2"), "")
+	require.Equal(t, http.StatusOK, response.Code)
+	assert.NoError(t, protocol.Validate("HistoryPage", response.Body.Bytes()))
+	assert.Error(t, protocol.Validate("RecordPage", response.Body.Bytes()))
 }

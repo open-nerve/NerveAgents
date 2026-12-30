@@ -68,37 +68,29 @@ describe('live events', { timeout: 30_000 }, () => {
     s.manager.setWatching('s1', true)
     const again: LiveEvent[] = [
       { kind: 'message_delta', messageId: 'm2', offset: 0, text: 'half a ' },
-      {
-        kind: 'activity',
-        toolCallId: 'c1',
-        toolKind: 'execute',
-        title: 'c1',
-        status: 'in_progress',
-      },
       { kind: 'usage', used: 10, size: 100 },
     ]
     expect(s.live).toEqual(again.map((event) => ({ turnId, event })))
     // 每多一个人看就再报一遍
     s.manager.setWatching('s1', true)
-    expect(s.live).toHaveLength(6)
+    expect(s.live).toHaveLength(4)
 
     await touch(s, 'go')
     await seen(s, 'there')
-    expect(s.live.slice(6).map(({ event }) => event)).toEqual([
+    expect(s.live.slice(4).map(({ event }) => event)).toEqual([
       { kind: 'message_delta', messageId: 'm2', offset: 7, text: 'sentence' },
-      { ...again[1], status: 'completed' },
     ])
     s.manager.setWatching('s1', false)
     await touch(s, 'on')
     await s.ended()
-    expect(s.live).toHaveLength(8)
+    expect(s.live).toHaveLength(5)
     const texts = s.records().flatMap((r) => (r.kind === 'agent_message' ? [r.body.text] : []))
     expect(texts).toEqual(['finished', 'half a sentence', 'unseen'])
     expect(liveTexts(s.live)).toEqual({ m2: 'half a sentence' })
 
     // 回合结束后没有未完的内容了，用量还在
     s.manager.setWatching('s1', true)
-    expect(s.live.slice(8)).toEqual([{ turnId, event: again[2] }])
+    expect(s.live.slice(5)).toEqual([{ turnId, event: again[1] }])
   })
 })
 
@@ -397,4 +389,31 @@ describe('stopping', { timeout: 60_000 }, () => {
     expect(s.marks.all()).toEqual([])
     expect(await adapterPid(s.f)).toBeGreaterThan(0)
   })
+})
+
+it('旧回合不再推送工具活动或快照，待发记录和日志均无工具细节', async () => {
+  const s = await start({
+    turns: [
+      [
+        tool('first_MARK', {
+          titles: ['TITLE_MARK', 'CHANGE_MARK'],
+          wire: { rawInput: { command: 'COMMAND_MARK' }, rawOutput: 'OUTPUT_MARK' },
+        }),
+        tool('second_MARK'),
+        tool('first_MARK', { titles: [], status: 'completed' }),
+        title('checkpoint'),
+        gateOn('finish'),
+        tool('second_MARK', { titles: [], status: 'completed' }),
+      ],
+    ],
+  })
+  s.manager.setWatching('s1', true)
+  await s.prompt()
+  await seen(s, 'checkpoint')
+  s.manager.setWatching('s1', true)
+  await touch(s, 'finish')
+  await s.ended()
+  expect(s.live).toEqual([])
+  expect(s.records().map((r) => r.kind)).toEqual(['turn_end'])
+  expect(JSON.stringify([s.live, s.records(), s.logs])).not.toContain('_MARK')
 })

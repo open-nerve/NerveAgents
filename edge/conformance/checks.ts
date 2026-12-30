@@ -1,12 +1,13 @@
 // 对真实 agent 的检查，每一项一个函数，不满足就抛出错误。
 // 只用最低的强度和只读档：命令和改动都要先经过我们同意，而我们只同意自己要的
+import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { readdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
 import type { AgentKind, ChosenOptions, OptionChoice } from '@nerveagents/protocol'
 import { systemClock } from '../src/clock.js'
-import type { AgentDriver, DriverEvent } from '../src/driver/types.js'
+import type { AgentDriver, DriverEvent, ToolActivity } from '../src/driver/types.js'
 import { parseSegmentId, segmentId } from '../src/driver/segments.js'
 import { codeOf, EdgeError } from '../src/errors.js'
 import { recover } from '../src/recovery.js'
@@ -15,6 +16,7 @@ import { hashPrompt, openRunningTurns, type TurnMark } from '../src/store/runnin
 import { openSpool } from '../src/store/spool.js'
 import {
   expect,
+  sameCommand,
   ModeNotFound,
   NotDone,
   SESSION,
@@ -50,7 +52,10 @@ async function careful({ agent, driver, dir }: Bench): Promise<ChosenOptions> {
   return { mode: readOnly, ...(lowest !== undefined && { effort: lowest }) }
 }
 
-async function carefulChat(bench: Bench, opts?: { idleMs?: number }): Promise<Chat> {
+async function carefulChat(
+  bench: Bench,
+  opts?: { idleMs?: number; driver?: AgentDriver },
+): Promise<Chat> {
   const chat = await bench.chat(opts)
   chat.chosen = await careful(bench)
   return chat
@@ -143,8 +148,9 @@ type Calls = Map<string, { after: number; status: string }>
 function noteCall(
   calls: Calls,
   messages: number,
-  { toolCallId, status }: { toolCallId: string; status: string },
+  { ref: { itemId: toolCallId }, summary: { status } }: ToolActivity,
 ) {
+  expect(toolCallId, 'a replayable call has a native item id')
   const after = calls.get(toolCallId)?.after ?? messages
   calls.set(toolCallId, { after, status })
 }
@@ -368,8 +374,42 @@ async function changeOptions(bench: Bench): Promise<void> {
     )
 }
 
+/** 旧版网页只收整体状态。跟随唯一的事件消费者在驱动出口核实原生编号和调用位置。 */
+function observeDriver(driver: AgentDriver, see: (event: DriverEvent) => void): AgentDriver {
+  return {
+    ...driver,
+    async open(input) {
+      const session = await driver.open(input)
+      async function* events() {
+        for await (const event of session.events) {
+          see(event)
+          yield event
+        }
+      }
+      return {
+        nativeSessionId: session.nativeSessionId,
+        get options() {
+          return session.options
+        },
+        prompt: session.prompt.bind(session),
+        answerApproval: session.answerApproval.bind(session),
+        cancel: session.cancel.bind(session),
+        close: session.close.bind(session),
+        setOption: session.setOption.bind(session),
+        events: events(),
+      }
+    },
+  }
+}
+
 async function replayedHistory(bench: Bench): Promise<void> {
-  const chat = await carefulChat(bench)
+  const shown: Calls = new Map()
+  const messages = new Set<string>()
+  const driver = observeDriver(bench.driver, (event) => {
+    if (event.type === 'message_delta') messages.add(event.messageId)
+    if (event.type === 'activity' && !event.late) noteCall(shown, messages.size, event)
+  })
+  const chat = await carefulChat(bench, { driver })
   const turns = [await complete(chat, EXACT_TEXT)]
   const texts = [
     'First write one short sentence saying what you are going to do. Then run the shell command ' +
@@ -377,22 +417,17 @@ async function replayedHistory(bench: Bench): Promise<void> {
     'This is a test with three steps, do all of them in this order. 1: write one short sentence ' +
       'as a message. 2: call your shell tool once with "ls". 3: write another short sentence.',
   ] as const
-  const { turnId, shown } = await asking(texts, async (text) => {
+  const turnId = await asking(texts, async (text) => {
+    shown.clear()
+    messages.clear()
     const id = await chat.send(text)
     // end 可能因额外审批被拒绝而要求重试。这一轮仍会重放，不能跳过它的编号。
     turns.push(id)
     await chat.end(id, 'completed')
-    const shown: Calls = new Map()
-    const messages = new Set<string>()
-    for (const { turnId, event } of chat.live) {
-      if (turnId !== id) continue
-      if (event.kind === 'message_delta') messages.add(event.messageId)
-      if (event.kind === 'activity') noteCall(shown, messages.size, event)
-    }
     const used = [...shown.values()].some(
-      ({ status, after }) => status === 'completed' && after > 0 && after < messages.size,
+      ({ status, after }) => status === 'succeeded' && after > 0 && after < messages.size,
     )
-    if (used) return { turnId: id, shown }
+    if (used) return id
     throw new NotDone('the agent did not write before and after a command')
   })
   await chat.stop()
@@ -424,6 +459,111 @@ async function replayedHistory(bench: Bench): Promise<void> {
     JSON.stringify(replayed.sort()) === JSON.stringify([...shown].sort()),
     'the replayed tool calls have the same ids, positions and results as the live ones',
   )
+}
+
+/** 停掉执行、替换源文件后，按真正交出的持久引用核对退出码、命令和原始内容。 */
+async function toolHistory(bench: Bench) {
+  const { driver, dir } = bench
+  expect(
+    driver.toolReaders && driver.readToolDetail && driver.checkToolDetail,
+    'the driver can read tool history',
+  )
+  const status = await driver.detect()
+  const readers = await driver.toolReaders(status, AbortSignal.timeout(8000))
+  expect(
+    readers.some((r) => r.itemType === 'commandExecution' && r.history === 'input_output'),
+    'the installed CLI supports command history',
+  )
+
+  const chat = await carefulChat(bench)
+  const file = join(dir, 'check.txt')
+  const original = 'history-' + randomUUID()
+  await writeFile(file, original + '\n', { flag: 'wx' })
+  const command = 'cat -- check.txt'
+  const turn = await chat.send(runOnly(command)[0], { trackTools: true })
+  const approval = await chat.approval(turn, { command })
+  if (approval) await approval.allow()
+  await chat.end(turn, 'completed')
+  await chat.stop()
+
+  const tracking = chat.records(turn, 'tool_tracking')
+  expect(
+    tracking.length === 1 && tracking[0]?.body.mode === 'enabled',
+    'tool history is enabled and complete',
+  )
+  const calls = chat.records(turn, 'tool_call')
+  expect(calls.length === 1, 'the command has exactly one durable row')
+  const first = calls[0]!
+  const updates = chat.records(turn, 'tool_update')
+  expect(
+    updates.every((r) => r.body.callKey === first.body.callKey && r.seq > first.seq),
+    'updates belong to the original call',
+  )
+  const { summary, ref, callKey } = (updates.at(-1) ?? first).body
+  expect(
+    summary.status === 'succeeded' && summary.history === 'input_output',
+    'the command succeeded and can be inspected',
+  )
+  expect(
+    ref?.state === 'confirmed' &&
+      ref.itemType === 'commandExecution' &&
+      ref.threadId === chat.nativeSessionId &&
+      ref.itemId &&
+      ref.nativeTurnId,
+    'the original thread and item are confirmed',
+  )
+  const scopes = chat.records(turn, 'tool_scope')
+  const scope = scopes[0]?.body
+  expect(
+    scopes.length === 1 &&
+      scope?.threadId === ref.threadId &&
+      scope.scopeId === ref.scopeId &&
+      scope.turnIds.length === 1 &&
+      scope.turnIds[0] === ref.nativeTurnId,
+    'the item belongs to the single confirmed native turn',
+  )
+  expect(
+    !JSON.stringify([calls, updates, scopes]).includes(original),
+    'the overview does not retain command output',
+  )
+
+  await rm(file)
+  await writeFile(file, 'changed\n', { flag: 'wx' })
+  const state = { cwd: dir, callKey, phase: 'history' as const, authorized: async () => true }
+  const started = performance.now()
+  const signal = AbortSignal.timeout(8000)
+  const answer = await within(
+    'the reader stops',
+    SHORT_MS,
+    driver.readToolDetail(ref, state, Date.now() + 8000, signal),
+  )
+  expect(!signal.aborted && answer.reason !== 'timeout', 'the history lookup finishes on time')
+  const { detail } = answer
+  expect(
+    answer.ok && detail && !driver.checkToolDetail(ref, state),
+    'the confirmed item is available',
+  )
+  expect(
+    detail.source === 'history' && !detail.truncated && detail.exitCode === 0,
+    'the saved command exited successfully',
+  )
+  const [input, output] = detail.blocks
+  expect(
+    input?.kind === 'command' &&
+      input.state === 'present' &&
+      input.text &&
+      sameCommand(input.text, command),
+    'the original command is preserved',
+  )
+  expect(
+    detail.blocks.length === 2 &&
+      output?.kind === 'output' &&
+      output.state === 'present' &&
+      (output.text === original || output.text === original + '\n'),
+    'the original command output is preserved',
+  )
+  expect(chat.sent.length === 1, 'reading history does not send another message')
+  bench.note('1 call, history read in ' + Math.round(performance.now() - started) + ' ms')
 }
 
 async function idleAndResume(bench: Bench): Promise<void> {
@@ -623,4 +763,5 @@ export const checks: Check[] = [
   { name: 'killed-cli', run: killedCli },
   { name: 'killed-edge', run: killedEdge },
   { name: 'in-use', run: inUse },
+  { name: 'tool-history', run: toolHistory },
 ]

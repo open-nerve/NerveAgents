@@ -51,14 +51,27 @@ scene(
     const kinds = (await s.api.records(id)).map((record) => record.kind)
     expect(kinds).toEqual(['user_message', 'agent_message', 'agent_message', 'turn_end'])
     expect(await s.api.texts(id)).toEqual(['先看一下目录', '看完了'])
-    // 实时看到的：一段一段的话，和只在这时看得到的工具调用
+    const page = await s.api.history(id)
+    expect(page.records.map((row) => row.kind)).toEqual([
+      'user_message',
+      'agent_message',
+      'segment',
+      'agent_message',
+      'turn_end',
+    ])
+    const segment = page.records[2]!
+    expect(segment.body).toMatchObject({ calls: 1, succeeded: 1 })
+    const members = await s.api.members(id, segment.recordId, page.epoch)
+    expect(members.records).toMatchObject([
+      { kind: 'tool_call', turnId, body: { summary: { status: 'succeeded' } } },
+    ])
+    expect(JSON.stringify(members)).not.toContain('查看文件')
+    // 实时推送只带正文增量，工具记录从历史读。
     await vi.waitFor(() => {
       const live = s.api.pushes.flatMap((push) => (push.type === 'live' ? [push.event] : []))
       expect(live).toMatchObject([
         { kind: 'message_delta', messageId: 'm1', offset: 0, text: '先看' },
         { kind: 'message_delta', messageId: 'm1', offset: 2, text: '一下目录' },
-        { kind: 'activity', toolCallId: 't1', title: '查看文件', status: 'in_progress' },
-        { kind: 'activity', toolCallId: 't1', title: '查看文件', status: 'completed' },
         { kind: 'message_delta', messageId: 'm2', offset: 0, text: '看完了' },
       ])
     }, patient)

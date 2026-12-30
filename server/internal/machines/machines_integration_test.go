@@ -306,7 +306,7 @@ func TestHello_WrongCredential_IsRejectedAndNothingIsRecorded(t *testing.T) {
 		{ids.New(), credential},
 		{"no-id\x00", credential},
 	} {
-		for _, version := range []int{protocol.Version, protocol.Version + 1} {
+		for _, version := range []int{1, protocol.Version, protocol.Version + 1} {
 			rejected := s.hello(tc.id, tc.credential, version)
 			require.NotNil(t, rejected)
 			assert.Equal(t, protocol.HelloRejectedReasonCredentialInvalid, rejected.Reason)
@@ -321,7 +321,7 @@ func TestHello_WrongCredential_IsRejectedAndNothingIsRecorded(t *testing.T) {
 func TestHello_OtherVersionOfTheProtocol_IsRejectedRecordedAndAnnounced(t *testing.T) {
 	s := newSite(t)
 	id, credential := s.add(linux)
-	for _, version := range []int{protocol.Version + 1, 1 << 40} {
+	for _, version := range []int{1, protocol.Version + 1, 1 << 40} {
 		n := s.count()
 		rejected := s.hello(id, credential, version)
 		require.NotNil(t, rejected)

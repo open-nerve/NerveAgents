@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -21,7 +22,9 @@ import (
 // tab is a page that shows all sessions of the project. What it knows it has from the
 // interface, by the rules of the contract and by nothing else:
 //
-//   - It subscribes to a session, and fetches the records each time it gets the answer,
+//   - The watcher instead negotiates view 2. It waits for the last published
+//     revision before comparing the new history and members with the journal.
+//   - Each of the two older pages subscribes to a session, and fetches the records each time it gets the answer,
 //     which is "subscribed". A "session" that comes before tells nothing about that.
 //   - After any end of the connection it asks who is signed in, connects again, and
 //     fetches the records from the one before the oldest approval that is pending, or
@@ -51,6 +54,8 @@ type tab struct {
 type shown struct {
 	id       string
 	gone     bool
+	epoch    protocol.ToolIdentifier
+	revision protocol.Revision
 	answered bool // the server has answered the subscription
 	settled  bool // the records are there, and everything that is pushed applies to them
 	records  []protocol.TimelineRecord
@@ -67,6 +72,13 @@ func (r *round) newTab(name string, stream uint64) *tab {
 	p.b.Use(p.wire)
 	p.b.SignIn(testutil.Password)
 	return p
+}
+
+func (p *tab) machinePath() string {
+	if p == p.r.watcher {
+		return "/machines?view=2"
+	}
+	return "/machines"
 }
 
 // pump applies everything that has been pushed, and connects again if the connection has
@@ -101,7 +113,11 @@ func (p *tab) connect() bool {
 	if !p.get("/me", new(any)) {
 		return false
 	}
-	ws, err := p.b.TryConnect()
+	connect := p.b.TryConnect
+	if p == p.r.watcher {
+		connect = p.b.TryConnectV2
+	}
+	ws, err := connect()
 	if err != nil {
 		p.r.pause(p.rnd)
 		return false
@@ -110,7 +126,7 @@ func (p *tab) connect() bool {
 	p.asked = map[string]int{}
 	// The connection counts from here on, so whatever changes now is pushed.
 	var machines protocol.MachineList
-	p.get("/machines", &machines)
+	p.get(p.machinePath(), &machines)
 	p.machines = map[string]protocol.Machine{}
 	for _, m := range machines.Items {
 		p.machines[m.ID] = m
@@ -123,7 +139,9 @@ func (p *tab) connect() bool {
 		p.show(s.ID)
 	}
 	for _, id := range slices.Sorted(maps.Keys(p.shown)) {
-		p.open(p.shown[id])
+		s := p.shown[id]
+		s.epoch, s.revision = "", ""
+		p.open(s)
 	}
 	return true
 }
@@ -180,11 +198,15 @@ func (p *tab) take(m any) {
 		delete(p.machines, m.MachineID)
 	case protocol.CommandPush:
 		p.r.told(p.name, m.Command)
+	case protocol.SubscribedPushV2:
+		s := p.subscribed(m.Session)
+		s.answered, s.settled = true, true
+		s.begins(m.Session)
+		p.revised(s, m.Epoch, m.Revision)
+	case protocol.TimelineChangedPush:
+		p.revised(p.shown[m.SessionID], m.Epoch, m.Revision)
 	case protocol.SubscribedPush:
-		p.sessions[m.Session.ID] = m.Session
-		if p.asked[m.Session.ID]--; p.asked[m.Session.ID] == 0 {
-			delete(p.asked, m.Session.ID)
-		}
+		p.subscribed(m.Session)
 		p.settle(p.shown[m.Session.ID], m.Session)
 	case protocol.SessionRemovedPush: // which is the answer, too, if there is no such session
 		delete(p.asked, m.SessionID)
@@ -209,6 +231,27 @@ func (p *tab) take(m any) {
 	}
 }
 
+func (p *tab) subscribed(session protocol.Session) *shown {
+	p.sessions[session.ID] = session
+	if p.asked[session.ID]--; p.asked[session.ID] == 0 {
+		delete(p.asked, session.ID)
+	}
+	return p.shown[session.ID]
+}
+
+func (p *tab) revised(s *shown, epoch protocol.ToolIdentifier, revision protocol.Revision) {
+	if s == nil || !s.answered || epoch == "" || (s.epoch != "" && s.epoch != epoch) {
+		p.r.wrong("a revision arrived without a matching subscription")
+		return
+	}
+	before, _ := strconv.ParseUint(string(s.revision), 10, 64)
+	next, err := strconv.ParseUint(string(revision), 10, 64)
+	if err != nil || next < before {
+		p.r.wrong(fmt.Sprintf("a revision went from %d to %s", before, revision))
+	}
+	s.epoch, s.revision = epoch, revision
+}
+
 // give applies what concerns a session that the tab shows. The state of the session and of
 // its turns goes to all pages. So it can come before the answer to the subscription, which
 // will tell the same or something newer. The rest is only for those who have subscribed.
@@ -224,6 +267,11 @@ func (p *tab) give(s *shown, m any) {
 		}
 	}
 	if s.settled {
+		if p == p.r.watcher {
+			// View 2 has no per-record pushes to pair with a text delta.
+			// The legacy pages check those deltas.
+			return
+		}
 		p.r.wrong(s.take(m))
 	}
 }
@@ -362,7 +410,7 @@ func (p *tab) differences(turns map[string]protocol.Turn) (list []string) {
 		}
 	}
 	var machines protocol.MachineList
-	p.get("/machines", &machines)
+	p.get(p.machinePath(), &machines)
 	answered := map[string]protocol.Machine{}
 	for _, m := range machines.Items {
 		answered[m.ID] = m
@@ -387,6 +435,11 @@ func (p *tab) differences(turns map[string]protocol.Turn) (list []string) {
 		}
 		if !s.settled {
 			list = append(list, fmt.Sprintf("%s has no answer to its subscription to %s", p.name, p.r.short(id)))
+			continue
+		}
+		if p == p.r.watcher {
+			want := p.r.server.text("SELECT revision::text FROM session WHERE id=$1", id)
+			differs("the revision of "+p.r.short(id), string(s.revision), want)
 			continue
 		}
 		records := []protocol.TimelineRecord{}

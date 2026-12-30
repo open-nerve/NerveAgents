@@ -38,7 +38,9 @@ it('keeps a subpath for login, return and the socket, and remembers the scope no
   await screen.findByRole('dialog', { name: '使用范围' })
   expect(matched).toBe(true)
   expect(location.pathname).toBe('/lab/machines')
-  await waitFor(() => expect(connections.at(-1)?.url).toBe('ws://' + location.host + '/lab/api/ws'))
+  await waitFor(() =>
+    expect(connections.at(-1)?.url).toBe('ws://' + location.host + '/lab/api/ws?view=2'),
+  )
   fireEvent.click(screen.getByRole('button', { name: '我知道了' }))
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(JSON.stringify(localStorage).includes(secret)).toBe(false)

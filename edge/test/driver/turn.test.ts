@@ -4,6 +4,7 @@ import { delimiter, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { codexProfile } from '../../src/agents/codex.js'
+import { Translator } from '../../src/driver/acp/translate.js'
 import type { Step } from '../fake-agent/scenario.js'
 import { alive, cleanup, fake, open, openOn, driverOf, reader, slow, type Fake } from './helpers.js'
 
@@ -35,6 +36,10 @@ const options = [
   { optionId: 'yes-always', kind: 'allow_always', label: 'Always allow' },
   { optionId: 'no', kind: 'reject_once', label: 'Reject' },
 ]
+const unknownCall = expect.objectContaining({
+  type: 'activity',
+  summary: expect.objectContaining({ status: 'unknown' }),
+})
 const usage = { totalTokens: 30, inputTokens: 20, outputTokens: 10 }
 
 describe('opening a session', { timeout: 20_000 }, () => {
@@ -115,14 +120,21 @@ describe('turns', { timeout: 20_000 }, () => {
       ],
     })
     session.prompt('go')
-    const activity = { type: 'activity', toolCallId: 't1', toolKind: 'edit' }
-    expect(await until('turn_end')).toEqual([
+    const events = await until('turn_end')
+    const calls = events.filter((e) => e.type === 'activity')
+    expect(calls.map((e) => e.callKey)).toEqual([expect.any(String), calls[0]!.callKey])
+    expect(JSON.stringify(calls)).not.toContain('Edit')
+    expect(events).toMatchObject([
       { type: 'message_delta', messageId: 'm1', text: 'I will ' },
       { type: 'message_delta', messageId: 'm1', text: 'edit.' },
       { type: 'message_done', messageId: 'm1' },
-      { ...activity, title: 'Editing', status: 'in_progress' },
-      { ...activity, title: 'Edit a.txt', status: 'in_progress' },
-      { ...activity, title: 'Edit a.txt', status: 'completed' },
+      {
+        type: 'activity',
+        first: true,
+        summary: { action: 'change_file', status: 'running' },
+        ref: { itemId: 't1', threadId: session.nativeSessionId },
+      },
+      { type: 'activity', first: false, summary: { action: 'change_file', status: 'succeeded' } },
       { type: 'message_delta', messageId: 'm2', text: 'Done.' },
       { type: 'title_changed', title: 'A new file' },
       { type: 'usage', used: 1200, size: 200000 },
@@ -287,6 +299,7 @@ describe('approvals', { timeout: 20_000 }, () => {
     expect(first).toEqual({
       type: 'approval_requested',
       approvalNativeId: expect.any(String),
+      callKey: expect.any(String),
       toolKind: 'execute',
       title: 'ls -a',
       detail: command,
@@ -318,7 +331,9 @@ describe('approvals', { timeout: 20_000 }, () => {
     session.prompt('go')
     const first = await approval()
     session.answerApproval(first.approvalNativeId, 'yes')
-    expect((await approval()).approvalNativeId).not.toBe(first.approvalNativeId)
+    const second = await approval()
+    expect(second.approvalNativeId).not.toBe(first.approvalNativeId)
+    expect(second.callKey).toBe(first.callKey)
   })
 
   it('withdraws an approval the agent takes back', async () => {
@@ -330,6 +345,7 @@ describe('approvals', { timeout: 20_000 }, () => {
     await writeFile(join(f.dir, 'withdraw'), '')
     expect(await until('turn_end')).toEqual([
       { type: 'approval_withdrawn', approvalNativeId },
+      unknownCall,
       expect.objectContaining({ type: 'turn_end', reason: 'completed' }),
     ])
     expect(() => session.answerApproval(approvalNativeId, 'yes')).toThrow(
@@ -346,6 +362,7 @@ describe('approvals', { timeout: 20_000 }, () => {
     const { approvalNativeId } = await approval()
     expect(await until('turn_end')).toEqual([
       { type: 'approval_withdrawn', approvalNativeId },
+      unknownCall,
       expect.objectContaining({ type: 'turn_end' }),
     ])
     expect(await answers(f, 1)).toEqual([{ outcome: { outcome: 'cancelled' } }])
@@ -363,6 +380,7 @@ describe('order of requests and updates', { timeout: 20_000 }, () => {
       'message_delta',
       'approval_withdrawn',
       'message_done',
+      'activity',
       'turn_end',
     ])
   })
@@ -376,13 +394,7 @@ describe('cancelling', { timeout: 20_000 }, () => {
     session.cancel()
     expect(await until('turn_end')).toEqual([
       { type: 'approval_withdrawn', approvalNativeId },
-      {
-        type: 'activity',
-        toolCallId: 't1',
-        toolKind: 'execute',
-        title: 'ls -a',
-        status: 'failed',
-      },
+      unknownCall,
       { type: 'turn_end', reason: 'cancelled', usage },
     ])
     expect(await answers(f, 1)).toEqual([{ outcome: { outcome: 'cancelled' } }])
@@ -401,7 +413,11 @@ describe('cancelling', { timeout: 20_000 }, () => {
       expect((await f.log()).map((e) => e.method)).toContain('session/cancel')
     }, slow)
     await writeFile(join(f.dir, 'go'), '')
-    expect((await until('turn_end')).map((e) => e.type)).toEqual(['message_done', 'turn_end'])
+    expect((await until('turn_end')).map((e) => e.type)).toEqual([
+      'message_done',
+      'activity',
+      'turn_end',
+    ])
     expect(await answers(f, 1)).toEqual([{ outcome: { outcome: 'cancelled' } }])
   })
 
@@ -430,6 +446,7 @@ describe('losing the adapter', { timeout: 30_000 }, () => {
       'activity',
       'approval_requested',
       'approval_withdrawn',
+      'activity',
       'error',
     ])
     expect(events.at(-1)).toMatchObject({ code: 'adapter_exited', message: /code 7/ })
@@ -456,8 +473,8 @@ describe('losing the adapter', { timeout: 30_000 }, () => {
     expect(events.map((e) => e.type)).toEqual([
       'activity',
       'approval_requested',
-      'activity',
       'approval_withdrawn',
+      'activity',
       'error',
     ])
     // 适配器的说明里带着 CLI 的错误输出，一个字都不要
@@ -577,4 +594,112 @@ describe('codex profile', () => {
     vi.stubEnv('PATH', '/nonexistent')
     expect(codexProfile({}).cliPath).toBe('codex')
   })
+})
+
+it('只接受当前会话的审批，独立的子会话不会进入本会话', async () => {
+  const { session, until, f } = await open({
+    turns: [
+      [{ do: 'permission', title: 'foreign', wireAround: { sessionId: 'child' }, noWait: true }],
+    ],
+  })
+  session.prompt('go')
+  expect(await until('turn_end')).toEqual([expect.objectContaining({ type: 'turn_end' })])
+  expect(await answers(f, 1)).toEqual([{ outcome: { outcome: 'cancelled' } }])
+})
+
+it('只把可信的迟到终态发给原执行实例，当前事件队列仍只有一个消费者', async () => {
+  const late: Step = {
+    do: 'tool',
+    id: 'late',
+    kind: 'execute',
+    titles: ['priv'],
+    wire: {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 't1',
+      status: 'failed',
+      _meta: { terminal_exit: { terminal_id: 't1', signal: null, exit_code: 7 } },
+    },
+  }
+  const { session, until } = await open({
+    turns: [[run, { do: 'after_turn', steps: [late, { do: 'title', title: 'end' }] }]],
+  })
+  session.prompt('go')
+  const first = await until('turn_end')
+  const original = first.find((e) => e.type === 'activity')!
+  expect(await until('title_changed')).toMatchObject([
+    {
+      type: 'activity',
+      first: false,
+      late: true,
+      callKey: original.callKey,
+      executionId: original.executionId,
+      summary: { status: 'failed' },
+    },
+    { type: 'title_changed', title: 'end' },
+  ])
+  expect(() => session.events[Symbol.asyncIterator]()).toThrow()
+})
+
+it('在 ACP 连接入口核对会话，独立子会话和无归属的消息不能写入，当前会话直接报告的子任务另记', async () => {
+  const script = `
+    require('node:readline').createInterface({input:process.stdin}).on('line',(line)=>{
+      const {method,id}=JSON.parse(line)
+      const send=(fields)=>console.log(JSON.stringify({jsonrpc:'2.0',...fields}))
+      if(method==='session/prompt'){
+        for(const [sessionId,toolCallId] of [['other','foreign'],[undefined,'missing'],['native','child']]) {
+          const update={sessionUpdate:'tool_call',toolCallId,kind:'execute',status:'in_progress',rawInput:{command:'private'}}
+          send({method:'session/update',params:{sessionId,update}})
+        }
+        for(const [sessionId,exit_code] of [['other',7],['native',0]]){
+          const terminal_exit={terminal_id:'child',exit_code,signal:null}
+          const update={sessionUpdate:'tool_call_update',toolCallId:'child',status:exit_code?'failed':'completed',_meta:{terminal_exit}}
+          send({method:'session/update',params:{sessionId,update}})
+        }
+      }
+      send({id,result:method==='initialize'?{protocolVersion:1,agentCapabilities:{}}:method==='session/new'?{sessionId:'native'}:{stopReason:'end_turn'}})
+    })
+  `
+  const f = await fake()
+  const session = await driverOf(f, {}, { adapterCommand: [process.execPath, '-e', script] }).open({
+    cwd: f.dir,
+  })
+  try {
+    session.prompt('go')
+    const events = await reader(session).until('turn_end')
+    expect(events).toMatchObject([
+      { type: 'activity', ref: { itemId: 'child' }, summary: { status: 'running' } },
+      {
+        type: 'activity',
+        ref: { itemId: 'child', state: 'pending' },
+        summary: { status: 'succeeded' },
+      },
+      { type: 'turn_end', reason: 'completed' },
+    ])
+  } finally {
+    await session.close()
+  }
+})
+
+it('等候异步文件核实时也不能让应答之后的消息和新工具混进回合', async () => {
+  let release = () => {}
+  const checking = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const check = vi.spyOn(Translator.prototype, 'targetsChecked').mockReturnValueOnce(checking)
+  const late: Step[] = [
+    { do: 'message', id: 'late', parts: ['old'] },
+    run,
+    { do: 'title', title: 'after' },
+  ]
+  const { session, until } = await open({ turns: [[{ do: 'after_turn', steps: late }]] })
+  try {
+    session.prompt('go')
+    const after = await until('title_changed')
+    release()
+    expect(await until('turn_end')).toEqual([expect.objectContaining({ type: 'turn_end' })])
+    expect(after).toEqual([{ type: 'title_changed', title: 'after' }])
+  } finally {
+    release()
+    check.mockRestore()
+  }
 })

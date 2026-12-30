@@ -8,6 +8,7 @@ import { isRunning } from './lock.js'
 
 export interface LocalStatus extends EdgeStatus {
   version: string
+  awaitingActivation?: true
   lastError?: string
   storageIssue?: 'storage_error' | 'spool_full'
   logError?: boolean
@@ -45,6 +46,10 @@ export async function serveStatus(
   home: string,
   snapshot: () => LocalStatus | undefined,
   stop: () => void,
+  startup?: {
+    canStopStarting(): boolean
+    replied?(sent: boolean): void
+  },
 ): Promise<() => Promise<void>> {
   const { path, handle } = await location(home, true).catch(() => {
     throw unavailable()
@@ -57,9 +62,20 @@ export async function serveStatus(
       if (command !== QUERY && command !== STOP_IDLE) return socket.destroy()
       // 查询和停止之间不能让出事件循环。新的指令要么已占了回合，要么会被拒绝。
       const state = snapshot()
-      if (!state) socket.end('starting')
-      else if (command === QUERY) socket.end(JSON.stringify(state))
-      else if (state.runningTurns || state.recovering) socket.end('busy')
+      const preparing = startup?.canStopStarting()
+      if (command === QUERY) {
+        if (!state) return socket.end('starting')
+        if (preparing && startup?.replied) {
+          // 写出状态只能说明本机响应已完成，是否采纳仍要由安装器的程序选择证明。
+          socket.once('finish', () => startup.replied?.(true))
+          socket.once('close', (failed) => {
+            if (failed || !socket.writableFinished) startup.replied?.(false)
+          })
+        }
+        socket.end(JSON.stringify(state))
+      } else if (!preparing && !state) socket.end('starting')
+      else if (!preparing && (state?.runningTurns || state?.recovering || state?.waitingRecords))
+        socket.end('busy')
       else {
         stop()
         socket.end('stopping')
@@ -128,6 +144,7 @@ export async function readStatus(home: string): Promise<LocalStatus | undefined>
       Number.isSafeInteger(state.runningTurns) &&
       state.runningTurns >= 0 &&
       Number.isSafeInteger(state.waitingRecords) &&
+      state.waitingRecords >= 0 &&
       state.damaged &&
       typeof state.link === 'string'
     )

@@ -1,0 +1,10 @@
+{
+  "kind": "turn_end",
+  "recordId": "306",
+  "revision": "18",
+  "turnId": "t1",
+  "at": "2026-12-30T00:00:00.000Z",
+  "body": {
+    "reason": "completed"
+  }
+}

@@ -10,6 +10,8 @@ import { expect, vi } from 'vitest'
 import type { Command, DurableRecord, PromptParams } from '@nerveagents/protocol'
 import { parseEdgeToCenter } from '@nerveagents/protocol/validate'
 import type { EdgeConfig } from '../src/config/config.js'
+import { acquireLock } from '../src/service/lock.js'
+import { prepareGeneration, activateGeneration } from '../src/store/generation.js'
 import type { Fields } from '../src/log.js'
 import type { StoredResult } from '../src/store/commands.js'
 import config from '../tsup.config.js'
@@ -89,13 +91,29 @@ export const configOf = (f: Fake, serverUrl: string): EdgeConfig => ({
 
 /** 把配置写成 `run` 要读的两个文件 */
 export async function writeHome({ home, credential, codex, ...rest }: EdgeConfig): Promise<void> {
-  await mkdir(home, { recursive: true })
+  await mkdir(home, { recursive: true, mode: 0o700 })
   await writeFile(join(home, 'config.json'), JSON.stringify({ ...rest, agents: { codex } }))
   await writeFile(join(home, 'credential'), `${credential}\n`, { mode: 0o600 })
 }
 
 export const stateDir = ({ home, machineId }: EdgeConfig, ...names: string[]) =>
-  join(home, 'machines', machineId, ...names)
+  join(home, 'machines', machineId, 'v2', ...names)
+
+/** 直接测试 runEdge 时由测试夹具代行启动入口的锁和切换。 */
+export async function activeGeneration({ home, machineId }: EdgeConfig) {
+  const release = await acquireLock(home)
+  try {
+    const ready = await prepareGeneration(home, machineId, new AbortController().signal)
+    const unlock = await acquireLock(home, 'manage')
+    try {
+      return await activateGeneration(ready)
+    } finally {
+      await unlock()
+    }
+  } finally {
+    await release()
+  }
+}
 
 /** 起来了的程序，两个输出都要接着管道 */
 export interface Started {
@@ -133,8 +151,13 @@ export function follow(child: ChildProcess): Started {
 
 const programs: Program[] = []
 
-export function startProgram(cli: string, home: string, nodeArgs: string[] = []): Program {
-  const child = spawn(process.execPath, [...nodeArgs, cli, 'run'], {
+export function startProgram(
+  cli: string,
+  home: string,
+  nodeArgs: string[] = [],
+  runArgs: string[] = [],
+): Program {
+  const child = spawn(process.execPath, [...nodeArgs, cli, 'run', ...runArgs], {
     env: { ...process.env, NERVEAGENTS_HOME: home },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -146,10 +169,18 @@ export function startProgram(cli: string, home: string, nodeArgs: string[] = [])
 /** 程序起的进程，刚起来、还什么都没做的也算：它们的环境里都有它的 `home` */
 export async function startedBy(home: string): Promise<string[]> {
   const found: string[] = []
-  for (const pid of (await readdir('/proc')).filter((name) => /^\d+$/.test(name))) {
-    // 别的用户的读不到，正在死的是空的
-    const env = await readFile(`/proc/${pid}/environ`, 'utf8').catch(() => '')
-    if (env.split('\0').includes(`NERVEAGENTS_HOME=${home}`)) found.push(pid)
+  // 多轮并发时，逐个等待数百次 /proc 读取会占满整个清理期限。
+  // 分批读取并立即丢弃环境，只留下本次程序的进程号。
+  const pids = (await readdir('/proc')).filter((name) => /^\d+$/.test(name))
+  const batch = 16
+  for (let i = 0; i < pids.length; i += batch) {
+    const matches = await Promise.all(
+      pids.slice(i, i + batch).map(async (pid) => {
+        const env = await readFile(`/proc/${pid}/environ`, 'utf8').catch(() => '')
+        return env.split('\0').includes(`NERVEAGENTS_HOME=${home}`) ? pid : undefined
+      }),
+    )
+    for (const pid of matches) if (pid) found.push(pid)
   }
   return found
 }
@@ -163,7 +194,7 @@ export async function endPrograms(ended = programs.splice(0)): Promise<void> {
     child.kill('SIGKILL')
     await exited
   }
-  for (const { home } of ended) {
+  for (const home of new Set(ended.map((program) => program.home))) {
     await vi.waitFor(async () => expect(await startedBy(home)).toEqual([]), cleaning)
   }
 }
@@ -235,7 +266,14 @@ export async function openDesk() {
       return all
         .filter((record) => {
           const { kind, turnId } = record
-          if (kind === 'notice') return true
+          // 新协议的每条变化都得能在测试中看到，不能把同一调用的更新当作重复审批。
+          if (
+            kind !== 'agent_message' &&
+            kind !== 'turn_end' &&
+            kind !== 'approval_requested' &&
+            kind !== 'approval_resolved'
+          )
+            return true
           const key =
             kind === 'agent_message'
               ? record.nativeId

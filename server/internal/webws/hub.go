@@ -51,7 +51,7 @@ type Deps struct {
 	// machine. The lock is that of everybody who publishes something about the
 	// session. If the session is gone, the error is session_not_found, and answer is
 	// not called.
-	Session func(ctx context.Context, sessionID string, answer func(view protocol.Session, machineID string)) error
+	Session func(ctx context.Context, sessionID string, answer func(push.Subscription)) error
 	// Watch tells the machine whether somebody watches the session. The hub is locked
 	// meanwhile, which keeps the calls in order: Watch may only put this in a queue,
 	// and must not call the hub.
@@ -106,6 +106,12 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(w, r, errLoginEnded)
 		return
 	}
+	view, ok := push.RequestedView(r.URL.RawQuery)
+	if !ok {
+		http.Error(w, "invalid timeline view", http.StatusBadRequest)
+		return
+	}
+	c.view = view
 	if !h.add(c) {
 		refuse(w, r, errStopping)
 		return
@@ -145,9 +151,19 @@ func (h *Hub) remove(c *conn) {
 // nobody can subscribe to that any more.
 func (h *Hub) Publish(events ...push.Event) {
 	encoded := make([][]byte, len(events))
+	var oldMachines map[int][]byte
 	for i, e := range events {
-		if h.anybody(e.SessionID) { // who comes later sees the state after the event anyway
+		if (e.VisibleTo(push.Legacy) || e.VisibleTo(push.Timeline)) && h.anybody(e.SessionID) {
 			encoded[i] = encode(e.Message)
+			// Older pages reject a machine with new fields. Encode the two
+			// representations once, before taking the lock.
+			if p, ok := e.Message.(protocol.MachinePush); ok && p.Machine.ToolReaders != nil {
+				if oldMachines == nil {
+					oldMachines = map[int][]byte{}
+				}
+				p.Machine.ToolReaders = nil
+				oldMachines[i] = encode(p)
+			}
 		}
 	}
 	h.mu.Lock()
@@ -158,7 +174,13 @@ func (h *Hub) Publish(events ...push.Event) {
 		}
 		if encoded[i] != nil {
 			for c := range h.audience(e.SessionID) {
-				c.put(encoded[i], false)
+				if e.VisibleTo(c.view) {
+					data := encoded[i]
+					if c.view == push.Legacy && oldMachines[i] != nil {
+						data = oldMachines[i]
+					}
+					c.put(data, false)
+				}
 			}
 		}
 		if removed, ok := e.Message.(protocol.SessionRemovedPush); ok {
@@ -263,8 +285,14 @@ func (h *Hub) Close(ctx context.Context) error {
 // so that nothing about it is pushed between the two. The page fetches the records when
 // it gets the answer. So the answer has a type of its own: any page can get a "session"
 // at any time, also while its subscription still waits for the lock.
-func (h *Hub) watch(c *conn, view protocol.Session, machineID string) {
-	answer := encode(protocol.SubscribedPush{Type: protocol.SubscribedPushTypeSubscribed, Session: view})
+func (h *Hub) watch(c *conn, snapshot push.Subscription) {
+	view, machineID := snapshot.Session, snapshot.MachineID
+	var answer []byte
+	if c.view == push.Timeline {
+		answer = encode(protocol.SubscribedPushV2{Type: "subscribed", Session: view, View: 2, Epoch: snapshot.Epoch, Revision: snapshot.Revision})
+	} else {
+		answer = encode(protocol.SubscribedPush{Type: protocol.SubscribedPushTypeSubscribed, Session: view})
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if answer == nil {

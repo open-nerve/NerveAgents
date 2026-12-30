@@ -1,0 +1,11 @@
+# Only during a cross-version upgrade. Keep the previous web build outside
+# the source tree. Refuse a missing directory instead of creating an empty one.
+services:
+  server:
+    volumes:
+      - type: bind
+        source: ${NA_PREVIOUS_WEB:?set NA_PREVIOUS_WEB to the previous web directory}
+        target: /app/web/previous
+        read_only: true
+        bind:
+          create_host_path: false

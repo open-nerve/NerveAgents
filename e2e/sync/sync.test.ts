@@ -1,6 +1,7 @@
 // 设计第 13 节的“同步的正确性”，一行一个测试。后面是表里没有、但两边各测各的时候测不到的
 import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { CenterToEdge, EdgeToCenter } from '@nerveagents/protocol'
 import { expect, vi } from 'vitest'
 import { adaptersOf } from '../../edge/test/driver/helpers.js'
 import { gate, NEVER, say, stateDir } from '../../edge/test/edge-helpers.js'
@@ -29,9 +30,6 @@ const stored = (s: Stack, id: string, turnId: string) =>
     }
   }, patient)
 
-/** 被杀之后，记下的最后一条会再报一遍，中心不收第二份 */
-const REPEATED = ['a record is skipped: the session has this message already']
-
 const talkative = {
   turns: [
     [
@@ -44,11 +42,18 @@ const talkative = {
     ],
   ],
 }
+// 一轮可能先上报跟踪标记或状态，按内容选择要切断的那一批，不能假定批数。
+const batchHas =
+  (s: Stack, kind: 'agent_message' | 'turn_end') => (ack: CenterToEdge | EdgeToCenter) =>
+    ack.type === 'records_ack' &&
+    s.link
+      .passed('edge', 'records')
+      .some(({ records }) => records.some((r) => r.kind === kind && r.seq <= ack.ackedSeq))
 const ALL = ['断线之前说的', '后来说的', '最后说的']
 
 scene('断线期间 agent 产生了若干条记录', { scenario: talkative }, async (s) => {
   const { id } = await s.newSession()
-  const cut = s.link.cutAfter('center', 'records_ack')
+  const cut = s.link.cutAfter('center', 'records_ack', batchHas(s, 'agent_message'))
   const { turnId } = await s.api.prompt(id, '开始干活')
   await cut
   // 确认过的，中心就已经存好了
@@ -65,15 +70,23 @@ scene('断线期间 agent 产生了若干条记录', { scenario: talkative }, as
 
 scene('中心已入库但确认消息没送到边缘，边缘重发', { scenario: talkative }, async (s) => {
   const { id } = await s.newSession()
-  const cut = s.link.cutBefore('center', 'records_ack')
+  const cut = s.link.cutBefore('center', 'records_ack', batchHas(s, 'agent_message'))
   const { turnId } = await s.api.prompt(id, '开始干活')
   await cut
   expect(await s.api.texts(id)).toEqual(ALL.slice(0, 1))
-  const [first] = s.link.passed('edge', 'records')
+  const sent = s.link.passed('edge', 'records')
+  const last = s.link.passed('center', 'records_ack').at(-1)?.ackedSeq ?? 0
+  const first = sent.flatMap((b) => b.records).filter((r) => r.seq > last)
+  expect(first.some((r) => r.kind === 'agent_message')).toBe(true)
 
   s.link.restore()
-  await vi.waitFor(() => expect(s.link.passed('edge', 'records')).toHaveLength(2), patient)
-  expect(s.link.passed('edge', 'records')[1]).toEqual(first)
+  await vi.waitFor(() => {
+    const resent = s.link
+      .passed('edge', 'records')
+      .slice(sent.length)
+      .flatMap((batch) => batch.records)
+    expect(resent.slice(0, first.length)).toEqual(first)
+  }, patient)
   await s.open('go')
   await s.api.ended(id, turnId)
   expect(await s.api.texts(id)).toEqual(ALL)
@@ -97,7 +110,7 @@ scene('边缘在“已暂存、未发送”时重启', { scenario: talkative }, 
 
 scene(
   '边缘在回合进行中重启',
-  { warnings: REPEATED, scenario: { turns: [[...talkative.turns[0]!, work('t3'), NEVER]] } },
+  { scenario: { turns: [[...talkative.turns[0]!, work('t3'), NEVER]] } },
   async (s) => {
     const { id } = await s.newSession()
     const { turnId, commandId } = await s.api.prompt(id, '开始干活')
@@ -109,9 +122,19 @@ scene(
     await remembers(s, ALL[2]!)
     await s.killEdge()
 
+    const previous = s.link.passed('edge', 'records').flatMap((m) => m.records)
+    const saved = previous.find((r) => r.kind === 'agent_message' && r.nativeId === 'm1')!
+    const before = s.link.passed('edge', 'records').length
     await s.startEdge()
     expect((await s.api.ended(id, turnId)).reason).toBe('interrupted')
     expect(await s.api.texts(id)).toEqual(ALL)
+    // 未确认批次允许按原序号补传。重放不能为已确认的前缀另占一个序号。
+    const additions = s.link
+      .passed('edge', 'records')
+      .slice(before)
+      .flatMap((m) => m.records)
+      .flatMap((r) => (r.kind === 'agent_message' && r.seq > saved.seq ? [r.nativeId] : []))
+    expect(additions).toEqual(['m2', 'm3'])
     // 会话还能接着用
     const next = await s.api.prompt(id, '继续')
     expect((await s.api.ended(id, next.turnId)).reason).toBe('completed')
@@ -411,7 +434,6 @@ scene(
 scene(
   '边缘被杀时，一条消息正好被工具调用隔成两段',
   {
-    warnings: REPEATED,
     scenario: {
       turns: [
         [say('m1', '前一半'), work('t1'), gate('go'), say('m1', '后一半'), work('t2'), NEVER],
@@ -422,9 +444,17 @@ scene(
     const { id } = await s.newSession()
     const { turnId } = await s.api.prompt(id, '开始干活')
     await s.api.shows(id, ['前一半'])
+    await vi.waitFor(async () => {
+      const history = await s.api.history(id)
+      expect(history.records.find((row) => row.kind === 'segment')?.body).toMatchObject({
+        calls: 1,
+        succeeded: 1,
+      })
+    }, patient)
     s.edge.child.kill('SIGSTOP')
     await s.open('go')
     await remembers(s, '前一半后一半')
+    await remembers(s, '"toolCallId":"t2"')
     await s.killEdge()
 
     await s.startEdge()
@@ -436,6 +466,20 @@ scene(
       ['m1', '前一半'],
       ['m1#2', '后一半'],
     ])
+    const page = await s.api.history(id)
+    expect(page.turns).toMatchObject([{ turnId, body: { coverage: 'complete' } }])
+    expect(page.records.map((r) => r.kind)).toEqual([
+      'user_message',
+      'agent_message',
+      'segment',
+      'agent_message',
+      'segment',
+      'turn_end',
+    ])
+    for (const row of page.records) {
+      if (row.kind !== 'segment') continue
+      expect(row.body).toMatchObject({ calls: 1, succeeded: 1 })
+    }
   },
 )
 
@@ -446,15 +490,27 @@ scene(
     const { id } = await s.newSession()
     const { turnId } = await s.api.prompt(id, '开始干活')
     await s.api.shows(id, ['先说一句'])
-    await vi.waitFor(() => expect(s.link.passed('center', 'records_ack')).toHaveLength(1), patient)
-    const cut = s.link.cutBefore('center', 'records_ack')
+    const cut = s.link.cutBefore('center', 'records_ack', batchHas(s, 'turn_end'))
     await s.open('go')
     await cut
     await s.killEdge()
 
     s.link.restore()
     await s.startEdge()
-    await vi.waitFor(() => expect(s.link.passed('center', 'records_ack')).toHaveLength(2), patient)
+    const end = s.link
+      .passed('edge', 'records')
+      .flatMap((b) => b.records)
+      .find((r) => r.kind === 'turn_end')!
+    await vi.waitFor(
+      () => expect(s.link.passed('center', 'records_ack').at(-1)?.ackedSeq).toBe(end.seq),
+      patient,
+    )
+    expect(
+      s.link
+        .passed('edge', 'records')
+        .flatMap((b) => b.records)
+        .filter((r) => r.kind === 'turn_end'),
+    ).toEqual([end, end])
     expect((await s.api.ended(id, turnId)).reason).toBe('completed')
     expect(await s.api.texts(id)).toEqual(['先说一句'])
   },

@@ -110,7 +110,9 @@ FROM session s WHERE s.id = @id::text;
 UPDATE session SET chosen_options = chosen_options || jsonb_build_object(@option::text, @value::text) WHERE id = @id;
 
 -- name: SetNativeSessionID :exec
-UPDATE session SET native_session_id = @native_session_id::text WHERE id = @id;
+UPDATE session SET native_session_id = @native_session_id::text WHERE session.id = @id
+    AND NOT EXISTS (SELECT 1 FROM command c WHERE c.session_id = @id
+        AND c.kind = 'prompt' AND c.id > @command_id::text);
 
 -- Sorts the session before the others in the lists.
 -- name: SetSessionUpdated :exec

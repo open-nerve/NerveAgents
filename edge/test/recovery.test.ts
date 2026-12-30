@@ -1,12 +1,17 @@
+import { Replay } from '../src/driver/acp/reopen.js'
+import { Translator } from '../src/driver/acp/translate.js'
+import { planReuse } from './driver/tool-cases.js'
+import { lateReceipts } from './store/recovery-cases.js'
 import { copyFile, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import type { Command, ErrorCode } from '@nerveagents/protocol'
+import type { Command, ErrorCode, ToolCallBody, ToolSummary } from '@nerveagents/protocol'
 import { checkDir } from '../src/checkdir.js'
-import type { AgentDriver, DriverSession } from '../src/driver/types.js'
+import type { AgentDriver, DriverSession, DriverEvent, ToolActivity } from '../src/driver/types.js'
 import { EdgeError } from '../src/errors.js'
-import { recover } from '../src/recovery.js'
+import { createRecovery, recover } from '../src/recovery.js'
+import { createSessionManager } from '../src/session/session-manager.js'
 import { openCommandStore } from '../src/store/commands.js'
 import { hashPrompt, openRunningTurns, type RunningTurn } from '../src/store/running-turns.js'
 import { openSpool } from '../src/store/spool.js'
@@ -156,9 +161,14 @@ describe('a program that was killed', { timeout: 120_000 }, () => {
   })
 
   it('while a command runs', async () => {
-    const s = await begin(say('m1', 'Looking.'), run, NEVER)
-    await seenLive(s, 'activity')
+    // 旧回合不发工具标题。等调用后的下一段实时正文，确保命令已开始且尚未结束。
+    const s = await begin(say('m1', 'Looking.'), run, say('m2', 'Working.'), NEVER)
+    await seenLive(s, 'Working.')
     await noted(s)
+    expect(s.peer.received.filter((m) => m.type === 'live').map((m) => m.event.kind)).toEqual([
+      'message_delta',
+      'message_delta',
+    ])
     s.first.child.kill('SIGKILL')
     expect(await again(s)).toEqual([message('Looking.'), interrupted])
   })
@@ -1153,3 +1163,1225 @@ it('nothing of the content gets into the log', async () => {
   expect(s.lines).not.toEqual([])
   expect(JSON.stringify(s.lines)).not.toContain('secret')
 }, 60_000)
+
+it('只有旧标记不证明派活成功，不能把同文旧消息补给新回合', async () => {
+  const f = await fake({ turns: [[say('old', 'earlier')]] })
+  const nativeSessionId = await talk(f, ['go'])
+  const s = await machine()
+  await s.mark({ nativeSessionId, legacy: true })
+  await s.commands.begin('requested', 't1')
+  const commands = await openCommandStore(s.commandsDir)
+  await recover({ ...s.deps, commands, drivers: { codex: driverOf(f) } })
+  expect(commands.get('requested')).toMatchObject({
+    state: 'done',
+    result: { ok: false, error: { code: 'command_result_unknown' } },
+  })
+  expect(s.written()).toEqual([notice('command_result_unknown'), END])
+  expect(await methodsSeen(f)).not.toContain('session/load')
+  expect(s.runningTurns.all()).toEqual([])
+})
+
+it('旧标记的送达未知写盘失败，重启再写指令结果且只收尾一次', async () => {
+  const s = await machine()
+  await s.mark({ nativeSessionId: 'n1', legacy: true })
+  await s.commands.begin('requested', 't1')
+  const drivers = { codex: stub(() => Promise.resolve(empty())) }
+  await recover({
+    ...s.deps,
+    drivers,
+    commands: {
+      ...(await openCommandStore(s.commandsDir)),
+      finish: () => Promise.reject(refused('storage_error')),
+    },
+  })
+  expect(s.runningTurns.all()).toMatchObject([{ turnId: 't1', legacy: true }])
+  const commands = await openCommandStore(s.commandsDir)
+  await recover({ ...s.deps, commands, drivers })
+  expect(commands.get('requested')).toMatchObject({
+    state: 'done',
+    result: { ok: false, error: { code: 'command_result_unknown' } },
+  })
+  expect(s.written()).toEqual([notice('command_result_unknown'), END])
+  expect(s.runningTurns.all()).toEqual([])
+})
+
+it('已答回执已清队，重启后按进度识别原卡，不再补报失效', async () => {
+  const s = await machine()
+  await s.mark({ nativeSessionId: 'n1', pendingApprovals: ['a1', 'a2'] })
+  const at = '2026-12-30T00:00:00.000Z'
+  await s.spool.appendTracked('s1', {
+    turnId: 't1',
+    at,
+    eventId: 'resolved',
+    kind: 'approval_resolved',
+    body: { approvalId: 'a1', outcome: 'answered', optionId: 'yes' },
+  })
+  await s.spool.applyAck({ type: 'records_ack', sessionId: 's1', ackedSeq: 1 }, [1])
+  const spool = await openSpool(s.spoolDir)
+  const deps = { ...s.deps, spool, drivers: { codex: stub(() => Promise.resolve(empty())) } }
+  await recover(deps)
+  await recover(deps)
+  expect(spool.pending('s1')).toMatchObject([
+    { kind: 'approval_resolved', body: { approvalId: 'a2', outcome: 'expired' } },
+    { kind: 'turn_end' },
+  ])
+  expect(s.runningTurns.all()).toEqual([])
+})
+
+describe('工具恢复', () => {
+  const started: DriverEvent = { type: 'turn_started', text: 'go', replayed: true }
+  const phrase = (messageId: string, text: string): DriverEvent[] => [
+    { type: 'message_delta', messageId, text, replayed: true },
+    { type: 'message_done', messageId, replayed: true },
+  ]
+  const message = (nativeId: string, text: string) => ({
+    kind: 'agent_message' as const,
+    nativeId,
+    body: { text },
+  })
+  const summary = (status: ToolSummary['status']): ToolSummary => ({
+    action: 'run_command',
+    status,
+    runtime: 'unknown',
+    history: 'unknown',
+  })
+  function body(
+    key: string,
+    status: ToolSummary['status'] = 'running',
+    threadId = 'n1',
+  ): ToolCallBody {
+    return {
+      callKey: key,
+      ref: {
+        driver: 'codex',
+        format: 1,
+        bindingVersion: 1,
+        state: 'pending',
+        threadId,
+        scopeId: 'scope',
+        itemType: 'commandExecution',
+        itemId: 'item_' + key,
+      },
+      summary: summary(status),
+    }
+  }
+  function activity(
+    key: string,
+    status: ToolSummary['status'] = 'succeeded',
+    thread = 'n1',
+  ): ToolActivity {
+    const { ref, summary } = body(key, status, thread)
+    return {
+      type: 'activity',
+      first: true,
+      executionId: 'replay',
+      replayed: true,
+      callKey: 'other_' + key,
+      ref: ref!,
+      summary,
+    }
+  }
+  const enabled = { kind: 'tool_tracking' as const, body: { mode: 'enabled' as const } }
+  const gap = { kind: 'tool_tracking', body: { mode: 'incomplete' } }
+  const at = '2026-12-30T00:00:00.000Z'
+  const calls = (key: string, status?: ToolSummary['status']) => ({
+    kind: 'tool_call' as const,
+    body: body(key, status),
+  })
+
+  async function interrupted(
+    stage: 'prepared' | 'attempting' | 'delivered',
+    events: DriverEvent[] = [started, ...phrase('old', 'old conclusion')],
+  ) {
+    const s = await machine()
+    await s.commands.begin('c1', 't1')
+    await s.mark({
+      nativeSessionId: 'n1',
+      tracking: { commandId: 'c1', executionId: 'e1', before: 'before', delivery: 'prepared' },
+    })
+    if (stage !== 'prepared') await s.runningTurns.advance('s1', 't1', 'attempting')
+    if (stage === 'delivered') await s.runningTurns.advance('s1', 't1', 'delivered')
+    const open = vi.fn(async () => ({
+      ...empty(),
+      events: (async function* () {
+        yield* events
+      })(),
+    }))
+    const drivers = { codex: stub(open) }
+    const commands = await openCommandStore(s.commandsDir)
+    type Stub<T> = T extends unknown
+      ? Omit<T, 'at' | 'turnId' | 'eventId'> & { eventId?: string }
+      : never
+    type WithoutTime = Stub<import('../src/store/spool.js').NewRecord>
+    let n = 0
+    const add = (record: WithoutTime) =>
+      s.spool.append('s1', {
+        ...record,
+        at,
+        turnId: 't1',
+        eventId: record.eventId ?? 'event_' + ++n,
+      })
+    return { ...s, open, commands, add, deps: { ...s.deps, commands, drivers } }
+  }
+  it.each(['prepared', 'attempting', 'delivered'] as const)(
+    '阶段 %s 不凭同文旧记录读回结论',
+    async (stage) => {
+      const s = await interrupted(stage)
+      await recover(s.deps)
+      const code = stage === 'prepared' ? 'command_undelivered' : 'command_result_unknown'
+      const result =
+        stage === 'delivered'
+          ? { ok: true, result: { nativeSessionId: 'n1' } }
+          : { ok: false, error: { code }, ...(stage === 'attempting' && { promptBinding: 'n1' }) }
+      expect(s.commands.get('c1')).toMatchObject({ state: 'done', result })
+      expect(s.open).not.toHaveBeenCalled()
+      expect(s.written()).toEqual(stage === 'delivered' ? [enabled, gap, END] : [END])
+      expect(s.spool.pending('s1').every((r) => !!r.eventId)).toBe(true)
+      expect(s.runningTurns.all()).toEqual([])
+    },
+  )
+  it('原指令号不相符时不能以相同回合标记确认其他派活指令', async () => {
+    const s = await interrupted('delivered')
+    await s.commands.begin('wrong', 't1')
+    const commands = await openCommandStore(s.commandsDir)
+    await recover({ ...s.deps, commands })
+    expect(commands.get('wrong')).toMatchObject({
+      result: { ok: false, error: { code: 'command_result_unknown' } },
+    })
+  })
+  it('已交付的工具和文字共同构成前缀，重放修改原行并按原位置补缺失尾部', async () => {
+    const s = await interrupted('delivered', [
+      started,
+      ...phrase('old', 'wrong'),
+      activity('a', 'failed'),
+      started,
+      ...phrase('m1', 'first'),
+      activity('a'),
+      activity('b', 'failed'),
+      ...phrase('m2', 'second'),
+    ])
+    await s.add(enabled)
+    await s.add(message('m1', 'first'))
+    await s.add(calls('a'))
+    await s.spool.applyAck({ type: 'records_ack', sessionId: 's1', ackedSeq: 3 }, [1, 2, 3])
+    await recover(s.deps)
+    const pending = s.spool.pending('s1')
+    expect(pending).toMatchObject([
+      {
+        seq: 4,
+        kind: 'tool_update',
+        body: { callKey: 'a', ref: { state: 'unavailable' }, summary: { status: 'succeeded' } },
+      },
+      {
+        seq: 5,
+        kind: 'tool_call',
+        body: { ref: { state: 'unavailable', itemId: 'item_b' }, summary: { status: 'failed' } },
+      },
+      { seq: 6, ...message('m2', 'second') },
+      { seq: 7, ...END },
+    ])
+    expect(pending.every((r) => !!r.eventId)).toBe(true)
+    await recover(s.deps)
+    expect(s.spool.pending('s1')).toEqual(pending)
+  })
+  it.each([
+    ['同文旧回合', [started, ...phrase('old', 'first'), activity('a')]],
+    ['条目重复', [started, ...phrase('m1', 'first'), activity('a'), activity('a')]],
+    ['原生会话冲突', [started, ...phrase('m1', 'first'), activity('a', 'failed', 'another')]],
+    [
+      '候选不唯一',
+      [
+        started,
+        ...phrase('m1', 'first'),
+        activity('a'),
+        started,
+        ...phrase('m1', 'first'),
+        activity('a'),
+      ],
+    ],
+    ['正文不符', [started, ...phrase('m1', 'other'), activity('a')]],
+    ['工具与正文换序', [started, activity('a'), ...phrase('m1', 'first')]],
+    ['遗漏先前工具', [started, ...phrase('m1', 'first')]],
+    ['错回合', [{ ...started, text: 'other' }, ...phrase('m1', 'first'), activity('a')]],
+    ['实时事件', [started, ...phrase('m1', 'first'), { ...activity('a'), replayed: undefined }]],
+  ] as [string, DriverEvent[]][])('%s 不能恢复未核实的尾部', async (_, events) => {
+    const s = await interrupted('delivered', [...events, ...phrase('unrelated', 'never')])
+    await s.add(enabled)
+    await s.add(message('m1', 'first'))
+    await s.add(calls('a'))
+    await recover(s.deps)
+    expect(s.spool.pending('s1').slice(3)).toMatchObject([
+      { kind: 'tool_update', body: { callKey: 'a', summary: { status: 'unknown' } } },
+      gap,
+      END,
+    ])
+  })
+  it('同号正文跨工具合并重放，已确认的首段不重发，尾段写完再中止不重复', async () => {
+    const s = await interrupted('delivered', [
+      started,
+      ...phrase('m%232', '前一半后一半'),
+      activity('a'),
+      activity('b', 'failed'),
+    ])
+    await s.add(enabled)
+    await s.add(message('m%232', '前一半'))
+    await s.add(calls('a'))
+    await s.spool.applyAck({ type: 'records_ack', sessionId: 's1', ackedSeq: 3 }, [1, 2, 3])
+    const spool = {
+      ...s.spool,
+      append: async (...args: Parameters<typeof s.spool.append>) => {
+        if (args[1].kind === 'tool_call') throw refused('storage_error')
+        return s.spool.append(...args)
+      },
+    }
+    await recover({ ...s.deps, spool })
+    const pending = s.spool.pending('s1')
+    expect(pending).toMatchObject([
+      { seq: 4, kind: 'tool_update', body: { callKey: 'a', summary: { status: 'succeeded' } } },
+      { seq: 5, ...message('m%232#2', '后一半') },
+    ])
+    await recover(s.deps)
+    expect(s.spool.pending('s1')).toMatchObject([
+      ...pending,
+      {
+        seq: 6,
+        kind: 'tool_call',
+        body: { ref: { itemId: 'item_b' }, summary: { status: 'failed' } },
+      },
+      { seq: 7, ...END },
+    ])
+  })
+  it('同号正文跨工具合并重放，按已记各段的长度和摘要核实整段前缀', async () => {
+    const s = await interrupted('delivered', [
+      started,
+      ...phrase('m', '一🌱三'),
+      activity('a'),
+      activity('b'),
+    ])
+    await s.add(enabled)
+    await s.add(message('m', '一'))
+    await s.add(calls('a'))
+    await s.add(message('m#2', '🌱'))
+    await s.add(calls('b'))
+    await recover(s.deps)
+    expect(s.spool.pending('s1').slice(5)).toMatchObject([
+      { kind: 'tool_update', body: { callKey: 'a' } },
+      { kind: 'tool_update', body: { callKey: 'b' } },
+      message('m#3', '三'),
+      END,
+    ])
+  })
+  it.each([
+    [
+      '同文候选',
+      [
+        started,
+        ...phrase('m', '一'),
+        activity('a'),
+        started,
+        ...phrase('m', '一二'),
+        activity('a'),
+      ],
+    ],
+    ['换序', [started, ...phrase('m', '一二'), activity('b'), activity('a')]],
+    ['原号仍分段', [started, ...phrase('m', '一二'), activity('a'), ...phrase('m#2', '三')]],
+  ] as [string, DriverEvent[]][])('同号正文跨工具合并重放，%s 不猜尾段', async (_, events) => {
+    const s = await interrupted('delivered', events)
+    await s.add(enabled)
+    await s.add(message('m', '一'))
+    await s.add(calls('a'))
+    await recover(s.deps)
+    expect(s.spool.pending('s1').slice(3)).toMatchObject([
+      { kind: 'tool_update', body: { callKey: 'a', summary: { status: 'unknown' } } },
+      gap,
+      END,
+    ])
+  })
+  it.each([
+    ['确实截断', 'a', 1024 * 1024 - 2, true, false],
+    ['刚好写满但未截断', 'a', 1024 * 1024 - 2, false, true],
+    // 每个控制符编码成 6 字节，剩余 2 字节不够容纳 3 字节的下一字。
+    ['控制符转义后截断', '\u0001', 174_762, true, false],
+    ['旧进度可能截断', '\u0001', 174_762, undefined, false],
+    ['旧进度可排除截断', '首段', 1, undefined, true],
+  ] as const)(
+    '同号正文跨工具合并重放，%s，按原截断标志决定是否补尾段',
+    async (_, char, length, truncated, addTail) => {
+      const text = char.repeat(length)
+      const s = await interrupted('delivered', [
+        started,
+        ...phrase('m', text + '尾'),
+        activity('a'),
+      ])
+      await s.add(enabled)
+      await s.add({ ...message('m', text), body: { text, ...(truncated && { truncated }) } })
+      await s.add(calls('a'))
+      await s.spool.applyAck({ type: 'records_ack', sessionId: 's1', ackedSeq: 3 }, [1, 2, 3])
+      const saved = await openSpool(s.spoolDir)
+      const spool = {
+        ...saved,
+        progress(...args: Parameters<typeof saved.progress>) {
+          const entries = saved.progress(...args)
+          if (truncated === undefined) {
+            for (const entry of entries) if (entry.kind === 'agent_message') delete entry.truncated
+          }
+          return entries
+        },
+      }
+      await recover({ ...s.deps, spool })
+      expect(spool.pending('s1')).toMatchObject([
+        { kind: 'tool_update', body: { callKey: 'a', summary: { status: 'succeeded' } } },
+        ...(addTail ? [message('m#2', '尾')] : []),
+        END,
+      ])
+      if (truncated !== undefined)
+        expect(saved.progress('s1', 't1')[1]).toMatchObject({ kind: 'agent_message', truncated })
+    },
+  )
+  it('前缀后重新分段，同号消息按已记长度继续，重启不重复', async () => {
+    const s = await interrupted('delivered', [
+      started,
+      ...phrase('m', 'onetwothree'),
+      activity('b'),
+    ])
+    await s.add(enabled)
+    await s.add(message('m', 'one'))
+    await s.add(message('m#2', 'two'))
+    let fail = true
+    const spool = {
+      ...s.spool,
+      append: async (...args: Parameters<typeof s.spool.append>) => {
+        if (fail && args[1].kind === 'turn_end') {
+          fail = false
+          throw refused('storage_error')
+        }
+        return s.spool.append(...args)
+      },
+    }
+    await recover({ ...s.deps, spool })
+    expect(s.runningTurns.all()).toHaveLength(1)
+    const first = s.spool.pending('s1')
+    expect(first.slice(3)).toMatchObject([message('m#3', 'three'), { kind: 'tool_call' }])
+    await recover(s.deps)
+    expect(s.spool.pending('s1')).toEqual([...first, expect.objectContaining(END)])
+    expect(s.runningTurns.all()).toEqual([])
+  })
+  it('已答清队后原命令仍可核实，未答卡只补一次失效，未出现的卡不虚构', async () => {
+    const s = await interrupted('delivered')
+    await s.commands.begin('answer')
+    const commands = await openCommandStore(s.commandsDir)
+    await s.add(enabled)
+    for (const approvalId of ['done', 'pending', 'missing']) {
+      await s.runningTurns.addApproval('s1', approvalId)
+      if (approvalId !== 'missing')
+        await s.add({
+          kind: 'approval_requested',
+          body: {
+            approvalId,
+            toolKind: 'read',
+            title: 'Read',
+            detail: {},
+            options: [{ optionId: 'yes', kind: 'allow_once', label: 'allow' }],
+          },
+        })
+    }
+    await s.add({
+      kind: 'approval_resolved',
+      eventId: 'answer',
+      body: { approvalId: 'done', outcome: 'answered', optionId: 'yes' },
+    })
+    await s.spool.applyAck({ type: 'records_ack', sessionId: 's1', ackedSeq: 4 }, [1, 2, 3, 4])
+    const spool = await openSpool(s.spoolDir)
+    await recover({ ...s.deps, spool, commands })
+    expect(commands.get('answer')).toEqual({ state: 'done', result: { ok: true } })
+    expect(spool.pending('s1')).toMatchObject([
+      { kind: 'approval_resolved', body: { approvalId: 'pending', outcome: 'expired' } },
+      gap,
+      END,
+    ])
+  })
+
+  describe('在线重试', () => {
+    it.each(['append', 'clear'] as const)(
+      '恢复写入 %s 失败只让原会话等候，恢复空间后先补结尾，再释放标记',
+      async (point) => {
+        const s = await interrupted('delivered')
+        await s.mark({
+          sessionId: 's2',
+          turnId: 't2',
+          nativeSessionId: 'n2',
+          tracking: { commandId: 'c2', executionId: 'e2', delivery: 'prepared' },
+        })
+        let full = true
+        const spool = {
+          ...s.spool,
+          append: async (...args: Parameters<typeof s.spool.append>) => {
+            if (full && point === 'append' && args[0] === 's1' && args[1].kind === 'turn_end')
+              throw refused('storage_error')
+            return s.spool.append(...args)
+          },
+        }
+        const runningTurns = {
+          ...s.runningTurns,
+          clear: async (...args: Parameters<typeof s.runningTurns.clear>) => {
+            if (full && point === 'clear' && args[0] === 's1') throw refused('storage_error')
+            return s.runningTurns.clear(...args)
+          },
+        }
+        const recovery = createRecovery({ ...s.deps, spool, runningTurns })
+        await recovery.start()
+        expect(s.written('s2')).toEqual([END])
+        expect(recovery.busy('s1')).toBe(true)
+        expect(recovery.busy('s2')).toBe(false)
+        s.clock.advance(5000)
+        await s.clock.untilArmed(5000)
+        expect(s.runningTurns.all().map((m) => m.turnId)).toEqual(['t1'])
+        full = false
+        s.clock.advance(5000)
+        await vi.waitFor(() => expect(recovery.busy('s1')).toBe(false))
+        expect(s.runningTurns.all()).toEqual([])
+        expect(s.written()).toEqual([enabled, gap, END])
+        await recovery.stop()
+        expect(s.clock.pending()).toBe(0)
+      },
+    )
+    it('没有写成的指令结果先保存，已写进队列的结尾不再追加', async () => {
+      const s = await interrupted('delivered')
+      let complete: (() => Promise<void>) | undefined
+      const recovery = createRecovery({
+        ...s.deps,
+        commands: {
+          ...s.commands,
+          async finish() {
+            throw refused('storage_error')
+          },
+        },
+        retryResult(id, result, settled) {
+          complete = async () => {
+            await s.commands.finish(id, result)
+            await settled?.()
+          }
+        },
+      })
+      await recovery.start()
+      expect(s.runningTurns.all()).toHaveLength(1)
+      expect(s.written()).toEqual([enabled, gap, END])
+      await complete!()
+      expect(s.runningTurns.all()).toEqual([])
+      expect(recovery.busy('s1')).toBe(false)
+      expect(s.written()).toEqual([enabled, gap, END])
+      await recovery.stop()
+    })
+    it.each(['attempting', 'delivered', 'enabled'] as const)(
+      '交付中断点 %s 等旧执行退出后再对账，不重新执行',
+      async (fault) => {
+        const s = await machine()
+        const prompt = vi.fn(() => {
+          if (fault === 'attempting') throw refused('adapter_exited')
+        })
+        const drivers = { codex: stub(async () => ({ ...empty(), prompt })) }
+        const deps = { ...s.deps, drivers }
+        const recovery = createRecovery(deps)
+        await recovery.start()
+        const runningTurns = {
+          ...s.runningTurns,
+          advance: async (...args: Parameters<typeof s.runningTurns.advance>) => {
+            if (fault === 'delivered' && args[2] === 'delivered') throw refused('storage_error')
+            await s.runningTurns.advance(...args)
+          },
+        }
+        const records = {
+          ...s.spool,
+          append: async (...args: Parameters<typeof s.spool.append>) => {
+            if (fault === 'enabled' && args[1].kind === 'tool_tracking')
+              throw refused('storage_error')
+            return s.spool.append(...args)
+          },
+        }
+        const manager = createSessionManager({
+          ...deps,
+          runningTurns,
+          recovery,
+          records,
+          live: { emit() {} },
+          info: { emit() {} },
+          idleMs: 60000,
+        })
+        const p = {
+          sessionId: 's1',
+          turnId: 't1',
+          text: 'go',
+          agent: 'codex' as const,
+          cwd: '/',
+          options: {},
+          nativeSessionId: 'n1',
+          lastSeq: 0,
+          trackTools: true,
+        }
+        await s.commands.begin('c1', 't1')
+        const task = manager.prompt(p, undefined, 'c1')
+        if (fault === 'attempting')
+          await expect(task).rejects.toMatchObject({ code: 'command_result_unknown' })
+        else await expect(task).resolves.toMatchObject({ nativeSessionId: 'n1' })
+        await expect(manager.prompt({ ...p, turnId: 't2' }, undefined, 'c2')).rejects.toMatchObject(
+          { code: 'storage_error' },
+        )
+        await s.clock.untilArmed(5000)
+        s.clock.advance(5000)
+        await s.clock.untilArmed(5000)
+        expect(s.runningTurns.all()).toHaveLength(1)
+        await s.commands.finish(
+          'c1',
+          fault === 'attempting'
+            ? { ok: false, error: { code: 'command_result_unknown', message: 'uncertain' } }
+            : { ok: true, result: { nativeSessionId: 'n1' } },
+        )
+        s.clock.advance(5000)
+        await vi.waitFor(() => expect(recovery.busy('s1')).toBe(false))
+        expect(s.runningTurns.all()).toEqual([])
+        expect(s.written()).toEqual(fault === 'attempting' ? [END] : [enabled, gap, END])
+        expect(prompt).toHaveBeenCalledOnce()
+        await manager.stop()
+        await recovery.stop()
+      },
+    )
+    it('删除会话取消等待重试，不能再生成旧消息', async () => {
+      const s = await interrupted('delivered')
+      const recovery = createRecovery({
+        ...s.deps,
+        spool: {
+          ...s.spool,
+          append: async () => {
+            throw refused('storage_error')
+          },
+        },
+      })
+      await recovery.start()
+      expect(recovery.busy('s1')).toBe(true)
+      await recovery.drop('s1')
+      expect(s.clock.pending()).toBe(0)
+      await s.runningTurns.clear('s1')
+      s.clock.advance(5000)
+      await recovery.stop()
+      expect(s.written()).toEqual([])
+    })
+  })
+
+  describe('阶段证据', () => {
+    const card = {
+      toolKind: 'switch_mode',
+      title: 'Plan',
+      detail: {},
+      options: [
+        { optionId: 'implement_plan', kind: 'allow_once', label: 'go' },
+        { optionId: 'revise_plan', kind: 'reject_once', label: 'no' },
+      ],
+    } as const
+    const approvalId = 'card'
+    it.each(['pair', 'first', 'firstConflict'] as const)('阶段丢失时同号重放 %s', async (mode) => {
+      const tr = new Translator()
+      tr.begin({ threadId: 'n1', scopeId: 'new', executionId: 'acp', replayed: true })
+      const replay = new Replay()
+      replay.userChunk({ content: { type: 'text', text: 'go' } })
+      const call = {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'item_a',
+        kind: 'execute',
+        name: 'exec_command',
+        status: 'completed',
+        rawInput: { command: 'true' },
+        rawOutput: { exit_code: 0 },
+      }
+      const updates = [
+        {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'm1',
+          content: { type: 'text', text: 'start' },
+        },
+        ...(mode === 'first' ? [] : [call]),
+        { ...call, status: 'failed', rawOutput: { exit_code: 7 } },
+      ]
+      for (const update of updates) for (const ev of tr.update(update)) replay.add(ev)
+      for (const ev of tr.boundary()) replay.add(ev)
+      const history = replay.finish()
+      expect(history.filter((e) => e.type === 'activity')).toMatchObject([
+        { ref: { state: mode === 'first' ? 'pending' : 'conflict', itemId: 'item_a' } },
+      ])
+      const s = await interrupted('delivered', history)
+      await s.add(enabled)
+      await s.add(message('m1', 'start'))
+      const original = body('a', mode === 'first' ? 'unknown' : 'succeeded')
+      await s.add({ kind: 'tool_call', body: original })
+      await s.add({
+        kind: 'tool_scope',
+        body: { threadId: 'n1', scopeId: 'scope', turnIds: ['turn_1'] },
+      })
+      await s.add({
+        kind: 'tool_update',
+        body: {
+          ...original,
+          ref: { ...original.ref!, bindingVersion: 2, state: 'confirmed', nativeTurnId: 'turn_1' },
+        },
+      })
+      await s.add({
+        kind: 'approval_requested',
+        body: { ...card, options: [...card.options], approvalId },
+      })
+      await s.add({
+        kind: 'approval_resolved',
+        eventId: 'cmd',
+        body: { approvalId, outcome: 'answered', optionId: 'implement_plan' },
+      })
+      if (mode === 'pair') {
+        const second = body('b', 'succeeded')
+        second.ref = { ...second.ref!, itemId: 'item_a', scopeId: 'second' }
+        await s.add({ kind: 'tool_call', body: second })
+        await s.add({
+          kind: 'tool_scope',
+          body: { threadId: 'n1', scopeId: 'second', turnIds: ['turn_2'] },
+        })
+        await s.add({
+          kind: 'tool_update',
+          body: {
+            ...second,
+            ref: { ...second.ref!, bindingVersion: 2, state: 'confirmed', nativeTurnId: 'turn_2' },
+          },
+        })
+      }
+      const before = s.written().length
+      await recover(s.deps)
+      expect(s.written().slice(before)).toEqual([gap, END])
+    })
+    it('范围已持久化，实际 ACP 不回传回合编号，不应因重放丢掉已证实范围', async () => {
+      const s = await interrupted('delivered', [started, activity('a')])
+      await s.add(enabled)
+      await s.add(calls('a', 'succeeded'))
+      await s.add({
+        kind: 'tool_scope',
+        body: { threadId: 'n1', scopeId: 'scope', turnIds: ['turn_1'] },
+      })
+      await recover(s.deps)
+      expect(s.written()[3]).toMatchObject({
+        kind: 'tool_update',
+        body: { callKey: 'a', ref: { state: 'confirmed', nativeTurnId: 'turn_1' } },
+      })
+    })
+
+    it.each(['turn_1', 'turn_2'] as const)(
+      '批准后只撤销有原生阶段证据的冲突 %s',
+      async (nativeTurnId) => {
+        const row = activity('a', 'failed')
+        row.ref = { ...row.ref, state: 'conflict', nativeTurnId }
+        const s = await interrupted('delivered', [started, row])
+        await s.add(enabled)
+        const first = body('a', 'succeeded')
+        await s.add({ kind: 'tool_call', body: first })
+        await s.add({
+          kind: 'tool_scope',
+          body: { threadId: 'n1', scopeId: 'scope', turnIds: ['turn_1'] },
+        })
+        await s.add({
+          kind: 'tool_update',
+          body: {
+            ...first,
+            ref: { ...first.ref!, bindingVersion: 2, state: 'confirmed', nativeTurnId: 'turn_1' },
+          },
+        })
+        await s.add({
+          kind: 'approval_requested',
+          body: { ...card, options: [...card.options], approvalId },
+        })
+        await s.add({
+          kind: 'approval_resolved',
+          eventId: 'cmd',
+          body: { approvalId, outcome: 'answered', optionId: 'implement_plan' },
+        })
+        const before = s.written().length
+        await recover(s.deps)
+        const changed = {
+          kind: 'tool_update',
+          body: {
+            callKey: 'a',
+            summary: { status: 'succeeded' },
+            ref: { state: 'conflict', nativeTurnId },
+          },
+        }
+        expect(s.written().slice(before)).toMatchObject(
+          nativeTurnId === 'turn_1' ? [changed, gap, END] : [gap, END],
+        )
+      },
+    )
+
+    it.each(['late', 'duplicate', 'conflict', 'prior', 'other', 'multiple', 'ambiguous'] as const)(
+      '范围缺少唯一正向证据时不能借用 %s',
+      async (variant) => {
+        const row = activity('a')
+        if (variant === 'conflict') row.ref.state = 'conflict'
+        const s = await interrupted('delivered', [started, row])
+        await s.add(enabled)
+        if (variant !== 'late') await s.add(calls('a', 'succeeded'))
+        const scope = {
+          kind: 'tool_scope' as const,
+          body: {
+            threadId: variant === 'other' ? 'n2' : 'n1',
+            scopeId: 'scope',
+            turnIds: variant === 'multiple' ? ['n', 'm'] : [variant === 'prior' ? 'before' : 'n'],
+          },
+        }
+        await s.add(scope)
+        if (variant === 'late') await s.add(calls('a', 'succeeded'))
+        if (variant === 'ambiguous')
+          await s.add({ ...scope, body: { ...scope.body, turnIds: ['m'] } })
+        if (variant === 'duplicate') {
+          const next = body('b', 'failed')
+          next.ref!.itemId = 'item_a'
+          await s.add({ kind: 'tool_call', body: next })
+        }
+        const before = s.written().length
+        await recover(s.deps)
+        expect(s.written().slice(before)[0]).toMatchObject({
+          kind: 'tool_update',
+          body: { callKey: 'a', ref: { state: 'unavailable' } },
+        })
+      },
+    )
+
+    it.each(['before', 'declined'] as const)('计划尚未答复或明确拒绝 %s', async (mode) => {
+      const s = await interrupted('delivered', [
+        started,
+        ...phrase('m', 'start'),
+        activity('a', 'failed'),
+      ])
+      await s.add(enabled)
+      await s.add(message('m', 'start'))
+      await s.add(calls('a', 'unknown'))
+      await s.add({
+        kind: 'approval_requested',
+        body: { ...card, options: [...card.options], approvalId },
+      })
+      if (mode === 'declined')
+        await s.add({
+          kind: 'approval_resolved',
+          eventId: 'cmd',
+          body: { approvalId, outcome: 'answered', optionId: 'revise_plan' },
+        })
+      const before = s.written().length
+      await recover(s.deps)
+      const tail = s.written().slice(before)
+      expect(tail[0]).toMatchObject({
+        kind: 'tool_update',
+        body: { summary: { status: mode === 'declined' ? 'failed' : 'unknown' } },
+      })
+      expect(tail.filter((r) => r.kind === 'approval_resolved')).toHaveLength(
+        mode === 'declined' ? 0 : 1,
+      )
+      expect(tail.at(-1)).toEqual(END)
+    })
+
+    it.each(['matched', 'missing', 'reversed'] as const)(
+      '批准后同号调用按原生阶段核对 %s',
+      async (mode) => {
+        const replay: DriverEvent[] = [started]
+        const s = await interrupted('delivered', replay)
+        const { history, steps } = structuredClone(planReuse.input)
+        const correction = structuredClone(lateReceipts[1])
+        const plan = steps.find((step) => 'request' in step)
+        if (!plan || !('request' in plan)) throw new Error('missing plan fixture')
+        await s.add(enabled)
+        for (const [index, turnName] of ['turn_1', 'turn_2'].entries()) {
+          const scopeId = 'scope_' + index
+          const native = history[turnName]![0]!
+          const original = body('k' + (index + 1), index ? 'succeeded' : 'unknown')
+          const ref = {
+            ...original.ref!,
+            itemId: native.id,
+            scopeId,
+            nativeTurnId: turnName,
+            bindingVersion: 2,
+            state: 'confirmed' as const,
+          }
+          const pendingRef = { ...original.ref!, itemId: native.id, scopeId }
+          await s.add({ kind: 'tool_call', body: { ...original, ref: pendingRef } })
+          await s.add({
+            kind: 'tool_scope',
+            body: { threadId: 'n1', scopeId, turnIds: [turnName] },
+          })
+          await s.add({ kind: 'tool_update', body: { ...original, ref } })
+          if (!index) {
+            const approvalId = plan.approvalId
+            await s.runningTurns.addApproval('s1', approvalId)
+            await s.add({
+              kind: 'approval_requested',
+              body: {
+                approvalId,
+                toolKind: 'switch_mode',
+                title: 'Plan',
+                detail: {},
+                options: [{ optionId: 'implement_plan', kind: 'allow_once', label: 'continue' }],
+              },
+            })
+            await s.add({
+              kind: 'approval_resolved',
+              eventId: 'cmd',
+              body: { approvalId, outcome: 'answered', optionId: 'implement_plan' },
+            })
+          }
+          const row = activity('shared', index ? 'succeeded' : correction.status)
+          row.ref =
+            mode === 'missing'
+              ? pendingRef
+              : {
+                  ...ref,
+                  nativeTurnId: mode === 'matched' ? turnName : index ? 'turn_1' : 'turn_2',
+                }
+          replay.push(row)
+        }
+        replay.push(...phrase('tail', 'done'))
+        const from = s.written().length
+        await recover(s.deps)
+        const expected =
+          mode === 'matched'
+            ? [
+                {
+                  kind: 'tool_update',
+                  body: {
+                    callKey: 'k1',
+                    summary: { status: 'failed' },
+                    ref: { nativeTurnId: 'turn_1' },
+                  },
+                },
+                message('tail', 'done'),
+                END,
+              ]
+            : [gap, END]
+        expect(s.spool.pending('s1').slice(from)).toMatchObject(expected)
+        expect(s.written().filter((e) => e.kind === 'approval_resolved')).toHaveLength(1)
+        expect(s.written().filter((e) => e.kind === 'tool_call')).toHaveLength(2)
+      },
+    )
+    it('范围已落盘、引用仍在等待时按原范围恢复绑定', async () => {
+      const events: DriverEvent[] = []
+      const s = await interrupted('delivered', events)
+      await s.add(enabled)
+      await s.add(calls('a'))
+      await s.add({
+        kind: 'tool_scope',
+        body: { threadId: 'n1', scopeId: 'scope', turnIds: ['native'] },
+      })
+      const row = activity('a', 'failed')
+      row.ref = { ...row.ref, state: 'confirmed', nativeTurnId: 'native', bindingVersion: 2 }
+      events.push(started, row, ...phrase('after', 'finished'))
+      await recover(s.deps)
+      expect(s.spool.pending('s1').slice(3)).toMatchObject([
+        {
+          kind: 'tool_update',
+          body: {
+            callKey: 'a',
+            summary: { status: 'failed' },
+            ref: { state: 'confirmed', nativeTurnId: 'native', bindingVersion: 2 },
+          },
+        },
+        message('after', 'finished'),
+        END,
+      ])
+    })
+    it('先交给驱动但派活标记未推进，按原指令成功结果补启用，确认清队后不退回未知', async () => {
+      const s = await interrupted('attempting')
+      await s.commands.finish('c1', { ok: true, result: { nativeSessionId: 'n1' } })
+      const spool = {
+        ...s.spool,
+        append: async (...args: Parameters<typeof s.spool.append>) => {
+          if (args[1].kind === 'tool_tracking' && args[1].body.mode === 'incomplete')
+            throw refused('storage_error')
+          return s.spool.append(...args)
+        },
+      }
+      await recover({ ...s.deps, spool })
+      expect(s.written()).toEqual([enabled])
+      await s.commands.ack('c1')
+      await recover({ ...s.deps, commands: await openCommandStore(s.commandsDir) })
+      expect(s.written()).toEqual([enabled, gap, END])
+    })
+    it('加载历史时进程退出，不能用已有半页证明末尾完整', async () => {
+      const s = await interrupted('delivered', [
+        started,
+        ...phrase('m', 'first'),
+        ...phrase('tail', 'second'),
+        { type: 'error', code: 'adapter_exited', message: 'closed' },
+      ])
+      await s.add(enabled)
+      await s.add(message('m', 'first'))
+      await recover(s.deps)
+      expect(s.written().slice(2)).toEqual([gap, END])
+    })
+    it('无审批和派活副作用，实际 ACP 重放按原顺序补一行工具和一条结论', async () => {
+      const f = await fake({
+        turns: [[say('old', 'earlier')], [say('m', 'first'), list, say('new', 'second')]],
+      })
+      const nativeSessionId = await talk(f, ['go', 'go'])
+      const s = await machine()
+      await s.mark({
+        nativeSessionId,
+        tracking: { commandId: 'c1', executionId: 'x', delivery: 'prepared' },
+      })
+      await s.runningTurns.advance('s1', 't1', 'attempting')
+      await s.runningTurns.advance('s1', 't1', 'delivered')
+      await s.spool.appendTracked('s1', { ...enabled, at, turnId: 't1', eventId: 'enabled' })
+      await s.spool.appendTracked('s1', {
+        ...message('m', 'first'),
+        at,
+        turnId: 't1',
+        eventId: 'm',
+      })
+      const deps = { ...s.deps, drivers: { codex: driverOf(f) } }
+      await recover(deps)
+      await recover(deps)
+      expect(s.spool.pending('s1').slice(2)).toMatchObject([
+        {
+          kind: 'tool_call',
+          body: {
+            summary: { status: 'succeeded' },
+            ref: { itemId: 'tool-0', threadId: nativeSessionId, state: 'unavailable' },
+          },
+        },
+        message('new', 'second'),
+        END,
+      ])
+      const methods = await methodsSeen(f)
+      expect(methods.filter((m) => m === 'session/prompt')).toHaveLength(2)
+      expect(methods.filter((m) => m === 'session/load')).toHaveLength(1)
+    }, 30_000)
+  })
+
+  it('指令保存在内存时已得到中心确认，本机结果写入和清理都未成功也能继续收尾', async () => {
+    const s = await interrupted('delivered')
+    let ack: (() => Promise<void>) | undefined
+    const recovery = createRecovery({
+      ...s.deps,
+      commands: {
+        ...s.commands,
+        async finish() {
+          throw refused('storage_error')
+        },
+      },
+      retryResult(_id, _result, settled) {
+        ack = settled
+      },
+    })
+    await recovery.start()
+    expect(s.runningTurns.all()).toHaveLength(1)
+    await ack!()
+    s.clock.advance(5000)
+    await vi.waitFor(() => expect(s.runningTurns.all()).toEqual([]))
+    await recovery.stop()
+    expect(s.written()).toEqual([enabled, gap, END])
+  })
+  it('交付后的恢复进度反复写满，不能把已持久化的审批答复退回未知', async () => {
+    const s = await interrupted('delivered')
+    await s.commands.begin('answer')
+    const commands = await openCommandStore(s.commandsDir)
+    await s.add(enabled)
+    await s.add({
+      kind: 'approval_resolved',
+      eventId: 'answer',
+      body: { approvalId: 'a', outcome: 'answered', optionId: 'yes' },
+    })
+    const spool = {
+      ...s.spool,
+      async retry() {
+        throw refused('storage_error')
+      },
+    }
+    await recover({ ...s.deps, commands, spool })
+    expect(commands.get('answer')).toEqual({ state: 'done', result: { ok: true } })
+    expect(s.runningTurns.all()).toHaveLength(1)
+    await recover({ ...s.deps, commands })
+    expect(s.written().slice(-2)).toEqual([gap, END])
+  })
+  it('原生回复到达但驱动交付写失败，中心先确认结果时只补一次收尾', async () => {
+    const s = await machine()
+    const prompt = vi.fn()
+    const drivers = { codex: stub(async () => ({ ...empty(), prompt })) }
+    const deps = { ...s.deps, drivers }
+    const recovery = createRecovery(deps)
+    await recovery.start()
+    const records = {
+      ...s.spool,
+      append: async () => {
+        throw refused('storage_error')
+      },
+    }
+    const manager = createSessionManager({
+      ...deps,
+      recovery,
+      records,
+      live: { emit() {} },
+      info: { emit() {} },
+      idleMs: 60000,
+    })
+    await s.commands.begin('c1', 't1')
+    let ack: (() => Promise<void>) | undefined
+    await manager.prompt(
+      {
+        sessionId: 's1',
+        turnId: 't1',
+        text: 'go',
+        agent: 'codex',
+        cwd: '/',
+        nativeSessionId: 'n1',
+        options: {},
+        lastSeq: 0,
+        trackTools: true,
+      },
+      (f) => {
+        ack = f
+        return true
+      },
+      'c1',
+    )
+    expect(ack).toBeDefined()
+    await s.clock.untilArmed(5000)
+    s.clock.advance(5000)
+    await vi.waitFor(() => expect(s.clock.armed(5000)).toBe(1))
+    expect(s.runningTurns.all()).toHaveLength(1)
+    await ack!()
+    await s.clock.untilArmed(5000)
+    s.clock.advance(5000)
+    await vi.waitFor(() => expect(s.runningTurns.all()).toEqual([]))
+    expect(prompt).toHaveBeenCalledOnce()
+    expect(s.written()).toEqual([enabled, gap, END])
+    await manager.stop()
+  })
+
+  it('重放发现可信冲突时保留已知结果，撤销既有引用，不补可疑尾部', async () => {
+    const original = body('a', 'succeeded')
+    const ref = {
+      ...original.ref!,
+      state: 'confirmed' as const,
+      nativeTurnId: 'native',
+      bindingVersion: 2,
+    }
+    const row = activity('a', 'succeeded')
+    row.ref = { ...ref, state: 'conflict', bindingVersion: 3 }
+    const s = await interrupted('delivered', [
+      started,
+      ...phrase('m', 'first'),
+      row,
+      ...phrase('tail', 'ignore'),
+    ])
+    await s.add(enabled)
+    await s.add(message('m', 'first'))
+    await s.add({ kind: 'tool_call', body: original })
+    await s.add({
+      kind: 'tool_scope',
+      body: { threadId: 'n1', scopeId: 'scope', turnIds: ['native'] },
+    })
+    await s.add({ kind: 'tool_update', body: { ...original, ref } })
+    await recover(s.deps)
+    expect(s.spool.pending('s1').slice(5)).toMatchObject([
+      {
+        kind: 'tool_update',
+        body: {
+          callKey: 'a',
+          summary: { status: 'succeeded' },
+          ref: { state: 'conflict', nativeTurnId: 'native', bindingVersion: 3 },
+        },
+      },
+      gap,
+      END,
+    ])
+  })
+
+  it('只有同文与可复用的工具号，既无消息也无原生回合证据', async () => {
+    const s = await interrupted('delivered', [
+      started,
+      activity('a', 'failed'),
+      ...phrase('tail', 'old'),
+    ])
+    await s.add(enabled)
+    await s.add(calls('a'))
+    await recover(s.deps)
+    expect(s.spool.pending('s1').slice(2)).toMatchObject([
+      { kind: 'tool_update', body: { callKey: 'a', summary: { status: 'unknown' } } },
+      gap,
+      END,
+    ])
+  })
+  it('消息确认了回合，仍不能给两个未确认阶段的同号操作按顺序分配结果', async () => {
+    const s = await interrupted('delivered', [
+      started,
+      ...phrase('m', 'first'),
+      activity('a', 'failed'),
+      activity('a'),
+    ])
+    await s.add(enabled)
+    await s.add(message('m', 'first'))
+    await s.add(calls('a'))
+    const another = body('b')
+    another.ref = { ...another.ref!, scopeId: 'second', itemId: 'item_a' }
+    await s.add({ kind: 'tool_call', body: another })
+    await recover(s.deps)
+    expect(s.spool.pending('s1').slice(4)).toMatchObject([
+      { kind: 'tool_update', body: { callKey: 'a', summary: { status: 'unknown' } } },
+      { kind: 'tool_update', body: { callKey: 'b', summary: { status: 'unknown' } } },
+      gap,
+      END,
+    ])
+  })
+
+  it('重号缺口已确认后中断，保留已知结果，后续调用和待审批只收尾一次', async () => {
+    const s = await interrupted('delivered', [started, activity('a'), activity('b')])
+    const failed = body('a', 'failed')
+    await s.add(enabled)
+    await s.add({ kind: 'tool_call', body: failed })
+    await s.add({
+      kind: 'tool_update',
+      body: { ...failed, ref: { ...failed.ref!, state: 'conflict', bindingVersion: 2 } },
+    })
+    await s.add({ kind: 'tool_tracking', body: { mode: 'incomplete' } })
+    await s.spool.applyAck({ type: 'records_ack', sessionId: 's1', ackedSeq: 4 }, [1, 2, 3, 4])
+    await s.add(calls('b'))
+    await s.runningTurns.addApproval('s1', 'card')
+    await s.add({
+      kind: 'approval_requested',
+      callKey: 'b',
+      body: {
+        approvalId: 'card',
+        toolKind: 'execute',
+        title: 'Run',
+        detail: {},
+        options: [{ optionId: 'yes', kind: 'allow_once', label: 'allow' }],
+      },
+    })
+
+    // 失效已落盘，结尾未写入，重启后仍要认出已确认清队的缺口。
+    const spool = await openSpool(s.spoolDir)
+    await recover({
+      ...s.deps,
+      spool: {
+        ...spool,
+        append: async (...args: Parameters<typeof spool.append>) => {
+          if (args[1].kind === 'turn_end') throw refused('storage_error')
+          return spool.append(...args)
+        },
+      },
+    })
+    expect(s.runningTurns.all()).toHaveLength(1)
+    const before = spool.pending('s1')
+    expect(before).toMatchObject([
+      { seq: 5, ...calls('b') },
+      { seq: 6, kind: 'approval_requested', callKey: 'b', body: { approvalId: 'card' } },
+      {
+        seq: 7,
+        kind: 'tool_update',
+        body: { callKey: 'b', summary: { status: 'unknown' }, ref: { state: 'unavailable' } },
+      },
+      { seq: 8, kind: 'approval_resolved', body: { approvalId: 'card', outcome: 'expired' } },
+    ])
+    const reopened = await openSpool(s.spoolDir)
+    await recover({ ...s.deps, spool: reopened })
+    expect(s.open).not.toHaveBeenCalled()
+    expect(reopened.pending('s1')).toEqual([...before, expect.objectContaining({ seq: 9, ...END })])
+    expect(s.runningTurns.all()).toEqual([])
+  })
+})

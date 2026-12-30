@@ -1,7 +1,12 @@
 // 机器的状态：什么系统，装了哪些 agent、能不能用。定时检测，有变化才报
 import { arch, hostname, platform } from 'node:os'
 import { isDeepStrictEqual } from 'node:util'
-import type { AgentKind, AgentStatus, MachineStatus } from '@nerveagents/protocol'
+import type {
+  AgentKind,
+  AgentStatus,
+  MachineStatus,
+  ToolReaderCapability,
+} from '@nerveagents/protocol'
 import type { Clock } from '../clock.js'
 import type { AgentDriver } from '../driver/types.js'
 import { compareVersions } from '../driver/version.js'
@@ -45,22 +50,48 @@ export function createStatusReporter(deps: {
   let stopped = false
   let cancelTimer = () => {}
 
-  /** 检测不成就当没有变 */
-  async function ask([kind, driver]: [string, AgentDriver]): Promise<AgentStatus[]> {
+  const probes = Object.values(drivers).some((d) => d.toolReaders)
+  let generation = 0
+  let active = false
+  const lifetime = new AbortController()
+  async function ask([kind, driver]: [string, AgentDriver]) {
     const before = latest?.agents.find((agent) => agent.kind === kind)
+    let current: AgentStatus
     try {
-      return [fillIn(await driver.detect(), before)]
+      current = await driver.detect()
     } catch (error) {
       log.warn('agent not detected', { agent: kind, code: codeOf(error) })
-      return before ? [before] : []
+      return { agents: before ? [before] : [], readers: [] }
     }
+    let readers: readonly ToolReaderCapability[] = []
+    if (driver.toolReaders && !isUnusable(current)) {
+      try {
+        readers = await driver.toolReaders(
+          current,
+          AbortSignal.any([lifetime.signal, AbortSignal.timeout(2000)]),
+        )
+      } catch {
+        /* 这个版本或这次连接尚未核实，不继承上次的入口。 */
+      }
+    }
+    return { agents: [fillIn(current, before)], readers }
   }
-
   async function detect(): Promise<void> {
-    const agents = (await Promise.all(Object.entries(drivers).map(ask))).flat()
+    active = true
+    const epoch = generation
+    const states = await Promise.all(Object.entries(drivers).map(ask))
     if (stopped) return
+    if (epoch !== generation) return detect()
+    active = false
+    const agents = states.flatMap((s) => s.agents)
+    const toolReaders = states.flatMap((s) => s.readers)
     const os = { platform: platform(), arch: arch(), hostname: hostname() }
-    const found: MachineStatus = { type: 'machine_status', os, agents }
+    const found: MachineStatus = {
+      type: 'machine_status',
+      os,
+      agents,
+      ...(toolReaders.length && { toolReaders }),
+    }
     if (!isDeepStrictEqual(found, latest)) {
       latest = found
       uplink.send(found)
@@ -77,10 +108,18 @@ export function createStatusReporter(deps: {
 
   return {
     online() {
+      if (stopped) return
+      if (probes) {
+        if (latest) latest = { type: 'machine_status', os: latest.os, agents: latest.agents }
+        generation++
+        cancelTimer()
+        if (!active) running = detect()
+      }
       if (latest) uplink.send(latest)
     },
     async stop() {
       stopped = true
+      lifetime.abort()
       cancelTimer()
       await running
     },

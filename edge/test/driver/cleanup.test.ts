@@ -76,7 +76,7 @@ describe('an adapter that exits during a turn', { timeout: 30_000 }, () => {
     // 收到 error 的这一刻就看，不等
     expect(groupMembers(group)).toEqual([])
     expect(await alive(await orphanPid(f))).toBe(false)
-    expect(events.map((e) => e.type).slice(-2)).toEqual(['approval_withdrawn', 'error'])
+    expect(events.map((e) => e.type).slice(-3)).toEqual(['approval_withdrawn', 'activity', 'error'])
     expect(await ended()).toBe(true)
   })
 
@@ -154,7 +154,11 @@ describe('an adapter that exits during a turn', { timeout: 30_000 }, () => {
     // 进程号整个没了，说明退出已经被收到
     await vi.waitFor(() => expect(existsSync(`/proc/${pid}`)).toBe(false), slow)
     await session.close()
-    expect((await until('error')).map((e) => e.type)).toEqual(['approval_withdrawn', 'error'])
+    expect((await until('error')).map((e) => e.type)).toEqual([
+      'approval_withdrawn',
+      'activity',
+      'error',
+    ])
     expect(await ended()).toBe(true)
     expect(groupMembers(pid)).toEqual([])
   })
@@ -208,7 +212,13 @@ describe('closing', { timeout: 30_000 }, () => {
       session.prompt('go')
       const seen: string[] = []
       while (seen.at(-1) !== 'turn_end') seen.push((await events.next()).value!.type)
-      expect(seen).toEqual(['activity', 'approval_requested', 'approval_withdrawn', 'turn_end'])
+      expect(seen).toEqual([
+        'activity',
+        'approval_requested',
+        'approval_withdrawn',
+        'activity',
+        'turn_end',
+      ])
     } finally {
       await session.close()
     }
@@ -480,7 +490,9 @@ describe('commands outside the group of the adapter', { timeout: 40_000 }, () =>
     await session.close()
     expect(await areAlive(pids)).toEqual([false, false])
     // 是我们关的，不算出错
-    expect(await until('activity')).toEqual([expect.objectContaining({ status: 'failed' })])
+    expect(await until('activity')).toEqual([
+      expect.objectContaining({ summary: expect.objectContaining({ status: 'unknown' }) }),
+    ])
     expect(await ended()).toBe(true)
   })
 
@@ -518,6 +530,9 @@ describe('commands outside the group of the adapter', { timeout: 40_000 }, () =>
         await until('error')
       }
       await session.close()
+      if (how === 'the session is closed') {
+        expect(await until('activity')).toMatchObject([{ summary: { status: 'unknown' } }])
+      }
       expect(await ended()).toBe(true)
       expect(logs).toEqual([
         { message: 'cannot search for commands left running', fields: { agent: 'codex' } },

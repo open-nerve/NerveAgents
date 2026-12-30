@@ -84,6 +84,7 @@ func (r *round) check() {
 	journal := r.edge.Journal()
 	r.checkTurns()
 	r.checkRecords(journal)
+	r.checkHistory(journal)
 	r.checkCommands(journal)
 	r.checkOperations(journal)
 	r.checkAsked(journal)
@@ -150,6 +151,10 @@ func (r *round) checkRecords(journal testutil.SimJournal) {
 			_ = json.Unmarshal(rec.Body, &body)
 			skipped := false
 			switch rec.Kind {
+			case "tool_tracking", "tool_update", "approval_link":
+				continue // These leave a receipt but no independent timeline row.
+			case "tool_call":
+				rec.Body = json.RawMessage("{}") // Summary and reference live in tool_call.
 			case "agent_message": // the agent repeats some after a restart
 				skipped = messages[*rec.NativeID]
 				messages[*rec.NativeID] = true
@@ -464,7 +469,8 @@ func (r *round) checkDeleted() {
 		if r.server.has(`SELECT true FROM session WHERE id = $1`, id) {
 			r.t.Errorf("%s is deleted, but it is still there", r.short(id))
 		}
-		for _, table := range []string{"turn", "record", "approval", "command", "idempotency_key", "session_tombstone"} {
+		for _, table := range []string{"turn", "record", "approval", "command", "idempotency_key", "session_tombstone",
+			"record_receipt", "tool_segment", "tool_call", "tool_scope", "tool_scope_turn"} {
 			if n := r.server.number(`SELECT count(*) FROM `+table+` WHERE session_id = $1`, id); n > 0 {
 				r.t.Errorf("%s is deleted, but there are %d rows in %s", r.short(id), n, table)
 			}

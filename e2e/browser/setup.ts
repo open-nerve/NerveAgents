@@ -54,7 +54,14 @@ function container(label: string, options: { password: string } | { workers: num
       '--health-interval',
       '1s',
       ...(postgres
-        ? ['--tmpfs', '/var/lib/postgresql', '--env', 'POSTGRES_PASSWORD', 'postgres:18']
+        ? [
+            ...(process.env['NA_TEST_UPGRADE'] === '1'
+              ? ['--mount', 'type=volume,dst=/var/lib/postgresql']
+              : ['--tmpfs', '/var/lib/postgresql']),
+            '--env',
+            'POSTGRES_PASSWORD',
+            'postgres:18',
+          ]
         : ['--tmpfs', '/data', 'redis:8', 'redis-server', '--databases', String(options.workers)]),
     ],
     postgres ? { ...process.env, POSTGRES_PASSWORD: options.password } : process.env,
@@ -124,7 +131,7 @@ export default async function setup({ workers }: FullConfig) {
   }
 }
 
-function readSettings(): Shared {
+export function readSettings(): Shared {
   const file = process.env[configFile]
   if (!file) throw new Error('missing browser test database setup')
   try {
@@ -145,6 +152,11 @@ export function databases(slot: number) {
   url.password = password
   run('docker', ['exec', db, 'createdb', '-U', 'postgres', name])
   return {
+    // 备份仅在内存里按标记检查，不落文件，失败时不传递原文或参数。
+    hasInDump(markers: string[]) {
+      const dump = run('docker', ['exec', db, 'pg_dump', '-U', 'postgres', '--data-only', name])
+      return markers.map((m) => dump.includes(m))
+    },
     env: { NA_DATABASE_URL: url.href, NA_REDIS_URL: `redis://${host}:${redis}/${slot}` },
     async close() {
       run('docker', ['exec', db, 'dropdb', '-U', 'postgres', '--force', name])

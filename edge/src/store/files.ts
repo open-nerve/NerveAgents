@@ -1,6 +1,8 @@
 // 本机存储的几个文件共用的部分
+import { randomUUID } from 'node:crypto'
 import {
-  link,
+  constants,
+  copyFile,
   mkdir,
   chmod,
   open,
@@ -85,19 +87,23 @@ async function withHandle(
 /** 新建、改名、删除之后要同步目录，断电后才算数 */
 export const syncDir = (dir: string) => withHandle(dir, 'r', (handle) => handle.sync())
 
+/** 恢复时即使读到了完整尾行，也可能是上次进程还没同步的缓存。 */
+export const syncFile = (path: string) => withHandle(path, 'r+', (handle) => handle.datasync())
+
 /** 磁盘快满时一次只写得进一部分，再写才报错 */
 async function writeAll(handle: FileHandle, data: Buffer, position: number): Promise<void> {
   for (let done = 0; done < data.length;) {
     const { bytesWritten } = await handle.write(data, done, data.length - done, position + done)
+    if (!bytesWritten) throw new Error('write stalled')
     done += bytesWritten
   }
 }
 
 /** 整个写一个文件：要么是原来的内容，要么是新的 */
-export async function writeWhole(path: string, data: string): Promise<void> {
-  const temporary = `${path}.tmp`
+export async function writeWhole(path: string, data: string, exclusive = false): Promise<void> {
+  const temporary = exclusive ? path + '.' + randomUUID() : `${path}.tmp`
   try {
-    await withHandle(temporary, 'w', async (handle) => {
+    await withHandle(temporary, exclusive ? 'wx' : 'w', async (handle) => {
       await writeAll(handle, Buffer.from(data), 0)
       await handle.datasync()
     })
@@ -145,12 +151,13 @@ export async function removeFile(path: string): Promise<void> {
 
 /** 这个文件是不是已经另起名字留过了（上次没能替换掉原件） */
 async function keptAlready(path: string): Promise<boolean> {
-  const { dev, ino } = await stat(path)
+  const { size } = await stat(path)
   const prefix = `${basename(path)}.damaged-`
   for (const name of await readdir(dirname(path))) {
     if (!name.startsWith(prefix)) continue
-    const kept = await stat(join(dirname(path), name))
-    if (kept.dev === dev && kept.ino === ino) return true
+    const kept = join(dirname(path), name)
+    if ((await stat(kept)).size === size && (await readFile(path)).equals(await readFile(kept)))
+      return true
   }
   return false
 }
@@ -161,7 +168,11 @@ export async function keepAside(path: string): Promise<void> {
   const name = `${path}.damaged-${Date.now()}`
   for (let n = 0; ; n++) {
     try {
-      await link(path, n === 0 ? name : `${name}-${n}`)
+      // 中途退出后活动目录也必须通过单链接检查，不能把原件硬链接为备份。
+      const backup = n === 0 ? name : `${name}-${n}`
+      await copyFile(path, backup, constants.COPYFILE_EXCL)
+      await chmod(backup, 0o600)
+      await withHandle(backup, 'r', (handle) => handle.sync())
       break
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
@@ -171,7 +182,10 @@ export async function keepAside(path: string): Promise<void> {
 }
 
 /** 建好目录，清掉上次没写完的临时文件，返回里面各个文件的编号。别的文件不碰 */
-export async function openDir(dir: string, extension: 'json' | 'jsonl'): Promise<string[]> {
+export async function openDir(
+  dir: string,
+  extension: 'json' | 'jsonl' | 'txn' | 'progress',
+): Promise<string[]> {
   const path = resolve(dir)
   const created = await mkdir(path, { recursive: true, mode: 0o700 })
   await chmod(path, 0o700)
@@ -202,7 +216,7 @@ export function parseJson(text: string): unknown {
 export async function openJsonDir<T>(
   dir: string,
   parse: (id: string, value: unknown) => T | undefined,
-  original: 'remove' | 'keep' = 'remove',
+  original: 'remove' | 'keep' | 'block' = 'remove',
 ): Promise<{ entries: Map<string, T>; damaged: string[] }> {
   const entries = new Map<string, T>()
   const damaged: string[] = []
@@ -213,7 +227,9 @@ export async function openJsonDir<T>(
       entries.set(id, entry)
       continue
     }
-    await keepAside(path)
+    // 阻塞该会话的坏标记必须原地留存，多次重启也不能把它当成空闲。
+    // 不能再建硬链接，否则整机的活动目录校验无法通过。
+    if (original !== 'block') await keepAside(path)
     if (original === 'remove') await removeFile(path)
     damaged.push(id)
   }

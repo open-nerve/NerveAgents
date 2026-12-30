@@ -26,6 +26,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/machines"
 	"github.com/open-nerve/nerveagents/server/internal/projects"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/push"
 	"github.com/open-nerve/nerveagents/server/internal/sessions"
 	"github.com/open-nerve/nerveagents/server/internal/stopping"
 	"github.com/open-nerve/nerveagents/server/internal/store"
@@ -71,6 +72,7 @@ type App struct {
 	handler http.Handler
 	auth    *auth.Service
 
+	details *sessions.Details
 	gateway *edgegw.Gateway
 	pages   *webws.Hub
 	live    *live.Relay
@@ -105,7 +107,7 @@ func start(ctx context.Context, d Deps, l limits) (*App, error) {
 			defer done()
 			return a.auth.SessionValid(ctx, webSessionID)
 		},
-		Session: func(ctx context.Context, sessionID string, answer func(protocol.Session, string)) error {
+		Session: func(ctx context.Context, sessionID string, answer func(push.Subscription)) error {
 			ctx, done := stopping.With(ctx, a.stopped)
 			defer done()
 			return conversations.Subscribe(ctx, sessionID, answer)
@@ -123,8 +125,9 @@ func start(ctx context.Context, d Deps, l limits) (*App, error) {
 		a.pages.DisconnectAll()
 	})
 	a.auth = auth.New(st, d.Config.PublicURL, d.Version, d.Now)
-	a.auth.OnRevoked(a.pages.CloseWebSessions)
+
 	workers := machines.New(st, a.gateway.Online, d.Now)
+	workers.UseReaders(a.gateway)
 	enrolment := enroll.New(st, d.Config.PublicURL, d.Now, workers)
 	cmds := commands.New(st, a.gateway, d.Now, commands.Options{})
 	workers.OnRemoved(func(machineID string) {
@@ -132,6 +135,9 @@ func start(ctx context.Context, d Deps, l limits) (*App, error) {
 		cmds.MachineRemoved(machineID)
 	})
 	conversations = sessions.New(st, cmds, d.Now, sessions.Options{})
+	a.details = conversations.EnableDetails(a.gateway, a.auth.SessionValid)
+	a.auth.OnRevoked(a.details.Revoke)
+	a.auth.OnRevoked(a.pages.CloseWebSessions)
 	directories := projects.New(st, cmds, conversations, d.Now)
 	repeated := idempotency.New(st, d.Now)
 
@@ -239,6 +245,21 @@ func limitReads(limit time.Duration) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// The options of a project come from its machine, which may take longer.
 			waits := strings.HasSuffix(chi.RouteContext(r.Context()).RoutePattern(), "/projects/{id}/options")
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/detail") {
+				// One budget including login, the request body and both final checks.
+				ctx, cancel := context.WithTimeout(r.Context(), sessions.DetailReadTimeout)
+				defer cancel()
+				deadline, _ := ctx.Deadline()
+				controller := http.NewResponseController(w)
+				_ = controller.SetReadDeadline(deadline)
+				// Bound a slow receiver too, allowing a timeout response to be sent.
+				_ = controller.SetWriteDeadline(deadline.Add(time.Second))
+				defer func() {
+					_ = controller.SetReadDeadline(time.Time{})
+					_ = controller.SetWriteDeadline(time.Time{})
+				}()
+				r = r.WithContext(ctx)
+			}
 			if r.Method == http.MethodGet && !waits {
 				ctx, cancel := context.WithTimeout(r.Context(), limit)
 				defer cancel()

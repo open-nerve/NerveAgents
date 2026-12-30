@@ -249,3 +249,16 @@ export async function enableLinger(): Promise<boolean> {
     return false
   }
 }
+
+// 仅停机核查才可人工确认切换。手动升级只接受从未注册用户服务的安装，不能绕过托管流程。
+export async function checkStopped(home: string, manual = false) {
+  if (!(await info(join(home, '.service-location'))) && !(await info(unitPath()))) return
+  if (manual || !(await ownedUnit(home)))
+    throw new InstallationError(
+      'A user service is registered or its location cannot be verified. Check the service and use the managed upgrade command.',
+    )
+  await verifyUnit()
+  const state = await runSystemctl('show', '--property=ActiveState', '--value', UNIT)
+  if (state !== 'inactive' && state !== 'failed')
+    throw new InstallationError('Stop the user service before confirming the selected release.')
+}
