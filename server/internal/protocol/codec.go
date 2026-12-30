@@ -9,7 +9,7 @@ import (
 
 // Version is the version of the protocol, the content of
 // protocol/PROTOCOL_VERSION. The two ends only work together on the same one.
-const Version = 3
+const Version = 4
 
 const maxFrameBytes = 4 << 20
 

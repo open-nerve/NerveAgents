@@ -615,6 +615,36 @@
         },
         "hint": {
           "$ref": "#/$defs/ToolHint"
+        },
+        "preview": {
+          "description": "运行时提取的单行标题，省略号计入 320 个字符。写入前另做敏感信息检查",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 320,
+          "pattern": "^[^\u0000-\u001F\u007F-\u009F\u00AD\u061C\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF\uFFFD]+$"
+        }
+      },
+      "dependentSchemas": {
+        "preview": {
+          "properties": {
+            "action": {
+              "enum": ["run_command", "run_test", "git_status", "search", "external"]
+            },
+            "hint": { "not": { "enum": ["web_search"] } }
+          },
+          "if": {
+            "properties": {
+              "action": { "enum": ["external"] }
+            }
+          },
+          "then": {
+            "properties": {
+              "preview": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}: [A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+              }
+            }
+          }
         }
       },
       "not": {

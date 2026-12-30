@@ -1,0 +1,14 @@
+{
+  "expect": {
+    "keyword": "not",
+    "path": "/hint"
+  },
+  "value": {
+    "action": "search",
+    "status": "running",
+    "runtime": "unknown",
+    "history": "unknown",
+    "preview": "web query",
+    "hint": "web_search"
+  }
+}

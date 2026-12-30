@@ -166,7 +166,8 @@ async function goStructs({ schemaDir, files, definitions }, out) {
 // Go 只能把自己模块里的文件编进程序
 async function schemaCopies({ schemaDir, files }, out) {
   await mkdir(join(out, SCHEMA_COPY_DIR), { recursive: true })
-  for (const file of files) await cp(join(schemaDir, file), join(out, SCHEMA_COPY_DIR, file))
+  for (const file of [...files, 'tool-preview-block.json'])
+    await cp(join(schemaDir, file), join(out, SCHEMA_COPY_DIR, file))
 }
 
 /** 目录下的全部文件，相对 `base` 的路径，顺序固定；目录不存在就是没有文件 */

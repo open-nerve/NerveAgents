@@ -1,0 +1,13 @@
+{
+  "expect": {
+    "keyword": "pattern",
+    "path": "/preview"
+  },
+  "value": {
+    "action": "external",
+    "status": "running",
+    "runtime": "unknown",
+    "history": "unknown",
+    "preview": "invoke {\"arg\":1}"
+  }
+}

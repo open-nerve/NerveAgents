@@ -36,11 +36,11 @@ function read(note: object) {
 }
 
 it.each([
-  'git status | tee INPUT_MARK',
+  'git status | tee fixture',
   'git status; git diff',
   'git log && git status',
   'git status\ncat INPUT_MARK',
-  'git status > OUTPUT_MARK',
+  'git status > fixture',
   'git status $(pwd)',
   'git status `pwd`',
   'git status # --short',
@@ -73,12 +73,14 @@ it.each([
   'git __proto__',
   ['git', 'log', {}],
   ['go', 'test', '\n'],
-  ['git log', 'INPUT_MARK'],
+  ['git log', 'fixture'],
   ['sh', '-c', 'pnpm test && true'],
   ['sh', '-c', 'git status', 'git log'],
   ['sh', '-c', ['git', 'status']],
 ])('不猜测复合命令、脚本及有歧义输入 %#', (command) => {
-  expect(read(start({ command }))).toStrictEqual({
+  const { preview, ...classification } = read(start({ command }))
+  if (preview) expect(Array.from(preview).length).toBeLessThanOrEqual(320)
+  expect(classification).toStrictEqual({
     action: 'run_command',
     status: 'running',
     history: 'unknown',
@@ -109,15 +111,15 @@ it('搜索、目录、文件等均不依据标题、搜索词、位置片段和�
 })
 
 it.each([
-  ['git log -5 --oneline -- INPUT_MARK', 'run_command', 'git_log'],
-  [['git', 'diff', '--', 'INPUT_MARK'], 'run_command', 'git_diff'],
+  ['git log -5 --oneline -- sample', 'run_command', 'git_log'],
+  [['git', 'diff', '--', 'sample'], 'run_command', 'git_diff'],
   ["bash -lc 'git show HEAD'", 'run_command', 'git_show'],
   ['git branch --all', 'run_command', 'git_branch'],
-  ['git add -- INPUT_MARK', 'run_command', 'git_add'],
-  ['git commit -m "提交 INPUT_MARK"', 'run_command', 'git_commit'],
+  ['git add -- sample', 'run_command', 'git_add'],
+  ['git commit -m "提交 sample"', 'run_command', 'git_commit'],
   ['git fetch --all', 'run_command', 'git_fetch'],
-  ['git checkout INPUT_MARK', 'run_command', 'git_checkout'],
-  ['git switch INPUT_MARK', 'run_command', 'git_switch'],
+  ['git checkout sample', 'run_command', 'git_checkout'],
+  ['git switch sample', 'run_command', 'git_switch'],
   ['git ls-files', 'run_command', 'git_ls_files'],
   ['git rev-parse HEAD', 'run_command', 'git_rev_parse'],
   ["/bin/bash -lc 'git status --short --branch'", 'git_status', 'git_status_short'],
@@ -125,7 +127,7 @@ it.each([
   ['git status -s', 'git_status', 'git_status_short'],
   [['/bin/sh', '-c', 'go test -race ./...'], 'run_test', 'go_test'],
   ['pnpm --filter @example/web run test', 'run_test', 'pnpm_test'],
-  ['npm test -- INPUT_MARK', 'run_test', 'npm_test'],
+  ['npm test -- sample', 'run_test', 'npm_test'],
   ['cargo test', 'run_test', 'cargo_test'],
   ['pytest -q', 'run_test', 'pytest'],
   ['python3 -m pytest', 'run_test', 'pytest'],
@@ -141,22 +143,28 @@ it.each([
   ['go fmt ./...', 'run_command', 'go_fmt'],
   ['ls -la', 'run_command', 'ls_files'],
   ['rg --files -g "*.ts"', 'run_command', 'rg_files'],
-  ['rg -n "QUERY_MARK" web/src', 'search', 'rg_search'],
-  ['grep -r QUERY_MARK src', 'search', 'grep_search'],
+  ['rg -n "sample" web/src', 'search', 'rg_search'],
+  ['grep -r sample src', 'search', 'grep_search'],
   ['vitest run', 'run_test', 'vitest_run'],
   ['pnpm vitest run', 'run_test', 'vitest_run'],
   ['npx vitest run', 'run_test', 'vitest_run'],
   [
-    'pnpm --filter @example/web exec vitest run tests/a.ts -t "输入 INPUT_MARK"',
+    'pnpm --filter @example/web exec vitest run tests/a.ts -t "输入 sample"',
     'run_test',
     'vitest_run',
   ],
-] as const)('只保留固定的命令分类 %#', (command, action, hint) => {
+] as const)('固定命令分类和单行预览独立保存 %#', (command, action, hint) => {
   const row = activity(new Translator().update(start({ command, cwd: '/DIR_MARK' })))
   expect(row.ref.itemType).toBe('commandExecution')
   expect(row.summary).toStrictEqual({
     action,
     hint,
+    preview:
+      typeof command === 'string'
+        ? command
+        : command[0] === '/bin/sh'
+          ? "/bin/sh -c 'go test -race ./...'"
+          : command.join(' '),
     status: 'running',
     runtime: 'unknown',
     history: 'unknown',
@@ -201,7 +209,7 @@ it('搜索和查看图片仅使用明确的结构信息，不改变原生定位�
     expect(row.ref).not.toHaveProperty('itemType')
     expect(row.summary).toMatchObject({ action: 'search', hint: 'web_search' })
   }
-  expect(read(start({ command: 'rg QUERY_MARK' }, 'search'))).toMatchObject({
+  expect(read(start({ command: 'rg sample' }, 'search'))).toMatchObject({
     action: 'search',
     hint: 'rg_search',
   })
@@ -234,7 +242,7 @@ it('仅首报生成提示，更新、审批、迟到结果不补写或替换，�
   const plain = new Translator()
   plain.begin(scope)
   plain.approval({ toolCall: start({ command: 'git status --short' }) })
-  const old = activity(plain.update(start({ command: 'INPUT_MARK' })))
+  const old = activity(plain.update(start({ command: 'sample' })))
   expect(old.summary).not.toHaveProperty('hint')
   plain.boundary()
   const late = activity(plain.late({ ...end, kind: 'execute', rawInput: { command: 'git log' } }))

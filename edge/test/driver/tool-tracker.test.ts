@@ -460,17 +460,33 @@ describe('动作和结果只用结构化证据', () => {
       'view_image',
     ],
     [start({ kind: 'read', title: 'Read file !' }), 'run_command'],
-    [start({ rawInput: { command: ['git', 'status'] } }), 'git_status'],
-    [start({ rawInput: { command: ['pnpm', 'test'] } }), 'run_test', 'pnpm_test'],
-    [start({ rawInput: { command: 'git status | tee x' } }), 'run_command'],
-    [start({ rawInput: { command: ['sh', '-c', 'pnpm test && true'] } }), 'run_command'],
-    [start({ rawInput: { command: 'cat a' }, locations: [{ path: 'a' }] }), 'run_command'],
+    [start({ rawInput: { command: ['git', 'status'] } }), 'git_status', undefined, 'git status'],
+    [start({ rawInput: { command: ['pnpm', 'test'] } }), 'run_test', 'pnpm_test', 'pnpm test'],
+    [
+      start({ rawInput: { command: 'git status | tee x' } }),
+      'run_command',
+      undefined,
+      'git status | tee x',
+    ],
+    [
+      start({ rawInput: { command: ['sh', '-c', 'pnpm test && true'] } }),
+      'run_command',
+      undefined,
+      "sh -c 'pnpm test && true'",
+    ],
+    [
+      start({ rawInput: { command: 'cat a' }, locations: [{ path: 'a' }] }),
+      'run_command',
+      undefined,
+      'cat a',
+    ],
     [start({ kind: 'future' }), 'other'],
-  ] as const)('动作 %s', (note, action, hint?: string) => {
+  ] as const)('动作 %s', (note, action, hint?: string, preview?: string) => {
     const row = current(new Translator().update(note))
     expect(row.summary).toStrictEqual({
       action,
       ...(hint && { hint }),
+      ...(preview && { preview }),
       status: 'running',
       history: 'unknown',
       runtime: 'unknown',
@@ -492,8 +508,8 @@ describe('动作和结果只用结构化证据', () => {
         start({
           _meta: { is_mcp_tool_call: true },
           rawInput: {
-            server: 'SERVER_MARK',
-            tool: 'TOOL_MARK',
+            server: 'sample',
+            tool: 'lookup',
             arguments: {},
             command: 'INPUT_MARK',
           },
@@ -504,7 +520,7 @@ describe('动作和结果只用结构化证据', () => {
         update({ status: succeeded ? 'completed' : 'failed', rawOutput: output }),
       )
       expect(current(before)).toMatchObject({
-        summary: { action: 'external' },
+        summary: { action: 'external', preview: 'sample: lookup' },
         ref: { itemType: 'mcpToolCall' },
       })
       expect(current(after).summary.status).toBe(succeeded ? 'succeeded' : 'failed')
@@ -629,10 +645,10 @@ describe('动作和结果只用结构化证据', () => {
     expect(current(other.update(exit(7))).summary.status).toBe('failed')
   })
 
-  it('标题、输入输出、未知字段和非法原生标识不得穿过驱动，审批独立可见', () => {
+  it('标题、首行以外的命令、输出、未知字段和非法原生标识不得穿过驱动，审批独立可见', () => {
     const t = new Translator()
     const notes = [
-      start({ rawInput: { command: 'INPUT_MARK' }, unknown: 'FIELD_MARK' }),
+      start({ rawInput: { command: 'sample\nINPUT_MARK' }, unknown: 'FIELD_MARK' }),
       update({
         title: 'SECOND_MARK',
         rawOutput: 'OUTPUT_MARK',
@@ -640,9 +656,10 @@ describe('动作和结果只用结构化证据', () => {
       }),
     ]
     const events = notes.flatMap((n) => t.update(n))
+    expect(current(events).summary.preview).toBe('sample…')
     expect(t.approval({ toolCall: { toolCallId: 'call' } }).shown).toMatchObject({
       title: 'SECOND_MARK',
-      detail: { command: 'INPUT_MARK' },
+      detail: { command: 'sample\nINPUT_MARK' },
     })
     for (const bad of ['call\0_MARK', '/path_MARK', 'x'.repeat(150) + '_MARK']) {
       const row = current(t.update(start({}, bad)))

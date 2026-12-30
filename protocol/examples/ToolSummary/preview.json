@@ -1,0 +1,7 @@
+{
+  "action": "run_command",
+  "preview": "/bin/bash -lc 'ls -a; head -100 README* | head -120'",
+  "status": "running",
+  "runtime": "input",
+  "history": "input_output"
+}

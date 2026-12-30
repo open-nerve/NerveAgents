@@ -10,7 +10,7 @@ import { I18nextProvider } from 'react-i18next'
 import { expect, it, vi } from 'vitest'
 import { createI18n } from '../i18n/index.js'
 import { SegmentHeading, ToolLine } from './ToolSegment.js'
-import { toolHeading } from './toolHeading.js'
+import type { Pane } from '../session/useToolDetail.js'
 
 const at = '2026-12-01T12:00:00.000Z'
 const base = { turnId: 't', at, recordId: '10', revision: '8' }
@@ -307,7 +307,7 @@ it('只读待办可以在收起段外定位，核对完成前按钮不可用，�
   expect(screen.queryByRole('button', { name: /允许一次/ })).toBeNull()
 })
 
-it('十种动作都有图标和可读名称，固定提示优先，历史记录没有提示时仍然可以辨认', async () => {
+it('十种动作都有图标和可读名称，没有首行时使用固定提示或通用动作', async () => {
   const i18n = await createI18n('zh')
   const sample = tool('succeeded')
   const tree = (summary: ToolRow['body']['summary']) => (
@@ -367,84 +367,119 @@ it('十种动作都有图标和可读名称，固定提示优先，历史记录�
   expect(path.querySelector('strong')).toHaveTextContent('组件.ts')
 })
 
-it('展开时只取当前命令的首行，裁剪保留完整字符，错误、输出和省略的前文不能冒充命令', async () => {
-  const { t } = await createI18n('zh')
-  const summary = {
-    action: 'run_command',
-    status: 'succeeded',
-    history: 'unknown',
-    runtime: 'unknown',
-  } as const
-  const detail: ToolDetail = {
-    source: 'history',
-    capturedAt: at,
-    truncated: false,
-    nativeCoverage: 'complete',
-    blocks: [{ kind: 'command', state: 'present', text: 'task build\u200bweb\nnext' }],
-  }
-  expect(toolHeading(t, summary, detail)).toEqual({
-    primary: 'task',
-    secondary: 'build⟦U+200B⟧web…',
-    mono: true,
-  })
-  expect(toolHeading(t, { ...summary, hint: 'git_log' }, detail).primary).toBe('git log')
-  const first = 'x'.repeat(319)
-  const tail = { kind: 'command', state: 'present', text: first + '📌' } as const
-  expect(toolHeading(t, summary, { ...detail, blocks: [tail] }).primary).toBe(first + '…')
-  for (const block of [
-    { kind: 'output', state: 'present', text: 'output' },
-    { kind: 'error', state: 'present', text: 'error' },
-    { kind: 'command', state: 'omitted' },
+const detail: ToolDetail = {
+  source: 'history',
+  capturedAt: at,
+  nativeCoverage: 'complete',
+  truncated: false,
+  blocks: [
+    { kind: 'command', state: 'present', text: 'detail-only command' },
+    { kind: 'output', state: 'present', text: 'detail-only output' },
+  ],
+}
+
+it('首行优先于固定提示，保留空格、参数和截断标记，英文、悬停及读屏都能辨认', async () => {
+  const i18n = await createI18n('en')
+  const sample = tool('succeeded')
+  const tree = (summary: ToolRow['body']['summary']) => (
+    <I18nextProvider i18n={i18n}>
+      <ToolLine row={{ ...sample, body: { ...sample.body, summary } }} online jump={vi.fn()} />
+    </I18nextProvider>
+  )
+  const { rerender } = render(tree(sample.body.summary))
+  for (const [action, preview, primary, hint] of [
+    ['run_command', 'git log -5 --oneline -- src/组件.ts', 'git log', 'git_log'],
+    ['run_command', "printf '%s' 'word  two'", 'printf'],
+    ['run_test', 'go test -race ./...', 'go test', 'go_test'],
+    ['git_status', 'git status --short --branch', 'git status', 'git_status_short'],
+    ['search', 'rg -n "name" src', 'rg', 'rg_search'],
+    ['search', 'Search symbol', 'Search'],
+    ['external', 'codex_apps: github.fetch_file', 'github.fetch_file', 'github_fetch_file'],
+    ['external', 'tools: lookup', 'lookup'],
+    ['run_command', 'ls ', 'ls '],
+    ['run_command', 'x'.repeat(318) + '📌…', 'x'.repeat(318) + '📌…'],
   ] as const) {
-    expect(toolHeading(t, summary, { ...detail, blocks: [block, tail] })).toEqual(
-      toolHeading(t, summary),
+    rerender(
+      tree({
+        action,
+        preview,
+        status: 'succeeded',
+        history: 'unknown',
+        runtime: 'unknown',
+        ...(hint && { hint }),
+      }),
     )
+    const button = screen.getByRole('button')
+    expect(button.textContent).toBe(preview)
+    expect(button.querySelector('strong')?.textContent).toBe(primary)
+    expect(button.querySelector('time')).toBeNull()
+    expect(button.title).toContain(preview)
+    expect(button.title).toContain('Succeeded')
+    expect(button.getAttribute('aria-label')).toBe(button.title)
   }
+  rerender(
+    tree({
+      action: 'run_command',
+      preview: 'printf <img>\u202e\u200b',
+      status: 'failed',
+      history: 'unknown',
+      runtime: 'unknown',
+    }),
+  )
+  const button = screen.getByRole('button')
+  expect(button).toHaveTextContent('printf <img>⟦U+202E⟧⟦U+200B⟧')
+  expect(button).toHaveAccessibleName(/printf <img>⟦U\+202E⟧⟦U\+200B⟧.*Failed/)
+  expect(button.querySelector('img')).toBeNull()
 })
 
-it('外部工具仅从可解析的输入取名称，收起即清除，参数不进入行头和悬停提示', async () => {
+it('展开、刷新、读取失败和收起都不从详情提取或替换工具行首行', async () => {
   const i18n = await createI18n('zh')
   const sample = tool('succeeded')
-  sample.body.summary = {
-    action: 'external',
-    status: 'succeeded',
-    history: 'unknown',
-    runtime: 'unknown',
-  }
-  const tree = (text?: string) => (
+  const args = {
+    kind: 'arguments',
+    state: 'present',
+    text: '{"server":"demo","tool":"detail-only","arguments":{}}',
+  } as const
+  const tree = (summary: ToolRow['body']['summary'], pane?: Pane) => (
     <I18nextProvider i18n={i18n}>
       <ToolLine
-        row={sample}
+        row={{ ...sample, body: { ...sample.body, summary } }}
         online
         jump={vi.fn()}
-        pane={
-          text
-            ? {
-                detail: {
-                  source: 'history',
-                  capturedAt: at,
-                  truncated: false,
-                  nativeCoverage: 'complete',
-                  blocks: [{ kind: 'arguments', state: 'present', text }],
-                },
-              }
-            : undefined
-        }
+        pane={pane}
       />
     </I18nextProvider>
   )
-  const { rerender } = render(tree())
+  const { rerender } = render(tree(sample.body.summary))
   const button = screen.getByRole('button')
-  expect(button).toHaveTextContent('调用外部工具')
-  rerender(
-    tree(JSON.stringify({ server: 'demo', tool: 'lookup', arguments: { query: 'fixture-query' } })),
-  )
-  expect(button).toHaveTextContent(/lookup.*demo/)
-  expect(button).not.toHaveTextContent('fixture-query')
-  expect(button.title).not.toMatch(/demo|lookup|fixture-query/)
-  for (const text of ['{"tool":"lookup"', '{"tool":"lookup"}', undefined]) {
-    rerender(tree(text))
-    expect(button).toHaveTextContent('调用外部工具')
-    expect(button).not.toHaveTextContent('lookup')
+  for (const [action, preview, block] of [
+    ['run_command', "sh -c 'ls -a; head README* | head -120'", detail.blocks[0]!],
+    ['run_command', undefined, detail.blocks[0]!],
+    ['external', 'tools.lookup', args],
+    ['external', undefined, args],
+  ] as const) {
+    const summary: ToolRow['body']['summary'] = {
+      action,
+      status: 'succeeded',
+      history: 'input_output',
+      runtime: 'unknown',
+      ...(preview && { preview }),
+    }
+    rerender(tree(summary))
+    const title = button.textContent
+    if (preview) expect(title).toBe(preview)
+    else expect(button.querySelector('time')).toHaveAttribute('datetime', at)
+    for (const pane of [
+      { loading: true },
+      { detail: { ...detail, blocks: [block, detail.blocks[1]!] } },
+      { loading: true },
+      { reason: 'unavailable' },
+      undefined,
+    ] satisfies (Pane | undefined)[]) {
+      rerender(tree(summary, pane))
+      expect(button.textContent).toBe(title)
+      expect(button.title).not.toContain('detail-only')
+      expect(button.getAttribute('aria-label')).not.toContain('detail-only')
+    }
   }
 })

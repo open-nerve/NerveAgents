@@ -142,7 +142,7 @@ async function approve(
   await expect(other.locator('button.na-tool-main')).toHaveAccessibleName(/运行中|进行中/)
   await expect(other.locator('.activity')).not.toContainText(tool)
   const hello = link.passed('edge', 'hello')[0]
-  expect(hello?.protocolVersion).toBe(3)
+  expect(hello?.protocolVersion).toBe(4)
   expect(hello?.edgeVersion).toBe('0.1.1')
   await release(agent, 'ask')
   const allow = other.getByRole('button', { name: /允许一次/ })

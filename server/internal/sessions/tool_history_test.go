@@ -189,6 +189,59 @@ func TestToolHistory_HeaderHint(t *testing.T) {
 	check(nil, "succeeded")
 }
 
+func TestToolHistory_HeaderPreview(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := s.tracking()
+	const command = "/bin/bash -lc 'ls -a; head -100 README* | head -120'"
+	header := func(r protocol.DurableRecord, line string, hint *protocol.ToolHint) protocol.DurableRecord {
+		t.Helper()
+		var call protocol.ToolCallBody
+		require.NoError(t, json.Unmarshal(r.Body, &call))
+		call.Summary.Preview, call.Summary.Hint = &line, hint
+		r.Body = json.RawMessage(encoded(call))
+		return r
+	}
+	first := header(bound(2, id, "A", "phase", "private-thread", "", 1, "running"), command, nil)
+	hint := ptr(protocol.ToolHint("git_log"))
+	second := header(tool(3, id, "B", "running"), "git log --oneline", hint)
+	blocked := header(tool(4, id, "C", "running"), "git log --password-stdin", hint)
+	old := tool(5, id, "D", "running")
+	s.report(first, second, blocked, old)
+	assert.JSONEq(t, `{"action":"run_command","preview":"/bin/bash -lc 'ls -a; head -100 README* | head -120'"}`, s.Text("SELECT body::text FROM record WHERE seq=2"))
+	assert.JSONEq(t, `{"action":"run_command","preview":"git log --oneline","hint":"git_log"}`, s.Text("SELECT body::text FROM record WHERE seq=3"))
+	assert.JSONEq(t, `{"action":"run_command","hint":"git_log"}`, s.Text("SELECT body::text FROM record WHERE seq=4"))
+	assert.JSONEq(t, `{}`, s.Text("SELECT body::text FROM record WHERE seq=5"))
+
+	path := "/segments/" + s.Text("SELECT segment_id::text FROM tool_segment") + "/records"
+	epoch := s.history().Epoch
+	check := func(status protocol.ToolStatus) {
+		t.Helper()
+		page := historyGet[protocol.SegmentPage](s, epoch, path, "")
+		require.Len(t, page.Records, 4)
+		assert.NotContains(t, encoded(page), "private-thread")
+		assert.NotContains(t, encoded(page), "--password-stdin")
+		for i, want := range []*string{ptr(command), ptr("git log --oneline"), nil, nil} {
+			var call protocol.ToolOverview
+			require.NoError(t, json.Unmarshal(page.Records[i].Body, &call))
+			assert.Equal(t, status, call.Summary.Status)
+			assert.Equal(t, want, call.Summary.Preview)
+		}
+	}
+	check("running")
+	// A lost acknowledgement must not reapply the call. An altered copy
+	// of an already received event must still fail identity verification.
+	s.report(first, second, blocked, old)
+	_, err := s.records(s.machine.id, s.session, header(old, "ls -a", nil))
+	require.ErrorIs(t, err, sessions.ErrRecordConflict)
+	// Later reports can change status but never rewrite the first header
+	// or backfill a preview for an older call.
+	s.report(update(6, id, "A", "succeeded"), header(update(7, id, "B", "succeeded"), "git log -5", hint),
+		update(8, id, "C", "succeeded"), header(update(9, id, "D", "succeeded"), "ls -a", nil))
+	check("succeeded")
+	assert.Equal(t, 4, s.Number("SELECT count(*) FROM tool_call"))
+	assert.Zero(t, s.Number("SELECT count(*) FROM record WHERE body::text LIKE '%--password-stdin%' OR body::text LIKE '%git log -5%'"))
+}
+
 func TestToolHistory_SegmentsAndApprovals(t *testing.T) {
 	s := newSite(t, sessions.Options{})
 	id := s.tracking()

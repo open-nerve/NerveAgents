@@ -10,6 +10,8 @@ import { patient } from '../helpers/api.js'
 import { checkPrivacy, diskClean } from '../helpers/tool-privacy.js'
 import { scene, work, type Stack } from '../helpers/stack.js'
 
+// 首行允许进入概览，后续行只能从原生历史读取。两处使用不同标记，分别核对。
+const input = (which: string) => 'printf ' + which + '\nfixture-input-' + which
 const command = (which: string, id = which): Step => ({
   do: 'tool',
   id,
@@ -18,7 +20,7 @@ const command = (which: string, id = which): Step => ({
   wire: {
     toolCallId: 'item',
     status: 'completed',
-    rawInput: { command: 'fixture-input-' + which },
+    rawInput: { command: input(which) },
     rawOutput: { exit_code: 0, aggregatedOutput: 'fixture-output-' + which },
   },
 })
@@ -67,7 +69,7 @@ async function checkHistory(s: Stack, id: string, epoch: string, row: ToolRow, n
   expect(answer.detail?.source).toBe('history')
   const fields = answer.detail?.blocks
   expect(
-    fields?.some((b) => b.kind === 'command' && b.text === 'fixture-input-' + name),
+    fields?.some((b) => b.kind === 'command' && b.text === input(name)),
     'command origin',
   ).toBe(true)
   expect(
@@ -92,6 +94,7 @@ for (const mode of ['before', 'execute', 'revise', 'hidden'] as const)
       const card = await s.api.recorded(id, 'approval', turnId)
       const { calls: initial } = await group(s, id, turnId)
       expect(initial.length).toBe(1)
+      expect(initial[0]?.body.summary.preview).toBe('printf first…')
       if (mode !== 'before') {
         const answer = await s.api.answer(
           id,
@@ -134,6 +137,9 @@ for (const mode of ['before', 'execute', 'revise', 'hidden'] as const)
       expect(calls[0]?.recordId).toBe(initial[0]?.recordId)
       expect(calls[0]?.body.callKey).toBe(initial[0]?.body.callKey)
       expect(calls.length).toBe(n)
+      expect(calls.map((r) => r.body.summary.preview)).toEqual(
+        execute ? ['printf first…', 'printf second…'] : ['printf first…'],
+      )
       expect(new Set(calls.map((r) => r.body.callKey)).size).toBe(n)
       expect(cards.map((r) => r.body.approvalId)).toEqual([card.body.approvalId])
       expect(cards[0]?.call).toBeUndefined()
@@ -175,6 +181,7 @@ scene(
       return snapshot
     }, patient)
     const row = first.calls[0]!
+    expect(row.body.summary.preview).toBe('printf first…')
     await checkHistory(s, id, first.epoch, row, 'first')
     await s.open('block')
     const pending = detail(s, id, first.epoch, row)
@@ -199,6 +206,8 @@ scene(
     expect(calls[0]?.body.callKey).toBe(row.body.callKey)
     expect(calls[1]?.body.callKey).not.toBe(row.body.callKey)
     expect(calls.map((r) => r.body.availability)).toEqual(['ambiguous', 'ambiguous'])
+    expect(calls.map((r) => r.body.summary.preview)).toEqual(['printf first…', 'printf second…'])
+    expect((s.written() + s.link.trace() + s.report()).includes('printf first')).toBe(false)
     for (const call of calls) {
       const refused = await detail(s, id, epoch, call)
       expect(refused.reason).toBe('ambiguous')
@@ -216,7 +225,7 @@ const running = (id: string): Step => ({
   id,
   kind: 'execute',
   titles: ['fixture-title'],
-  wire: { rawInput: { command: 'fixture-input' } },
+  wire: { rawInput: { command: 'fixture-input --password-stdin' } },
 })
 const exit = (id: string, code: number): Step => ({
   do: 'tool',
@@ -279,6 +288,11 @@ for (const finish of ['cancel', 'kill', 'late'] as const)
           'failed',
           'running',
         ])
+        expect(before.calls.map((r) => r.body.summary.preview)).toEqual([
+          undefined,
+          'fixture: call',
+          undefined,
+        ])
         return before
       }, patient)
       if (finish === 'kill') {
@@ -297,7 +311,7 @@ for (const finish of ['cancel', 'kill', 'late'] as const)
         await s.open('go')
       }
       await s.api.ended(id, turnId)
-      const here = (r: ToolRow) => [r.recordId, r.segmentId, r.body.callKey]
+      const here = (r: ToolRow) => [r.recordId, r.segmentId, r.body.callKey, r.body.summary.preview]
       const after = await group(s, id, turnId)
       expect(after.calls.map(here)).toEqual(original.calls.map(here))
       expect(after.calls.map((r) => r.body.summary.status)).toEqual([
@@ -339,6 +353,8 @@ for (const finish of ['cancel', 'kill', 'late'] as const)
       expect(current.stats).toEqual(stable.stats)
       await s.open('continue')
       expect((await s.api.ended(id, next.turnId)).reason).toBe('completed')
+      await drained(s, id)
+      await checkPrivacy(s, 'failure')
     },
   )
 

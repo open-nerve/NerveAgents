@@ -167,35 +167,33 @@ export function ToolLine({
           : actions[summary.action]
   const action = t(`timeline.tools.action.${summary.action}`)
   const outcome = t(`timeline.tools.status.${status}`)
-  const brief = toolHeading(t, summary)
-  const { primary, secondary, directory, mono } = pane?.detail
-    ? toolHeading(t, summary, pane.detail)
-    : brief
+  const { primary, secondary, prefix, mono } = toolHeading(t, summary)
   const when =
-    brief.directory === undefined &&
-    !brief.secondary &&
-    !brief.mono &&
+    prefix === undefined &&
+    !secondary &&
+    !mono &&
     !summary.hint &&
     Number.isFinite(Date.parse(row.at))
       ? clock.format(new Date(row.at))
       : undefined
   const target =
-    brief.directory !== undefined
-      ? brief.directory + brief.primary
-      : [brief.primary === action ? undefined : brief.primary, brief.secondary]
+    prefix !== undefined
+      ? prefix + primary
+      : [!summary.preview && primary === action ? undefined : primary, secondary]
           .filter(Boolean)
           .join(' ')
-  const label = [
-    action,
-    target,
-    when,
-    status === 'stale' && t(`timeline.tools.status.${summary.status}`),
-    outcome,
-  ]
-    .filter(Boolean)
-    .join(' · ')
+  const label = (showTarget: boolean) =>
+    [
+      action,
+      showTarget && target,
+      when,
+      status === 'stale' && t(`timeline.tools.status.${summary.status}`),
+      outcome,
+    ]
+      .filter(Boolean)
+      .join(' · ')
   const tip = pane ? t('detail.collapse') : reason ? t(`detail.reason.${reason}`) : t('detail.open')
-  const name = label + ' · ' + tip
+  const name = label(true) + ' · ' + tip
   return (
     <div
       className="na-tool"
@@ -224,17 +222,27 @@ export function ToolLine({
         </span>
         <Action size={17} strokeWidth={1.8} aria-hidden className="na-tool-kind" />
         <bdi
-          className={'na-tool-title' + (mono ? ' mono' : '') + (directory ? ' path' : '')}
+          className={'na-tool-title' + (mono ? ' mono' : '') + (prefix ? ' split' : '')}
           dir="ltr"
         >
-          {directory && <span className="na-tool-directory">{directory}</span>}
+          {prefix && (
+            <span className={summary.path ? 'na-tool-directory' : undefined}>{prefix}</span>
+          )}
           <strong>{primary}</strong>
-          {secondary && <span className="na-tool-sub">{secondary}</span>}
-          {when && !mono && <time dateTime={row.at}>{when}</time>}
+          {secondary && ' ' + secondary}
+          {when && <time dateTime={row.at}>{when}</time>}
         </bdi>
         {State && <span className={'na-tool-outcome ' + status}>{outcome}</span>}
       </button>
-      {pane && <ToolDetail id={id} label={label} pane={pane} refresh={refresh} />}
+      {/* 正文已展示输入时避免重复整条命令。不可读时在窄屏也能看完整概览。 */}
+      {pane && (
+        <ToolDetail
+          id={id}
+          label={label(!summary.preview || !!pane.reason)}
+          pane={pane}
+          refresh={refresh}
+        />
+      )}
       {(children || approvals.length > 0) && (
         <div className="na-tool-links">
           {children}

@@ -1,6 +1,6 @@
 // 由 make gen 生成，不要手改。
 
-export const PROTOCOL_VERSION = 3
+export const PROTOCOL_VERSION = 4
 
 export const ERROR_CODES: readonly ErrorCode[] = [
   'machine_offline',
@@ -487,6 +487,10 @@ export interface ToolSummary {
     | 'playwright_click'
     | 'playwright_screenshot'
     | 'view_image'
+  /**
+   * 运行时提取的单行标题，省略号计入 320 个字符。写入前另做敏感信息检查
+   */
+  preview?: string
 }
 export interface ToolRef {
   driver: 'codex'

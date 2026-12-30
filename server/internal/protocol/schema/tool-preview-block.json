@@ -1,0 +1,7 @@
+[
+  "[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\u034F\u2065\uFFFD]",
+  "password|passphrase|passwd|passcode|secret|token|api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|client[-_ ]?key|signing[-_ ]?key|session[-_ ]?key|credential|authorization|bearer|cookie|proxy[-_ ]?auth|auth[-_ ]?key|x[-_ ]?auth|(^|[^a-z0-9])(auth|pwd|pass|key|pin|pat|jwt)[ ]*[:=]|--(auth|pass|key|pin|pat|jwt)([ =]|$)|密码|密钥|口令|令牌|凭证",
+  "://|[a-z0-9._%+-]@[a-z0-9]|/(home|users|root)/|(^|[ /])(\\.env|\\.netrc|\\.npmrc|\\.ssh|\\.aws|\\.codex|\\.docker|id_rsa|id_ed25519)([^a-z0-9]|$)",
+  "(^|[ /;|&()])(printenv|env|sshpass|base64|curl|wget|mysql|mariadb|mongo|mongosh|openssl|sudo|redis-cli|psql|docker +login|podman +login)([^a-z0-9_-]|$)|--(user|header|data|proxy-user|cert|form)([ =-]|$)",
+  "sk-[a-z0-9_-]{12}|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|a(kia|sia)[a-z0-9]{16}|eyj[a-z0-9_-]{6,}\\.[a-z0-9_-]+\\.|[a-z0-9_+=-]{64}"
+]

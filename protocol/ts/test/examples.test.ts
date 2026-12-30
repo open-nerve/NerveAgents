@@ -439,6 +439,10 @@ describe('definitions', () => {
       return value
     })
     const timestamp = definition('Timestamp')['pattern']
+    type Preview = { properties: { preview: { pattern: string } } }
+    const summary = definition('ToolSummary') as Preview & {
+      dependentSchemas: { preview: { then: Preview } }
+    }
     expect(new Set(patterns)).toEqual(
       new Set([
         timestamp,
@@ -448,6 +452,8 @@ describe('definitions', () => {
         definition('PositiveLong')['pattern'],
         definition('ToolIdentifier')['pattern'],
         definition('ToolPath')['pattern'],
+        summary.properties.preview.pattern,
+        summary.dependentSchemas.preview.then.properties.preview.pattern,
         (definition('ToolPath')['not'] as { pattern: string }).pattern,
       ]),
     )

@@ -27,7 +27,7 @@ export async function checkPrivacy(s: Stack, profile: 'approved' | 'command' | '
   // 确保这次实际写入原生历史的内容能被检测到。只有原审批允许在中心保留审批标记。
   const markers =
     profile === 'failure'
-      ? ['fixture-title', 'fixture-input', 'fixture-error']
+      ? ['fixture-title', 'fixture-input --password-stdin', 'fixture-error']
       : ['fixture-title', 'fixture-input-first', 'fixture-output-first']
   const files = join(s.agent.dir, 'state', 'sessions')
   const native = (
@@ -38,10 +38,12 @@ export async function checkPrivacy(s: Stack, profile: 'approved' | 'command' | '
   const approvals = profile === 'approved' ? 1 : 0
   if (approvals) markers.push(approval)
   const report = join(s.agent.dir, 'reports')
-  const sample = markers.join(' ')
+  const preview = profile === 'failure' ? 'fixture: call' : 'printf first…'
+  const sample = [...markers, preview].join(' ')
   const failure = await explain(new Error(sample), 'check', s, [sample], report)
   const saved = await readFile(join(report, 'check.log'), 'utf8')
   expect(saved.startsWith('check\n')).toBe(true)
+  expect((saved + failure.stack).includes(preview), 'preview in failure report').toBe(false)
   expect(visible(saved + failure.stack), 'fixture in failure report').toBe(false)
   expect(visible(s.written() + s.link.trace() + s.report()), 'fixture in log').toBe(false)
   const detail = [

@@ -13,10 +13,15 @@ const input = 'fixture-history-input'
 const output = 'fixture-history-output'
 const error = 'fixture-history-error'
 
+const firstLine = "/bin/bash -lc 'ls -a; head -100 README* | head -120'"
+const gitLine = 'git log --oneline -- src/example.ts'
+const sensitive = input + ' --password-stdin'
+
 const labels = [title, input, output, error]
 const has = (data: string) => labels.some((m) => data.includes(m))
 
 function scenario(cwd: string) {
+  const commands = [firstLine, gitLine, sensitive, 'pwd\n' + input]
   const steps: Step[] = [{ do: 'message', id: 'begin', parts: ['开始本轮'] }]
   for (let i = 0; i < count; i++) {
     steps.push({
@@ -24,7 +29,7 @@ function scenario(cwd: string) {
       id: 'probe' + i,
       kind: 'execute',
       titles: [title],
-      command: { cwd, command: i === 1 ? 'git log --oneline -- ' + input : input },
+      command: { cwd, command: commands[i] ?? sensitive },
       status: 'completed',
     })
     if (i % 32 === 31) steps.push({ do: 'gate', file: 'batch' + i })
@@ -106,8 +111,12 @@ test('S31、S32 超长单段按页展开，巨型详情只到点击页，备份�
       await expect(show).toBeEnabled({ timeout: 3000 })
       await expect(show).toHaveAttribute('aria-expanded', 'false')
       expect(has(await rows.first().innerText())).toBe(false)
-      // 只读概览时已能辨认动作，未请求详情，命令中的参数不出现在网页和中心。
-      await expect(rows.nth(1).locator('.na-tool-main')).toContainText('git log')
+      // 未点开就能看到真实参数。命中敏感模式的调用，整行退回通用名称。
+      await expect(show).toContainText(firstLine, { timeout: 3000 })
+      await expect(rows.nth(1).locator('.na-tool-main')).toContainText(gitLine)
+      await expect(rows.nth(2).locator('.na-tool-main')).toContainText('执行命令')
+      await expect(rows.nth(3).locator('.na-tool-main')).toContainText('pwd…')
+      expect(reads()).toHaveLength(0)
       expect(has(await rows.nth(1).innerText())).toBe(false)
       const memberBytes = (await size()) - firstBytes
       const clicked = performance.now()
@@ -115,6 +124,7 @@ test('S31、S32 超长单段按页展开，巨型详情只到点击页，备份�
       const detail = rows.first().locator('.na-detail')
       await expect(show).toHaveAttribute('aria-expanded', 'true')
       await expect(detail.locator('.na-detail-fields')).toBeVisible({ timeout: 13000 })
+      await expect(show).toContainText(firstLine)
       expect((await detail.textContent())?.includes(output)).toBe(true)
       expect((await detail.textContent())?.includes('省略')).toBe(true)
       const cold = Math.round(performance.now() - clicked)
@@ -122,6 +132,7 @@ test('S31、S32 超长单段按页展开，巨型详情只到点击页，备份�
       expect(has(await page.locator('body').innerText())).toBe(false)
       await other.keyboard.press('Escape')
       await expect(show).toBeFocused()
+      await expect(show).toContainText(firstLine)
       await expect(detail).toHaveCount(0)
       const packets = () => link.passed('edge', 'tool_detail_result')
       const detailBytes = packets()[0]!.bytes
@@ -154,6 +165,7 @@ test('S31、S32 超长单段按页展开，巨型详情只到点击页，备份�
       }
       expect(has(JSON.stringify(link.passed('edge', 'tool_detail_result')))).toBe(false)
       expect(has(link.trace())).toBe(false)
+      expect(center.hasInDump([firstLine, gitLine])).toEqual([true, true])
       expect(center.hasInDump([...labels, ask])).toEqual([false, false, false, false, true])
       const bytes = await size()
       const metrics = {
@@ -189,7 +201,7 @@ test('F07 两个读取占满时仍能审批，关闭和换线清理，不在重�
         id: 'probe' + i,
         kind: 'execute',
         titles: [title],
-        command: { cwd, command: input },
+        command: { cwd, command: i === 1 ? firstLine : sensitive },
         status: 'completed',
       })),
       [underLoad]: [
@@ -243,6 +255,12 @@ test('F07 两个读取占满时仍能审批，关闭和换线清理，不在重�
       link.cut()
       const machine = second.locator('.chat-head .status-badge')
       await expect(machine).toHaveText('离线')
+      // 重新加载后没有上一页的内存，只能从 Center 得到首行。
+      await first.reload()
+      await first.locator('.na-segment-toggle').first().click()
+      await expect(show(first, 1)).toContainText(firstLine)
+      await expect(show(second, 1)).toContainText(firstLine)
+      expect(reads()).toHaveLength(2)
       await expect(detail(second)).toHaveCount(0)
       await show(second, 1).click()
       await expect(detail(second)).toContainText('机器离线')
@@ -297,7 +315,7 @@ test('F06 超过一页的审批段在缺正文时可回答，迟到的旧页不�
           id: 'verify',
           kind: 'execute',
           titles: [approval],
-          command: { cwd, command: input },
+          command: { cwd, command: sensitive },
         },
         { do: 'permission', toolId: 'verify', title: approval },
         { do: 'tool', id: 'verify', kind: 'execute', titles: [], status: 'completed' },
@@ -474,6 +492,7 @@ test('S01、S02 关掉唯一网页后同名调用倒序结束，断线补传后�
         const row = rows.nth(i + 1)
         const button = row.locator('button.na-tool-main')
         await expect(button).toHaveAccessibleName(/执行命令.*成功/)
+        await expect(button).toContainText('printf ' + name)
         await button.press('Enter')
         await expect(row.locator('.na-detail pre').first()).toHaveText('printf ' + name)
         await expect(rows.locator('.na-detail')).toHaveCount(1)

@@ -16,7 +16,12 @@ export function keepText(secrets: Set<string>, value?: string | null): void {
 
 /** 断线期间程序可能已经写了日志，网页却还没收到任何推送。 */
 export function keepScenario(secrets: Set<string>, scenario: Scenario): void {
-  const hide = (value?: string) => keepText(secrets, value)
+  const hide = (value?: string) => {
+    keepText(secrets, value)
+    // 断言可能只打印某一行，尤其是拆开核对首行和原生历史时。
+    if (value && /[\r\n]/.test(value))
+      for (const line of value.split(/[\r\n]/)) keepText(secrets, line)
+  }
   // 原始事件中的输入、输出和错误也可能出现在测试断言里，不只保护工具标题。
   const privateFields = new Set([
     'rawInput',

@@ -2361,6 +2361,9 @@ type ToolSummary struct {
 	// Path corresponds to the JSON schema field "path".
 	Path *ToolPath `json:"path,omitempty,omitzero"`
 
+	// 运行时提取的单行标题，省略号计入 320 个字符。写入前另做敏感信息检查
+	Preview *string `json:"preview,omitempty,omitzero"`
+
 	// Runtime corresponds to the JSON schema field "runtime".
 	Runtime ToolCapability `json:"runtime"`
 

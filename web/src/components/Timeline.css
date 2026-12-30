@@ -484,26 +484,23 @@
   font-weight: 560;
   color: var(--text);
 }
-.na-tool-title time,
-.na-tool-sub {
-  margin-inline-start: 9px;
-}
 .na-tool-title time {
+  margin-inline-start: 9px;
   font-size: 0.8rem;
   font-variant-numeric: tabular-nums;
 }
-.na-tool-title.path {
+.na-tool-title.split {
   display: flex;
   align-items: baseline;
 }
-.na-tool-title.path > * {
+.na-tool-title.split > * {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.na-tool-directory {
+.na-tool-title.split span {
   flex: 0 2 auto;
 }
-.na-tool-title.path strong {
+.na-tool-title.split strong {
   flex: 0 0 auto;
   max-width: 80%;
 }

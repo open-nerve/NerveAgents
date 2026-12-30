@@ -197,12 +197,16 @@ export function createApi(url: string, fault: (error: Error) => void, secrets: S
     removeSession: (id: string) => ask<void>('DELETE', `/sessions/${id}`),
     history: (id: string) =>
       ask<P.HistoryPage>('GET', `/sessions/${id}/records?view=2`, 'HistoryPage'),
-    members: (id: string, segment: string, epoch: string) =>
-      ask<P.SegmentPage>(
+    members: async (id: string, segment: string, epoch: string) => {
+      const page = await ask<P.SegmentPage>(
         'GET',
         `/sessions/${id}/segments/${segment}/records?view=2&epoch=${encodeURIComponent(epoch)}`,
         'SegmentPage',
-      ),
+      )
+      for (const row of page.records)
+        if (row.kind === 'tool_call') keepText(secrets, row.body.summary.preview)
+      return page
+    },
     detail: (id: string, key: string, epoch: string) =>
       ask<P.ToolDetailResponse>(
         'POST',
