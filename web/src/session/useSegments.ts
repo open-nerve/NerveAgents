@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type {
   ApprovalLocation,
   ApprovalRow,
@@ -25,25 +25,33 @@ export type SegmentView = Pick<
   | 'loadOlder'
   | 'gapBefore'
 >
-type Intent = { expanded: boolean; turnId: string; epoch: string | undefined; first?: string }
+type Intent = {
+  expanded: boolean
+  turnId: string
+  epoch: string | undefined
+  proof?: { id: string; key: string }
+}
 type Destination = ApprovalLocation | ToolLocation
 export type DisplayRow = HistoryRecord | ToolRow
 function memberKey(row: ToolRow | ApprovalRow) {
   return row.kind === 'approval' ? 'approval:' + row.body.approvalId : 'tool:' + row.body.callKey
 }
 
-function firstKey(view: SegmentView, row: SegmentRow) {
-  const first = view.members.get(row.recordId)?.records[0]
-  return first?.recordId === row.recordId ? memberKey(first) : undefined
+function witness(view: SegmentView, row: SegmentRow, id = row.recordId) {
+  const member = view.members.get(row.recordId)?.records.find((r) => r.recordId === id)
+  if (member?.turnId === row.turnId) return { id, key: memberKey(member) }
+}
+
+function verified(view: SegmentView, row: SegmentRow, saved: Intent) {
+  return (
+    saved.epoch === view.epoch ||
+    (saved.proof && saved.proof.key === witness(view, row, saved.proof.id)?.key)
+  )
 }
 
 function expand(view: SegmentView, row: SegmentRow, intents: Map<string, Intent>) {
   const saved = intents.get(row.recordId)
-  if (
-    saved?.turnId === row.turnId &&
-    (saved.epoch === view.epoch || (saved.first && saved.first === firstKey(view, row)))
-  )
-    return saved.expanded
+  if (saved?.turnId === row.turnId && verified(view, row, saved)) return saved.expanded
   return !row.body.closedBy
 }
 
@@ -93,47 +101,61 @@ export function useSegments(records: HistoryRecord[], view?: SegmentView) {
     () => merge(records, view, intents),
     [records, view, intents],
   )
-  function choose(id: string, expanded: boolean) {
+  function choose(id: string, expanded: boolean, target?: string) {
     const { records, view } = current.current
     const row = records.find((r) => r.kind === 'segment' && r.recordId === id)
     if (!view || row?.kind !== 'segment') return
-    const first = firstKey(view, row)
-    set((prev) =>
-      new Map(prev).set(id, {
+    set((prev) => {
+      const old = prev.get(id)
+      // 从待办直接跳入时窗口未必含首行。优先沿用已验证的首行，否则记住定位过的成员。
+      const proof =
+        witness(view, row) ??
+        (old?.turnId === row.turnId && old.epoch === view.epoch ? old.proof : undefined) ??
+        witness(view, row, target)
+      return new Map(prev).set(id, {
         expanded,
         turnId: row.turnId,
         epoch: view.epoch,
-        ...(first ? { first } : {}),
-      }),
-    )
+        ...(proof && { proof }),
+      })
+    })
   }
-  // 首次点开时成员可能尚未返回。只在原代号内补记身份，换代后据此核对。
+  // 首次展开等成员到达再记身份。换代核对后，即使窗口再次移动也保留选择。
   if (view) {
     let updated: Map<string, Intent> | undefined
     for (const row of records) {
       if (row.kind !== 'segment') continue
       const intent = intents.get(row.recordId)
-      if (!intent || intent.first || intent.turnId !== row.turnId || intent.epoch !== view.epoch)
-        continue
-      const first = firstKey(view, row)
-      if (first) {
+      if (!intent || intent.turnId !== row.turnId) continue
+      const first = witness(view, row)
+      const same = intent.epoch === view.epoch
+      if (same ? first && intent.proof?.id !== first.id : verified(view, row, intent)) {
         updated ??= new Map(intents)
-        updated.set(row.recordId, { ...intent, first })
+        updated.set(row.recordId, { ...intent, ...(first && { proof: first }), epoch: view.epoch })
       }
     }
     if (updated) set(updated)
   }
-  useEffect(() => {
+  const verifiedAt = useRef(new WeakSet<Intent>())
+  useLayoutEffect(() => {
     if (!view?.subscribed || !view.confirmed) return
     for (const row of records) {
       if (row.kind !== 'segment' || view.members.has(row.recordId)) continue
       const intent = intents.get(row.recordId)
       const verify =
         intent?.expanded &&
-        intent.first &&
+        intent.proof &&
         intent.turnId === row.turnId &&
         intent.epoch !== view.epoch
-      if (open.has(row.recordId) || verify) void view.loadMembers(row.recordId)
+      if (
+        verify &&
+        intent.proof &&
+        intent.proof.id !== row.recordId &&
+        !verifiedAt.current.has(intent)
+      ) {
+        verifiedAt.current.add(intent)
+        void view.locate(intent.proof.id, row.recordId)
+      } else if (open.has(row.recordId) || verify) void view.loadMembers(row.recordId)
     }
   }, [open, view, records, intents])
   async function jump(target: Destination, from?: ApprovalLocation) {
@@ -162,7 +184,7 @@ export function useSegments(records: HistoryRecord[], view?: SegmentView) {
       failed(true)
       return
     }
-    choose(target.segmentId, true)
+    choose(target.segmentId, true, target.recordId)
     aim({ target, generation: view.generation, ...(from ? { from } : {}) })
   }
   const generation = view?.generation

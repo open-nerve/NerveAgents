@@ -606,45 +606,118 @@ test('主列表仍在加载时已核实的待办独立可答', async ({ page }) 
     paused.release()
   }
 })
-test('换代后按首个成员身份恢复手动展开', async ({ page }) => {
-  const section = largeSegment()
-  section.members = section.members.slice(0, 200)
-  const { pane, send } = await open(page, [reply(301)], [], undefined, section)
-  const header = pane.getByRole('button', { name: /287 次工具调用/ })
-  await header.click()
-  await expect(pane.locator('[data-record-id="150"]')).toHaveCount(1)
-  await page.route('**/api/sessions/s/**', async (route) => {
-    const url = new URL(route.request().url())
-    const version = { epoch: 'second', view: 2, revision: '1' }
-    const window = (records: (HistoryRecord | SegmentMember)[]) => ({
-      ...version,
-      records,
-      turns: [],
-      segments: [],
-      page: {
-        first: records.at(0)?.recordId,
-        last: records.at(-1)?.recordId,
-        hasBefore: false,
-        hasAfter: false,
-      },
+for (const target of [150, 250, '换号', '待办定位', '离线收起'] as const)
+  test('换代只按相同调用恢复阅读位置 ' + target, async ({ page }) => {
+    const section = largeSegment()
+    const jumping = target === '待办定位'
+    if (jumping) {
+      const card = section.members.find((r) => r.recordId === '109')
+      if (card?.kind !== 'approval') throw new Error('missing card')
+      card.call = { callKey: 'c250', recordId: '250', segmentId: '10' }
+    }
+    if (target === '离线收起') delete section.row.body.closedBy
+    const { pane, send } = await open(page, [reply(301)], [], undefined, section)
+    const header = pane.getByRole('button', { name: /287 次工具调用/ })
+    if (jumping)
+      await pane
+        .locator('[data-record-id="109"]')
+        .getByRole('button', { name: '定位工具调用' })
+        .click()
+    else if (target !== '离线收起') await header.click()
+    if (target === 250) await pane.getByRole('button', { name: '加载后续调用' }).click()
+    const id = target === 250 || jumping ? 250 : 150
+    const line = pane.locator('[data-record-id="' + id + '"]')
+    const next = pane.locator('[data-record-id="' + (id + 1) + '"]')
+    await next.focus()
+    // 滚动事件在下一次绘制前分发。等网页处理完这次阅读动作再切换订阅。
+    await line.evaluate(async (el) => {
+      const parent = el.closest('[role="region"]')!
+      const moved = new Promise<void>((resolve) =>
+        parent.addEventListener('scroll', () => resolve(), { once: true }),
+      )
+      parent.scrollTop += el.getBoundingClientRect().top - parent.getBoundingClientRect().top + 7
+      await moved
     })
-    if (url.pathname.includes('segments'))
-      return route.fulfill({ json: { ...window(section.members), segment: section.row } })
-    if (url.pathname.includes('approvals'))
-      return route.fulfill({
-        json: window(
-          section.members.filter((r) => r.kind === 'approval' && r.body.state.status === 'pending'),
+    const offset = () =>
+      line.evaluate((el) =>
+        Math.round(
+          el.getBoundingClientRect().top -
+            el.closest('[role="region"]')!.getBoundingClientRect().top,
         ),
+      )
+    await expect.poll(offset).toBe(-7)
+    const wait = gate()
+    if (target === '换号') {
+      for (const r of section.members)
+        if (r.kind === 'tool_call' && Number(r.recordId) >= id) r.body.callKey += 'changed'
+    }
+    await page.route('**/api/sessions/s/**', async (route) => {
+      const url = new URL(route.request().url())
+      const version = { epoch: 'second', view: 2, revision: '1' }
+      const window = (
+        records: (HistoryRecord | SegmentMember)[],
+        hasBefore = false,
+        hasAfter = false,
+      ) => ({
+        ...version,
+        records,
+        turns: [],
+        segments: [],
+        page: { first: records[0]?.recordId, last: records.at(-1)?.recordId, hasBefore, hasAfter },
       })
-    if (url.pathname.endsWith('records'))
-      return route.fulfill({ json: window([section.row, history(reply(301))]) })
-    return route.fallback()
+      if (url.pathname.includes('segments')) {
+        const after = url.searchParams.get('after')
+        const around = url.searchParams.get('around')
+        const start = after
+          ? section.members.findIndex((r) => r.recordId === after) + 1
+          : around
+            ? Math.max(0, section.members.findIndex((r) => r.recordId === around) - 5)
+            : 0
+        return route.fulfill({
+          json: {
+            ...window(
+              section.members.slice(start, start + 200),
+              start > 0,
+              start + 200 < section.members.length,
+            ),
+            segment: section.row,
+          },
+        })
+      }
+      if (url.pathname.includes('approvals'))
+        return route.fulfill({
+          json: window(
+            section.members.filter(
+              (r) => r.kind === 'approval' && r.body.state.status === 'pending',
+            ),
+          ),
+        })
+      if (url.pathname.endsWith('records')) {
+        await wait.wait
+        return route.fulfill({ json: window([section.row, history(reply(301))]) })
+      }
+      return route.fallback()
+    })
+    send({ type: 'subscribed', session, epoch: 'second', view: 2, revision: '1' })
+    await expect(line).toHaveCount(0, { timeout: 3000 })
+    section.row.body.closedBy = '301'
+    wait.release()
+    if (target === '离线收起') {
+      await expect(header).toHaveAttribute('aria-expanded', 'false')
+      await expect(header).toBeFocused({ timeout: 3000 })
+      await expect(header).toBeInViewport()
+      return
+    }
+    await expect(header).toHaveAttribute('aria-expanded', 'true', { timeout: 3000 })
+    await expect(line).toHaveCount(1, { timeout: 3000 })
+    if (target === '换号') {
+      await expect(next).not.toBeFocused()
+      expect(await offset()).not.toBe(-7)
+    } else {
+      await expect.poll(offset, { timeout: 2000 }).toBe(-7)
+      await expect(next).toBeFocused({ timeout: 2000 })
+    }
   })
-  send({ type: 'subscribed', session, epoch: 'second', view: 2, revision: '1' })
-
-  await expect(header).toHaveAttribute('aria-expanded', 'true', { timeout: 3000 })
-  await expect(pane.locator('[data-record-id="150"]')).toHaveCount(1)
-})
 
 test('窄屏详情只在点击时读取，刷新和退出都清空，键盘回到原行', async ({ page, context }) => {
   const calls: string[] = []

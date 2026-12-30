@@ -327,7 +327,13 @@ export function Timeline({
           const key =
             row.kind === 'agent_message' || row.kind === 'live'
               ? JSON.stringify([row.turnId, row.messageId])
-              : row.kind + ':' + id
+              : row.kind === 'tool_call' || row.kind === 'approval'
+                ? JSON.stringify([
+                    row.kind,
+                    id,
+                    row.kind === 'tool_call' ? row.body.callKey : row.body.approvalId,
+                  ])
+                : row.kind + ':' + id
           const first = id && (!index || rows[index - 1]?.recordId !== id)
           const next = !segment && id ? after.get(id) : undefined
           const within = segment
