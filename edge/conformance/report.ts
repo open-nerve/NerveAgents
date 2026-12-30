@@ -29,12 +29,17 @@ export function finish(
   passed: number,
   failed: number,
   interrupted: boolean,
+  elapsedMs: number,
 ) {
-  const skipped = checks.slice(passed + failed).map((check) => check.name)
-  const lines = [`${passed} passed, ${failed} failed`]
+  const ran = passed + failed
+  const skipped = checks.slice(ran).map((check) => check.name)
+  const lines = [
+    `${passed} passed, ${failed} failed`,
+    `Ran ${ran}/${checks.length} checks in ${(elapsedMs / 1000).toFixed(1)} s`,
+  ]
   if (interrupted) lines.push('The run was interrupted')
   if (skipped.length) lines.push('Not run: ' + skipped.join(' '))
-  return { lines, exit: failed || interrupted || skipped.length ? 1 : 0 }
+  return { lines, exit: interrupted || failed || !ran || ran !== checks.length ? 1 : 0 }
 }
 
 function version(value: unknown) {

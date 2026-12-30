@@ -84,13 +84,27 @@ const cases: Record<string, [string[], ...Step[][]]> = {
   ],
   'killed-edge': [[long, next], slow],
   'in-use': [[ok]],
+  'tool-history': [
+    [run + 'cat -- check.txt'],
+    [
+      {
+        do: 'tool',
+        id: 'read-file',
+        kind: 'execute',
+        titles: ['fixture title'],
+        wire: { rawInput: { command: 'cat -- check.txt' } },
+        status: 'completed',
+      },
+      say('result', 'ok'),
+    ],
+  ],
 }
 
 type Fake = Awaited<ReturnType<typeof fakeAgent>>
 
 async function checkMessages(f: Fake, log: LogEntry[], messages: string[]) {
   const requests = log.filter((item) => item.method === 'session/prompt')
-  expect(requests.length).toBe(messages.length)
+  expect(requests.length, 'incorrect number of model prompts').toBe(messages.length)
   if (!messages.length) return
   const sessions = await readdir(join(f.dir, 'state', 'sessions'))
   expect(sessions.length).toBe(1)
@@ -110,6 +124,12 @@ async function checkMessages(f: Fake, log: LogEntry[], messages: string[]) {
         'wrong session reopened',
       ).toBe(true)
   }
+}
+
+async function native(f: Fake, problem = '') {
+  const script = await readFile(join(import.meta.dirname, 'native.mjs'), 'utf8')
+  await writeFile(join(f.dir, 'problem'), problem)
+  await writeFile(f.cliPath, '#!' + process.execPath + '\n' + script)
 }
 
 function launch(f: Fake, name: string) {
@@ -143,12 +163,20 @@ it.each(Object.keys(cases))('checks %s with the fake agent', { timeout: 65_000 }
   const [messages, ...turns] = cases[name]!
   const f = await fakeAgent({ turns })
   try {
+    if (name === 'tool-history') await native(f)
     const { exited, reason } = launch(f, name)
     const [code, signal] = await exited
     expect(signal).toBeNull()
     expect(code, await reason).toBe(0)
     const log = await f.log()
     await checkMessages(f, log, messages)
+    if (name === 'tool-history') {
+      expect(await readFile(join(f.dir, 'reads'), 'utf8')).toBe('1')
+      const prompt = log.find((entry) => entry.method === 'session/prompt')!
+      await expect(checkMessages(f, [...log, prompt], messages)).rejects.toThrow(
+        'incorrect number of model prompts',
+      )
+    }
     if (name === 'reject' || name === 'cancel-while-asking') {
       const responses = log.filter((entry) => entry.kind === 'response')
       expect(responses.map((entry) => entry.result)).toEqual([
@@ -291,6 +319,32 @@ it.each(['SIGTERM', 'disconnect'])(
       )
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      await cleanup(f.dir).finally(() => f.cleanup())
+    }
+  },
+)
+
+it.each([
+  ['missing', 'the confirmed item is available'],
+  ['wrong-turn', 'the confirmed item is available'],
+  ['changed', 'the original command output is preserved'],
+  ['wrong-command', 'the original command is preserved'],
+  ['failed', 'the saved command exited successfully'],
+  ['timeout', 'the history lookup finishes on time'],
+] as const)(
+  'fails tool-history on %s without printing native content',
+  { timeout: 65_000 },
+  async (problem, expected) => {
+    const [messages, ...turns] = cases['tool-history']!
+    const f = await fakeAgent({ turns })
+    try {
+      await native(f, problem)
+      const { exited, reason } = launch(f, 'tool-history')
+      expect(await exited).toEqual([1, null])
+      expect(await reason).toBe(expected)
+      await checkMessages(f, await f.log(), messages)
+      expect(await readFile(join(f.dir, 'reads'), 'utf8')).toBe('1')
+    } finally {
       await cleanup(f.dir).finally(() => f.cleanup())
     }
   },

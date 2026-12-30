@@ -50,14 +50,30 @@ it('reports durations, notes and causes without hiding an unsuccessful item', ()
 
 it('does not report success when items were skipped, failed or interrupted', () => {
   const checks = [{ name: 'one' }, { name: 'two' }]
-  expect(finish(checks, 2, 0, false)).toEqual({ lines: ['2 passed, 0 failed'], exit: 0 })
-  expect(finish(checks, 1, 1, false)).toEqual({ lines: ['1 passed, 1 failed'], exit: 1 })
-  expect(finish(checks, 1, 0, true)).toEqual({
-    lines: ['1 passed, 0 failed', 'The run was interrupted', 'Not run: two'],
+  expect(finish(checks, 2, 0, false, 1190)).toEqual({
+    lines: ['2 passed, 0 failed', 'Ran 2/2 checks in 1.2 s'],
+    exit: 0,
+  })
+  expect(finish(checks, 1, 1, false, 940)).toEqual({
+    lines: ['1 passed, 1 failed', 'Ran 2/2 checks in 0.9 s'],
     exit: 1,
   })
-  expect(finish(checks, 1, 0, false).exit).toBe(1)
-  expect(finish(checks, 2, 0, true).exit).toBe(1)
+  expect(finish(checks, 1, 0, true, 11831)).toEqual({
+    lines: [
+      '1 passed, 0 failed',
+      'Ran 1/2 checks in 11.8 s',
+      'The run was interrupted',
+      'Not run: two',
+    ],
+    exit: 1,
+  })
+  expect(finish(checks, 1, 0, false, 1).exit).toBe(1)
+  expect(finish(checks, 2, 0, true, 1).exit).toBe(1)
+})
+
+it('refuses an empty or inconsistent number of checks', () => {
+  expect(finish([], 0, 0, false, 0).exit).toBe(1)
+  expect(finish([{ name: 'one' }], 2, 0, false, 50).exit).toBe(1)
 })
 
 it('reports a timeout even when the check resolves while stopping', async () => {

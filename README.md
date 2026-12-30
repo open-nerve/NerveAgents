@@ -2,7 +2,7 @@
 
 NerveAgents 是一个自己部署的网页控制台：在一个页面里，把任务派给多台开发机上的 coding agent（Codex CLI、Claude Code 等），集中查看进展和结论，并完成审批。它由你自己部署，不提供 SaaS 服务。
 
-**当前状态：v0.1 正在开发中，还没有可以使用的发布版。** v0.1 只接入 Codex，干活机器只支持 Linux。
+**当前源码为 0.1.1 候选，尚未发布。** 当前只接入 Codex，干活机器只支持 Linux。消息流按次保存工具概览，出现结论后可以展开查看。详情需要原机器在线，且原生记录仍可定位。已有 0.1.0 部署请先阅读[升级手册](docs/手册/升级.md)，保留原库和机器目录。
 
 从源码试用请先看[部署中心](docs/手册/部署.md)和[安装边缘程序](docs/手册/安装边缘程序.md)。更新前请先[备份](docs/手册/备份与恢复.md)，再按[升级说明](docs/手册/升级.md)操作。
 
@@ -31,6 +31,8 @@ NerveAgents 是一个自己部署的网页控制台：在一个页面里，把�
 make setup
 make check
 ```
+
+浏览器演练单独执行 `make test-e2e`。跨版本演练按[旧版构建步骤](docs/v0.1.1/1230-工具调用概览与详情回看专项/plans/M1-关键验证.md#共同步骤)在独立目录构建旧版，保留原件和私有清单。将 `OLD_BUILD_DIR` 设为旧版 `e2e/dist/browser` 的绝对物理路径，再执行 `make test-upgrade OLD_BUILD_DIR="$OLD_BUILD_DIR"`。只核对当前版本时无需旧包。
 
 消息的定义在 `protocol/schema/`，数据库的迁移和查询在 `server/internal/db/` 的 `migrations/` 和 `queries/`。改了其中任何一处之后运行 `make gen`，把重新生成的类型和代码一起提交；否则 `make check` 会失败。删掉查询文件或改它的名字时，`dbgen/` 里原来那个 `.sql.go` 要手工删掉，漏了 `make check` 会指出是哪一个。
 

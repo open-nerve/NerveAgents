@@ -1,5 +1,6 @@
 // 对真实 agent 的检查，每一项一个函数，不满足就抛出错误。
 // 只用最低的强度和只读档：命令和改动都要先经过我们同意，而我们只同意自己要的
+import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { readdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -15,6 +16,7 @@ import { hashPrompt, openRunningTurns, type TurnMark } from '../src/store/runnin
 import { openSpool } from '../src/store/spool.js'
 import {
   expect,
+  sameCommand,
   ModeNotFound,
   NotDone,
   SESSION,
@@ -459,6 +461,111 @@ async function replayedHistory(bench: Bench): Promise<void> {
   )
 }
 
+/** 停掉执行、替换源文件后，按真正交出的持久引用核对退出码、命令和原始内容。 */
+async function toolHistory(bench: Bench) {
+  const { driver, dir } = bench
+  expect(
+    driver.toolReaders && driver.readToolDetail && driver.checkToolDetail,
+    'the driver can read tool history',
+  )
+  const status = await driver.detect()
+  const readers = await driver.toolReaders(status, AbortSignal.timeout(8000))
+  expect(
+    readers.some((r) => r.itemType === 'commandExecution' && r.history === 'input_output'),
+    'the installed CLI supports command history',
+  )
+
+  const chat = await carefulChat(bench)
+  const file = join(dir, 'check.txt')
+  const original = 'history-' + randomUUID()
+  await writeFile(file, original + '\n', { flag: 'wx' })
+  const command = 'cat -- check.txt'
+  const turn = await chat.send(runOnly(command)[0], { trackTools: true })
+  const approval = await chat.approval(turn, { command })
+  if (approval) await approval.allow()
+  await chat.end(turn, 'completed')
+  await chat.stop()
+
+  const tracking = chat.records(turn, 'tool_tracking')
+  expect(
+    tracking.length === 1 && tracking[0]?.body.mode === 'enabled',
+    'tool history is enabled and complete',
+  )
+  const calls = chat.records(turn, 'tool_call')
+  expect(calls.length === 1, 'the command has exactly one durable row')
+  const first = calls[0]!
+  const updates = chat.records(turn, 'tool_update')
+  expect(
+    updates.every((r) => r.body.callKey === first.body.callKey && r.seq > first.seq),
+    'updates belong to the original call',
+  )
+  const { summary, ref, callKey } = (updates.at(-1) ?? first).body
+  expect(
+    summary.status === 'succeeded' && summary.history === 'input_output',
+    'the command succeeded and can be inspected',
+  )
+  expect(
+    ref?.state === 'confirmed' &&
+      ref.itemType === 'commandExecution' &&
+      ref.threadId === chat.nativeSessionId &&
+      ref.itemId &&
+      ref.nativeTurnId,
+    'the original thread and item are confirmed',
+  )
+  const scopes = chat.records(turn, 'tool_scope')
+  const scope = scopes[0]?.body
+  expect(
+    scopes.length === 1 &&
+      scope?.threadId === ref.threadId &&
+      scope.scopeId === ref.scopeId &&
+      scope.turnIds.length === 1 &&
+      scope.turnIds[0] === ref.nativeTurnId,
+    'the item belongs to the single confirmed native turn',
+  )
+  expect(
+    !JSON.stringify([calls, updates, scopes]).includes(original),
+    'the overview does not retain command output',
+  )
+
+  await rm(file)
+  await writeFile(file, 'changed\n', { flag: 'wx' })
+  const state = { cwd: dir, callKey, phase: 'history' as const, authorized: async () => true }
+  const started = performance.now()
+  const signal = AbortSignal.timeout(8000)
+  const answer = await within(
+    'the reader stops',
+    SHORT_MS,
+    driver.readToolDetail(ref, state, Date.now() + 8000, signal),
+  )
+  expect(!signal.aborted && answer.reason !== 'timeout', 'the history lookup finishes on time')
+  const { detail } = answer
+  expect(
+    answer.ok && detail && !driver.checkToolDetail(ref, state),
+    'the confirmed item is available',
+  )
+  expect(
+    detail.source === 'history' && !detail.truncated && detail.exitCode === 0,
+    'the saved command exited successfully',
+  )
+  const [input, output] = detail.blocks
+  expect(
+    input?.kind === 'command' &&
+      input.state === 'present' &&
+      input.text &&
+      sameCommand(input.text, command),
+    'the original command is preserved',
+  )
+  expect(
+    detail.blocks.length === 2 &&
+      output?.kind === 'output' &&
+      output.state === 'present' &&
+      (output.text === original || output.text === original + '\n'),
+    'the original command output is preserved',
+  )
+  expect(chat.sent.length === 1, 'reading history does not send another message')
+  bench.note('1 call, history read in ' + Math.round(performance.now() - started) + ' ms')
+}
+
 async function idleAndResume(bench: Bench): Promise<void> {
   const chat = await carefulChat(bench, { idleMs: 1000 })
   await complete(chat, 'Remember this word: kumquat. Answer with the single word: ok')
@@ -656,4 +763,5 @@ export const checks: Check[] = [
   { name: 'killed-cli', run: killedCli },
   { name: 'killed-edge', run: killedEdge },
   { name: 'in-use', run: inUse },
+  { name: 'tool-history', run: toolHistory },
 ]

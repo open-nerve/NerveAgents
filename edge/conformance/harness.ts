@@ -194,6 +194,10 @@ function isInside(dir: string, path: string): boolean {
 /** Codex 把命令包在用户的 shell 里：/bin/bash -lc 'touch a.txt'。别的包法都不认 */
 const IN_SHELL = /^(?:\/usr)?\/bin\/(?:bash|zsh|sh) -l?c '([^']*)'$/
 
+export function sameCommand(command: string, asked: string): boolean {
+  return (IN_SHELL.exec(command)?.[1] ?? command) === asked
+}
+
 /**
  * 这个审批为什么不能同意；没有问题返回 undefined。命令差一个字、多带一处改动、改到外面都不行，
  * 附带了网站、额外权限、别的路径或者以后才有的东西也不行，删除文件也不行：没有哪一项检查要它们
@@ -209,7 +213,7 @@ function objection(
   if ('command' in asked) {
     if (toolKind === 'execute' && command === undefined)
       return new Unexpected('the approval of a command shows the command')
-    if (command === undefined || (IN_SHELL.exec(command)?.[1] ?? command) !== asked.command)
+    if (command === undefined || !sameCommand(command, asked.command))
       return new NotDone('the agent asked for something other than the command')
     if (diffs.length > 0) return new NotDone('the agent asked for changes along with the command')
     if (extra) return new NotDone(`the approval of the command also has ${extra}`)
@@ -246,7 +250,7 @@ export interface Chat {
   /** 写下回合结尾的那一刻还在的进程，按回合编号 */
   readonly leftAtEnd: ReadonlyMap<string, Process[]>
   /** 发一条消息，交给 agent 之后返回回合编号 */
-  send(text: string): Promise<string>
+  send(text: string, options?: { trackTools: true }): Promise<string>
   cancel(turnId: string): Promise<void>
   setOption(option: OptionId, value: string): Promise<SessionOptions>
   records<K extends DurableRecord['kind']>(turnId: string, kind: K): RecordOf<K>[]
@@ -440,12 +444,15 @@ async function startChat(
       expect(nativeSessionId !== null, 'the session has a native id')
       return nativeSessionId
     },
-    async send(text) {
+    async send(text, tracking) {
       signal.throwIfAborted()
       const turnId = `turn-${++turns}`
       const options = chat.chosen
       const p = { ...params(), turnId, text, nativeSessionId, options, lastSeq: 0 }
-      const opened = (await manager.prompt(p)).nativeSessionId
+      const result = tracking
+        ? await manager.prompt({ ...p, ...tracking }, undefined, randomUUID())
+        : await manager.prompt(p)
+      const opened = result.nativeSessionId
       expect(typeof opened === 'string' && opened.length > 0, 'the session has a native id')
       expect(
         nativeSessionId === null || opened === nativeSessionId,
@@ -507,6 +514,16 @@ export async function createBench(input: {
   const either = (other?: AbortSignal) => (other ? AbortSignal.any([signal, other]) : signal)
   const driver: AgentDriver = {
     blockedCommands: input.driver.blockedCommands,
+    ...(input.driver.toolReaders && {
+      toolReaders: (status, other) => input.driver.toolReaders!(status, either(other)),
+    }),
+    ...(input.driver.readToolDetail && {
+      readToolDetail: (ref, state, deadline, other) =>
+        input.driver.readToolDetail!(ref, state, deadline, either(other)),
+    }),
+    ...(input.driver.checkToolDetail && {
+      checkToolDetail: (ref, state) => input.driver.checkToolDetail!(ref, state),
+    }),
     async detect() {
       signal.throwIfAborted()
       return input.driver.detect()

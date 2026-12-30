@@ -82,6 +82,7 @@ async function main([kind, ...names]: string[]): Promise<number> {
   const profile = profileOf({})
   const driver = createAcpDriver(profile)
   const root = await realpath(await mkdtemp(join(tmpdir(), 'nerveagents-conformance-')))
+  const begin = performance.now()
   let passed = 0
   let failed = 0
   try {
@@ -99,7 +100,13 @@ async function main([kind, ...names]: string[]): Promise<number> {
     await rm(root, { recursive: true, force: true })
   }
   const cli = await readCli(profile, VERSION_TIMEOUT_MS)
-  const summary = finish(chosen, passed, failed, interrupt.signal.aborted)
+  const summary = finish(
+    chosen,
+    passed,
+    failed,
+    interrupt.signal.aborted,
+    performance.now() - begin,
+  )
   summary.lines.forEach(print)
   print(versions(profile.kind, cli.installed && cli.version, adapterVersion(profile), pkg.version))
   return summary.exit
