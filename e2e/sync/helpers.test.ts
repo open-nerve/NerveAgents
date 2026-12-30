@@ -13,7 +13,7 @@ import type { CenterToWeb } from '@nerveagents/protocol'
 import { say } from '../../edge/test/edge-helpers.js'
 import { createApi, patient } from '../helpers/api.js'
 import { checkLogs, checkSaid, complaints } from '../helpers/check.js'
-import { explain, keepPush, redact } from '../helpers/report.js'
+import { explain, keepPush, keepScenario, redact } from '../helpers/report.js'
 import { scene, work } from '../helpers/stack.js'
 
 /** 让测试决定中心如何拒绝请求、发出不合定义的推送 */
@@ -157,6 +157,27 @@ test('核对：失败报告隐去没收到推送的请求和从历史记录补�
     const written = () => JSON.stringify({ level: 'INFO', msg: value })
     expect(() => checkLogs({ written, secrets, warnings: [] }, [])).toThrow('something private')
   }
+})
+
+test('核对：收到概览前，故障报告也遮盖多行命令的每一行', () => {
+  const lines = [randomUUID(), randomUUID(), randomUUID(), randomUUID()]
+  const secrets = new Set<string>()
+  keepScenario(secrets, {
+    turns: [
+      [
+        {
+          do: 'tool',
+          id: 'command',
+          kind: 'execute',
+          titles: [],
+          command: { command: lines.slice(0, 2).join('\r\n'), cwd: '.' },
+          wire: { rawInput: { command: lines.slice(2).join('\n') } },
+        },
+      ],
+    ],
+  })
+  const report = redact(lines.join(' '), secrets)
+  expect(lines.some((line) => report.includes(line))).toBe(false)
 })
 
 test('核对：失败报告隐去片段、回合说明、标题和审批详情，短消息不会抹掉整个报错', () => {

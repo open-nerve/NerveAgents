@@ -311,7 +311,7 @@ for (const finish of ['cancel', 'kill', 'late'] as const)
         await s.open('go')
       }
       await s.api.ended(id, turnId)
-      const here = (r: ToolRow) => [r.recordId, r.segmentId, r.body.callKey]
+      const here = (r: ToolRow) => [r.recordId, r.segmentId, r.body.callKey, r.body.summary.preview]
       const after = await group(s, id, turnId)
       expect(after.calls.map(here)).toEqual(original.calls.map(here))
       expect(after.calls.map((r) => r.body.summary.status)).toEqual([
@@ -353,6 +353,8 @@ for (const finish of ['cancel', 'kill', 'late'] as const)
       expect(current.stats).toEqual(stable.stats)
       await s.open('continue')
       expect((await s.api.ended(id, next.turnId)).reason).toBe('completed')
+      await drained(s, id)
+      await checkPrivacy(s, 'failure')
     },
   )
 
