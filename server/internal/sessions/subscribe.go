@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/open-nerve/nerveagents/server/internal/apierr"
 	"github.com/open-nerve/nerveagents/server/internal/db/dbgen"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/push"
 )
 
 // Subscribe calls answer with the session as it is now, and with the id of its
@@ -20,7 +22,7 @@ import (
 // any other one means that this was not found out. With an error, answer usually was
 // not called, but it can have been. Subscribe waits for the session no longer than
 // for any other write, and then for the database no longer than that again.
-func (s *Service) Subscribe(ctx context.Context, sessionID string, answer func(view protocol.Session, machineID string)) error {
+func (s *Service) Subscribe(ctx context.Context, sessionID string, answer func(push.Subscription)) error {
 	err := s.writeUnlessGone(ctx, sessionID, func(ctx context.Context, c *change, _ dbgen.Session) error {
 		row, err := c.tx.GetSessionWithTurn(ctx, sessionID)
 		if err != nil {
@@ -35,7 +37,8 @@ func (s *Service) Subscribe(ctx context.Context, sessionID string, answer func(v
 			return err
 		}
 		// Not after the commit, which would let the machine go.
-		answer(view, place.MachineID)
+		answer(push.Subscription{Session: view, MachineID: place.MachineID, Epoch: s.epoch,
+			Revision: protocol.Revision(strconv.FormatInt(row.Session.Revision, 10))})
 		return nil
 	})
 	var refused *apierr.Error

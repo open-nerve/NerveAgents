@@ -2,6 +2,7 @@ package webws_test
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -345,4 +346,57 @@ func TestClose_EndsEverything_AndRefusesNewPages(t *testing.T) {
 	s.hub.Rewatch(m1)
 	s.hub.CloseWebSessions([]string{"owner"})
 	require.NoError(t, s.hub.Close(t.Context()), "for the second time")
+}
+
+func TestPublish_ViewsKeepTheirOwnTimeline(t *testing.T) {
+	s := newSite(t, webws.Options{})
+	s.add("s1", m1)
+	old := s.page()
+	current := testutil.DialWeb(t, s.url+"?view=2", http.Header{"Login": {"owner"}})
+	old.Subscribe("s1")
+	current.Subscribe("s1")
+	assert.Equal(t, subscribed("s1", 0), testutil.Pushed[any](old))
+	ack := testutil.Pushed[protocol.SubscribedPushV2](current)
+	assert.Equal(t, 2, ack.View)
+	assert.Equal(t, protocol.Revision("0"), ack.Revision)
+	assert.NotEmpty(t, ack.Epoch)
+	change := protocol.TimelineChangedPush{Type: "timeline_changed", View: 2, Epoch: ack.Epoch, Revision: "9007199254740993", SessionID: "s1"}
+	row, card := record("s1", 3, "text"), approval("s1", 4)
+	s.hub.Publish(row, push.Event{SessionID: "s1", Message: change}, card)
+	s.hub.PublishLive(delta("s1", "new"))
+	s.hub.Publish(push.Event{Message: sessionPush("s1", 1)})
+	assert.Equal(t, row.Message, testutil.Pushed[any](old))
+	assert.Equal(t, card.Message, testutil.Pushed[any](old))
+	assert.Equal(t, change, testutil.Pushed[any](current))
+	for _, page := range []*testutil.WebClient{old, current} {
+		assert.Equal(t, *delta("s1", "new"), testutil.Pushed[any](page))
+		assert.Equal(t, sessionPush("s1", 1), testutil.Pushed[any](page))
+	}
+}
+
+func TestPublish_RejectsAmbiguousView(t *testing.T) {
+	s := newSite(t, webws.Options{})
+	for _, query := range []string{"view=", "view=2&view=1", "view=02", "view=other"} {
+		_, res, err := testutil.TryDialWeb(t, s.url+"?"+query, http.Header{"Login": {"owner"}})
+		require.Error(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, http.StatusBadRequest, res.StatusCode)
+		require.NoError(t, res.Body.Close())
+	}
+}
+
+func TestPublish_NeverBroadcastsAPrivateMessage(t *testing.T) {
+	for _, event := range []push.Event{
+		{Message: protocol.ToolDetailResult{}},
+		{SessionID: "s1", Message: protocol.RecordPush{SessionID: "s1", Record: protocol.TimelineRecord{Kind: "tool_call"}}},
+		{SessionID: "s1", Message: protocol.ToolDetailResult{}},
+		{Message: protocol.TimelineChangedPush{SessionID: "s1"}},
+		{SessionID: "s2", Message: protocol.TimelineChangedPush{SessionID: "s1"}},
+		{Message: protocol.RecordPush{SessionID: "s1"}},
+		{SessionID: "s2", Message: protocol.ApprovalPush{SessionID: "s1"}},
+	} {
+		for _, view := range []push.View{push.Legacy, push.Timeline} {
+			assert.False(t, event.VisibleTo(view))
+		}
+	}
 }

@@ -114,7 +114,7 @@ func (q *Queries) ListRecordReceipts(ctx context.Context, arg ListRecordReceipts
 
 const listRecordSizesAfter = `-- name: ListRecordSizesAfter :many
 SELECT id, body_size FROM record
-WHERE session_id >= $1 AND session_id <= $1 AND id > $2 AND kind <> 'approval_resolved'
+WHERE session_id >= $1 AND session_id <= $1 AND id > $2 AND kind IN ('user_message', 'agent_message', 'notice', 'approval_requested', 'turn_end')
 ORDER BY session_id, id LIMIT $3
 `
 
@@ -151,7 +151,7 @@ func (q *Queries) ListRecordSizesAfter(ctx context.Context, arg ListRecordSizesA
 
 const listRecordSizesBefore = `-- name: ListRecordSizesBefore :many
 SELECT id, body_size FROM record
-WHERE session_id >= $1 AND session_id <= $1 AND id < $2 AND kind <> 'approval_resolved'
+WHERE session_id >= $1 AND session_id <= $1 AND id < $2 AND kind IN ('user_message', 'agent_message', 'notice', 'approval_requested', 'turn_end')
 ORDER BY session_id DESC, id DESC LIMIT $3
 `
 
@@ -225,7 +225,7 @@ func (q *Queries) ListStoredSeqs(ctx context.Context, arg ListStoredSeqsParams) 
 const listTimelineRecords = `-- name: ListTimelineRecords :many
 SELECT r.id, r.turn_id, r.native_id, r.kind, r.body, r.at, a.status AS approval_status, a.option_id AS approval_option_id
 FROM record r LEFT JOIN approval a ON a.record_id = r.id
-WHERE r.id = ANY($1::bigint[]) AND r.kind <> 'approval_resolved' ORDER BY r.id
+WHERE r.id = ANY($1::bigint[]) AND r.kind IN ('user_message', 'agent_message', 'notice', 'approval_requested', 'turn_end') ORDER BY r.id
 `
 
 type ListTimelineRecordsRow struct {
@@ -239,7 +239,8 @@ type ListTimelineRecordsRow struct {
 	ApprovalOptionID *string
 }
 
-// Those of the records that the timeline shows, with the state of the approvals.
+// Legacy timeline. Use the same allowlist before fetching bodies and before
+// either pagination limit. Updates, references and future kinds stay private.
 func (q *Queries) ListTimelineRecords(ctx context.Context, ids []int64) ([]ListTimelineRecordsRow, error) {
 	rows, err := q.db.Query(ctx, listTimelineRecords, ids)
 	if err != nil {

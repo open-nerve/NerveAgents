@@ -149,7 +149,7 @@ func (c *change) take(ctx context.Context, r protocol.DurableRecord) error {
 	row := dbgen.CreateRecordParams{Seq: &seq, NativeID: r.NativeID, Kind: r.Kind, Body: r.Body, At: c.reportedTime(r.At)}
 	switch r.Kind {
 	case kindApprovalRequested:
-		return c.requestApproval(ctx, t, row)
+		return c.requestApproval(ctx, t, row, r.CallKey)
 	case kindApprovalResolved:
 		return c.resolveApproval(ctx, t, row)
 	case kindTurnEnd:

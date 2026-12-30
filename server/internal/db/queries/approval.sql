@@ -5,8 +5,8 @@ SELECT * FROM approval WHERE session_id = @session_id AND md5(approval_id) = md5
 SELECT * FROM approval WHERE record_id = ANY(@record_ids::bigint[]) ORDER BY record_id;
 
 -- name: CreateApproval :exec
-INSERT INTO approval (record_id, session_id, turn_id, approval_id, status, resolved_at)
-VALUES (@record_id, @session_id, @turn_id, @approval_id, @status, @resolved_at);
+INSERT INTO approval (record_id, session_id, turn_id, approval_id, status, resolved_at, pending_call_key)
+VALUES (@record_id, @session_id, @turn_id, @approval_id, @status, @resolved_at, sqlc.narg(pending_call_key));
 
 -- name: ResolveApproval :exec
 UPDATE approval SET status = @status, option_id = @option_id, resolved_at = @now::timestamptz WHERE record_id = @record_id;

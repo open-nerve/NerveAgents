@@ -35,6 +35,7 @@ type Options struct {
 
 // Service is the sessions.
 type Service struct {
+	epoch    protocol.ToolIdentifier
 	store    *store.Store
 	commands *commands.Service
 	now      func() time.Time
@@ -49,7 +50,7 @@ type Service struct {
 func New(st *store.Store, cmds *commands.Service, now func() time.Time, o Options) *Service {
 	o.Timeout = cmp.Or(o.Timeout, 10*time.Second)
 	o.DeleteTimeout = cmp.Or(o.DeleteTimeout, 10*time.Minute)
-	s := &Service{store: st, commands: cmds, now: now, options: o, closed: map[string]bool{}}
+	s := &Service{epoch: protocol.ToolIdentifier(ids.New()), store: st, commands: cmds, now: now, options: o, closed: map[string]bool{}}
 	s.followCommands()
 	return s
 }
@@ -163,6 +164,8 @@ func (s *Service) run(ctx context.Context, tx *store.Tx, before dbgen.Session, f
 // publish reads what has changed as it is now, and has it pushed once the
 // transaction is committed: the records first, then what follows from them.
 func (c *change) publish(ctx context.Context) error {
+	// RecordPush and ApprovalPush go to legacy subscribers only. The
+	// queries apply the same projection as a page fetched over HTTP.
 	if len(c.records) > 0 {
 		rows, err := c.tx.ListTimelineRecords(ctx, c.records)
 		if err != nil {

@@ -26,6 +26,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/machines"
 	"github.com/open-nerve/nerveagents/server/internal/projects"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/push"
 	"github.com/open-nerve/nerveagents/server/internal/sessions"
 	"github.com/open-nerve/nerveagents/server/internal/stopping"
 	"github.com/open-nerve/nerveagents/server/internal/store"
@@ -105,7 +106,7 @@ func start(ctx context.Context, d Deps, l limits) (*App, error) {
 			defer done()
 			return a.auth.SessionValid(ctx, webSessionID)
 		},
-		Session: func(ctx context.Context, sessionID string, answer func(protocol.Session, string)) error {
+		Session: func(ctx context.Context, sessionID string, answer func(push.Subscription)) error {
 			ctx, done := stopping.With(ctx, a.stopped)
 			defer done()
 			return conversations.Subscribe(ctx, sessionID, answer)

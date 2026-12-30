@@ -12,6 +12,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/httpx"
 	"github.com/open-nerve/nerveagents/server/internal/idempotency"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/push"
 )
 
 type handler = func(w http.ResponseWriter, r *http.Request, id string) (any, error)
@@ -69,6 +70,11 @@ func (s *Service) handleRemove(_ http.ResponseWriter, r *http.Request, id string
 }
 
 func (s *Service) handleRecords(_ http.ResponseWriter, r *http.Request, id string) (any, error) {
+	view, ok := push.RequestedView(r.URL.RawQuery)
+	if !ok || view != push.Legacy {
+		// Never fall back to numeric ids when a page requested the new format.
+		return nil, apierr.New(protocol.ErrorCodeInvalidRequest, "unsupported timeline view")
+	}
 	before, after, err := positionOf(r)
 	if err != nil {
 		return nil, err

@@ -454,3 +454,31 @@ it('shares a subscription made twice on a connection that is already online', ()
     { type: 'unsubscribe', sessionId: 'one' },
   ])
 })
+
+it.each([
+  {
+    type: 'approval',
+    sessionId: 'one',
+    recordId: '9007199254740993',
+    state: { status: 'pending' },
+  },
+  { type: 'timeline_changed', view: 2, epoch: 'epoch', sessionId: 'one', revision: '11' },
+])('a legacy socket reconnects exactly once on a new $type frame', async (message) => {
+  const { live, start, onReconnected, me } = setup()
+  const got = vi.fn()
+  live.listen(got)
+  start()
+  live.subscribe('one')
+  sockets[0]!.open()
+  sockets[0]!.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }))
+  expect(got).not.toHaveBeenCalled()
+  expect(sockets[0]!.close).toHaveBeenCalledOnce()
+  await tick(1000)
+  expect(me).toHaveBeenCalledOnce()
+  expect(sockets).toHaveLength(2)
+  sockets[1]!.open()
+  expect(sockets[1]!.sent).toEqual([{ type: 'subscribe', sessionId: 'one' }])
+  await tick(2000)
+  expect(sockets).toHaveLength(2)
+  expect(onReconnected).toHaveBeenCalledOnce()
+})

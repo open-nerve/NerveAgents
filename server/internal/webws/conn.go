@@ -20,6 +20,7 @@ import (
 	"github.com/open-nerve/nerveagents/server/internal/ids"
 	"github.com/open-nerve/nerveagents/server/internal/logsafe"
 	"github.com/open-nerve/nerveagents/server/internal/protocol"
+	"github.com/open-nerve/nerveagents/server/internal/push"
 )
 
 const (
@@ -44,6 +45,7 @@ type conn struct {
 	options Options
 	id      string // for the log
 	login   string
+	view    push.View
 
 	ctx     context.Context // ends with the connection; the cause is the reason
 	cancel  context.CancelCauseFunc
@@ -209,8 +211,8 @@ func (c *conn) subscribe(sessionID string) error {
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, c.options.CheckTimeout)
 	defer cancel()
-	err := c.hub.deps.Session(ctx, sessionID, func(view protocol.Session, machineID string) {
-		c.hub.watch(c, view, machineID)
+	err := c.hub.deps.Session(ctx, sessionID, func(snapshot push.Subscription) {
+		c.hub.watch(c, snapshot)
 	})
 	var refused *apierr.Error
 	switch {

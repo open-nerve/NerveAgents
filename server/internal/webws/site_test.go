@@ -131,7 +131,7 @@ func (s *site) loginValid(ctx context.Context, id string) (bool, error) {
 	return !s.ended[id], errors.Join(s.fault, ctx.Err())
 }
 
-func (s *site) session(ctx context.Context, id string, answer func(protocol.Session, string)) error {
+func (s *site) session(ctx context.Context, id string, answer func(push.Subscription)) error {
 	s.mu.Lock()
 	found, fault := s.sessions[id], s.fault
 	s.mu.Unlock()
@@ -153,7 +153,7 @@ func (s *site) session(ctx context.Context, id string, answer func(protocol.Sess
 	if found.gone {
 		return apierr.SessionNotFound()
 	}
-	answer(view(id, found.version), found.machine)
+	answer(push.Subscription{Session: view(id, found.version), MachineID: found.machine, Epoch: "test", Revision: protocol.Revision(fmt.Sprint(found.version))})
 	if found.answered != nil {
 		found.answered()
 	}

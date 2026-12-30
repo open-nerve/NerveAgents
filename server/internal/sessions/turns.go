@@ -134,12 +134,19 @@ func (c *change) written(kind string, body any) (dbgen.CreateRecordParams, error
 	return dbgen.CreateRecordParams{Kind: kind, Body: encoded, At: c.now}, err
 }
 
-func (c *change) requestApproval(ctx context.Context, t *turn, r dbgen.CreateRecordParams) error {
+func (c *change) requestApproval(ctx context.Context, t *turn, r dbgen.CreateRecordParams, callKey *string) error {
 	var body protocol.ApprovalRequestedBody
 	if err := json.Unmarshal(r.Body, &body); err != nil {
 		return skipped("its body cannot be read")
 	}
-	_, err := c.approval(ctx, body.ApprovalID)
+	// The delivery id and call key belong to the envelope. Only the
+	// independently validated approval is part of the timeline body.
+	var err error
+	r.Body, err = protocol.Marshal(body)
+	if err != nil {
+		return err
+	}
+	_, err = c.approval(ctx, body.ApprovalID)
 	if err == nil {
 		return skipped("the session has this approval already")
 	}
@@ -152,7 +159,7 @@ func (c *change) requestApproval(ctx context.Context, t *turn, r dbgen.CreateRec
 	}
 	params := dbgen.CreateApprovalParams{
 		RecordID: id, SessionID: c.sessionID, TurnID: t.ID, ApprovalID: body.ApprovalID,
-		Status: string(protocol.ApprovalStateStatusPending),
+		Status: string(protocol.ApprovalStateStatusPending), PendingCallKey: callKey,
 	}
 	if t.EndedAt != nil {
 		params.Status, params.ResolvedAt = string(protocol.ApprovalStateStatusExpired), &c.now

@@ -11,17 +11,18 @@ import (
 )
 
 const createApproval = `-- name: CreateApproval :exec
-INSERT INTO approval (record_id, session_id, turn_id, approval_id, status, resolved_at)
-VALUES ($1, $2, $3, $4, $5, $6)
+INSERT INTO approval (record_id, session_id, turn_id, approval_id, status, resolved_at, pending_call_key)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
 `
 
 type CreateApprovalParams struct {
-	RecordID   int64
-	SessionID  string
-	TurnID     string
-	ApprovalID string
-	Status     string
-	ResolvedAt *time.Time
+	RecordID       int64
+	SessionID      string
+	TurnID         string
+	ApprovalID     string
+	Status         string
+	ResolvedAt     *time.Time
+	PendingCallKey *string
 }
 
 func (q *Queries) CreateApproval(ctx context.Context, arg CreateApprovalParams) error {
@@ -32,6 +33,7 @@ func (q *Queries) CreateApproval(ctx context.Context, arg CreateApprovalParams) 
 		arg.ApprovalID,
 		arg.Status,
 		arg.ResolvedAt,
+		arg.PendingCallKey,
 	)
 	return err
 }
