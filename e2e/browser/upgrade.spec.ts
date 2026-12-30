@@ -417,7 +417,12 @@ async function exercise(root: string, undo: Cleanup) {
     await prompt(next, '继续原会话')
     for (const tab of [next, old]) {
       await expect(allow(tab)).toBeEnabled()
-      await expect(tab.getByText(newApproval, { exact: true })).toHaveCount(1)
+      // 新页的调用首行和审批卡都显示命令，各自只能出现一次。旧页仍然只有审批。
+      const card = tab.locator('.approval-card').getByText(newApproval, { exact: true })
+      await expect(card).toHaveCount(1)
+      const rows = tab.locator('.na-tool-main').filter({ hasText: newApproval })
+      await expect(rows).toHaveCount(tab === next ? 1 : 0)
+      await expect(tab.getByText(newApproval, { exact: true })).toHaveCount(tab === next ? 2 : 1)
     }
     await allow(old).click()
     for (const tab of [next, old])
