@@ -15,5 +15,19 @@ export class EdgeError extends Error {
   }
 }
 
+/** 派活已经尝试，能认回原生会话，但无法证明送达。编号不进错误文字或公开错误对象。 */
+export class PromptDeliveryUnknown extends EdgeError {
+  readonly #nativeSessionId: string
+
+  constructor(nativeSessionId: string) {
+    super('command_result_unknown', 'prompt delivery is uncertain')
+    this.#nativeSessionId = nativeSessionId
+  }
+
+  get nativeSessionId(): string {
+    return this.#nativeSessionId
+  }
+}
+
 export const codeOf = (error: unknown): ErrorCode =>
   error instanceof EdgeError ? error.code : 'internal'

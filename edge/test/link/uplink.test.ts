@@ -12,6 +12,8 @@ import { createConnection, type Connection } from '../../src/link/connection.js'
 import { createUplink } from '../../src/link/uplink.js'
 import { openSpool, type NewRecord, type Spool } from '../../src/store/spool.js'
 import { manualClock } from '../session/helpers.js'
+import * as files from '../../src/store/files.js'
+import { rejectedApproval } from '../store/recovery-cases.js'
 import * as store from '../store/helpers.js'
 import { gate, tempDir } from '../store/helpers.js'
 import * as link from './helpers.js'
@@ -1337,4 +1339,79 @@ it('冲突暂停持久化到重新得到确认', async () => {
   await before.retry('s1')
   const reopened = open(await openSpool(dir))
   expect(() => reopened.assertReady('s1')).toThrow()
+})
+
+it('拒收落盘与重试接连中止，另一会话照常确认，旧连接同尾号不能清队', async () => {
+  const dir = await tempDir()
+  const clock = manualClock()
+  const line = fakeLine()
+  const spool = await openSpool(dir)
+  const { log, lines } = memoryLog()
+  const cancel = vi.fn()
+  const uplink = createUplink({
+    connection: line,
+    spool,
+    clock,
+    log,
+    rejectApproval: cancel,
+    rewatch: () => {},
+    isOpen: () => true,
+  })
+  const old = Symbol()
+  uplink.online(old)
+  for (const row of rejectedApproval.slice(0, 3)) {
+    const { sessionId, seq, ...fields } = row
+    await uplink.appendTracked(sessionId, {
+      ...fields,
+      at: '2026-12-30T00:00:00.000Z',
+    } as NewRecord)
+    await line.says('s1: ' + seq)
+    if (seq === 1) {
+      uplink.acked(ack('s1', 1), old)
+      await vi.waitFor(() => expect(spool.pending('s1')).toHaveLength(0), soon)
+    }
+  }
+  await uplink.append('s2', say())
+  await line.says('s2: 1')
+  const write = files.writeWhole
+  let stops = 0
+  const fail = vi.spyOn(files, 'writeWhole').mockImplementation(async (path, ...rest) => {
+    if (path.endsWith('s1.txn') && stops < 2) {
+      stops++
+      throw store.ioError('ENOSPC')
+    }
+    await write(path, ...rest)
+  })
+  uplink.acked({ ...ack('s1', 2), rejected: [{ seq: 2, reason: 'approval_unavailable' }] }, old)
+  uplink.acked(ack('s1', 3), old)
+  uplink.acked(ack('s2', 1), old)
+  await vi.waitFor(() => {
+    expect(spool.pending('s2')).toHaveLength(0)
+    expect(lines).toHaveLength(1)
+  }, soon)
+  clock.advance(5000)
+  await vi.waitFor(() => expect(lines).toHaveLength(2), soon)
+  expect(stops).toBe(2)
+  expect(spool.confirmed('s1')).toBe(1)
+  expect(cancel).not.toHaveBeenCalled()
+  expect(spool.pending('s1').map((r) => r.seq)).toEqual([2, 3])
+  fail.mockRestore()
+  uplink.offline()
+  const next = Symbol()
+  uplink.online(next)
+  clock.advance(5000)
+  await line.says('s1: 3')
+  expect(cancel.mock.calls).toEqual([['s1', 't1', 'a1']])
+  expect(spool.confirmed('s1')).toBe(2)
+  expect(spool.rejections('s1')).toEqual([{ seq: 2, reason: 'approval_unavailable' }])
+  uplink.acked(ack('s1', 3), old)
+  await idle()
+  expect(spool.pending('s1').map((r) => r.seq)).toEqual([3])
+  uplink.acked(ack('s1', 3), next)
+  await vi.waitFor(() => expect(spool.pending('s1')).toHaveLength(0), soon)
+  uplink.offline()
+  const reopened = await openSpool(dir)
+  expect(reopened.confirmed('s1')).toBe(3)
+  expect(reopened.rejections('s1')).toEqual([{ seq: 2, reason: 'approval_unavailable' }])
+  expect(cancel).toHaveBeenCalledTimes(1)
 })

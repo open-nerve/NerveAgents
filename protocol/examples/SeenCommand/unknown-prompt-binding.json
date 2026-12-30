@@ -1,0 +1,9 @@
+{
+  "commandId": "c1",
+  "ok": false,
+  "error": {
+    "code": "command_result_unknown",
+    "message": "prompt delivery is uncertain"
+  },
+  "promptBinding": "thread_1"
+}

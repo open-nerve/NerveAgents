@@ -569,11 +569,15 @@ it('复查：已答复经批准但临时满盘，不可按过期收尾', async (
   })
   turn.handle(ask('n1'))
   const id = await approval()
-  await turn.answer(id, 'yes', 'cmd_1')
-  expect(driver.answerApproval).toHaveBeenCalledOnce()
-  turn.handle(done)
+  const replied = vi.fn()
+  const answer = turn.answer(id, 'yes', 'cmd_1').then(replied)
   await clock.untilArmed(RETRY_MS)
+  expect(driver.answerApproval).toHaveBeenCalledOnce()
+  expect(replied).not.toHaveBeenCalled()
+  turn.handle(done)
   clock.advance(RETRY_MS)
+  await answer
+  expect(replied).toHaveBeenCalledOnce()
   await turn.settled
   expect(records().filter((r) => r.kind === 'approval_resolved')).toMatchObject([
     { body: { outcome: 'answered', approvalId: id }, eventId: 'cmd_1' },

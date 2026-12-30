@@ -759,6 +759,9 @@
         },
         "error": {
           "$ref": "errors.schema.json#/$defs/ErrorDetail"
+        },
+        "promptBinding": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
         }
       },
       "if": {
@@ -771,13 +774,32 @@
       },
       "then": {
         "properties": {
-          "error": false
+          "error": false,
+          "promptBinding": false
         }
       },
       "else": {
         "required": ["error"],
         "properties": {
           "result": false
+        },
+        "if": {
+          "properties": {
+            "error": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "const": "command_result_unknown"
+                }
+              }
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "promptBinding": false
+          }
         }
       }
     },
@@ -832,6 +854,9 @@
         },
         "error": {
           "$ref": "errors.schema.json#/$defs/ErrorDetail"
+        },
+        "promptBinding": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
         }
       },
       "if": {
@@ -844,13 +869,32 @@
       },
       "then": {
         "properties": {
-          "error": false
+          "error": false,
+          "promptBinding": false
         }
       },
       "else": {
         "required": ["error"],
         "properties": {
           "result": false
+        },
+        "if": {
+          "properties": {
+            "error": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "const": "command_result_unknown"
+                }
+              }
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "promptBinding": false
+          }
         }
       }
     },

@@ -18,7 +18,8 @@ import type {
 } from '@nerveagents/protocol'
 import type { Clock } from '../clock.js'
 import type { AgentDriver, DriverEvent, DriverSession } from '../driver/types.js'
-import { codeOf, EdgeError } from '../errors.js'
+import { codeOf, EdgeError, PromptDeliveryUnknown } from '../errors.js'
+import type { createRecovery } from '../recovery.js'
 import type { Logger } from '../log.js'
 import { hashPrompt, type RunningTurns } from '../store/running-turns.js'
 import { clean, limitText, MAX_LABEL_BYTES } from './limits.js'
@@ -38,6 +39,7 @@ export type InfoSink = {
 }
 
 export interface SessionManagerDeps {
+  recovery?: ReturnType<typeof createRecovery>
   drivers: Partial<Record<AgentKind, AgentDriver>>
   /** 目录能不能用，真实路径是什么。会话管理不认识允许范围 */
   checkDir(path: string): Promise<{ resolvedPath: string }>
@@ -326,6 +328,7 @@ export class Session {
     input: OpenInput,
     use: (driver: DriverSession) => Promise<T>,
   ): Promise<T> {
+    if (this.deps.recovery?.busy(this.id)) throw notRecorded()
     const adapter = await this.open(input)
     try {
       return await use(adapter.driver)
@@ -483,9 +486,9 @@ export class Session {
       driver.prompt(p.text)
     } catch {
       this.delivery = undefined
-      void this.closeAdapter()
+      this.recoverAfterClose(turnId, false)
       // 可能已发出，withAdapter 不能自动再来一次。
-      throw new EdgeError('command_result_unknown', 'prompt delivery is uncertain')
+      throw new PromptDeliveryUnknown(nativeSessionId)
     }
     try {
       await runningTurns.advance(this.id, turnId, 'delivered')
@@ -504,7 +507,7 @@ export class Session {
       // 接收已知。写失败后停止原执行，保留最后可证实的标记。恢复过程按原指令对账。
       this.delivery = undefined
       pending.cancel()
-      void this.closeAdapter()
+      this.recoverAfterClose(turnId, true)
       this.log('turn delivery not stored', { turnId, code: codeOf(error) })
       this.release()
       return { nativeSessionId }
@@ -529,6 +532,12 @@ export class Session {
     if (this.stopping) turn.forceEnd('interrupted')
     if (this.adapter?.driver !== driver) turn.adapterGone(undefined)
     return { nativeSessionId }
+  }
+
+  private recoverAfterClose(turnId: string, received: boolean) {
+    const closed = this.closeAdapter()
+    if (!this.stopping)
+      this.deps.recovery?.schedule(this.id, turnId, received, closed, this.current?.deferClear)
   }
 
   private newTurn(driver: DriverSession, p: PromptParams, executionId?: string): Turn {

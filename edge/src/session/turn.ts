@@ -149,7 +149,7 @@ export class Turn {
         return this.refuseApproval()
       case 'approval_withdrawn': {
         const approval = this.approvals.findNative(event.approvalNativeId)
-        if (approval) this.resolveApproval(approval, { outcome: 'expired' })
+        if (approval) void this.resolveApproval(approval, { outcome: 'expired' })
         return
       }
       case 'turn_end': {
@@ -235,7 +235,10 @@ export class Turn {
         await response
         check()
       }
-      this.resolveApproval(approval, { outcome: 'answered', optionId }, commandId)
+      const saved = this.resolveApproval(approval, { outcome: 'answered', optionId }, commandId)
+      // 答复已经交给驱动。只有原卡的已答记录落盘后才允许中心收到指令成功。
+      if (this.tracking && !(await saved))
+        throw new EdgeError('command_result_unknown', 'the approval result could not be recorded')
     } finally {
       approval.answering = false
     }
@@ -348,18 +351,23 @@ export class Turn {
     approval: Approval,
     outcome: Omit<ApprovalResolvedBody, 'approvalId'>,
     commandId?: string,
-  ): void {
-    if (!this.approvals.settle(approval)) return
+  ): Promise<boolean> {
+    if (!this.approvals.settle(approval)) return Promise.resolve(false)
     const { approvalId } = approval
     // 同一选项可被多次提交，中心用本次答复的指令编号核实占用。
     const record = this.record(
       { kind: 'approval_resolved', body: { approvalId, ...outcome } },
       commandId,
     )
+    let saved = false
     this.queue(async () => {
-      if (approval.recorded && !(await this.store(record))) return
+      if (approval.recorded) {
+        saved = await this.store(record)
+        if (!saved) return
+      }
       await this.note(() => this.deps.runningTurns.resolveApproval(this.sessionId, approvalId))
     })
+    return this.writes.then(() => saved)
   }
 
   private end(
@@ -380,7 +388,7 @@ export class Turn {
         }
       })
     for (const approval of this.approvals.all()) {
-      this.resolveApproval(approval, { outcome: 'expired' })
+      void this.resolveApproval(approval, { outcome: 'expired' })
     }
     if (notice) {
       const record = this.record({ kind: 'notice', body: notice })

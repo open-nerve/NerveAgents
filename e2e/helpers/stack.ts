@@ -1,4 +1,5 @@
 // 一套真实的程序：中心、边缘程序、中间的代理和登录好的浏览器，只有 agent 是假的
+import { toolServer } from './tool-server.js'
 import { execFile, spawn } from 'node:child_process'
 import { randomInt, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -46,6 +47,7 @@ export const work = (id: string): Step => ({
 })
 
 export interface Options {
+  toolCut?: string
   scenario?: Scenario
   /** 边缘程序的配置里和平时不同的几项 */
   config?: Partial<EdgeConfig>
@@ -70,7 +72,7 @@ export interface Stack {
   /** 正常退出时返回。不写就是最近启动的那个 */
   stopEdge(edge?: Program): Promise<void>
   killEdge(): Promise<void>
-  startEdge(home?: string): Promise<void>
+  startEdge(home?: string, cut?: string): Promise<void>
   /** 启动过的边缘程序用过的目录 */
   homes: Set<string>
   /** 网页手里的都是最新的了，才停 */
@@ -140,6 +142,7 @@ async function psql(run: Run, database: string, query: string): Promise<unknown[
 /** `name` 是没起来的时候，写经过的文件的名字 */
 export async function startStack(options: Options = {}, name = 'stack'): Promise<Stack> {
   const { scenario = {}, config: over, warnings = [], ends = [] } = options
+  const server = options.toolCut ? await toolServer() : SERVER
   const run = inject('run')
   const { port, release } = await claimPort(run)
   const url = `http://127.0.0.1:${port}`
@@ -196,7 +199,7 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
       NA_INITIAL_PASSWORD: password,
       ...run.mark,
     }
-    const child = spawn(SERVER, {
+    const child = spawn(server, {
       env: { ...process.env, ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -258,10 +261,12 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
       get edge() {
         return edges.at(-1)!
       },
-      async startEdge(home = config.home) {
+      async startEdge(home = config.home, cut?: string) {
         secrets.add(home)
         proxy.back('edge')
-        const edge = startProgram(CLI, home)
+        const probe = new URL('./tool-stops.mjs', import.meta.url)
+        if (cut) probe.searchParams.set('cut', cut)
+        const edge = startProgram(CLI, home, cut ? ['--import', probe.href] : [])
         stack.homes.add(home)
         edges.push(edge)
         guard('the edge program', edge)
@@ -351,7 +356,7 @@ export async function startStack(options: Options = {}, name = 'stack'): Promise
       sql: async <T>(query: string) => (await psql(run, database, query)) as T[],
       written: () => [...centers, ...edges].map((one) => one.stdout() + one.stderr()).join(''),
     }
-    await stack.startEdge()
+    await stack.startEdge(config.home, options.toolCut)
     // 第一次检测完，才知道 agent 能不能用
     const online = vi.waitFor(async () => {
       const { status, agents } = await api.machine(machineId)

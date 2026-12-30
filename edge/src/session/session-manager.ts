@@ -102,6 +102,7 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
     async closeSession(sessionId) {
       signal.throwIfAborted()
       checkId(sessionId)
+      if (deps.recovery?.busy(sessionId)) await deps.recovery.drop(sessionId)
       // 上次启动留下的标记也要清掉，不然下次启动又会打开它
       const marked = deps.runningTurns.all().some((turn) => turn.sessionId === sessionId)
       if (marked || sessions.has(sessionId)) await sessionOf(sessionId).close()
@@ -136,6 +137,7 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManager {
         await Promise.all([
           ...[...sessions.values()].map((session) => session.stop(signal.reason)),
           Promise.allSettled(listing),
+          deps.recovery?.stop(),
         ])
         // 问过登录状态和选项的适配器还在后台收拾
         await Promise.all(Object.values(deps.drivers).map((driver) => driver.close()))

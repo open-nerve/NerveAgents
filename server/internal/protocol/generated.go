@@ -611,6 +611,9 @@ type CommandResult struct {
 	// OK corresponds to the JSON schema field "ok".
 	OK bool `json:"ok"`
 
+	// PromptBinding corresponds to the JSON schema field "promptBinding".
+	PromptBinding *ToolIdentifier `json:"promptBinding,omitempty,omitzero"`
+
 	// 形状由指令的 kind 决定，见各个 …Result 定义
 	Result *json.RawMessage `json:"result,omitempty,omitzero"`
 
@@ -1511,6 +1514,9 @@ type SeenCommand struct {
 
 	// OK corresponds to the JSON schema field "ok".
 	OK bool `json:"ok"`
+
+	// PromptBinding corresponds to the JSON schema field "promptBinding".
+	PromptBinding *ToolIdentifier `json:"promptBinding,omitempty,omitzero"`
 
 	// 形状由指令的 kind 决定，见各个 …Result 定义
 	Result *json.RawMessage `json:"result,omitempty,omitzero"`

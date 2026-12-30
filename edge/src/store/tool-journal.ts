@@ -49,8 +49,13 @@ export type Progress = {
       { kind: 'tool_tracking' | 'tool_call' | 'tool_update' | 'tool_scope' | 'approval_link' }
     >
   | { kind: 'agent_message'; nativeId: string; hash: string; length: number }
-  | { kind: 'approval_requested'; approvalId: string; callKey?: string }
-  | { kind: 'approval_resolved'; approvalId: string; outcome: 'answered' | 'expired' }
+  | { kind: 'approval_requested'; approvalId: string; callKey?: string; plan?: true }
+  | {
+      kind: 'approval_resolved'
+      approvalId: string
+      outcome: 'answered' | 'expired'
+      implemented?: true
+    }
   | { kind: 'notice' | 'turn_end' }
 )
 type Receipt = { ack: RecordsAck; batch: number[]; digest: string }
@@ -84,9 +89,19 @@ function project(record: DurableRecord): Progress {
         kind,
         approvalId: record.body.approvalId,
         ...(record.callKey && { callKey: record.callKey }),
+        ...(record.body.toolKind === 'switch_mode' &&
+          record.body.options.some((o) => o.optionId === 'implement_plan') && {
+            plan: true as const,
+          }),
       }
     case 'approval_resolved':
-      return { ...base, kind, approvalId: record.body.approvalId, outcome: record.body.outcome }
+      return {
+        ...base,
+        kind,
+        approvalId: record.body.approvalId,
+        outcome: record.body.outcome,
+        ...(record.body.optionId === 'implement_plan' && { implemented: true as const }),
+      }
     case 'notice':
     case 'turn_end':
       return { ...base, kind }

@@ -475,3 +475,51 @@ it('复查：交付阶段冻结已排队的工具通知', async () => {
     body: { summary: { status: 'running' } },
   })
 })
+
+it('同步答复要等原卡的已答记录真正落盘，才能回报指令成功', async () => {
+  const writing = gate(),
+    release = gate()
+  const s = await tracked({
+    records(q) {
+      return {
+        ...q,
+        async append(...args) {
+          if (args[1].kind === 'approval_resolved') {
+            writing.open()
+            await release.opened
+          }
+          return q.append(...args)
+        },
+      }
+    },
+  })
+  await s.run()
+  s.events.push({
+    type: 'approval_requested',
+    approvalNativeId: 'plan',
+    plan: true,
+    toolKind: 'switch_mode',
+    title: 'Plan',
+    detail: {},
+    options: [{ optionId: 'implement_plan', kind: 'allow_once', label: 'go' }],
+  })
+  const asked = await s.recorded('approval_requested')
+  const done = vi.fn()
+  const answer = s.manager
+    .answerApproval('s1', asked.body.approvalId, 'implement_plan', 'cmd')
+    .then(done)
+  try {
+    await writing.opened
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(done).not.toHaveBeenCalled()
+  } finally {
+    release.open()
+    await answer
+  }
+  expect(done).toHaveBeenCalledOnce()
+  expect(s.spool.progress('s1', 't1')).toContainEqual(
+    expect.objectContaining({ kind: 'approval_resolved', eventId: 'cmd', outcome: 'answered' }),
+  )
+  s.events.push(end)
+  await s.ended()
+})

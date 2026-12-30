@@ -45,6 +45,16 @@ async function unfinished(s: Stack): Promise<unknown[]> {
     for (const name of ['spool', 'commands', 'turns']) {
       const dir = stateDir({ ...s.config, home }, name)
       for (const file of await readdir(dir)) {
+        // 已确认的恢复进度可以保留。事务必须没有尚未完成的追加或拒收处置。
+        if (name === 'spool' && file.endsWith('.progress')) continue
+        if (name === 'spool' && file.endsWith('.txn')) {
+          const txn = JSON.parse(await readFile(join(dir, file), 'utf8')) as {
+            state: { work?: unknown; ackedSeq: number; verifyThrough?: number }
+          }
+          if (txn.state.work || (txn.state.verifyThrough ?? 0) > txn.state.ackedSeq)
+            left.push(join(name, file))
+          continue
+        }
         // 暂存的第一行不是记录
         const isEmpty =
           name === 'spool' && (await readFile(join(dir, file), 'utf8')).split('\n').length <= 2

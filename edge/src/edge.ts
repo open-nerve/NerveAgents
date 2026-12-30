@@ -13,7 +13,7 @@ import { createConnection, type LinkState } from './link/connection.js'
 import { createStatusReporter } from './link/status.js'
 import { createUplink } from './link/uplink.js'
 import { createLogger, type Logger } from './log.js'
-import { recover } from './recovery.js'
+import { createRecovery } from './recovery.js'
 import { createSessionManager } from './session/session-manager.js'
 import type { ActiveGeneration } from './store/generation.js'
 import { openCommandStore } from './store/commands.js'
@@ -79,7 +79,21 @@ export async function runEdge(
     clock,
     log,
   })
+  const stopping = new AbortController()
+  const { signal } = stopping
+  const recovery = createRecovery({
+    drivers,
+    runningTurns,
+    commands,
+    clock,
+    log,
+    signal,
+    checkDir: checkOwnDir,
+    spool: { ...spool, append: uplink.append },
+    retryResult: (...args) => handler.retryResult(...args),
+  })
   const sessions = createSessionManager({
+    recovery,
     drivers,
     checkDir: checkOwnDir,
     records: uplink,
@@ -100,22 +114,8 @@ export async function runEdge(
   })
   const reporter = createStatusReporter({ drivers, uplink, clock, log })
 
-  const stopping = new AbortController()
-  const { signal } = stopping
   let recovering = true
-  const started = attempt('recovery', () =>
-    recover({
-      drivers,
-      runningTurns,
-      spool,
-      commands,
-      checkDir: checkOwnDir,
-      clock,
-      log,
-      signal,
-      retryResult: handler.retryResult,
-    }),
-  ).then(() => {
+  const started = attempt('recovery', recovery.start).then(() => {
     recovering = false
     if (!signal.aborted) connect()
   })

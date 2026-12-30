@@ -9,7 +9,7 @@ import type {
   SeenCommand,
 } from '@nerveagents/protocol'
 import type { Clock } from '../clock.js'
-import { codeOf, EdgeError } from '../errors.js'
+import { codeOf, EdgeError, PromptDeliveryUnknown } from '../errors.js'
 import type { Logger } from '../log.js'
 import type { SessionManager, SessionManagerDeps } from '../session/session-manager.js'
 import { RETRY_MS } from '../session/turn.js'
@@ -80,6 +80,13 @@ export const UNKNOWN_RESULT = failure(
   'command_result_unknown',
   'the edge program cannot tell whether this was carried out',
 )
+
+/** 普通回执与重启对账共用。只在内部回执上携带符合 ToolIdentifier 的编号。 */
+export function unknownPromptResult(nativeSessionId: string): StoredResult {
+  return /^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$/.test(nativeSessionId)
+    ? { ...UNKNOWN_RESULT, promptBinding: nativeSessionId }
+    : UNKNOWN_RESULT
+}
 
 export function createCommandHandler(deps: {
   uplink: Pick<Uplink, 'send' | 'gone' | 'drop' | 'reportInfo' | 'reportNewerOptions'>
@@ -156,7 +163,12 @@ export function createCommandHandler(deps: {
       const value = await perform(mine)
       result = { ok: true, ...(value && { result: { ...value } }) }
     } catch (error) {
-      result = failureOf(error)
+      result =
+        error instanceof PromptDeliveryUnknown &&
+        mine.command.kind === 'prompt' &&
+        mine.command.params.trackTools
+          ? unknownPromptResult(error.nativeSessionId)
+          : failureOf(error)
     }
     // 会话管理按顺序改完，中心按收到的顺序更新整套选项。写盘也要排队，否则旧结果会盖掉
     // 新结果，甚至在重连时新结果已经报了 seen，旧的还在 running。取消和关闭不等它们。

@@ -82,6 +82,15 @@ func (c *change) promptEnded(ctx context.Context, cmd dbgen.Command, o commands.
 		}
 		return nil
 	}
+	// An id can be known even when the driver did not confirm delivery.
+	// The original command is authoritative on a resume. A late report can
+	// supply evidence to this turn but cannot switch the current session.
+	if o.PromptBinding != "" && params.TrackTools != nil && *params.TrackTools &&
+		toolID.MatchString(o.PromptBinding) && (params.NativeSessionID == nil || *params.NativeSessionID == o.PromptBinding) {
+		if err := c.attachThread(ctx, t, cmd.ID, o.PromptBinding); err != nil {
+			return err
+		}
+	}
 	t.unstarted = o.Status == protocol.CommandStatusUndelivered || o.Err.Code != protocol.ErrorCodeCommandResultUnknown
 	if t.hasEnd {
 		if t.ToolMode == "pending" && !t.unstarted {

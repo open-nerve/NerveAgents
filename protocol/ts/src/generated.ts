@@ -769,6 +769,10 @@ export interface CommandResult {
     [k: string]: unknown
   }
   error?: ErrorDetail
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  promptBinding?: string
 }
 export interface ErrorDetail {
   code:
@@ -835,6 +839,10 @@ export interface SeenCommand {
     [k: string]: unknown
   }
   error?: ErrorDetail
+  /**
+   * 产品标识或经过驱动核实的原生标识，不接受路径和任意文字
+   */
+  promptBinding?: string
 }
 export interface CommandsState {
   type: 'commands_state'

@@ -1,0 +1,16 @@
+{
+  "expect": {
+    "keyword": "additionalProperties",
+    "path": "/error"
+  },
+  "value": {
+    "commandId": "c1",
+    "ok": false,
+    "promptBinding": "thread_1",
+    "error": {
+      "code": "command_result_unknown",
+      "message": "prompt delivery is uncertain",
+      "promptBinding": "thread_1"
+    }
+  }
+}
