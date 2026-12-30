@@ -44,7 +44,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       return
     }
     const current = latest ? 'second' : turnId
-    const command = 'fixture-input-' + current
+    const command = 'printf ' + current + '\nfixture-input-' + current
     const aggregatedOutput = 'fixture-output-' + current
     const item = {
       type: 'commandExecution',

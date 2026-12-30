@@ -31,8 +31,11 @@ export function keepScenario(secrets: Set<string>, scenario: Scenario): void {
     'path',
   ])
   function wire(value: unknown, privateValue = false): void {
-    if (typeof value === 'string' && privateValue) hide(value)
-    else if (value && typeof value === 'object') {
+    if (typeof value === 'string' && privateValue) {
+      hide(value)
+      // 断言可能只打印某一行，尤其是拆开核对首行和原生历史时。
+      if (/[\r\n]/.test(value)) value.split(/[\r\n]/).forEach(hide)
+    } else if (value && typeof value === 'object') {
       for (const [key, part] of Object.entries(value))
         wire(part, privateValue || privateFields.has(key))
     }
