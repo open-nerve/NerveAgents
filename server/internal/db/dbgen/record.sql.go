@@ -47,19 +47,21 @@ func (q *Queries) CreateRecord(ctx context.Context, arg CreateRecordParams) (int
 }
 
 const createRecordReceipt = `-- name: CreateRecordReceipt :exec
-INSERT INTO record_receipt (session_id, seq, turn_id, kind, event_id, content_hash, rejection, gap_before)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+INSERT INTO record_receipt (session_id, seq, turn_id, kind, event_id, content_hash, rejection, gap_before, tracking_enabled, rejected_parent)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 `
 
 type CreateRecordReceiptParams struct {
-	SessionID   string
-	Seq         int64
-	TurnID      string
-	Kind        string
-	EventID     *string
-	ContentHash []byte
-	Rejection   *string
-	GapBefore   bool
+	SessionID       string
+	Seq             int64
+	TurnID          string
+	Kind            string
+	EventID         *string
+	ContentHash     []byte
+	Rejection       *string
+	GapBefore       bool
+	TrackingEnabled bool
+	RejectedParent  []byte
 }
 
 func (q *Queries) CreateRecordReceipt(ctx context.Context, arg CreateRecordReceiptParams) error {
@@ -72,6 +74,8 @@ func (q *Queries) CreateRecordReceipt(ctx context.Context, arg CreateRecordRecei
 		arg.ContentHash,
 		arg.Rejection,
 		arg.GapBefore,
+		arg.TrackingEnabled,
+		arg.RejectedParent,
 	)
 	return err
 }
@@ -173,7 +177,7 @@ func (q *Queries) LegacyRecord(ctx context.Context, arg LegacyRecordParams) (Leg
 }
 
 const listReceiptEvents = `-- name: ListReceiptEvents :many
-SELECT session_id, seq, turn_id, kind, event_id, content_hash, rejection, gap_before FROM record_receipt
+SELECT session_id, seq, turn_id, kind, event_id, content_hash, rejection, gap_before, tracking_enabled, rejected_parent FROM record_receipt
 WHERE session_id = $1 AND event_id = ANY($2::text[])
 `
 
@@ -200,6 +204,8 @@ func (q *Queries) ListReceiptEvents(ctx context.Context, arg ListReceiptEventsPa
 			&i.ContentHash,
 			&i.Rejection,
 			&i.GapBefore,
+			&i.TrackingEnabled,
+			&i.RejectedParent,
 		); err != nil {
 			return nil, err
 		}
@@ -212,7 +218,7 @@ func (q *Queries) ListReceiptEvents(ctx context.Context, arg ListReceiptEventsPa
 }
 
 const listRecordReceipts = `-- name: ListRecordReceipts :many
-SELECT session_id, seq, turn_id, kind, event_id, content_hash, rejection, gap_before FROM record_receipt
+SELECT session_id, seq, turn_id, kind, event_id, content_hash, rejection, gap_before, tracking_enabled, rejected_parent FROM record_receipt
 WHERE session_id = $1 AND seq = ANY($2::bigint[]) ORDER BY seq
 `
 
@@ -239,6 +245,8 @@ func (q *Queries) ListRecordReceipts(ctx context.Context, arg ListRecordReceipts
 			&i.ContentHash,
 			&i.Rejection,
 			&i.GapBefore,
+			&i.TrackingEnabled,
+			&i.RejectedParent,
 		); err != nil {
 			return nil, err
 		}
@@ -377,4 +385,31 @@ func (q *Queries) ListTimelineRecords(ctx context.Context, ids []int64) ([]ListT
 		return nil, err
 	}
 	return items, nil
+}
+
+const rejectedParent = `-- name: RejectedParent :one
+SELECT EXISTS (
+    SELECT 1 FROM record_receipt
+    WHERE session_id = $1 AND turn_id = $2 AND kind = $3
+        AND rejected_parent IS NOT NULL AND rejected_parent = $4
+)
+`
+
+type RejectedParentParams struct {
+	SessionID      string
+	TurnID         string
+	Kind           string
+	RejectedParent []byte
+}
+
+func (q *Queries) RejectedParent(ctx context.Context, arg RejectedParentParams) (bool, error) {
+	row := q.db.QueryRow(ctx, rejectedParent,
+		arg.SessionID,
+		arg.TurnID,
+		arg.Kind,
+		arg.RejectedParent,
+	)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }

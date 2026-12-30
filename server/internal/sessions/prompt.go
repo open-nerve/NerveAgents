@@ -98,10 +98,17 @@ func (s *Service) prompt(ctx context.Context, sessionID string, req protocol.Pro
 		if err := checkExpectedOptions(req.ExpectedOptions, options); err != nil {
 			return err
 		}
+		var track *bool
+		if s.trackTools {
+			if err := c.setToolMode(ctx, started, "pending"); err != nil {
+				return err
+			}
+			track = &s.trackTools
+		}
 		response.TurnID = started.ID
 		response.CommandID, err = s.commands.Create(ctx, c.tx, place.MachineID, &sessionID, protocol.CommandKindPrompt, protocol.PromptParams{
 			SessionID: sessionID, TurnID: started.ID, Text: text, Agent: protocol.AgentKind(before.Agent), Cwd: place.Path,
-			NativeSessionID: before.NativeSessionID, Options: options, LastSeq: int(before.LastSeq),
+			NativeSessionID: before.NativeSessionID, Options: options, LastSeq: int(before.LastSeq), TrackTools: track,
 		})
 		return err
 	})
@@ -182,6 +189,9 @@ func (c *change) checkAnswer(ctx context.Context, approvalID, optionID string) e
 	}
 	if err != nil {
 		return err
+	}
+	if approval.ApprovalID != approvalID || approval.Status != "pending" {
+		return unknown
 	}
 	records, err := c.tx.ListTimelineRecords(ctx, []int64{approval.RecordID})
 	if err != nil {

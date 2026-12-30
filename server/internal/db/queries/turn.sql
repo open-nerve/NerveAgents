@@ -22,3 +22,14 @@ UPDATE turn SET status = @status WHERE id = @id RETURNING *;
 
 -- name: EndTurn :one
 UPDATE turn SET status = @status, ended_at = @now::timestamptz, usage = @usage WHERE id = @id RETURNING *;
+
+-- name: SetToolMode :exec
+UPDATE turn SET tool_mode = @tool_mode WHERE session_id = @session_id AND id = @id;
+
+-- A recovery end can arrive before the result proving whether dispatch
+-- ever happened. Do not use a different turn's prompt as evidence.
+-- name: WaitingForPrompt :one
+SELECT EXISTS (
+    SELECT 1 FROM command WHERE session_id = @session_id::text AND kind = 'prompt'
+        AND finished_at IS NULL AND params->>'turnId' = @turn_id::text
+);

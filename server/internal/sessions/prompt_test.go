@@ -635,3 +635,17 @@ func TestTitle_IsThatOfTheUserFromThenOn(t *testing.T) {
 	assert.Equal(t, turn, session.CurrentTurn.ID)
 	assert.Equal(t, s.get(), session)
 }
+
+func TestToolHistory_PromptChoosesTrackingBeforeSending(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.sessions.TrackNewTools()
+	response, params := s.said("go")
+	require.Equal(t, ptr(true), params.TrackTools)
+	require.Equal(t, "pending", s.turn(response.TurnID).ToolMode)
+	assert.EqualValues(t, 1, s.turn(response.TurnID).Revision)
+	s.report(track(1, response.TurnID), tool(2, response.TurnID, "call", "pending"))
+	require.Equal(t, "enabled", s.turn(response.TurnID).ToolMode)
+	assert.EqualValues(t, 2, s.turn(response.TurnID).Revision)
+	assert.Equal(t, 1, s.Number("SELECT count(*) FROM tool_call WHERE revision=2"))
+	assert.Equal(t, 2, s.Number("SELECT count(*) FROM record WHERE revision>0"))
+}

@@ -35,7 +35,12 @@ func (r *Recorder) Publish(events ...push.Event) {
 	for _, event := range events {
 		data, err := json.Marshal(event.Message)
 		if err == nil {
-			err = protocol.Validate("CenterToWeb", data)
+			switch event.Message.(type) {
+			case protocol.TimelineChangedPush:
+				err = protocol.Validate("CenterToWebV2", data)
+			default:
+				err = protocol.Validate("CenterToWeb", data)
+			}
 		}
 		if err != nil {
 			r.t.Errorf("published a message that is not in the protocol: %T: %v", event.Message, err)

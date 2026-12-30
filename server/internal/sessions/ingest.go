@@ -136,8 +136,21 @@ func (s *Service) storeRecords(ctx context.Context, machineID string, m *protoco
 			if e != nil {
 				return e
 			}
-			if t != nil {
-				return ErrRecordConflict
+			if missing.binding == nil {
+				if t != nil {
+					return ErrRecordConflict
+				}
+			} else {
+				if t == nil || t.SessionID != c.sessionID || t.ToolMode == "legacy" {
+					return ErrRecordConflict
+				}
+				known, err := c.tx.ScopeTurnKnown(ctx, *missing.binding)
+				if err != nil {
+					return fmt.Errorf("recheck the missing binding: %w", err)
+				}
+				if known {
+					return ErrRecordConflict
+				}
 			}
 			return c.markGap(ctx, missing.turnID)
 		})
@@ -149,9 +162,12 @@ func (s *Service) storeRecords(ctx context.Context, machineID string, m *protoco
 	return rejected, err
 }
 
-type orphanScope struct{ turnID string }
+type orphanScope struct {
+	turnID  string
+	binding *dbgen.ScopeTurnKnownParams
+}
 
-func (*orphanScope) Error() string { return "the original turn of a scope was lost" }
+func (*orphanScope) Error() string { return "the owner or binding of a scope was lost" }
 
 // Verify both identities. A known event at a new position has the same
 // outcome but does not apply the business change a second time.
@@ -202,7 +218,7 @@ func (c *change) applyPosition(ctx context.Context, h receipts, last int64, r pr
 	}
 	// Only the position just after the missing prefix gets a general
 	// notice. Later orphaned corrections each get their own rejection.
-	orphan := h.afterGap && (r.Kind == "tool_update" || r.Kind == "approval_link") && (t == nil || t.ToolIncomplete)
+	orphan := h.afterGap && (r.Kind == "tool_update" || r.Kind == "approval_link") && (t == nil || (t.ToolMode == "legacy" && t.ToolIncomplete))
 	reason, err := c.deliver(ctx, t, r, refused, restored || orphan)
 	if err != nil {
 		return "", err
@@ -283,32 +299,46 @@ func tooLarge(r protocol.DurableRecord) bool {
 // An update cannot start a turn. Only evidence of an already acknowledged
 // missing prefix permits us to leave a gap instead of waiting for the parent.
 func (c *change) take(ctx context.Context, t *turn, r protocol.DurableRecord, restored bool) error {
+	if err := c.restoreTracking(ctx, t, r, restored); err != nil {
+		return err
+	}
 	seq := int64(r.Seq)
 	row := dbgen.CreateRecordParams{Seq: &seq, NativeID: r.NativeID, Kind: r.Kind, Body: r.Body, At: c.reportedTime(r.At)}
 	switch r.Kind {
 	case kindApprovalResolved:
-		return c.resolveApproval(ctx, t, row)
+		return c.resolveApproval(ctx, t, row, r.EventID, restored)
 	case "tool_update", "tool_scope", "approval_link":
-		if t == nil || (t.ToolMode == "legacy" && t.ToolIncomplete) {
+		if t == nil {
 			if restored && r.Kind != "tool_scope" {
 				return skipped("the original turn was lost")
 			}
 			return ErrRecordConflict
 		}
-		return c.applyToolRecord(ctx, t, r)
+		return c.applyToolRecord(ctx, t, r, restored)
 	case "tool_tracking", "tool_call", kindApprovalRequested, kindTurnEnd, kindNotice, "agent_message":
 	default:
 		return ErrRecordConflict
 	}
 	if t == nil {
 		var err error
+		if r.Kind == "tool_call" {
+			if restored {
+				return skipped("the original turn was lost")
+			}
+			return ErrRecordConflict
+		}
 		if t, err = c.addTurn(ctx, r.TurnID); err != nil {
 			return err
+		}
+		if r.Kind == "tool_tracking" {
+			if err := c.setToolMode(ctx, t, "pending"); err != nil {
+				return err
+			}
 		}
 	}
 	switch r.Kind {
 	case "tool_tracking", "tool_call":
-		return c.applyToolRecord(ctx, t, r)
+		return c.applyToolRecord(ctx, t, r, restored)
 	case kindApprovalRequested:
 		return c.requestApproval(ctx, t, row, r.CallKey)
 	case kindTurnEnd:
@@ -324,12 +354,6 @@ func (c *change) take(ctx context.Context, t *turn, r protocol.DurableRecord, re
 		}
 		return err
 	}
-}
-
-// Until the tool projection is installed a tool must stay in the outbox.
-// It must never pass through addRecord as a public timeline body.
-func (c *change) applyToolRecord(_ context.Context, _ *turn, _ protocol.DurableRecord) error {
-	return ErrRecordConflict
 }
 
 // Use a server-authored notice, never the rejected payload. A correction
@@ -354,7 +378,12 @@ func (c *change) markGap(ctx context.Context, id string) error {
 	if n != 1 {
 		return ErrRecordConflict
 	}
-	t.ToolIncomplete, t.changed = true, true
+	t.ToolIncomplete, t.coverage = true, true
+	// Late delivery evidence changes the coverage of the original turn.
+	// The legacy timeline must still end with turn_end.
+	if t.hasEnd {
+		return nil
+	}
 	row, err := c.written(kindNotice, protocol.NoticeBody{Code: protocol.ErrorCodeStorageError, Message: "Some records are missing from this session."})
 	if err != nil {
 		return err

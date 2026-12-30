@@ -35,11 +35,12 @@ type Options struct {
 
 // Service is the sessions.
 type Service struct {
-	epoch    protocol.ToolIdentifier
-	store    *store.Store
-	commands *commands.Service
-	now      func() time.Time
-	options  Options
+	trackTools bool // Fixed before the service accepts requests.
+	epoch      protocol.ToolIdentifier
+	store      *store.Store
+	commands   *commands.Service
+	now        func() time.Time
+	options    Options
 
 	mu     sync.Mutex      // only for the map, never held for long
 	closed map[string]bool // the projects that get no new sessions, see CloseProject
@@ -75,6 +76,7 @@ func (s *Service) Get(ctx context.Context, id string) (protocol.Session, error) 
 // gathers what the pages have to be told; publish does that at the end, so that
 // each object is pushed once, in its final state.
 type change struct {
+	timelineChanges
 	tx        *store.Tx
 	sessionID string
 	now       time.Time
@@ -88,7 +90,7 @@ type change struct {
 }
 
 func (s *Service) change(tx *store.Tx, sessionID string) *change {
-	return &change{tx: tx, sessionID: sessionID, now: s.now(), turns: map[string]*turn{}}
+	return &change{timelineChanges: timelineChanges{epoch: s.epoch}, tx: tx, sessionID: sessionID, now: s.now(), turns: map[string]*turn{}}
 }
 
 // writeFunc changes a session. It gets the session as it was before.
@@ -215,6 +217,9 @@ func (c *change) publish(ctx context.Context) error {
 		c.tx.Publish(push.Event{Message: protocol.TurnPush{Type: protocol.TurnPushTypeTurn, SessionID: c.sessionID, Turn: view}})
 	}
 
+	if err := c.publishRevision(ctx); err != nil {
+		return err
+	}
 	if !c.session {
 		return nil
 	}

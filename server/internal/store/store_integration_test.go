@@ -347,7 +347,9 @@ func TestInSession_CommitThatHangs_IsGivenUp(t *testing.T) {
 	var published messages
 	st := store.New(withOneConnection(t, pool), publisherFunc(published.add))
 
-	st.SetEndTimeout(50 * time.Millisecond)
+	// The timeout also covers opening a fresh connection to resolve the outcome.
+	// Allow for that round trip even when parallel tests are creating databases.
+	st.SetEndTimeout(500 * time.Millisecond)
 	err = st.InSession(ctx, "s", func(tx *store.Tx, _ dbgen.Session) error {
 		tx.Publish(push.Event{Message: "event"})
 		tx.AfterCommit(func() { published.add("after commit") })

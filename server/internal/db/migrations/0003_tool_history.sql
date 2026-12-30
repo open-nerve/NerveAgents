@@ -25,10 +25,17 @@ CREATE TABLE record_receipt (
     content_hash bytea NOT NULL CHECK (octet_length(content_hash) = 32),
     rejection    text CHECK (rejection IN ('invalid_record','record_too_large','approval_unavailable')),
     gap_before boolean NOT NULL DEFAULT false,
+    tracking_enabled boolean NOT NULL DEFAULT false CHECK (NOT tracking_enabled OR
+        (kind = 'tool_tracking' AND event_id IS NOT NULL AND rejection IS NULL)),
+    rejected_parent bytea CHECK (rejected_parent IS NULL OR
+        (kind IN ('tool_call', 'approval_requested') AND rejection IS NOT NULL AND octet_length(rejected_parent) = 32)),
     PRIMARY KEY (session_id, seq),
     UNIQUE (session_id, event_id)
 );
 
+CREATE INDEX receipt_rejected_parents ON record_receipt (session_id, turn_id, kind, rejected_parent)
+    WHERE rejected_parent IS NOT NULL;
+CREATE INDEX receipt_tracking_start ON record_receipt (session_id, turn_id) WHERE tracking_enabled;
 CREATE INDEX receipt_prefix_gaps ON record_receipt (session_id) WHERE gap_before;
 
 -- A call can be pending before the driver can locate any native turn. Create

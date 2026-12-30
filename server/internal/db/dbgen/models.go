@@ -96,14 +96,16 @@ type Record struct {
 }
 
 type RecordReceipt struct {
-	SessionID   string
-	Seq         int64
-	TurnID      string
-	Kind        string
-	EventID     *string
-	ContentHash []byte
-	Rejection   *string
-	GapBefore   bool
+	SessionID       string
+	Seq             int64
+	TurnID          string
+	Kind            string
+	EventID         *string
+	ContentHash     []byte
+	Rejection       *string
+	GapBefore       bool
+	TrackingEnabled bool
+	RejectedParent  []byte
 }
 
 type SchemaInfo struct {

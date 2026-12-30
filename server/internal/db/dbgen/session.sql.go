@@ -398,16 +398,19 @@ func (q *Queries) SetLastSeq(ctx context.Context, arg SetLastSeqParams) error {
 }
 
 const setNativeSessionID = `-- name: SetNativeSessionID :exec
-UPDATE session SET native_session_id = $1::text WHERE id = $2
+UPDATE session SET native_session_id = $1::text WHERE session.id = $2
+    AND NOT EXISTS (SELECT 1 FROM command c WHERE c.session_id = $2
+        AND c.kind = 'prompt' AND c.id > $3::text)
 `
 
 type SetNativeSessionIDParams struct {
 	NativeSessionID string
 	ID              string
+	CommandID       string
 }
 
 func (q *Queries) SetNativeSessionID(ctx context.Context, arg SetNativeSessionIDParams) error {
-	_, err := q.db.Exec(ctx, setNativeSessionID, arg.NativeSessionID, arg.ID)
+	_, err := q.db.Exec(ctx, setNativeSessionID, arg.NativeSessionID, arg.ID, arg.CommandID)
 	return err
 }
 

@@ -149,6 +149,21 @@ func (q *Queries) HasTurns(ctx context.Context, sessionID string) (bool, error) 
 	return exists, err
 }
 
+const setToolMode = `-- name: SetToolMode :exec
+UPDATE turn SET tool_mode = $1 WHERE session_id = $2 AND id = $3
+`
+
+type SetToolModeParams struct {
+	ToolMode  string
+	SessionID string
+	ID        string
+}
+
+func (q *Queries) SetToolMode(ctx context.Context, arg SetToolModeParams) error {
+	_, err := q.db.Exec(ctx, setToolMode, arg.ToolMode, arg.SessionID, arg.ID)
+	return err
+}
+
 const setTurnStatus = `-- name: SetTurnStatus :one
 UPDATE turn SET status = $1 WHERE id = $2 RETURNING id, session_id, number, status, started_at, ended_at, usage, tool_mode, tool_incomplete, revision
 `
@@ -174,4 +189,25 @@ func (q *Queries) SetTurnStatus(ctx context.Context, arg SetTurnStatusParams) (T
 		&i.Revision,
 	)
 	return i, err
+}
+
+const waitingForPrompt = `-- name: WaitingForPrompt :one
+SELECT EXISTS (
+    SELECT 1 FROM command WHERE session_id = $1::text AND kind = 'prompt'
+        AND finished_at IS NULL AND params->>'turnId' = $2::text
+)
+`
+
+type WaitingForPromptParams struct {
+	SessionID string
+	TurnID    string
+}
+
+// A recovery end can arrive before the result proving whether dispatch
+// ever happened. Do not use a different turn's prompt as evidence.
+func (q *Queries) WaitingForPrompt(ctx context.Context, arg WaitingForPromptParams) (bool, error) {
+	row := q.db.QueryRow(ctx, waitingForPrompt, arg.SessionID, arg.TurnID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }

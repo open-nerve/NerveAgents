@@ -57,8 +57,15 @@ SELECT * FROM record_receipt
 WHERE session_id = @session_id AND seq = ANY(@seqs::bigint[]) ORDER BY seq;
 
 -- name: CreateRecordReceipt :exec
-INSERT INTO record_receipt (session_id, seq, turn_id, kind, event_id, content_hash, rejection, gap_before)
-VALUES (@session_id, @seq, @turn_id, @kind, @event_id, @content_hash, @rejection, @gap_before);
+INSERT INTO record_receipt (session_id, seq, turn_id, kind, event_id, content_hash, rejection, gap_before, tracking_enabled, rejected_parent)
+VALUES (@session_id, @seq, @turn_id, @kind, @event_id, @content_hash, @rejection, @gap_before, @tracking_enabled, @rejected_parent);
 
 -- name: HasRestoredPrefix :one
 SELECT EXISTS(SELECT 1 FROM record_receipt WHERE session_id = @session_id AND gap_before);
+
+-- name: RejectedParent :one
+SELECT EXISTS (
+    SELECT 1 FROM record_receipt
+    WHERE session_id = @session_id AND turn_id = @turn_id AND kind = @kind
+        AND rejected_parent IS NOT NULL AND rejected_parent = @rejected_parent
+);

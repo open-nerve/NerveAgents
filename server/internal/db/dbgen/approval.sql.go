@@ -11,8 +11,8 @@ import (
 )
 
 const createApproval = `-- name: CreateApproval :exec
-INSERT INTO approval (record_id, session_id, turn_id, approval_id, status, resolved_at, pending_call_key)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+INSERT INTO approval (record_id, session_id, turn_id, approval_id, status, resolved_at, segment_id, pending_call_key)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 `
 
 type CreateApprovalParams struct {
@@ -22,6 +22,7 @@ type CreateApprovalParams struct {
 	ApprovalID     string
 	Status         string
 	ResolvedAt     *time.Time
+	SegmentID      *int64
 	PendingCallKey *string
 }
 
@@ -33,14 +34,15 @@ func (q *Queries) CreateApproval(ctx context.Context, arg CreateApprovalParams) 
 		arg.ApprovalID,
 		arg.Status,
 		arg.ResolvedAt,
+		arg.SegmentID,
 		arg.PendingCallKey,
 	)
 	return err
 }
 
 const expireApprovals = `-- name: ExpireApprovals :many
-UPDATE approval SET status = 'expired', resolved_at = $1::timestamptz
-WHERE turn_id = $2 AND status = 'pending' RETURNING record_id
+UPDATE approval SET status = 'expired', answer_command_id = NULL, resolved_at = $1::timestamptz
+WHERE turn_id = $2 AND status = 'pending' RETURNING record_id, segment_id
 `
 
 type ExpireApprovalsParams struct {
@@ -48,19 +50,24 @@ type ExpireApprovalsParams struct {
 	TurnID string
 }
 
-func (q *Queries) ExpireApprovals(ctx context.Context, arg ExpireApprovalsParams) ([]int64, error) {
+type ExpireApprovalsRow struct {
+	RecordID  int64
+	SegmentID *int64
+}
+
+func (q *Queries) ExpireApprovals(ctx context.Context, arg ExpireApprovalsParams) ([]ExpireApprovalsRow, error) {
 	rows, err := q.db.Query(ctx, expireApprovals, arg.Now, arg.TurnID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []int64
+	var items []ExpireApprovalsRow
 	for rows.Next() {
-		var record_id int64
-		if err := rows.Scan(&record_id); err != nil {
+		var i ExpireApprovalsRow
+		if err := rows.Scan(&i.RecordID, &i.SegmentID); err != nil {
 			return nil, err
 		}
-		items = append(items, record_id)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -108,6 +115,58 @@ func (q *Queries) HasPendingApprovals(ctx context.Context, turnID string) (bool,
 	return exists, err
 }
 
+const linkApproval = `-- name: LinkApproval :execrows
+UPDATE approval SET call_key = $1::text, pending_call_key = NULL
+WHERE record_id = $2 AND call_key IS NULL
+    AND (pending_call_key IS NULL OR pending_call_key = $1::text)
+`
+
+type LinkApprovalParams struct {
+	CallKey  string
+	RecordID int64
+}
+
+func (q *Queries) LinkApproval(ctx context.Context, arg LinkApprovalParams) (int64, error) {
+	result, err := q.db.Exec(ctx, linkApproval, arg.CallKey, arg.RecordID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const linkReservedCards = `-- name: LinkReservedCards :many
+UPDATE approval a SET call_key = $1::text, pending_call_key = NULL
+WHERE a.session_id = $2 AND a.turn_id = $3 AND a.pending_call_key = $1::text
+    AND EXISTS (SELECT 1 FROM tool_call t WHERE t.session_id = a.session_id AND t.turn_id = a.turn_id AND t.call_key = a.pending_call_key)
+RETURNING record_id
+`
+
+type LinkReservedCardsParams struct {
+	CallKey   string
+	SessionID string
+	TurnID    string
+}
+
+func (q *Queries) LinkReservedCards(ctx context.Context, arg LinkReservedCardsParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, linkReservedCards, arg.CallKey, arg.SessionID, arg.TurnID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var record_id int64
+		if err := rows.Scan(&record_id); err != nil {
+			return nil, err
+		}
+		items = append(items, record_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listApprovals = `-- name: ListApprovals :many
 SELECT record_id, session_id, turn_id, approval_id, status, option_id, answer_command_id, resolved_at, segment_id, call_key, pending_call_key, revision FROM approval WHERE record_id = ANY($1::bigint[]) ORDER BY record_id
 `
@@ -145,9 +204,9 @@ func (q *Queries) ListApprovals(ctx context.Context, recordIds []int64) ([]Appro
 	return items, nil
 }
 
-const occupyApproval = `-- name: OccupyApproval :execrows
+const occupyApproval = `-- name: OccupyApproval :one
 UPDATE approval SET answer_command_id = $1::text
-WHERE session_id = $2 AND md5(approval_id) = md5($3::text) AND status = 'pending' AND answer_command_id IS NULL
+WHERE session_id = $2 AND md5(approval_id) = md5($3::text) AND status = 'pending' AND approval_id = $3::text AND answer_command_id IS NULL RETURNING record_id
 `
 
 type OccupyApprovalParams struct {
@@ -156,14 +215,13 @@ type OccupyApprovalParams struct {
 	ApprovalID string
 }
 
-// Has the command answer the approval. Returns 0 if it is not pending, or another
+// Has the command answer the approval. Returns no row if it is not pending, or another
 // command is answering it.
 func (q *Queries) OccupyApproval(ctx context.Context, arg OccupyApprovalParams) (int64, error) {
-	result, err := q.db.Exec(ctx, occupyApproval, arg.CommandID, arg.SessionID, arg.ApprovalID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+	row := q.db.QueryRow(ctx, occupyApproval, arg.CommandID, arg.SessionID, arg.ApprovalID)
+	var record_id int64
+	err := row.Scan(&record_id)
+	return record_id, err
 }
 
 const releaseApproval = `-- name: ReleaseApproval :many
@@ -197,8 +255,9 @@ func (q *Queries) ReleaseApproval(ctx context.Context, arg ReleaseApprovalParams
 	return items, nil
 }
 
-const resolveApproval = `-- name: ResolveApproval :exec
-UPDATE approval SET status = $1, option_id = $2, resolved_at = $3::timestamptz WHERE record_id = $4
+const resolveApproval = `-- name: ResolveApproval :execrows
+UPDATE approval SET status = $1, option_id = $2, resolved_at = $3::timestamptz, answer_command_id = NULL
+WHERE record_id = $4 AND status = 'pending' AND answer_command_id IS NOT DISTINCT FROM $5::text
 `
 
 type ResolveApprovalParams struct {
@@ -206,14 +265,19 @@ type ResolveApprovalParams struct {
 	OptionID *string
 	Now      time.Time
 	RecordID int64
+	Expected *string
 }
 
-func (q *Queries) ResolveApproval(ctx context.Context, arg ResolveApprovalParams) error {
-	_, err := q.db.Exec(ctx, resolveApproval,
+func (q *Queries) ResolveApproval(ctx context.Context, arg ResolveApprovalParams) (int64, error) {
+	result, err := q.db.Exec(ctx, resolveApproval,
 		arg.Status,
 		arg.OptionID,
 		arg.Now,
 		arg.RecordID,
+		arg.Expected,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

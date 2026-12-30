@@ -4,6 +4,7 @@ import { it, afterEach, expect, vi } from 'vitest'
 import { HistoryReader, ReadError } from '../../src/driver/acp/history-reader.js'
 import type { ToolActivity } from '../../src/driver/types.js'
 import type { Step } from '../fake-agent/scenario.js'
+import { gate } from '../store/helpers.js'
 import { cleanup, driverOf, fake, reader } from './helpers.js'
 afterEach(async () => {
   await cleanup()
@@ -137,9 +138,21 @@ it('运行片段不占第二个消费者，结束后清空，查询不发模型�
     { do: 'title', title: 'ready' },
     { do: 'gate', file: 'end' },
   ])
+  // 标题通知和后台目录核对相互独立。固定在两个版本分别读，旧引用必须失效。
+  const ready = gate()
+  s.directory.mockImplementationOnce(async () => {
+    await ready.opened
+    return { turns: ['first'], complete: true }
+  })
   await s.go()
   const first = (await s.source.until('title_changed')).filter((e) => e.type === 'activity').at(-1)!
+  expect(first.ref.state).toBe('pending')
   expect((await s.detail(first, 'runtime')).detail?.blocks[0]?.text).toBe('sample')
+  ready.open()
+  const verified = (await s.source.until('activity')).at(-1) as ToolActivity
+  expect(verified).toMatchObject({ callKey: first.callKey, ref: { state: 'confirmed' } })
+  expect((await s.detail(first, 'runtime')).reason).toBe('stale')
+  expect((await s.detail(verified, 'runtime')).detail?.blocks[0]?.text).toBe('sample')
   await writeFile(join(s.f.dir, 'end'), '')
   await s.source.until('turn_end')
   expect((await s.detail(first, 'runtime')).reason).toBe('finished')

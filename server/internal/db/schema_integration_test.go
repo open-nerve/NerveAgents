@@ -210,6 +210,13 @@ func TestSchema_ToolHistoryBelongsToOneSessionAndTurn(t *testing.T) {
 	refused("23514", `UPDATE tool_call SET ref_state='confirmed' WHERE record_id=3`)
 	mustExec(t, pool, `UPDATE tool_call SET ref_state='confirmed',thread_id='thread',native_turn_id='n',
 		item_id='i',item_type='commandExecution' WHERE record_id=3`)
+	refused("23514", `UPDATE record_receipt SET tracking_enabled=true, rejection=NULL`)
+	refused("23514", `UPDATE record_receipt SET tracking_enabled=true, kind='tool_tracking'`)
+	refused("23514", `UPDATE record_receipt SET tracking_enabled=true, kind='tool_tracking', rejection=NULL, event_id=NULL`)
+	refused("23514", `UPDATE record_receipt SET rejected_parent=sha256('key')`)
+	refused("23514", `UPDATE record_receipt SET kind='tool_call', rejected_parent='short'`)
+	refused("23514", `UPDATE record_receipt SET kind='tool_call', rejected_parent=sha256('key'), rejection=NULL`)
+	mustExec(t, pool, `UPDATE record_receipt SET kind='tool_call', rejected_parent=sha256('key')`)
 	refused("23505", `INSERT INTO record_receipt(session_id,turn_id,seq,event_id,kind,content_hash)
 		VALUES ('m-s','t1',7,'ev','tool_call',sha256('x'))`)
 

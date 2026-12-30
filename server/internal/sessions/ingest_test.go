@@ -965,3 +965,95 @@ func TestRecords_MissingOwnerInSameBatch(t *testing.T) {
 		require.Equal(t, "interrupted", s.turn(turn).Status)
 	}
 }
+
+func TestToolHistory_MissingOwnerAndWrongScope(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := s.tracking()
+	for _, r := range []protocol.DurableRecord{update(2, id, "missing", "failed"), linked(2, id, "missing", "call"), bound(2, id, "call", "scope", "thread", "native", 1, "running")} {
+		_, err := s.records(s.machine.id, s.session, r)
+		assert.ErrorIs(t, err, sessions.ErrRecordConflict)
+	}
+	assert.Equal(t, 1, s.lastSeq())
+	assert.Zero(t, s.Number("SELECT count(*) FROM tool_scope"))
+	s.report(scope(2, id, "plan", "thread", "native"))
+	for _, name := range []string{"plan", "another"} {
+		_, err := s.records(s.machine.id, s.session, scope(3, id, name, "other", "native"))
+		assert.ErrorIs(t, err, sessions.ErrRecordConflict)
+	}
+	assert.Equal(t, 1, s.Number("SELECT count(*) FROM tool_scope"))
+	assert.EqualValues(t, 1, s.row().Revision)
+}
+func TestToolHistory_ClaimIsRequiredBeforeAnAnswer(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := s.tracking()
+	s.report(tracked(requested(2, id, "card")))
+	_, err := s.records(s.machine.id, s.session, identified(answered(3, id, "card", "no"), ids.New()))
+	assert.ErrorIs(t, err, sessions.ErrRecordConflict)
+	assert.Equal(t, "pending", s.approval("card").Status)
+	assert.Equal(t, 2, s.lastSeq())
+}
+func TestToolHistory_StaleSummaryCannotEraseANewerTarget(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := s.tracking()
+	body := protocol.ToolCallBody{CallKey: "a", Summary: protocol.ToolSummary{Status: "succeeded", Action: "read_file", Path: ptr(protocol.ToolPath("dir/file")), Runtime: "unsupported", History: "input_output"}}
+	s.report(tracked(record(2, id, "tool_call", body)))
+	s.report(update(3, id, "a", "running"))
+	assert.EqualValues(t, 2, s.row().Revision)
+	assert.Equal(t, "dir/file", s.Text("SELECT coalesce(path,'') FROM tool_call"))
+	assert.Equal(t, "succeeded", s.Text("SELECT status FROM tool_call"))
+}
+func TestToolHistory_BindingContradictionRevokesOriginalScope(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id, cmd := s.prompt()
+	s.Execute("UPDATE turn SET tool_mode='pending' WHERE id=$1", id)
+	s.report(track(1, id), scope(2, id, "phase", "thread", "first"), bound(3, id, "a", "phase", "thread", "first", 1, "running"))
+	s.done(cmd, `{"nativeSessionId":"other"}`)
+	assert.Equal(t, "conflict", s.Text("SELECT ref_state FROM tool_call"))
+	assert.Equal(t, "first", s.Text("SELECT native_turn_id FROM tool_call"))
+	assert.Equal(t, 2, s.Number("SELECT revision FROM tool_segment"))
+	assert.Equal(t, 2, s.Number("SELECT binding_version FROM tool_call"))
+}
+
+func TestToolHistory_SameMissingOwnerAcrossBatches(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := ids.New()
+	prefix := 3
+	first := &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix, Records: []protocol.DurableRecord{update(4, id, "call", "failed")}}
+	answer, err := s.sessions.Records(t.Context(), s.machine.id, first)
+	require.NoError(t, err)
+	require.Len(t, answer.(*protocol.RecordsAck).Rejected, 1)
+	s.rejected([]protocol.RecordRejection{{Seq: 5, Reason: "invalid_record"}, {Seq: 6, Reason: "invalid_record"}}, linked(5, id, "card", "call"), update(6, id, "call", "failed"))
+	assert.Nil(t, s.get().CurrentTurn)
+	assert.True(t, s.turn(id).ToolIncomplete)
+	assert.Equal(t, 1, s.Number("SELECT count(*) FROM record WHERE kind='notice'"))
+	_, err = s.records(s.machine.id, s.session, scope(7, id, "scope", "thread", "native"))
+	assert.ErrorIs(t, err, sessions.ErrRecordConflict)
+	assert.Equal(t, 6, s.lastSeq())
+	assert.Zero(t, s.Number("SELECT count(*) FROM tool_scope"))
+}
+
+func TestToolHistory_PartialTrackingAloneIsNotEvidenceOfLostPrefix(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := s.tracking()
+	s.report(tracked(record(2, id, "tool_tracking", protocol.ToolTrackingBody{Mode: "incomplete"})))
+	for _, r := range []protocol.DurableRecord{linked(3, id, "missing", "call"), update(3, id, "missing", "failed")} {
+		_, err := s.records(s.machine.id, s.session, r)
+		assert.ErrorIs(t, err, sessions.ErrRecordConflict)
+	}
+	assert.Equal(t, 2, s.lastSeq())
+}
+func TestToolHistory_RestoredTrackedPromptKeepsTheSurvivingTail(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	s.sessions.TrackNewTools()
+	started, _ := s.said("one")
+	id := started.TurnID
+	prefix := 3
+	batch := &protocol.Records{Type: "records", SessionID: s.session, ConfirmedSeq: &prefix, Records: []protocol.DurableRecord{tool(4, id, "call", "succeeded"), tracked(ended(5, id, "completed"))}}
+	answer, err := s.sessions.Records(t.Context(), s.machine.id, batch)
+	require.NoError(t, err)
+	require.Empty(t, answer.(*protocol.RecordsAck).Rejected)
+	assert.Equal(t, "enabled", s.turn(id).ToolMode)
+	assert.True(t, s.turn(id).ToolIncomplete)
+	assert.Equal(t, []int{1, 0, 0}, s.segmentCounts())
+	assert.Nil(t, s.get().CurrentTurn)
+}

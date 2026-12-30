@@ -531,3 +531,42 @@ func TestClearTombstones_TheDatabaseFails_IsAnError(t *testing.T) {
 	s.clear()
 	assert.Len(t, s.machine.sent, 1)
 }
+
+func TestToolHistory_InterruptedBeforePromptOutcome(t *testing.T) {
+	for _, tt := range []struct {
+		code protocol.ErrorCode
+		gap  bool
+	}{{protocol.ErrorCodeCommandUndelivered, false}, {protocol.ErrorCodeCommandResultUnknown, true}, {"", true}} {
+		t.Run(string(tt.code), func(t *testing.T) {
+			s := newSite(t, sessions.Options{})
+			id, prompt := s.prompt()
+			s.Execute("UPDATE turn SET tool_mode='pending' WHERE id=$1", id)
+			s.report(tracked(ended(1, id, "interrupted")))
+			require.False(t, s.turn(id).ToolIncomplete, "the prompt can still prove that it never started")
+			if tt.code == "" {
+				s.done(prompt, `{"nativeSessionId":"thread"}`)
+			} else {
+				s.fail(prompt, because(tt.code))
+			}
+			assert.Equal(t, tt.gap, s.turn(id).ToolIncomplete)
+			assert.Equal(t, 1, s.Number("SELECT count(*) FROM record WHERE kind='turn_end'"))
+		})
+	}
+}
+
+func TestAnswer_ReleasedCommandCannotResumeOrReleaseItsReplacement(t *testing.T) {
+	s := newSite(t, sessions.Options{})
+	id := s.tracking()
+	s.report(tracked(requested(2, id, "card")))
+	old := s.answer("card", "yes")
+	s.reconnect()
+	// Reconstruct two outstanding commands as after restoring an old backup.
+	s.Execute("UPDATE approval SET answer_command_id=NULL")
+	next := s.answer("card", "no")
+	before := s.row().Revision
+	s.unseen(old)
+	assert.Equal(t, 1, s.machine.times(old))
+	assert.Equal(t, "undelivered", s.commandStatus(old))
+	assert.Equal(t, ptr(next), s.approval("card").AnswerCommandID)
+	assert.Equal(t, before, s.row().Revision)
+}

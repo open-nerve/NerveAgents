@@ -54,3 +54,7 @@ func (s *Service) SetDeleteTimeout(limit time.Duration) { s.options.DeleteTimeou
 
 // IsOlder is isOlder.
 func IsOlder(version, minimum string) bool { return isOlder(version, minimum) }
+
+// TrackNewTools runs the tracked prompt path in integration tests before
+// the product switches both ends to protocol 2.
+func (s *Service) TrackNewTools() { s.trackTools = true }

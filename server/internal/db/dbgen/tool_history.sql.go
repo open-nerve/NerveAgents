@@ -9,6 +9,249 @@ import (
 	"context"
 )
 
+const activeSegment = `-- name: ActiveSegment :one
+SELECT segment_id FROM tool_segment WHERE turn_id = $1 AND closed_at_record_id IS NULL
+`
+
+func (q *Queries) ActiveSegment(ctx context.Context, turnID string) (int64, error) {
+	row := q.db.QueryRow(ctx, activeSegment, turnID)
+	var segment_id int64
+	err := row.Scan(&segment_id)
+	return segment_id, err
+}
+
+const addScope = `-- name: AddScope :one
+INSERT INTO tool_scope (session_id, turn_id, scope_id, thread_id)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (session_id, turn_id, scope_id) DO UPDATE
+SET thread_id = COALESCE(tool_scope.thread_id, EXCLUDED.thread_id)
+RETURNING thread_id
+`
+
+type AddScopeParams struct {
+	SessionID string
+	TurnID    string
+	ScopeID   string
+	ThreadID  *string
+}
+
+func (q *Queries) AddScope(ctx context.Context, arg AddScopeParams) (*string, error) {
+	row := q.db.QueryRow(ctx, addScope,
+		arg.SessionID,
+		arg.TurnID,
+		arg.ScopeID,
+		arg.ThreadID,
+	)
+	var thread_id *string
+	err := row.Scan(&thread_id)
+	return thread_id, err
+}
+
+const addScopeTurns = `-- name: AddScopeTurns :exec
+INSERT INTO tool_scope_turn (session_id, turn_id, scope_id, thread_id, native_turn_id)
+SELECT $1, $2, $3, $4, unnest($5::text[])
+ON CONFLICT DO NOTHING
+`
+
+type AddScopeTurnsParams struct {
+	SessionID string
+	TurnID    string
+	ScopeID   string
+	ThreadID  string
+	TurnIds   []string
+}
+
+func (q *Queries) AddScopeTurns(ctx context.Context, arg AddScopeTurnsParams) error {
+	_, err := q.db.Exec(ctx, addScopeTurns,
+		arg.SessionID,
+		arg.TurnID,
+		arg.ScopeID,
+		arg.ThreadID,
+		arg.TurnIds,
+	)
+	return err
+}
+
+const addToSegment = `-- name: AddToSegment :execrows
+UPDATE tool_segment SET
+    calls = calls + $1::int, pending = pending + $2::int, running = running + $3::int,
+    failed = failed + $4::int, cancelled = cancelled + $5::int, unknown = unknown + $6::int,
+    approvals = approvals + $7::int, awaiting = awaiting + $8::int,
+    approved = approved + $9::int, rejected = rejected + $10::int, expired = expired + $11::int
+WHERE session_id = $12 AND segment_id = $13
+`
+
+type AddToSegmentParams struct {
+	Calls     int32
+	Pending   int32
+	Running   int32
+	Failed    int32
+	Cancelled int32
+	Unknown   int32
+	Approvals int32
+	Awaiting  int32
+	Approved  int32
+	Rejected  int32
+	Expired   int32
+	SessionID string
+	SegmentID int64
+}
+
+func (q *Queries) AddToSegment(ctx context.Context, arg AddToSegmentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, addToSegment,
+		arg.Calls,
+		arg.Pending,
+		arg.Running,
+		arg.Failed,
+		arg.Cancelled,
+		arg.Unknown,
+		arg.Approvals,
+		arg.Awaiting,
+		arg.Approved,
+		arg.Rejected,
+		arg.Expired,
+		arg.SessionID,
+		arg.SegmentID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const bindScopes = `-- name: BindScopes :exec
+UPDATE tool_scope SET thread_id = $1::text
+WHERE session_id = $2 AND turn_id = $3 AND thread_id IS NULL
+`
+
+type BindScopesParams struct {
+	ThreadID  string
+	SessionID string
+	TurnID    string
+}
+
+func (q *Queries) BindScopes(ctx context.Context, arg BindScopesParams) error {
+	_, err := q.db.Exec(ctx, bindScopes, arg.ThreadID, arg.SessionID, arg.TurnID)
+	return err
+}
+
+const closeSegment = `-- name: CloseSegment :many
+UPDATE tool_segment SET closed_at_record_id = $1::bigint
+WHERE turn_id = $2 AND closed_at_record_id IS NULL RETURNING segment_id
+`
+
+type CloseSegmentParams struct {
+	RecordID int64
+	TurnID   string
+}
+
+func (q *Queries) CloseSegment(ctx context.Context, arg CloseSegmentParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, closeSegment, arg.RecordID, arg.TurnID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var segment_id int64
+		if err := rows.Scan(&segment_id); err != nil {
+			return nil, err
+		}
+		items = append(items, segment_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const endOpenCalls = `-- name: EndOpenCalls :many
+UPDATE tool_call SET status = 'unknown'
+WHERE turn_id = $1 AND session_id = $2 AND status IN ('pending','running')
+RETURNING record_id, segment_id, old.status AS previous
+`
+
+type EndOpenCallsParams struct {
+	TurnID    string
+	SessionID string
+}
+
+type EndOpenCallsRow struct {
+	RecordID  int64
+	SegmentID int64
+	Previous  string
+}
+
+func (q *Queries) EndOpenCalls(ctx context.Context, arg EndOpenCallsParams) ([]EndOpenCallsRow, error) {
+	rows, err := q.db.Query(ctx, endOpenCalls, arg.TurnID, arg.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []EndOpenCallsRow
+	for rows.Next() {
+		var i EndOpenCallsRow
+		if err := rows.Scan(&i.RecordID, &i.SegmentID, &i.Previous); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const gapAfterApproval = `-- name: GapAfterApproval :one
+SELECT EXISTS (
+    SELECT 1 FROM record r JOIN record_receipt gap ON gap.session_id = r.session_id
+    WHERE r.id = $1 AND r.session_id = $2 AND r.kind = 'approval_requested'
+        AND gap.gap_before AND gap.seq > r.seq
+)
+`
+
+type GapAfterApprovalParams struct {
+	RecordID  int64
+	SessionID string
+}
+
+// An older unrelated restore cannot explain the loss of a newer command.
+func (q *Queries) GapAfterApproval(ctx context.Context, arg GapAfterApprovalParams) (bool, error) {
+	row := q.db.QueryRow(ctx, gapAfterApproval, arg.RecordID, arg.SessionID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const gapAfterTracking = `-- name: GapAfterTracking :one
+SELECT EXISTS (
+    SELECT 1 FROM record_receipt gap
+    WHERE gap.session_id = $1::text AND gap.gap_before AND gap.seq > COALESCE(
+        (SELECT min(marker.seq) FROM record_receipt marker
+         WHERE marker.session_id = gap.session_id AND marker.turn_id = $2::text
+             AND marker.tracking_enabled),
+        (SELECT (c.params->>'lastSeq')::bigint + 1 FROM command c
+         WHERE c.session_id = gap.session_id AND c.kind = 'prompt'
+             AND c.params->>'turnId' = $2::text AND c.params->>'trackTools' = 'true')
+    )
+)
+`
+
+type GapAfterTrackingParams struct {
+	SessionID string
+	TurnID    string
+}
+
+// A recovered suffix can start with a different turn. Compare the gap
+// position with this turn's original prompt or an earlier tracking marker,
+// not with the identity of the first record that survived the restore.
+func (q *Queries) GapAfterTracking(ctx context.Context, arg GapAfterTrackingParams) (bool, error) {
+	row := q.db.QueryRow(ctx, gapAfterTracking, arg.SessionID, arg.TurnID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const getToolCall = `-- name: GetToolCall :one
 SELECT record_id, session_id, turn_id, segment_id, call_key, action, status, path, file_count, runtime, history, driver, format, binding_version, scope_id, ref_state, thread_id, native_turn_id, item_id, item_type, last_seq, revision FROM tool_call WHERE session_id = $1 AND call_key = $2
 `
@@ -112,4 +355,305 @@ func (q *Queries) NextRevision(ctx context.Context, sessionID string) (int64, er
 	var revision int64
 	err := row.Scan(&revision)
 	return revision, err
+}
+
+const otherClaimants = `-- name: OtherClaimants :many
+SELECT record_id, ref_state FROM tool_call
+WHERE session_id = $1 AND record_id <> $2
+    AND thread_id = $3 AND native_turn_id = $4 AND item_id = $5
+`
+
+type OtherClaimantsParams struct {
+	SessionID    string
+	RecordID     int64
+	ThreadID     *string
+	NativeTurnID *string
+	ItemID       *string
+}
+
+type OtherClaimantsRow struct {
+	RecordID int64
+	RefState *string
+}
+
+// A third call can arrive after the first two were already invalidated.
+func (q *Queries) OtherClaimants(ctx context.Context, arg OtherClaimantsParams) ([]OtherClaimantsRow, error) {
+	rows, err := q.db.Query(ctx, otherClaimants,
+		arg.SessionID,
+		arg.RecordID,
+		arg.ThreadID,
+		arg.NativeTurnID,
+		arg.ItemID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []OtherClaimantsRow
+	for rows.Next() {
+		var i OtherClaimantsRow
+		if err := rows.Scan(&i.RecordID, &i.RefState); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const otherThreadCalls = `-- name: OtherThreadCalls :many
+SELECT record_id FROM tool_call
+WHERE session_id = $1 AND turn_id = $2 AND ref_state <> 'conflict'
+    AND thread_id IS NOT NULL AND thread_id <> $3::text
+`
+
+type OtherThreadCallsParams struct {
+	SessionID string
+	TurnID    string
+	ThreadID  string
+}
+
+func (q *Queries) OtherThreadCalls(ctx context.Context, arg OtherThreadCallsParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, otherThreadCalls, arg.SessionID, arg.TurnID, arg.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var record_id int64
+		if err := rows.Scan(&record_id); err != nil {
+			return nil, err
+		}
+		items = append(items, record_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const revokeToolRefs = `-- name: RevokeToolRefs :many
+UPDATE tool_call SET ref_state = 'conflict', binding_version = LEAST(binding_version + 1, 9007199254740991)
+WHERE session_id = $1 AND record_id = ANY($2::bigint[]) AND ref_state <> 'conflict'
+RETURNING record_id
+`
+
+type RevokeToolRefsParams struct {
+	SessionID string
+	IDs       []int64
+}
+
+func (q *Queries) RevokeToolRefs(ctx context.Context, arg RevokeToolRefsParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, revokeToolRefs, arg.SessionID, arg.IDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var record_id int64
+		if err := rows.Scan(&record_id); err != nil {
+			return nil, err
+		}
+		items = append(items, record_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const scopeTurnKnown = `-- name: ScopeTurnKnown :one
+SELECT EXISTS (SELECT 1 FROM tool_scope_turn
+WHERE session_id = $1 AND turn_id = $2 AND scope_id = $3
+    AND thread_id = $4 AND native_turn_id = $5)
+`
+
+type ScopeTurnKnownParams struct {
+	SessionID    string
+	TurnID       string
+	ScopeID      string
+	ThreadID     string
+	NativeTurnID string
+}
+
+func (q *Queries) ScopeTurnKnown(ctx context.Context, arg ScopeTurnKnownParams) (bool, error) {
+	row := q.db.QueryRow(ctx, scopeTurnKnown,
+		arg.SessionID,
+		arg.TurnID,
+		arg.ScopeID,
+		arg.ThreadID,
+		arg.NativeTurnID,
+	)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const stampTimeline = `-- name: StampTimeline :exec
+WITH changed_calls AS (
+    UPDATE tool_call SET revision = $1
+    WHERE session_id = $2 AND record_id = ANY($3::bigint[])
+    RETURNING record_id, segment_id
+), changed_cards AS (
+    UPDATE approval SET revision = $1
+    WHERE session_id = $2 AND record_id = ANY($4::bigint[])
+    RETURNING record_id, segment_id
+), changed_segments AS (
+    UPDATE tool_segment SET revision = $1
+    WHERE session_id = $2 AND segment_id IN (
+        SELECT unnest($5::bigint[]) UNION ALL
+        SELECT segment_id FROM changed_calls UNION ALL
+        SELECT segment_id FROM changed_cards
+    )
+), changed_turns AS (
+    UPDATE turn SET revision = $1
+    WHERE session_id = $2 AND id = ANY($6::text[])
+)
+UPDATE record SET revision = $1
+WHERE record.session_id = $2 AND record.id IN (
+    SELECT unnest($7::bigint[]) UNION ALL
+    SELECT record_id FROM changed_calls UNION ALL
+    SELECT record_id FROM changed_cards
+)
+`
+
+type StampTimelineParams struct {
+	Revision  int64
+	SessionID string
+	Calls     []int64
+	Cards     []int64
+	Closed    []int64
+	Turns     []string
+	Records   []int64
+}
+
+// Member changes advance their segment even when the totals have not
+// changed. A changed member retains its original record number.
+func (q *Queries) StampTimeline(ctx context.Context, arg StampTimelineParams) error {
+	_, err := q.db.Exec(ctx, stampTimeline,
+		arg.Revision,
+		arg.SessionID,
+		arg.Calls,
+		arg.Cards,
+		arg.Closed,
+		arg.Turns,
+		arg.Records,
+	)
+	return err
+}
+
+const startSegment = `-- name: StartSegment :exec
+INSERT INTO tool_segment (segment_id, session_id, turn_id, after_record_id)
+VALUES ($1, $2, $3,
+    (SELECT max(id) FROM record WHERE turn_id = $3 AND kind = 'agent_message'))
+`
+
+type StartSegmentParams struct {
+	SegmentID int64
+	SessionID string
+	TurnID    string
+}
+
+func (q *Queries) StartSegment(ctx context.Context, arg StartSegmentParams) error {
+	_, err := q.db.Exec(ctx, startSegment, arg.SegmentID, arg.SessionID, arg.TurnID)
+	return err
+}
+
+const storeToolCall = `-- name: StoreToolCall :execrows
+INSERT INTO tool_call (record_id, session_id, turn_id, segment_id, call_key, action, status, path, file_count,
+    runtime, history, driver, format, binding_version, scope_id, ref_state, thread_id, native_turn_id, item_id, item_type, last_seq, revision)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+    $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+ON CONFLICT (call_key) DO UPDATE SET
+    action = EXCLUDED.action, status = EXCLUDED.status, path = EXCLUDED.path, file_count = EXCLUDED.file_count,
+    runtime = EXCLUDED.runtime, history = EXCLUDED.history, driver = EXCLUDED.driver, format = EXCLUDED.format,
+    binding_version = EXCLUDED.binding_version, scope_id = EXCLUDED.scope_id, ref_state = EXCLUDED.ref_state,
+    thread_id = EXCLUDED.thread_id, native_turn_id = EXCLUDED.native_turn_id,
+    item_id = EXCLUDED.item_id, item_type = EXCLUDED.item_type, last_seq = EXCLUDED.last_seq
+WHERE tool_call.record_id = EXCLUDED.record_id AND tool_call.last_seq < EXCLUDED.last_seq
+`
+
+type StoreToolCallParams struct {
+	RecordID       int64
+	SessionID      string
+	TurnID         string
+	SegmentID      int64
+	CallKey        string
+	Action         string
+	Status         string
+	Path           *string
+	FileCount      *int64
+	Runtime        string
+	History        string
+	Driver         *string
+	Format         *int32
+	BindingVersion *int64
+	ScopeID        *string
+	RefState       *string
+	ThreadID       *string
+	NativeTurnID   *string
+	ItemID         *string
+	ItemType       *string
+	LastSeq        int64
+	Revision       int64
+}
+
+func (q *Queries) StoreToolCall(ctx context.Context, arg StoreToolCallParams) (int64, error) {
+	result, err := q.db.Exec(ctx, storeToolCall,
+		arg.RecordID,
+		arg.SessionID,
+		arg.TurnID,
+		arg.SegmentID,
+		arg.CallKey,
+		arg.Action,
+		arg.Status,
+		arg.Path,
+		arg.FileCount,
+		arg.Runtime,
+		arg.History,
+		arg.Driver,
+		arg.Format,
+		arg.BindingVersion,
+		arg.ScopeID,
+		arg.RefState,
+		arg.ThreadID,
+		arg.NativeTurnID,
+		arg.ItemID,
+		arg.ItemType,
+		arg.LastSeq,
+		arg.Revision,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const turnThread = `-- name: TurnThread :one
+SELECT COALESCE((
+    SELECT c.result->>'nativeSessionId' FROM command c
+    WHERE c.session_id = $1::text AND c.kind = 'prompt' AND c.status = 'done'
+        AND c.params->>'turnId' = $2::text
+), (
+    SELECT s.thread_id FROM tool_scope s WHERE s.session_id = $1::text
+        AND s.turn_id = $2::text AND s.thread_id IS NOT NULL LIMIT 1
+), '')::text AS thread
+`
+
+type TurnThreadParams struct {
+	SessionID string
+	TurnID    string
+}
+
+// A turn may use several native turns. Its thread can come from the
+// result of its own prompt or from the observed scopes of the driver.
+func (q *Queries) TurnThread(ctx context.Context, arg TurnThreadParams) (string, error) {
+	row := q.db.QueryRow(ctx, turnThread, arg.SessionID, arg.TurnID)
+	var thread string
+	err := row.Scan(&thread)
+	return thread, err
 }

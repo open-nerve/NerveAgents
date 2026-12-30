@@ -94,11 +94,19 @@ func (c *change) saveReceipt(ctx context.Context, h receipts, r protocol.Durable
 	if reason != "" {
 		value := string(reason)
 		row.Rejection = &value
+		row.RejectedParent = rejectedParent(r)
 	}
 	if r.EventID != nil {
 		if _, exists := h.byEvent[*r.EventID]; exists {
 			row.EventID = nil
 		} else {
+			if r.Kind == "tool_tracking" {
+				var body protocol.ToolTrackingBody
+				if json.Unmarshal(r.Body, &body) != nil {
+					return ErrRecordConflict
+				}
+				row.TrackingEnabled = body.Mode == "enabled"
+			}
 			h.byEvent[*r.EventID] = dbgen.RecordReceipt(row)
 		}
 	}
@@ -106,6 +114,31 @@ func (c *change) saveReceipt(ctx context.Context, h receipts, r protocol.Durable
 		return fmt.Errorf("remember a record outcome: %w", err)
 	}
 	return nil
+}
+
+// A refused start may be followed by updates in the same batch or
+// after reconnect. Retain just a fixed-size digest of its parent key,
+// never a copy of a potentially large approval id or record body.
+func rejectedParent(r protocol.DurableRecord) []byte {
+	if r.Kind != "tool_call" && r.Kind != kindApprovalRequested {
+		return nil
+	}
+	var body struct {
+		Key  string `json:"callKey"`
+		Card string `json:"approvalId"`
+	}
+	if json.Unmarshal(r.Body, &body) != nil {
+		return nil
+	}
+	key := body.Key
+	if r.Kind == kindApprovalRequested {
+		key = body.Card
+	}
+	if key == "" {
+		return nil
+	}
+	digest := sha256.Sum256([]byte(key))
+	return digest[:]
 }
 
 func rejectionOf(receipt dbgen.RecordReceipt) protocol.RecordRejectionReason {
