@@ -67,7 +67,7 @@ func (q *Queries) ExpireApprovals(ctx context.Context, arg ExpireApprovalsParams
 }
 
 const getApproval = `-- name: GetApproval :one
-SELECT record_id, session_id, turn_id, approval_id, status, option_id, answer_command_id, resolved_at FROM approval WHERE session_id = $1 AND md5(approval_id) = md5($2::text)
+SELECT record_id, session_id, turn_id, approval_id, status, option_id, answer_command_id, resolved_at, segment_id, call_key, pending_call_key, revision FROM approval WHERE session_id = $1 AND md5(approval_id) = md5($2::text)
 `
 
 type GetApprovalParams struct {
@@ -87,6 +87,10 @@ func (q *Queries) GetApproval(ctx context.Context, arg GetApprovalParams) (Appro
 		&i.OptionID,
 		&i.AnswerCommandID,
 		&i.ResolvedAt,
+		&i.SegmentID,
+		&i.CallKey,
+		&i.PendingCallKey,
+		&i.Revision,
 	)
 	return i, err
 }
@@ -103,7 +107,7 @@ func (q *Queries) HasPendingApprovals(ctx context.Context, turnID string) (bool,
 }
 
 const listApprovals = `-- name: ListApprovals :many
-SELECT record_id, session_id, turn_id, approval_id, status, option_id, answer_command_id, resolved_at FROM approval WHERE record_id = ANY($1::bigint[]) ORDER BY record_id
+SELECT record_id, session_id, turn_id, approval_id, status, option_id, answer_command_id, resolved_at, segment_id, call_key, pending_call_key, revision FROM approval WHERE record_id = ANY($1::bigint[]) ORDER BY record_id
 `
 
 func (q *Queries) ListApprovals(ctx context.Context, recordIds []int64) ([]Approval, error) {
@@ -124,6 +128,10 @@ func (q *Queries) ListApprovals(ctx context.Context, recordIds []int64) ([]Appro
 			&i.OptionID,
 			&i.AnswerCommandID,
 			&i.ResolvedAt,
+			&i.SegmentID,
+			&i.CallKey,
+			&i.PendingCallKey,
+			&i.Revision,
 		); err != nil {
 			return nil, err
 		}

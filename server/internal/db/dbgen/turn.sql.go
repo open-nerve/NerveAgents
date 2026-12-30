@@ -15,7 +15,7 @@ const createTurn = `-- name: CreateTurn :one
 INSERT INTO turn (id, session_id, number, status, started_at, ended_at)
 SELECT $1, $2, COALESCE(max(number), 0) + 1, $3, $4, $5::timestamptz
 FROM turn WHERE session_id = $2
-RETURNING id, session_id, number, status, started_at, ended_at, usage
+RETURNING id, session_id, number, status, started_at, ended_at, usage, tool_mode, tool_incomplete, revision
 `
 
 type CreateTurnParams struct {
@@ -44,12 +44,15 @@ func (q *Queries) CreateTurn(ctx context.Context, arg CreateTurnParams) (Turn, e
 		&i.StartedAt,
 		&i.EndedAt,
 		&i.Usage,
+		&i.ToolMode,
+		&i.ToolIncomplete,
+		&i.Revision,
 	)
 	return i, err
 }
 
 const endTurn = `-- name: EndTurn :one
-UPDATE turn SET status = $1, ended_at = $2::timestamptz, usage = $3 WHERE id = $4 RETURNING id, session_id, number, status, started_at, ended_at, usage
+UPDATE turn SET status = $1, ended_at = $2::timestamptz, usage = $3 WHERE id = $4 RETURNING id, session_id, number, status, started_at, ended_at, usage, tool_mode, tool_incomplete, revision
 `
 
 type EndTurnParams struct {
@@ -75,12 +78,15 @@ func (q *Queries) EndTurn(ctx context.Context, arg EndTurnParams) (Turn, error) 
 		&i.StartedAt,
 		&i.EndedAt,
 		&i.Usage,
+		&i.ToolMode,
+		&i.ToolIncomplete,
+		&i.Revision,
 	)
 	return i, err
 }
 
 const getActiveTurn = `-- name: GetActiveTurn :one
-SELECT id, session_id, number, status, started_at, ended_at, usage FROM turn WHERE session_id = $1 AND ended_at IS NULL
+SELECT id, session_id, number, status, started_at, ended_at, usage, tool_mode, tool_incomplete, revision FROM turn WHERE session_id = $1 AND ended_at IS NULL
 `
 
 func (q *Queries) GetActiveTurn(ctx context.Context, sessionID string) (Turn, error) {
@@ -94,12 +100,15 @@ func (q *Queries) GetActiveTurn(ctx context.Context, sessionID string) (Turn, er
 		&i.StartedAt,
 		&i.EndedAt,
 		&i.Usage,
+		&i.ToolMode,
+		&i.ToolIncomplete,
+		&i.Revision,
 	)
 	return i, err
 }
 
 const getTurn = `-- name: GetTurn :one
-SELECT turn.id, turn.session_id, turn.number, turn.status, turn.started_at, turn.ended_at, turn.usage, EXISTS (SELECT 1 FROM record r WHERE r.turn_id = turn.id AND r.kind = 'turn_end') AS has_end
+SELECT turn.id, turn.session_id, turn.number, turn.status, turn.started_at, turn.ended_at, turn.usage, turn.tool_mode, turn.tool_incomplete, turn.revision, EXISTS (SELECT 1 FROM record r WHERE r.turn_id = turn.id AND r.kind = 'turn_end') AS has_end
 FROM turn WHERE turn.id = $1
 `
 
@@ -121,6 +130,9 @@ func (q *Queries) GetTurn(ctx context.Context, id string) (GetTurnRow, error) {
 		&i.Turn.StartedAt,
 		&i.Turn.EndedAt,
 		&i.Turn.Usage,
+		&i.Turn.ToolMode,
+		&i.Turn.ToolIncomplete,
+		&i.Turn.Revision,
 		&i.HasEnd,
 	)
 	return i, err
@@ -138,7 +150,7 @@ func (q *Queries) HasTurns(ctx context.Context, sessionID string) (bool, error) 
 }
 
 const setTurnStatus = `-- name: SetTurnStatus :one
-UPDATE turn SET status = $1 WHERE id = $2 RETURNING id, session_id, number, status, started_at, ended_at, usage
+UPDATE turn SET status = $1 WHERE id = $2 RETURNING id, session_id, number, status, started_at, ended_at, usage, tool_mode, tool_incomplete, revision
 `
 
 type SetTurnStatusParams struct {
@@ -157,6 +169,9 @@ func (q *Queries) SetTurnStatus(ctx context.Context, arg SetTurnStatusParams) (T
 		&i.StartedAt,
 		&i.EndedAt,
 		&i.Usage,
+		&i.ToolMode,
+		&i.ToolIncomplete,
+		&i.Revision,
 	)
 	return i, err
 }

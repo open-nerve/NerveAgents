@@ -46,6 +46,72 @@ func (q *Queries) CreateRecord(ctx context.Context, arg CreateRecordParams) (int
 	return id, err
 }
 
+const createRecordReceipt = `-- name: CreateRecordReceipt :exec
+INSERT INTO record_receipt (session_id, seq, turn_id, kind, event_id, content_hash, rejection)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+`
+
+type CreateRecordReceiptParams struct {
+	SessionID   string
+	Seq         int64
+	TurnID      string
+	Kind        string
+	EventID     *string
+	ContentHash []byte
+	Rejection   *string
+}
+
+func (q *Queries) CreateRecordReceipt(ctx context.Context, arg CreateRecordReceiptParams) error {
+	_, err := q.db.Exec(ctx, createRecordReceipt,
+		arg.SessionID,
+		arg.Seq,
+		arg.TurnID,
+		arg.Kind,
+		arg.EventID,
+		arg.ContentHash,
+		arg.Rejection,
+	)
+	return err
+}
+
+const listRecordReceipts = `-- name: ListRecordReceipts :many
+SELECT session_id, seq, turn_id, kind, event_id, content_hash, rejection FROM record_receipt
+WHERE session_id = $1 AND seq = ANY($2::bigint[]) ORDER BY seq
+`
+
+type ListRecordReceiptsParams struct {
+	SessionID string
+	Seqs      []int64
+}
+
+func (q *Queries) ListRecordReceipts(ctx context.Context, arg ListRecordReceiptsParams) ([]RecordReceipt, error) {
+	rows, err := q.db.Query(ctx, listRecordReceipts, arg.SessionID, arg.Seqs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []RecordReceipt
+	for rows.Next() {
+		var i RecordReceipt
+		if err := rows.Scan(
+			&i.SessionID,
+			&i.Seq,
+			&i.TurnID,
+			&i.Kind,
+			&i.EventID,
+			&i.ContentHash,
+			&i.Rejection,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRecordSizesAfter = `-- name: ListRecordSizesAfter :many
 SELECT id, body_size FROM record
 WHERE session_id >= $1 AND session_id <= $1 AND id > $2 AND kind <> 'approval_resolved'

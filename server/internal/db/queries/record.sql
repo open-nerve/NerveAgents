@@ -30,3 +30,11 @@ ORDER BY session_id DESC, id DESC LIMIT @max;
 SELECT id, body_size FROM record
 WHERE session_id >= @session_id AND session_id <= @session_id AND id > @id AND kind <> 'approval_resolved'
 ORDER BY session_id, id LIMIT @max;
+
+-- name: ListRecordReceipts :many
+SELECT * FROM record_receipt
+WHERE session_id = @session_id AND seq = ANY(@seqs::bigint[]) ORDER BY seq;
+
+-- name: CreateRecordReceipt :exec
+INSERT INTO record_receipt (session_id, seq, turn_id, kind, event_id, content_hash, rejection)
+VALUES (@session_id, @seq, @turn_id, @kind, @event_id, @content_hash, @rejection);

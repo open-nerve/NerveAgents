@@ -60,7 +60,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	// After the first signal, a second one ends the process at once.
 	context.AfterFunc(ctx, stop)
-	code := run(ctx, os.Getenv, os.Stderr, defaults())
+	var code int
+	switch {
+	case len(os.Args) == 1:
+		code = run(ctx, os.Getenv, os.Stderr, defaults())
+	case len(os.Args) == 2 && os.Args[1] == "migrate-only":
+		code = migrateOnly(ctx, os.Getenv, os.Stderr)
+	default:
+		_, _ = io.WriteString(os.Stderr, "Usage: nerveagents-server [migrate-only]\n")
+		code = 2
+	}
 	stop()
 	os.Exit(code)
 }
@@ -151,7 +160,14 @@ func start(ctx context.Context, getenv func(string) string, level *slog.LevelVar
 		left = errors.Join(left, within(over, l.last, "the connections to the database", pool.Close))
 	}()
 
-	if err := db.Migrate(ctx, pool); err != nil {
+	if err := db.Initialize(ctx, pool); err != nil {
+		if errors.Is(err, db.ErrUpgradeRequired) {
+			return &startupError{
+				"the database requires an offline upgrade",
+				"keep the old database intact and run deploy/upgrade.sh on an isolated copy before opening the server",
+				logsafe.Error(err),
+			}, nil
+		}
 		if errors.Is(err, db.ErrDatabaseNewer) {
 			return &startupError{
 				"the database is newer than this program",
