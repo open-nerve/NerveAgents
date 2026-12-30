@@ -18,6 +18,7 @@ import {
   openOn,
 } from './driver/helpers.js'
 import {
+  activeGeneration,
   buildProgram,
   configOf,
   cleaning,
@@ -72,12 +73,18 @@ const REVOKED = { type: 'hello_rejected', reason: 'credential_invalid', message:
 async function setUp(scenario: Scenario = {}) {
   const f = await fake(scenario)
   const desk = await openDesk()
-  return { f, desk, config: configOf(f, desk.url) }
+  const config = configOf(f, desk.url)
+  await activeGeneration(config)
+  return { f, desk, config }
 }
 
 async function launch(config: EdgeConfig, clock?: ManualClock) {
   const { log, lines } = memoryLog()
-  const edge = await runEdge(config, { log, ...(clock && { clock }) })
+  const edge = await runEdge(config, {
+    generation: await activeGeneration(config),
+    log,
+    ...(clock && { clock }),
+  })
   edges.push({ stop: edge.stop, clock })
   return { ...edge, lines }
 }
@@ -171,7 +178,7 @@ describe('the start', { timeout: 60_000 }, () => {
       ['turns', 's1.json'],
     ] as const) {
       await mkdir(stateDir(config, name), { recursive: true })
-      await writeFile(stateDir(config, name, file), '{"secret"\n')
+      await writeFile(stateDir(config, name, file), '{"secret"\n', { mode: 0o600 })
     }
     const edge = await launch(config)
     const peer = await desk.serve('c1', 'c2')
@@ -630,15 +637,16 @@ describe('nerveagents-edge run', { timeout: 90_000 }, () => {
     ['there is no credential', /credential.*ENOENT/, (home) => rm(join(home, 'credential'))],
     [
       'a file is where a store has to be',
-      /spool file.*\n.*machines\/m1\/spool/,
+      /generation.*\n.*machines\/m1\/v2\/spool/,
       async (_, config) => {
         await mkdir(stateDir(config), { recursive: true })
+        await rm(stateDir(config, 'spool'), { recursive: true })
         await writeFile(stateDir(config, 'spool'), '')
       },
     ],
     [
       'a file of a store cannot be read',
-      /command file.*\n.*machines\/m1\/commands\/c1\.json/,
+      /command file.*\n.*machines\/m1\/v2\/commands\/c1\.json/,
       async (_, config) => {
         await mkdir(stateDir(config, 'commands'), { recursive: true })
         // 指着自己的链接

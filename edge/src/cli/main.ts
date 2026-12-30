@@ -30,10 +30,16 @@ Commands:
   install-service
                Enable the user service after enrollment
   run          Run until stopped
+  run --confirm-upgrade
+               With the service stopped and the old release retired, confirm the selected
+               program and convert the verified original machine directory, then run.
   status       Show the current connection, Codex and any local problems
   logs         Show recent service logs
   upgrade [--yes]
                Install the version from the center. --yes allows interrupting active turns.
+  upgrade --manual --yes
+               For an enrolled machine without a user service. Stop the program first.
+               Install the center's matching release and convert the original data offline.
   uninstall    Remove the service and local NerveAgents data
 
 Options:
@@ -63,7 +69,8 @@ function invalid(io: CliIO, message: string) {
 export async function runCli(argv: string[], io: CliIO): Promise<number> {
   const [command, ...args] = argv
   const badArgs = () => invalid(io, 'Invalid arguments.')
-  if (command !== 'enroll' && command !== 'upgrade' && args.length) return badArgs()
+  if (command !== 'enroll' && command !== 'upgrade' && command !== 'run' && args.length)
+    return badArgs()
   try {
     switch (command) {
       case undefined:
@@ -74,7 +81,8 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         io.stdout(`${pkg.version} (protocol ${PROTOCOL_VERSION})\n`)
         return 0
       case 'run':
-        return await run(io.stderr)
+        if (args.length && (args.length !== 1 || args[0] !== '--confirm-upgrade')) return badArgs()
+        return await run(io.stderr, args.length === 1)
       case 'enroll': {
         const options = parseEnrollment(args)
         if (!options) return badArgs()
@@ -99,6 +107,8 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
       case 'logs':
         return await logs(io)
       case 'upgrade':
+        if (args.length === 2 && args.includes('--yes') && args.includes('--manual'))
+          return await upgrade(io, true, true)
         if (args.length && (args.length !== 1 || args[0] !== '--yes')) return badArgs()
         return await upgrade(io, args.length === 1)
       case 'uninstall':

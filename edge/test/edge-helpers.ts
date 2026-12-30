@@ -10,6 +10,8 @@ import { expect, vi } from 'vitest'
 import type { Command, DurableRecord, PromptParams } from '@nerveagents/protocol'
 import { parseEdgeToCenter } from '@nerveagents/protocol/validate'
 import type { EdgeConfig } from '../src/config/config.js'
+import { acquireLock } from '../src/service/lock.js'
+import { prepareGeneration, activateGeneration } from '../src/store/generation.js'
 import type { Fields } from '../src/log.js'
 import type { StoredResult } from '../src/store/commands.js'
 import config from '../tsup.config.js'
@@ -89,13 +91,29 @@ export const configOf = (f: Fake, serverUrl: string): EdgeConfig => ({
 
 /** 把配置写成 `run` 要读的两个文件 */
 export async function writeHome({ home, credential, codex, ...rest }: EdgeConfig): Promise<void> {
-  await mkdir(home, { recursive: true })
+  await mkdir(home, { recursive: true, mode: 0o700 })
   await writeFile(join(home, 'config.json'), JSON.stringify({ ...rest, agents: { codex } }))
   await writeFile(join(home, 'credential'), `${credential}\n`, { mode: 0o600 })
 }
 
 export const stateDir = ({ home, machineId }: EdgeConfig, ...names: string[]) =>
-  join(home, 'machines', machineId, ...names)
+  join(home, 'machines', machineId, 'v2', ...names)
+
+/** 直接测试 runEdge 时由测试夹具代行启动入口的锁和切换。 */
+export async function activeGeneration({ home, machineId }: EdgeConfig) {
+  const release = await acquireLock(home)
+  try {
+    const ready = await prepareGeneration(home, machineId, new AbortController().signal)
+    const unlock = await acquireLock(home, 'manage')
+    try {
+      return await activateGeneration(ready)
+    } finally {
+      await unlock()
+    }
+  } finally {
+    await release()
+  }
+}
 
 /** 起来了的程序，两个输出都要接着管道 */
 export interface Started {
@@ -133,8 +151,13 @@ export function follow(child: ChildProcess): Started {
 
 const programs: Program[] = []
 
-export function startProgram(cli: string, home: string, nodeArgs: string[] = []): Program {
-  const child = spawn(process.execPath, [...nodeArgs, cli, 'run'], {
+export function startProgram(
+  cli: string,
+  home: string,
+  nodeArgs: string[] = [],
+  runArgs: string[] = [],
+): Program {
+  const child = spawn(process.execPath, [...nodeArgs, cli, 'run', ...runArgs], {
     env: { ...process.env, NERVEAGENTS_HOME: home },
     stdio: ['ignore', 'pipe', 'pipe'],
   })

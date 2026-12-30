@@ -795,3 +795,48 @@ describe('uninstall', () => {
     expect(await commands()).toEqual([])
   })
 })
+
+it('正常升级前有待发记录时先等待确认，不下载或停服', async () => {
+  await installed()
+  const { seen } = await serve()
+  status.mockResolvedValueOnce({ runningTurns: 0, recovering: false, waitingRecords: 1 })
+  expect(await upgrade(io, false)).toBe(2)
+  expect(seen).toEqual([])
+  expect(output).toMatch(/confirmation/)
+  expect(await calls()).toEqual([])
+})
+
+it('升级命令放开维护锁后再检查实际生效，不把等待中的本机状态当成运行成功', async () => {
+  await installed()
+  await serve()
+  let verified = false
+  status
+    .mockResolvedValueOnce({ runningTurns: 0 })
+    .mockResolvedValueOnce({ version: '0.2.0', awaitingActivation: true })
+    .mockImplementationOnce(async () => {
+      await withMaintenance(home, async () => {
+        verified = true
+      })
+      return { version: '0.2.0' }
+    })
+  expect(await upgrade(io, false)).toBe(0)
+  expect(verified).toBe(true)
+})
+
+it('卸载覆盖本次安装内的活动根和保留根，不跟随其他目录中的链接', async () => {
+  const { writeLegacyMachine } = await import('./upgrade-cases.js')
+  const { activeGeneration } = await import('../edge-helpers.js')
+  const { loadConfig } = await import('../../src/config/config.js')
+  await installed()
+  const config = await loadConfig(home)
+  await writeLegacyMachine(home, config.machineId)
+  await activeGeneration(config)
+  expect(
+    (await readdir(join(home, 'machines'))).some((name) => name.startsWith('.retained-')),
+  ).toBe(true)
+  await symlink(other, join(home, 'machines', 'external'))
+  const existing = await readFile(other)
+  expect(await uninstall(io)).toBe(0)
+  expect(existsSync(home)).toBe(false)
+  expect(await readFile(other)).toEqual(existing)
+})

@@ -16,7 +16,7 @@ const idle: LocalStatus = {
   link: 'online',
   recovering: false,
   runningTurns: 0,
-  waitingRecords: 4,
+  waitingRecords: 0,
   damaged: { spool: 0, turns: 0, commands: 0 },
 }
 
@@ -83,6 +83,8 @@ it('checks for running turns and recovery in the same operation as stopping', as
   expect(await requestIdleStop(home)).toBe('busy')
   read.mockReturnValue({ ...idle, recovering: true })
   expect(await requestIdleStop(home)).toBe('busy')
+  read.mockReturnValue({ ...idle, waitingRecords: 1 })
+  expect(await requestIdleStop(home)).toBe('busy')
   expect(stop).not.toHaveBeenCalled()
   read.mockReturnValue(idle)
   expect(await requestIdleStop(home)).toBe('stopped')
@@ -139,3 +141,18 @@ it.each(['symlink', 'hardlink'])(
     }
   },
 )
+
+it('准备阶段可先响应旧版空闲停止，同一回调取消准备并释放运行锁', async ({ onTestFinished }) => {
+  const unlock = await acquireLock(home)
+  onTestFinished(unlock)
+  const cancelled = new AbortController()
+  const stop = vi.fn(() => {
+    cancelled.abort()
+    void unlock()
+  })
+  onTestFinished(await serveStatus(home, () => undefined, stop, { canStopStarting: () => true }))
+  await expect(readStatus(home)).rejects.toThrow(/status/)
+  expect(await requestIdleStop(home)).toBe('stopped')
+  expect(stop).toHaveBeenCalledTimes(1)
+  expect(cancelled.signal.aborted).toBe(true)
+})

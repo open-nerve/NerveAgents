@@ -1,4 +1,7 @@
-import { mkdir } from 'node:fs/promises'
+import { mkdir, readdir } from 'node:fs/promises'
+import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import pkg from '../../package.json' with { type: 'json' }
 import { setTimeout as wait } from 'node:timers/promises'
 import { ConfigError, homeDir, loadConfig } from '../config/config.js'
 import { download } from '../service/download.js'
@@ -7,11 +10,14 @@ import {
   currentRelease,
   InstallationError,
   installRelease,
+  manualCandidate,
   withMaintenance,
 } from '../service/installation.js'
 import { acquireLock, isRunning } from '../service/lock.js'
+import { waitForActive } from '../service/ready.js'
 import { readStatus, requestIdleStop } from '../service/status.js'
-import { ownedUnit, runSystemctl, UNIT, verifyUnit } from '../service/systemd.js'
+import { activateGeneration, prepareGeneration } from '../store/generation.js'
+import { checkStopped, ownedUnit, runSystemctl, UNIT, verifyUnit } from '../service/systemd.js'
 import type { CliIO } from './main.js'
 
 const confirm = () =>
@@ -26,6 +32,10 @@ async function idle(home: string) {
     throw confirm()
   })
   if (state?.runningTurns || state?.recovering) throw confirm()
+  if (state?.waitingRecords)
+    throw new InstallationError(
+      'Some records still await confirmation. Check the connection and wait for the queue to empty before upgrading.',
+    )
 }
 
 async function managed(home: string) {
@@ -164,10 +174,72 @@ async function install(home: string, yes: boolean) {
   )
 }
 
-export async function upgrade(io: CliIO, yes: boolean): Promise<number> {
+// 没有用户服务的已接入机器由新版命令停机升级。先核实候选包并准备数据，选版成功后再切换机器根。
+// 选版完成而生效前中断时，仍由所选程序在停机核实后继续，不能自动回退或重置队列。
+async function manualInstall(home: string) {
+  await checkStopped(home, true)
+  const release = await acquireLock(home).catch(() => {
+    throw new InstallationError(
+      'Stop the running program and verify that the installation is idle before a manual upgrade.',
+    )
+  })
+  try {
+    const old = await currentRelease(home)
+    if ((await readdir(join(home, 'releases'))).length !== 1)
+      throw new InstallationError(
+        'Cannot identify the previous release. Keep all program and machine directories for inspection.',
+      )
+    const config = await loadConfig(home)
+    const signal = new AbortController().signal
+    let finish: (() => Promise<void>) | undefined
+    const version = await installRelease(
+      home,
+      old,
+      async (temp, dir) => {
+        await mkdir(dir, { mode: 0o700 })
+        return download(config.serverUrl, temp, dir)
+      },
+      async (next, version) => {
+        if (version !== pkg.version)
+          throw new InstallationError(
+            'Use the manual upgrade command from the same release as the center.',
+          )
+        const candidate = await manualCandidate(home, next, version, signal)
+        const prepared = await prepareGeneration(home, config.machineId, signal, candidate)
+        await checkStopped(home, true)
+        await activate(home, old, next)
+        finish = async () => {
+          await checkStopped(home, true)
+          await candidate.confirm()
+          if (!isDeepStrictEqual(config, await loadConfig(home)))
+            throw new InstallationError(
+              'The machine configuration changed. Keep all machine data and verify the selected release.',
+            )
+          await activateGeneration(prepared)
+        }
+      },
+    )
+    if (!finish) throw new InstallationError('Could not identify the selected release.')
+    await finish()
+    return version
+  } finally {
+    await release()
+  }
+}
+
+export async function upgrade(io: CliIO, yes: boolean, manual = false): Promise<number> {
   const home = homeDir(process.env)
   try {
+    if (manual) {
+      if (!yes) throw new InstallationError('Confirm the stopped manual upgrade with --yes.')
+      const version = await withMaintenance(home, () => manualInstall(home))
+      io.stdout(
+        'NerveAgents Edge ' + version + ' is installed. Start it with nerveagents-edge run.\n',
+      )
+      return 0
+    }
     const version = await withMaintenance(home, () => install(home, yes))
+    await waitForActive(home, version)
     io.stdout('NerveAgents Edge ' + version + ' is running.\n')
     return 0
   } catch (error) {

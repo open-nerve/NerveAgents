@@ -66,20 +66,36 @@ export async function recover(deps: Deps): Promise<void> {
   }
 }
 
-/** 不再执行。只有回合留下了标记的消息，才知道是交给了 agent 的 */
-async function finishCommands({ commands, runningTurns, log, retryResult }: Deps) {
+// 首版先落标记再派活。只有后续的消息、审批能证明已经进入执行，提示或结束本身不能。
+function hasEvidence(turn: RunningTurn, spool: Deps['spool']) {
+  return (
+    !turn.legacy ||
+    turn.nativeIds.length > 0 ||
+    turn.pendingApprovals.length > 0 ||
+    spool
+      .pending(turn.sessionId, turn.lastSeq)
+      .some(
+        (r) =>
+          r.turnId === turn.turnId &&
+          (r.kind === 'agent_message' || r.kind === 'approval_requested'),
+      )
+  )
+}
+
+async function finishCommands({ commands, runningTurns, log, retryResult, spool }: Deps) {
   const turns = new Map(runningTurns.all().map((turn) => [turn.turnId, turn]))
   const unsaved = new Map<string, Unsaved>()
   const damaged = commands.damaged.map((commandId) => ({ commandId, turnId: undefined }))
   for (const { commandId, turnId } of [...damaged, ...commands.interrupted()]) {
-    const nativeSessionId = turnId && turns.get(turnId)?.nativeSessionId
+    const turn = turnId && turns.get(turnId)
+    const nativeSessionId = turn && hasEvidence(turn, spool) && turn.nativeSessionId
     const result = nativeSessionId ? { ok: true, result: { nativeSessionId } } : UNKNOWN_RESULT
     try {
       await commands.finish(commandId, result)
     } catch (error) {
       log.warn('result not stored', { commandId, code: codeOf(error) })
       // 原生编号只有标记里有。回合补完之后才能把清标记的事交给重试
-      if (turnId && nativeSessionId) unsaved.set(turnId, { commandId, result })
+      if (turnId && turn) unsaved.set(turnId, { commandId, result })
       else retryResult?.(commandId, result)
     }
   }
@@ -98,7 +114,15 @@ async function recoverTurn(
   try {
     // 结尾可能已经写好，只是没来得及清标记，或仍在等首条消息的结果写好。
     if (deps.spool.lastEndedTurn(sessionId) !== turnId) {
-      const { messages, missing } = await lastWords(deps, turn, opening)
+      const { messages, missing } = hasEvidence(turn, deps.spool)
+        ? await lastWords(deps, turn, opening)
+        : {
+            messages: [],
+            missing: {
+              code: 'command_result_unknown' as const,
+              message: 'the previous program did not record delivery',
+            },
+          }
       if (signal?.aborted) return
       const pending = deps.spool.pending(sessionId, turn.lastSeq).filter((r) => r.turnId === turnId)
       const code = await write(deps, turn, pending, messages, missing)

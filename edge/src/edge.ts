@@ -15,6 +15,7 @@ import { createUplink } from './link/uplink.js'
 import { createLogger, type Logger } from './log.js'
 import { recover } from './recovery.js'
 import { createSessionManager } from './session/session-manager.js'
+import type { ActiveGeneration } from './store/generation.js'
 import { openCommandStore } from './store/commands.js'
 import { openRunningTurns } from './store/running-turns.js'
 import { openSpool } from './store/spool.js'
@@ -40,10 +41,19 @@ export interface EdgeStatus {
 /** 存储都打开了就返回，恢复和连接在后面接着做。打不开就抛出 */
 export async function runEdge(
   config: EdgeConfig,
-  { clock = systemClock, log = createLogger() }: { clock?: Clock; log?: Logger } = {},
+  {
+    generation,
+    clock = systemClock,
+    log = createLogger(),
+  }: { generation: ActiveGeneration; clock?: Clock; log?: Logger },
 ): Promise<{ status(): EdgeStatus; stop(): Promise<void> }> {
   // 重新接入会换机器编号，旧的留下的就不会混进来
-  const dirOf = (name: string) => join(config.home, 'machines', config.machineId, name)
+  if (
+    generation.machineId !== config.machineId ||
+    generation.directory !== join(config.home, 'machines', config.machineId, 'v2')
+  )
+    throw new EdgeError('storage_error', 'Cannot open a different machine generation.')
+  const dirOf = (name: string) => join(generation.directory, name)
   const spool = await openSpool(dirOf('spool'))
   const commands = await openCommandStore(dirOf('commands'))
   const runningTurns = await openRunningTurns(dirOf('turns'))

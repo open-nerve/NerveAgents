@@ -38,7 +38,7 @@ export interface CommandStore {
   readonly damaged: string[]
 }
 
-function parseEntry(commandId: string, value: unknown): Entry | undefined {
+export function parseEntry(commandId: string, value: unknown): Entry | undefined {
   const file = (value ?? {}) as Record<string, unknown>
   const { version, state, turnId, result, optionOrder } = file
   if (version !== FORMAT_VERSION) return undefined

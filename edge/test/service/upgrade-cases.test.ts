@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { activeGeneration } from '../edge-helpers.js'
 import { runEdge } from '../../src/edge.js'
 import * as recovery from '../../src/recovery.js'
 import { openCommandStore } from '../../src/store/commands.js'
@@ -87,10 +88,14 @@ it('旧队列只确认到审批答复时，重开仍保留未确认结尾、未�
 
 it('旧根恢复后丢失确认，再次启动按原序补传且不重复收尾', async () => {
   const { config, center, checkOther } = await setup()
-  const root = await writeLegacyMachine(config.home, config.machineId)
+  const original = await writeLegacyMachine(config.home, config.machineId)
+  const root = join(original, 'v2')
   let unconfirmed: ReturnType<typeof expectLegacyUpload> | undefined
   for (const confirm of [false, true]) {
-    const edge = await runEdge(config, { log: memoryLog().log })
+    const edge = await runEdge(config, {
+      generation: await activeGeneration(config),
+      log: memoryLog().log,
+    })
     try {
       const peer = await center.online()
       peer.send({ type: 'commands_pending', commandIds: ['started', 'finished', 'unseen'] })
@@ -146,9 +151,7 @@ it('生效根的私有普通文件阻止旧入口原地降级，启动失败前�
   const recover = vi.spyOn(recovery, 'recover')
   const sockets = watchSockets()
   try {
-    await expect(
-      runEdge(config, { log: memoryLog().log }).then((edge) => edge.stop()),
-    ).rejects.toMatchObject({ code: 'storage_error', cause: { path: join(root, 'spool') } })
+    await expect(activeGeneration(config)).rejects.toMatchObject({ code: 'storage_error' })
     expect(recover).not.toHaveBeenCalled()
     expect(sockets.all).toHaveLength(0)
     expect(await machineSnapshot(machines)).toEqual(before)

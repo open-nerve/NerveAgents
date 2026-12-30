@@ -1153,3 +1153,44 @@ it('nothing of the content gets into the log', async () => {
   expect(s.lines).not.toEqual([])
   expect(JSON.stringify(s.lines)).not.toContain('secret')
 }, 60_000)
+
+it('只有旧标记不证明派活成功，不能把同文旧消息补给新回合', async () => {
+  const f = await fake({ turns: [[say('old', 'earlier')]] })
+  const nativeSessionId = await talk(f, ['go'])
+  const s = await machine()
+  await s.mark({ nativeSessionId, legacy: true })
+  await s.commands.begin('requested', 't1')
+  const commands = await openCommandStore(s.commandsDir)
+  await recover({ ...s.deps, commands, drivers: { codex: driverOf(f) } })
+  expect(commands.get('requested')).toMatchObject({
+    state: 'done',
+    result: { ok: false, error: { code: 'command_result_unknown' } },
+  })
+  expect(s.written()).toEqual([notice('command_result_unknown'), END])
+  expect(await methodsSeen(f)).not.toContain('session/load')
+  expect(s.runningTurns.all()).toEqual([])
+})
+
+it('旧标记的送达未知写盘失败，重启再写指令结果且只收尾一次', async () => {
+  const s = await machine()
+  await s.mark({ nativeSessionId: 'n1', legacy: true })
+  await s.commands.begin('requested', 't1')
+  const drivers = { codex: stub(() => Promise.resolve(empty())) }
+  await recover({
+    ...s.deps,
+    drivers,
+    commands: {
+      ...(await openCommandStore(s.commandsDir)),
+      finish: () => Promise.reject(refused('storage_error')),
+    },
+  })
+  expect(s.runningTurns.all()).toMatchObject([{ turnId: 't1', legacy: true }])
+  const commands = await openCommandStore(s.commandsDir)
+  await recover({ ...s.deps, commands, drivers })
+  expect(commands.get('requested')).toMatchObject({
+    state: 'done',
+    result: { ok: false, error: { code: 'command_result_unknown' } },
+  })
+  expect(s.written()).toEqual([notice('command_result_unknown'), END])
+  expect(s.runningTurns.all()).toEqual([])
+})

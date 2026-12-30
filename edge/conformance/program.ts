@@ -52,7 +52,7 @@ export async function startProgram(bench: Bench): Promise<Program> {
   // 在 agent 的目录外面，又在这一项自己的目录里，留下来的进程才找得到
   const root = dirname(bench.dir)
   const home = join(root, 'home')
-  await mkdir(home)
+  await mkdir(home, { mode: 0o700 })
   const credential = randomUUID()
   await writeFile(join(home, 'credential'), credential, { mode: 0o600 })
   const server = createServer()
@@ -251,6 +251,6 @@ export async function startProgram(bench: Bench): Promise<Program> {
       await start()
     },
     isMarked: (sessionId) =>
-      existsSync(join(home, 'machines', MACHINE, 'turns', `${sessionId}.json`)),
+      existsSync(join(home, 'machines', MACHINE, 'v2', 'turns', `${sessionId}.json`)),
   }
 }

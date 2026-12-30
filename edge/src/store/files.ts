@@ -1,4 +1,5 @@
 // 本机存储的几个文件共用的部分
+import { randomUUID } from 'node:crypto'
 import {
   link,
   mkdir,
@@ -94,10 +95,10 @@ async function writeAll(handle: FileHandle, data: Buffer, position: number): Pro
 }
 
 /** 整个写一个文件：要么是原来的内容，要么是新的 */
-export async function writeWhole(path: string, data: string): Promise<void> {
-  const temporary = `${path}.tmp`
+export async function writeWhole(path: string, data: string, exclusive = false): Promise<void> {
+  const temporary = exclusive ? path + '.' + randomUUID() : `${path}.tmp`
   try {
-    await withHandle(temporary, 'w', async (handle) => {
+    await withHandle(temporary, exclusive ? 'wx' : 'w', async (handle) => {
       await writeAll(handle, Buffer.from(data), 0)
       await handle.datasync()
     })

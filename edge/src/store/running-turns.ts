@@ -17,6 +17,8 @@ const FORMAT_VERSION = 1
 const WHAT = 'running turn file'
 
 export interface TurnMark {
+  /** 首版导入的回合没有送达阶段，也不能补录工具。 */
+  legacy?: true
   turnId: string
   agent: AgentKind
   cwd: string
@@ -74,12 +76,13 @@ const isMessages = (value: unknown) =>
     return isString(nativeId) && isCount(length) && isHash(hash)
   })
 
-function parseTurn(sessionId: string, value: unknown): RunningTurn | undefined {
+export function parseTurn(sessionId: string, value: unknown): RunningTurn | undefined {
   const file = (value ?? {}) as Record<string, unknown>
   const { version, turnId, agent, cwd, nativeSessionId, options, lastSeq, promptHash } = file
   const { nativeIds, pendingApprovals } = file
   const valid =
     version === FORMAT_VERSION &&
+    (file.legacy === undefined || file.legacy === true) &&
     [turnId, cwd, nativeSessionId].every(isString) &&
     agent === 'codex' &&
     isOptions(options) &&
@@ -89,7 +92,13 @@ function parseTurn(sessionId: string, value: unknown): RunningTurn | undefined {
     isStrings(pendingApprovals)
   if (!valid) return undefined
   const turn = { turnId, agent, cwd, nativeSessionId, options, lastSeq, promptHash }
-  return { sessionId, ...turn, nativeIds, pendingApprovals } as RunningTurn
+  return {
+    sessionId,
+    ...turn,
+    nativeIds,
+    pendingApprovals,
+    ...(file.legacy === true && { legacy: true }),
+  } as RunningTurn
 }
 
 export async function openRunningTurns(dir: string): Promise<RunningTurns> {

@@ -5,7 +5,7 @@ import { Assembler, type Message } from './session/assembler.js'
 import { clean, fit, MAX_TEXT_BYTES } from './session/limits.js'
 import { hashPrompt, type MarkedMessage, type RunningTurn } from './store/running-turns.js'
 
-type Marks = Pick<RunningTurn, 'nativeIds' | 'promptHash'>
+type Marks = Pick<RunningTurn, 'nativeIds' | 'promptHash' | 'legacy'>
 
 const baseOf = (id: string) => parseSegmentId(clean(id)).base
 
@@ -13,7 +13,7 @@ const baseOf = (id: string) => parseSegmentId(clean(id)).base
  * 先认消息的编号：用户可能在终端里又说了一遍同样的话。没有编号认得出来的，才找最后一个文字一样的。
  * 一条都还没记下、又在终端里说了同样的话，就分不出来了，会当成终端里的那个
  */
-function turnOf(events: DriverEvent[], { nativeIds, promptHash }: Marks): DriverEvent[] {
+function turnOf(events: DriverEvent[], { nativeIds, promptHash, legacy }: Marks): DriverEvent[] {
   const turns: { text: string; events: DriverEvent[] }[] = []
   for (const event of events) {
     if (event.type === 'turn_started') turns.push({ text: event.text, events: [] })
@@ -22,6 +22,12 @@ function turnOf(events: DriverEvent[], { nativeIds, promptHash }: Marks): Driver
   const marked = new Set(nativeIds.map(({ nativeId }) => baseOf(nativeId)))
   const isMarked = (event: DriverEvent) =>
     event.type === 'message_delta' && marked.has(baseOf(event.messageId))
+  if (legacy) {
+    const matches = turns.filter((turn) => turn.events.some(isMarked))
+    return matches.length === 1 && hashPrompt(matches[0]!.text) === promptHash
+      ? matches[0]!.events
+      : []
+  }
   const found =
     turns.findLast((turn) => turn.events.some(isMarked)) ??
     turns.findLast(({ text }) => hashPrompt(text) === promptHash)
@@ -35,6 +41,31 @@ function wholeMessages(events: DriverEvent[]): Message[] {
     if (event.type === 'message_delta') texts.add(event.messageId, event.text)
     return event.type === 'message_done' ? (texts.finish(event.messageId) ?? []) : []
   })
+}
+
+// 重放允许相邻同号片段重新分段。跨消息的顺序和切换位置必须原样保留，
+// 否则即使按编号各自算出的摘要都相同，也不能补录最后一段和它之后的文字。
+function orderedPrefix(segments: Message[], marks: MarkedMessage[]) {
+  let i = 0
+  let offset = 0
+  for (const { nativeId, length, hash } of marks) {
+    let left = length
+    const chunks: string[] = []
+    while (left > 0) {
+      const part = segments[i]
+      if (!part || baseOf(part.messageId) !== baseOf(nativeId)) return false
+      const take = Math.min(left, part.text.length - offset)
+      chunks.push(part.text.slice(offset, offset + take))
+      offset += take
+      left -= take
+      if (offset === part.text.length) {
+        i++
+        offset = 0
+      }
+    }
+    if (!length || hashPrompt(chunks.join('')) !== hash) return false
+  }
+  return marks.length > 0
 }
 
 /**
@@ -72,6 +103,8 @@ export function missingMessages(
   marks: Marks,
 ): { messages: Message[]; differing: number } {
   const segments = wholeMessages(turnOf(events, marks))
+  if (marks.legacy && !orderedPrefix(segments, marks.nativeIds))
+    return { messages: [], differing: 1 }
   const messages: Message[] = []
   /** 和平时一样截断 */
   const add = (id: string, text: string) => {
@@ -81,6 +114,7 @@ export function missingMessages(
   }
   const last = marks.nativeIds.at(-1)
   let differing = 0
+  let matched = 0
   // 原号相同的段收在一起算已记下的长度，输出时仍按重放顺序。
   const progress = new Map<
     string,
@@ -104,10 +138,14 @@ export function missingMessages(
     const text = parts.join('')
     const recorded = recordedIn(text, own)
     if (!recorded) differing++
+    else matched += own.length
     // 标记写在记录之前，最后一条可能还没有记录。再记一次，中心去掉重复的
     if (last && own.includes(last)) add(last.nativeId, recorded?.last ?? '')
     entry.recorded = recorded?.end ?? Infinity
   }
+  // 首版原生编号可能在不同回合复用。必须确实重放了同一个回合的已记消息，不能只凭同名片段补后文。
+  if (marks.legacy && (!matched || matched !== marks.nativeIds.length))
+    return { messages: [], differing }
   for (const { messageId, text } of segments) {
     const { base, n } = parseSegmentId(messageId)
     const own = progress.get(base)!

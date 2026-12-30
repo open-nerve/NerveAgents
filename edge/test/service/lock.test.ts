@@ -1,8 +1,15 @@
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { acquireLock, AlreadyRunningError, isRunning } from '../../src/service/lock.js'
+import {
+  acquireLock,
+  AlreadyRunningError,
+  exchangeLocks,
+  isRunning,
+} from '../../src/service/lock.js'
 
 it('locks the installation before it exists and never creates a lock file', async ({
   onTestFinished,
@@ -79,3 +86,41 @@ it.each(['run', 'manage'] as const)(
     await restart()
   },
 )
+
+it('换目录的子进程继承运行和维护锁，服务进程先退出也不能发生第二次交换', async ({
+  onTestFinished,
+}) => {
+  const home = await mkdtemp(join(tmpdir(), 'na-lock-child-'))
+  onTestFinished(() => rm(home, { recursive: true }))
+  const run = await acquireLock(home)
+  const manage = await acquireLock(home, 'manage')
+  onTestFinished(run)
+  onTestFinished(manage)
+  const child = spawn(process.execPath, ['-e', 'process.stdin.resume()'], {
+    stdio: ['pipe', 'ignore', 'ignore', ...exchangeLocks(home)],
+  })
+  const finished = once(child, 'close')
+  try {
+    await once(child, 'spawn')
+    await manage()
+    await run()
+    await expect(acquireLock(home)).rejects.toBeInstanceOf(AlreadyRunningError)
+    await expect(acquireLock(home, 'manage')).rejects.toBeInstanceOf(AlreadyRunningError)
+  } finally {
+    child.stdin!.end()
+    await finished
+  }
+  expect(await isRunning(home)).toBe(false)
+})
+
+it.each([true, false])('探测恰逢释锁时需重新确认，下一进程持锁 %s', async (restarted) => {
+  const home = await mkdtemp(join(tmpdir(), 'na-lock-transition-'))
+  onTestFinished(() => rm(home, { recursive: true }))
+  const unlock = await acquireLock(home)
+  // 同一轮事件中关闭尚未接收连接的监听器。Linux 可能回 ECONNRESET。
+  const pending = isRunning(home)
+  const closed = unlock()
+  if (restarted) onTestFinished(await acquireLock(home))
+  await closed
+  await expect(pending).resolves.toBe(restarted)
+})

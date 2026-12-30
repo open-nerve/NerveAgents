@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm, readFile, realpath, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, readFile, realpath, rename, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { machineSnapshot, writeLegacyMachine } from './upgrade-cases.js'
 import { readStatus, requestIdleStop } from '../../src/service/status.js'
 import { cleanup as endAgents, fake } from '../driver/helpers.js'
 import { cleanup as endCenters } from '../link/helpers.js'
@@ -141,5 +142,17 @@ describe('the running service', { timeout: 60_000 }, () => {
     expect(await program.exited).toEqual([2, null])
     expect(program.stderr()).toMatch(/status.*run/)
     expect(program.stderr().includes(f.dir)).toBe(false)
+  })
+  it('旧队列被单独移走时拒绝启动，不能用第 6 号写审批失效', async () => {
+    const f = await fake({})
+    const desk = await openDesk()
+    const config = configOf(f, desk.url)
+    await writeHome(config)
+    const root = await writeLegacyMachine(config.home, config.machineId)
+    await rename(join(root, 'spool'), join(f.dir, 'missing'))
+    const before = await machineSnapshot(root)
+    const program = startProgram(cli, config.home)
+    expect(await program.exited).toEqual([2, null])
+    expect(await machineSnapshot(root)).toEqual(before)
   })
 })

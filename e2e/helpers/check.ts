@@ -40,6 +40,8 @@ async function unfinished(s: Stack): Promise<unknown[]> {
     UNION ALL SELECT json_build_array('removed session') FROM session WHERE removed_at IS NOT NULL`)
   const left: string[] = []
   for (const home of s.homes) {
+    const root = stateDir({ ...s.config, home }, '..')
+    expect(await readdir(root)).toEqual(expect.arrayContaining(['.complete', 'spool', 'v2']))
     for (const name of ['spool', 'commands', 'turns']) {
       const dir = stateDir({ ...s.config, home }, name)
       for (const file of await readdir(dir)) {

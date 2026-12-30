@@ -1,7 +1,17 @@
 // 只用已经装好的依赖。不要复制 pnpm 的 node_modules，里面的链接离开开发目录就不能用了。
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
@@ -56,6 +66,19 @@ async function stage(dir) {
   await copyFile('node_modules/' + adapter + '/LICENSE', join(target, 'LICENSE'))
   await copyFile('../LICENSE', join(dir, 'LICENSE'))
   await notices(dir)
+  // 旧安装器校验下载的压缩包。新服务在准备和切换时再核对实际选中的解包目录。
+  const files = {}
+  for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue
+    const path = join(entry.parentPath, entry.name)
+    files[path.slice(dir.length + 1)] = createHash('sha256')
+      .update(await readFile(path))
+      .digest('hex')
+  }
+  await writeFile(
+    join(dir, 'FILES.sha256'),
+    JSON.stringify(files, Object.keys(files).sort()) + '\n',
+  )
 }
 
 // SDK 引入 zod，协议校验代码引入 ajv。按实际的引用关系找文件，不依赖 pnpm 的目录名。
@@ -105,6 +128,7 @@ try {
       '-C',
       dir,
       'RELEASE',
+      'FILES.sha256',
       'package.json',
       'LICENSE',
       'licenses',

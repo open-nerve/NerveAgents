@@ -10,6 +10,7 @@ import {
   withMaintenance,
 } from '../service/installation.js'
 import { isRunning } from '../service/lock.js'
+import { waitForActive } from '../service/ready.js'
 import { readStatus } from '../service/status.js'
 import {
   checkUnitLocation,
@@ -60,7 +61,10 @@ async function waitUntilReady(home: string) {
   do {
     const state = await activeState()
     if (state === 'failed' || state === 'inactive') break
-    if (state === 'active' && (await readStatus(home).catch(() => undefined))) return
+    if (state === 'active') {
+      const status = await readStatus(home).catch(() => undefined)
+      if (status) return status.version
+    }
     await wait(100)
   } while (performance.now() < deadline)
   throw new InstallationError(
@@ -93,14 +97,15 @@ async function install(home: string) {
   if ((await ownedUnit(home)) !== text)
     throw new InstallationError('The service file changed. Check it before retrying.')
   await runSystemctl('enable', '--now', UNIT)
-  await waitUntilReady(home)
-  return enableLinger()
+  const version = await waitUntilReady(home)
+  return { version, linger: await enableLinger() }
 }
 
 export async function installService(io: CliIO): Promise<number> {
   const home = homeDir(process.env)
   try {
-    const linger = await withMaintenance(home, () => install(home))
+    const { linger, version } = await withMaintenance(home, () => install(home))
+    await waitForActive(home, version)
     io.stdout('NerveAgents Edge is enabled and running as a user service.\n')
     if (!linger)
       io.stderr(

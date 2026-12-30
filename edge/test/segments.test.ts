@@ -79,3 +79,78 @@ it('matches a long turn and returns only the last marked message and new text', 
     ],
   })
 }, 30_000)
+
+it.each(['same', 'another'])('首版重放仅编号相同而消息摘要不符，拒绝来自 %s 的结论', (text) => {
+  const result = missingMessages(
+    [{ ...turn, text }, ...message('fragment', 'unrelated'), ...message('tail', 'older-tail')],
+    {
+      promptHash: hashPrompt('same'),
+      legacy: true,
+      nativeIds: [mark('fragment', 'original')],
+    },
+  )
+  expect(result.messages).toEqual([])
+})
+
+it('首版重放须有唯一回合和消息摘要相符才允许补录后文', () => {
+  const result = missingMessages(
+    [turn, ...message('fragment', 'original'), ...message('tail', 'correct')],
+    {
+      promptHash: hashPrompt('same'),
+      legacy: true,
+      nativeIds: [mark('fragment', 'original')],
+    },
+  )
+  expect(result.messages).toEqual([
+    { messageId: 'fragment', text: 'original' },
+    { messageId: 'tail', text: 'correct' },
+  ])
+})
+
+it('首版相同编号与消息出现在另一提问下时不能补那一回合的后文', () => {
+  const result = missingMessages(
+    [
+      { ...turn, text: 'other' },
+      ...message('fragment', 'original'),
+      ...message('tail', 'unrelated'),
+    ],
+    {
+      promptHash: hashPrompt('same'),
+      legacy: true,
+      nativeIds: [mark('fragment', 'original')],
+    },
+  )
+  expect(result.messages).toEqual([])
+})
+
+it.each([
+  ['A', 'XAB'],
+  ['AB', 'BAC'],
+  ['AB', 'AXB'],
+  ['AB', 'ACB'],
+])('首版的已存消息 %s 必须按原顺序位于重放内容 %s 的开头', (known, replay) => {
+  const result = missingMessages([turn, ...Array.from(replay!, (id) => message(id, id)).flat()], {
+    promptHash: hashPrompt('same'),
+    legacy: true,
+    nativeIds: Array.from(known!, (id) => mark(id, id)),
+  })
+  expect(result.messages).toEqual([])
+})
+
+it('首版允许重放合并或拆开同一原生消息，但不接收插入的段', () => {
+  const marks = {
+    promptHash: hashPrompt('same'),
+    legacy: true as const,
+    nativeIds: [mark('a', 'A'), mark('a#2', 'B'), mark('b', 'C')],
+  }
+  const end = [...message('b', 'C'), ...message('tail', 'D')]
+  for (const segments of [
+    [...message('a', 'AB')],
+    [...message('a', 'A'), ...message('a#2', 'B')],
+  ]) {
+    expect(missingMessages([turn, ...segments, ...end], marks).messages.map((m) => m.text)).toEqual(
+      ['C', 'D'],
+    )
+  }
+  expect(missingMessages([turn, ...message('a', 'ABX'), ...end], marks).messages).toEqual([])
+})
