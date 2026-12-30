@@ -1,7 +1,7 @@
 import { render } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
 import { vi } from 'vitest'
-import type { CenterToWeb, Me } from '@nerveagents/protocol'
+import type { CenterToWeb, CenterToWebV2, Me } from '@nerveagents/protocol'
 import { App } from '../src/app/App.js'
 import { createI18n, type Lang } from '../src/i18n/index.js'
 import { server } from './server.js'
@@ -27,7 +27,7 @@ export class BrowserSocket extends EventTarget {
   send(message: string) {
     this.sent.push(message)
   }
-  push(message: CenterToWeb) {
+  push(message: CenterToWeb | CenterToWebV2) {
     this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }))
   }
   close(code = 1000) {

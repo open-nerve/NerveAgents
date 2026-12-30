@@ -2,6 +2,8 @@ import { fireEvent, render, screen, within } from '@testing-library/react'
 import { I18nextProvider } from 'react-i18next'
 import { expect, it, vi } from 'vitest'
 import type {
+  HistoryRecord,
+  TurnOutcome,
   AgentMessageTimelineRecord,
   ApprovalTimelineRecord,
   TurnEndTimelineRecord,
@@ -44,7 +46,11 @@ function decision(
     },
   }
 }
-async function show(records: TimelineRecord[], lang: 'zh' | 'en' = 'zh') {
+async function show(
+  records: TimelineRecord[],
+  lang: 'zh' | 'en' = 'zh',
+  outcome: TurnOutcome = { coverage: 'complete' },
+) {
   const i18n = await createI18n(lang)
   const tree = (
     rows: TimelineRecord[],
@@ -52,7 +58,10 @@ async function show(records: TimelineRecord[], lang: 'zh' | 'en' = 'zh') {
   ) => (
     <I18nextProvider i18n={i18n}>
       <Timeline
-        records={rows}
+        records={rows.map(
+          (row) => ({ ...row, recordId: String(row.id), revision: '1' }) satisfies HistoryRecord,
+        )}
+        turns={new Map([['t', { kind: 'turn', turnId: 't', revision: '1', body: outcome }]])}
         messages={messages}
         disabled={false}
         waiting={new Set()}
@@ -67,14 +76,18 @@ async function show(records: TimelineRecord[], lang: 'zh' | 'en' = 'zh') {
 }
 
 it('marks only the last agent message of a completed turn as final, retaining stable record anchors', async () => {
-  const { container, byId } = await show([
-    { ...row, id: 1, kind: 'user_message', body: { text: '**Hello**' } },
-    agent(2, 'A first idea'),
-    agent(3, '**The result**'),
-    decision(4, 'allow_once'),
-    end(5, 'completed'),
-    { ...agent(6, 'Still working'), turnId: 'another' },
-  ])
+  const { container, byId } = await show(
+    [
+      { ...row, id: 1, kind: 'user_message', body: { text: '**Hello**' } },
+      agent(2, 'A first idea'),
+      agent(3, '**The result**'),
+      decision(4, 'allow_once'),
+      end(5, 'completed'),
+      { ...agent(6, 'Still working'), turnId: 'another' },
+    ],
+    'zh',
+    { coverage: 'complete', finalRecordId: '3' },
+  )
   expect(
     [...container.querySelectorAll('[data-record-id]')].map((n) =>
       n.getAttribute('data-record-id'),
@@ -104,17 +117,21 @@ it('switches between the empty view, partial text, and completed content', async
 it.each(['reject_once', 'reject_always'] as const)(
   'uses the last answered refusal (%s) only when that same turn ended in cancellation',
   async (kind) => {
-    const { byId } = await show([
-      decision(1, 'allow_once'),
-      decision(2, kind),
-      end(3, 'cancelled'),
-      { ...end(4, 'cancelled'), turnId: 'other' },
-      { ...decision(5, kind), turnId: 'later' },
-      { ...decision(6, 'allow_once'), turnId: 'later' },
-      { ...end(7, 'cancelled'), turnId: 'later' },
-      { ...decision(8, kind), turnId: 'failed' },
-      { ...end(9, 'failed'), turnId: 'failed' },
-    ])
+    const { byId } = await show(
+      [
+        decision(1, 'allow_once'),
+        decision(2, kind),
+        end(3, 'cancelled'),
+        { ...end(4, 'cancelled'), turnId: 'other' },
+        { ...decision(5, kind), turnId: 'later' },
+        { ...decision(6, 'allow_once'), turnId: 'later' },
+        { ...end(7, 'cancelled'), turnId: 'later' },
+        { ...decision(8, kind), turnId: 'failed' },
+        { ...end(9, 'failed'), turnId: 'failed' },
+      ],
+      'zh',
+      { coverage: 'complete', rejectedApprovalId: 'a2' },
+    )
     expect(byId(3).getByText('已拒绝，agent 停下了')).toBeVisible()
     expect(byId(3).queryByText('已取消')).toBeNull()
     expect(byId(4).getByText('已取消')).toBeVisible()
@@ -461,4 +478,22 @@ it('keeps deeply indented blocks readable on phones without flattening the rest 
   expect(container.textContent).toContain(list)
   expect(container.textContent).toContain(quote)
   expect(screen.getByText('普通条目').tagName).toBe('LI')
+})
+
+it('uses the complete turn evidence even when the last message has not been loaded', async () => {
+  const { byId } = await show([agent(304, '先到'), end(306, 'completed')], 'zh', {
+    coverage: 'complete',
+    finalRecordId: '305',
+  })
+  expect(byId(304).getByText('过程')).toBeVisible()
+})
+
+it('shows a missing-record warning only for the covered turn', async () => {
+  const { byId } = await show(
+    [end(306, 'completed'), { ...end(307, 'completed'), turnId: 'other' }],
+    'zh',
+    { coverage: 'incomplete' },
+  )
+  expect(byId(306).getByText('此回合的工具调用记录不完整。')).toBeVisible()
+  expect(byId(307).queryByText(/记录不完整/)).toBeNull()
 })

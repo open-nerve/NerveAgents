@@ -99,6 +99,8 @@ export function OperationFeedback({
 }
 
 export function Composer({
+  epoch,
+  pauseSend = false,
   session,
   actions,
   options,
@@ -107,6 +109,8 @@ export function Composer({
   invalid,
 }: {
   session: Session
+  epoch?: string | undefined
+  pauseSend?: boolean
   actions: Controls
   options: SessionOptions | undefined
   online: boolean
@@ -119,11 +123,15 @@ export function Composer({
   const large = useMemo(
     () =>
       new TextEncoder().encode(
-        JSON.stringify({ text: draft, expectedOptions: session.chosenOptions }),
+        JSON.stringify({
+          ...(epoch && { view: 2, epoch }),
+          text: draft,
+          expectedOptions: session.chosenOptions,
+        }),
       ).length > 1048576,
-    [draft, session.chosenOptions],
+    [draft, session.chosenOptions, epoch],
   )
-  const blocked = !canSend || sending || !draft.trim() || large || running || invalid
+  const blocked = pauseSend || !canSend || sending || !draft.trim() || large || running || invalid
   return (
     <div className="composer">
       {options && (

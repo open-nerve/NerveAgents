@@ -2,7 +2,15 @@ import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { expect, test, type Page } from '@playwright/test'
-import type { CenterToWeb, Session, TimelineRecord } from '@nerveagents/protocol'
+import type {
+  CenterToWeb,
+  CenterToWebV2,
+  Session,
+  TimelineRecord,
+  HistoryRecord,
+  SegmentRow,
+  SegmentMember,
+} from '@nerveagents/protocol'
 
 const root = fileURLToPath(new URL('../dist/browser/web/', import.meta.url))
 const at = '2026-12-10T12:00:00.000Z'
@@ -24,12 +32,22 @@ function reply(id: number, text = '段落 ' + id): TimelineRecord {
 }
 const rows = (start: number) => Array.from({ length: 15 }, (_, i) => reply(start + i * 2))
 
+function history(row: TimelineRecord, revision = '1'): HistoryRecord {
+  return { ...row, recordId: String(row.id), revision }
+}
+interface Section {
+  row: SegmentRow
+  members: SegmentMember[]
+  limit: number
+}
+
 // 用构建后的网页，控制推送和分页的先后。连中心的真实路径另见 journey。
 async function open(
   page: Page,
   records: TimelineRecord[],
   older: TimelineRecord[] = [],
   delay?: Promise<void>,
+  section?: Section,
 ) {
   const index = (await readFile(join(root, 'index.html'), 'utf8')).replace(
     '<head>',
@@ -40,6 +58,18 @@ async function open(
     localStorage.setItem('nerveagents:/:language', 'zh')
     Object.defineProperty(navigator, 'clipboard', { value: undefined })
   })
+  const changed: HistoryRecord[] = []
+  let revision = '1'
+  const version = () => ({ view: 2 as const, epoch: 'first', revision })
+  function window(rows: (HistoryRecord | SegmentMember)[], hasBefore = false, hasAfter = false) {
+    return {
+      ...version(),
+      records: rows,
+      segments: [],
+      turns: [],
+      page: { first: rows[0]?.recordId, last: rows.at(-1)?.recordId, hasBefore, hasAfter },
+    }
+  }
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url())
     const path = url.pathname
@@ -63,19 +93,71 @@ async function open(
         },
       })
     if (path === '/api/sessions/s') return route.fulfill({ json: session })
+    if (url.searchParams.get('view') !== '2' || url.searchParams.get('epoch') !== 'first')
+      return route.abort()
+    if (path === '/api/sessions/s/timeline/changes') {
+      const last = Number(url.searchParams.get('after'))
+      return route.fulfill({
+        json: {
+          ...version(),
+          upper: revision,
+          changes: changed.filter((r) => Number(r.revision) > last),
+        },
+      })
+    }
+    if (path === '/api/sessions/s/approvals/pending')
+      return route.fulfill({
+        json: window(
+          [...changed, ...(section?.members ?? [])].filter(
+            (r) => r.kind === 'approval' && r.body.state.status === 'pending',
+          ),
+        ),
+      })
+    if (section && path === '/api/sessions/s/segments/10/records') {
+      const after = url.searchParams.get('after')
+      const before = url.searchParams.get('before')
+      const around = url.searchParams.get('around')
+      const i = section.members.findIndex((r) => r.recordId === (after ?? before ?? around))
+      const start = after
+        ? i + 1
+        : before
+          ? Math.max(0, i - section.limit)
+          : around
+            ? Math.max(0, i - 5)
+            : 0
+      const entries = section.members.slice(start, before ? i : start + section.limit)
+      return route.fulfill({
+        json: {
+          ...window(entries, start > 0, start + entries.length < section.members.length),
+          segment: section.row,
+        },
+      })
+    }
     if (path === '/api/sessions/s/records') {
       if (url.searchParams.get('before') === String(records[0]?.id))
-        return route.fulfill({ json: { records: older, hasMore: false } })
+        return route.fulfill({ json: window(older.map((r) => history(r))) })
       await delay
-      return route.fulfill({ json: { records, hasMore: older.length > 0 } })
+      const main = records.map((r) => history(r))
+      if (section) main.unshift(section.row)
+      return route.fulfill({ json: window(main, older.length > 0) })
     }
     return route.abort()
   })
-  let push!: (event: CenterToWeb) => void
-  await page.routeWebSocket('**/api/ws', (socket) => {
-    push = (event) => socket.send(JSON.stringify(event))
+  let send!: (event: CenterToWebV2) => void
+  function change(row: HistoryRecord) {
+    revision = String(Number(revision) + 1)
+    changed.push({ ...row, revision })
+    send({ type: 'timeline_changed', sessionId: 's', ...version() })
+  }
+  function push(event: Exclude<CenterToWeb, { type: 'approval' | 'subscribed' }>) {
+    if (event.type === 'record') change(history(event.record))
+    else send(event)
+  }
+  await page.routeWebSocket(/\/api\/ws\?view=2$/, (socket) => {
+    send = (event) => socket.send(JSON.stringify(event))
     socket.onMessage((raw) => {
-      if (JSON.parse(String(raw)).type === 'subscribe') push({ type: 'subscribed', session })
+      if (JSON.parse(String(raw)).type === 'subscribe')
+        send({ type: 'subscribed', session, ...version() })
     })
   })
   await page.goto('http://reading.test/sessions/s')
@@ -91,7 +173,15 @@ async function open(
       )
   const gap = () =>
     pane.evaluate((el) => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop))
-  return { pane, offset, gap, push, latest: page.getByRole('button', { name: '回到最新消息' }) }
+  return {
+    pane,
+    offset,
+    gap,
+    push,
+    change,
+    send,
+    latest: page.getByRole('button', { name: '回到最新消息' }),
+  }
 }
 
 test('上翻补页、迟到的推送与新回复不移动正在看的正文', async ({ page }) => {
@@ -303,4 +393,254 @@ test('展开实时长文后上翻阅读，正式记录到达时不收起、不�
   expect(
     await saved.locator('article').evaluate((el) => el.getBoundingClientRect().top),
   ).toBeCloseTo(top, 0)
+})
+
+function largeSegment(): Section {
+  const row: SegmentRow = {
+    turnId: 't',
+    kind: 'segment',
+    at,
+    revision: '1',
+    recordId: '10',
+    body: {
+      lastRecordId: '300',
+      closedBy: '301',
+      calls: 287,
+      approvals: 3,
+      pending: 2,
+      approved: 0,
+      refused: 0,
+      expired: 1,
+      answered: 0,
+      queued: 0,
+      running: 0,
+      succeeded: 286,
+      failed: 1,
+      cancelled: 0,
+      unknown: 0,
+    },
+  }
+  const members: SegmentMember[] = []
+  for (let i = 10; i <= 300; i++) {
+    if (i === 200) continue
+    const base = { turnId: 't', recordId: String(i), at, segmentId: '10', revision: '1' }
+    if (i === 12 || i === 13 || i === 109) {
+      members.push({
+        ...base,
+        kind: 'approval',
+        call: {
+          recordId: String(i === 109 ? 108 : 10),
+          segmentId: '10',
+          callKey: i === 109 ? 'c108' : 'c10',
+        },
+        body: {
+          approvalId: 'a' + i,
+          toolKind: 'read',
+          detail: { command: 'check' },
+          options: [{ kind: 'allow_once', label: 'Yes', optionId: 'one' }],
+          title: '确认记录 ' + i,
+          state: i === 12 ? { status: 'expired' } : { status: 'pending' },
+        },
+      })
+    } else
+      members.push({
+        ...base,
+        kind: 'tool_call',
+        body: {
+          callKey: 'c' + i,
+          availability: 'available',
+          reader: 'command',
+          approvals: i === 108 ? [{ segmentId: '10', recordId: '109', approvalId: 'a109' }] : [],
+          summary: {
+            action: 'read_file',
+            path: i === 151 ? 'a'.repeat(495) + '.ts' : 'src/part-' + i + '.ts',
+            status: i === 11 ? 'failed' : 'succeeded',
+            history: 'input_output',
+            runtime: 'input',
+          },
+        },
+      })
+  }
+  return { row, members, limit: 200 }
+}
+
+test('窄屏长段按卡定位，卡片增高后原行偏移及焦点保留，收起仍可答复', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 })
+  const section = largeSegment()
+  const { pane, change } = await open(
+    page,
+    [
+      {
+        kind: 'notice',
+        id: 200,
+        turnId: 't',
+        at,
+        body: { code: 'agent_command_not_allowed', message: 'blocked' },
+      },
+      reply(301),
+    ],
+    [],
+    undefined,
+    section,
+  )
+  const header = pane.getByRole('button', { name: /287 次工具调用 · 3 次审批 · 1 次失败/ })
+  const find = (id: number) => pane.locator('[data-record-id="' + id + '"]')
+  await expect(header).toHaveAttribute('aria-expanded', 'false')
+  await expect(find(13)).toHaveCount(1)
+  await expect(find(109)).toHaveCount(1)
+  await expect(find(108)).toHaveCount(0)
+  await find(109).getByRole('button', { name: '定位工具调用' }).click()
+  await expect(find(108)).toBeFocused()
+  await find(108).getByRole('button', { name: '返回待审批' }).click()
+  await expect(find(109)).toBeFocused()
+  await expect(find(13)).not.toBeFocused()
+  await expect(find(200)).toHaveCount(1)
+  await expect(find(151)).toBeAttached()
+  await find(151).focus()
+  await find(150).evaluate((el) => {
+    const parent = el.closest('[role="region"]')!
+    parent.scrollTop += el.getBoundingClientRect().top - parent.getBoundingClientRect().top + 7
+  })
+  const reading = async () =>
+    find(150).evaluate((el) => ({
+      id: el.getAttribute('data-record-id'),
+      offset: Math.round(
+        el.getBoundingClientRect().top - el.closest('[role="region"]')!.getBoundingClientRect().top,
+      ),
+      focus: el.ownerDocument.activeElement?.closest('li')?.getAttribute('data-record-id'),
+    }))
+  const expected = { id: '150', offset: -7, focus: '151' }
+  await expect.poll(reading).toEqual(expected)
+  const card = section.members.find((m) => m.recordId === '109')
+  if (card?.kind !== 'approval') throw new Error('missing card')
+  section.limit = 100
+  section.row.revision = '2'
+  card.revision = '2'
+  card.body.detail.command = '核实内容 '.repeat(100)
+  change(section.row)
+  await expect(
+    find(109)
+      .getByText(/核实内容/)
+      .first(),
+  ).toBeAttached()
+  await expect.poll(reading).toEqual(expected)
+  expect(await pane.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+  expect(await page.locator('html').evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+  await header.click()
+  await expect(find(109)).toHaveCount(1)
+  await expect(find(150)).toHaveCount(0)
+  await expect(find(200)).toHaveCount(1)
+  await find(109).getByRole('button', { name: '定位原记录' }).click()
+  await expect(find(109)).toBeFocused()
+  await expect(header).toHaveAttribute('aria-expanded', 'true')
+})
+
+test('正式结论收起正在阅读的调用时，视口和键盘焦点退回原段概括', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 })
+  const section = largeSegment()
+  delete section.row.body.closedBy
+  const { pane, change } = await open(page, rows(301), [], undefined, section)
+  const line = pane.locator('[data-record-id="151"]')
+  await expect(line).toBeAttached()
+  await line.focus()
+  await line.evaluate((el) => el.scrollIntoView({ block: 'center' }))
+  await expect(line).toBeFocused()
+  await expect(page.getByRole('button', { name: '回到最新消息' })).toBeVisible()
+  section.row.body.closedBy = '301'
+  section.row.revision = '2'
+  change(section.row)
+  const summary = pane.getByRole('button', { name: /287 次工具调用/ })
+  await expect(line).toHaveCount(0, { timeout: 3000 })
+  await expect(summary).toBeInViewport({ timeout: 2000 })
+  await expect(summary).toBeFocused({ timeout: 2000 })
+})
+
+function gate() {
+  let release!: () => void
+  const wait = new Promise<void>((ok) => (release = ok))
+  return { wait, release }
+}
+test('后台补齐期间持续编辑草稿不丢焦点', async ({ page }) => {
+  const { pane, change } = await open(page, [reply(1)])
+  const edit = page.getByRole('textbox', { name: '消息' })
+  await edit.fill('A')
+  await expect(edit).toBeFocused()
+  const paused = gate()
+  const seen = gate()
+  await page.route('**/api/sessions/s/timeline/changes?*', async (route) => {
+    seen.release()
+    await paused.wait
+    await route.fallback()
+  })
+  change(history(reply(2)))
+  try {
+    await seen.wait
+    await expect(edit).toBeEnabled({ timeout: 1200 })
+    await expect(edit).toBeFocused()
+    await page.keyboard.type('B')
+  } finally {
+    paused.release()
+  }
+  await expect(pane.getByText('段落 2', { exact: true })).toBeAttached()
+  await expect(edit).toBeEnabled()
+  await expect(edit).toHaveValue('AB')
+  await expect(edit).toBeFocused({ timeout: 500 })
+})
+test('主列表仍在加载时已核实的待办独立可答', async ({ page }) => {
+  const paused = gate()
+  const seen = gate()
+  page.on('response', (res) => {
+    if (res.url().includes('/approvals/pending?')) seen.release()
+  })
+  const section = largeSegment()
+  const { pane } = await open(page, [reply(301)], [], paused.wait, section)
+  try {
+    await seen.wait
+    await expect(page.getByRole('button', { name: '取消回合' })).toBeEnabled()
+    await expect(
+      pane.locator('[data-record-id="109"]').getByRole('button', { name: /允许一次/ }),
+    ).toBeEnabled({ timeout: 2000 })
+    await expect(page.locator('.activity')).toContainText('审批')
+  } finally {
+    paused.release()
+  }
+})
+test('换代后按首个成员身份恢复手动展开', async ({ page }) => {
+  const section = largeSegment()
+  section.members = section.members.slice(0, 200)
+  const { pane, send } = await open(page, [reply(301)], [], undefined, section)
+  const header = pane.getByRole('button', { name: /287 次工具调用/ })
+  await header.click()
+  await expect(pane.locator('[data-record-id="150"]')).toHaveCount(1)
+  await page.route('**/api/sessions/s/**', async (route) => {
+    const url = new URL(route.request().url())
+    const version = { epoch: 'second', view: 2, revision: '1' }
+    const window = (records: (HistoryRecord | SegmentMember)[]) => ({
+      ...version,
+      records,
+      turns: [],
+      segments: [],
+      page: {
+        first: records.at(0)?.recordId,
+        last: records.at(-1)?.recordId,
+        hasBefore: false,
+        hasAfter: false,
+      },
+    })
+    if (url.pathname.includes('segments'))
+      return route.fulfill({ json: { ...window(section.members), segment: section.row } })
+    if (url.pathname.includes('approvals'))
+      return route.fulfill({
+        json: window(
+          section.members.filter((r) => r.kind === 'approval' && r.body.state.status === 'pending'),
+        ),
+      })
+    if (url.pathname.endsWith('records'))
+      return route.fulfill({ json: window([section.row, history(reply(301))]) })
+    return route.fallback()
+  })
+  send({ type: 'subscribed', session, epoch: 'second', view: 2, revision: '1' })
+
+  await expect(header).toHaveAttribute('aria-expanded', 'true', { timeout: 3000 })
+  await expect(pane.locator('[data-record-id="150"]')).toHaveCount(1)
 })

@@ -1,6 +1,6 @@
 import { memo, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { TimelineRecord, TurnEndBody } from '@nerveagents/protocol'
+import type { HistoryRecord, TurnCoverage, TurnEndBody, ToolRow } from '@nerveagents/protocol'
 import {
   Bot,
   CodeXml,
@@ -11,41 +11,26 @@ import {
   MessageSquareText,
 } from 'lucide-react'
 import { errorText } from '../api/errors.js'
-import { answeredOption } from './approvalChoice.js'
+import { SegmentHeading, ToolLine } from './ToolSegment.js'
+import { useSegments, type SegmentView } from '../session/useSegments.js'
+import { Feedback, Loading } from './Feedback.js'
 import { ApprovalCard } from './ApprovalCard.js'
 import { MessageCopy } from './MessageCopy.js'
 import { canFormat, TimelineText } from './TimelineText.js'
 import './Timeline.css'
 
 interface TimelineProps {
-  records: TimelineRecord[]
+  records: HistoryRecord[]
+  turns: ReadonlyMap<string, TurnCoverage>
+  history?: SegmentView
+  online?: boolean
+  canAnswer?(id: string): boolean
+  detail?(row: ToolRow): React.ReactNode
   messages: { turnId: string; messageId: string; text: string }[]
   currentTurn?: string | null
   disabled: boolean
   waiting: ReadonlySet<string>
   onAnswer: (approvalId: string, optionId: string) => void
-}
-
-// 按中心记录编号顺序推导结果。上翻取得更早的审批，或迟来的答复更新状态时要重新计算。
-function outcomes(records: TimelineRecord[]) {
-  const lastMessage = new Map<string, number>()
-  const refused = new Set<string>()
-  const results = new Set<number>()
-  const rejections = new Set<number>()
-  for (const row of records) {
-    if (row.kind === 'agent_message') lastMessage.set(row.turnId, row.id)
-    if (row.kind === 'approval') {
-      const choice = answeredOption(row.body)
-      if (choice?.kind.startsWith('reject_')) refused.add(row.turnId)
-      else refused.delete(row.turnId)
-    }
-    if (row.kind === 'turn_end') {
-      const last = lastMessage.get(row.turnId)
-      if (row.body.reason === 'completed' && last !== undefined) results.add(last)
-      if (row.body.reason === 'cancelled' && refused.has(row.turnId)) rejections.add(row.id)
-    }
-  }
-  return { results, rejections }
 }
 
 function TurnEnd({ body, rejected }: { body: TurnEndBody; rejected: boolean }) {
@@ -85,7 +70,7 @@ const Entry = memo(function Entry({
   final,
   rejected,
 }: {
-  row: Exclude<TimelineRecord, { kind: 'approval' }> | LiveMessage
+  row: Exclude<HistoryRecord, { kind: 'approval' | 'segment' }> | LiveMessage
   final: boolean
   rejected: boolean
 }) {
@@ -178,23 +163,33 @@ export function Timeline({
   disabled,
   waiting,
   currentTurn,
+  turns,
+  history,
+  online = true,
+  canAnswer,
+  detail,
 }: TimelineProps) {
   const { t, i18n } = useTranslation()
+  const { list, rows, open, toggle, after, jump, back, lost } = useSegments(records, history)
+  const ended = useMemo(
+    () => new Set(records.filter((row) => row.kind === 'turn_end').map((r) => r.turnId)),
+    [records],
+  )
   const days = useMemo(() => {
-    const labels = new Map<number, string>()
+    const labels = new Map<string, string>()
     const format = new Intl.DateTimeFormat(i18n.language)
     let previous = ''
-    for (const record of records) {
+    for (const record of rows) {
       const at = Date.parse(record.at)
       if (!Number.isFinite(at)) continue
       const day = format.format(at)
-      if (day !== previous) labels.set(record.id, day)
+      if (day !== previous) labels.set(record.recordId, day)
       previous = day
     }
     return labels
-  }, [records, i18n.language])
-  const { results, rejections } = useMemo(() => outcomes(records), [records])
-  if (!records.length && !messages.length)
+  }, [rows, i18n.language])
+  if (!rows.length && !messages.length && history?.loading) return <Loading />
+  if (!rows.length && !messages.length)
     return (
       <div className="empty na-no-messages">
         <MessageSquareText size={28} className="muted" />
@@ -202,49 +197,179 @@ export function Timeline({
         <p className="muted">{t('timeline.emptyHint')}</p>
       </div>
     )
-  // 实时消息和正式记录共用同一行，保存后保留读者的展开状态和滚动位置。
-  const rows: (TimelineRecord | LiveMessage)[] = [
-    ...records,
+
+  const controls = (id: string, move: 'before' | 'after') => (
+    <button
+      className="btn"
+      data-layout
+      type="button"
+      disabled={!history?.subscribed || history.members.get(id)?.loading}
+      onClick={() => void history?.loadMembers(id, move)}
+    >
+      {t(move === 'before' ? 'timeline.tools.earlier' : 'timeline.tools.later')}
+    </button>
+  )
+
+  function body(row: (typeof rows)[number] | LiveMessage) {
+    const outcome = turns.get(row.turnId)?.body
+    if (row.kind === 'segment') {
+      const id = row.recordId
+      const page = history?.members.get(id)
+      const expanded = open.has(id)
+      return (
+        <div>
+          <SegmentHeading row={row} expanded={expanded} online={online} toggle={() => toggle(id)} />
+          {expanded && (
+            <>
+              {page?.loading && <small role="status">{t('timeline.tools.loading')}</small>}
+              {page?.error && (
+                <Feedback
+                  error={page.error}
+                  onRetry={() => void history?.loadMembers(id, 'refresh')}
+                />
+              )}
+              {page?.hasBefore && controls(id, 'before')}
+            </>
+          )}
+        </div>
+      )
+    }
+    if (row.kind === 'tool_call') {
+      const origin = back?.target.recordId === row.recordId && back.from
+      return (
+        <ToolLine
+          row={row}
+          online={online}
+          ended={ended.has(row.turnId)}
+          jump={(loc) => void jump(loc)}
+        >
+          {detail?.(row)}
+          {origin && (
+            <button type="button" className="na-tool-link" onClick={() => void jump(origin)}>
+              {t('timeline.tools.back')}
+            </button>
+          )}
+        </ToolLine>
+      )
+    }
+    if (row.kind === 'approval') {
+      const { approvalId } = row.body
+      const loc = row.segmentId
+        ? { recordId: row.recordId, segmentId: row.segmentId, approvalId }
+        : undefined
+      const call = row.call
+      const pending = row.body.state.status === 'pending'
+      return (
+        <div>
+          <ApprovalCard
+            body={row.body}
+            onAnswer={onAnswer}
+            disabled={
+              disabled ||
+              (currentTurn !== undefined && row.turnId !== currentTurn) ||
+              canAnswer?.(approvalId) === false
+            }
+            waiting={waiting.has(approvalId) || !!row.answerCommandId}
+          />
+          <div className="na-tool-links">
+            {loc &&
+              pending &&
+              (!open.has(loc.segmentId) ||
+                !history?.members
+                  .get(loc.segmentId)
+                  ?.records.some((entry) => entry.recordId === loc.recordId)) && (
+                <button type="button" onClick={() => void jump(loc)}>
+                  {t('timeline.tools.locate')}
+                </button>
+              )}
+            {call && (
+              <button type="button" onClick={() => void jump(call, pending ? loc : undefined)}>
+                {t('timeline.tools.call')}
+              </button>
+            )}
+          </div>
+        </div>
+      )
+    }
+    return (
+      <>
+        {row.kind === 'turn_end' &&
+          (outcome?.coverage === 'incomplete' || outcome?.coverage === 'legacy') && (
+            <p className={'na-coverage ' + outcome.coverage}>
+              {t(`timeline.tools.${outcome.coverage}`)}
+            </p>
+          )}
+        <Entry
+          row={row}
+          final={row.kind === 'agent_message' && row.recordId === outcome?.finalRecordId}
+          rejected={
+            row.kind === 'turn_end' &&
+            row.body.reason === 'cancelled' &&
+            !!outcome?.rejectedApprovalId
+          }
+        />
+      </>
+    )
+  }
+
+  // 实时消息与正式记录用同一个键，段标题与首个成员用两个键。
+  const all: ((typeof rows)[number] | LiveMessage)[] = [
+    ...rows,
     ...messages.map((message) => ({ ...message, kind: 'live' as const })),
   ]
   return (
-    <ol className="na-history" aria-label={t('timeline.history')}>
-      {rows.map((row) => (
-        <li
-          key={
+    <>
+      {lost && <p role="alert">{t('timeline.tools.lost')}</p>}
+      <ol ref={list} className="na-history" aria-label={t('timeline.history')}>
+        {all.map((row, index) => {
+          const segment = row.kind === 'segment'
+          const id = row.kind === 'live' ? undefined : row.recordId
+          const key =
             row.kind === 'agent_message' || row.kind === 'live'
               ? JSON.stringify([row.turnId, row.messageId])
-              : row.id
-          }
-          data-record-id={row.kind === 'live' ? undefined : row.id}
-          tabIndex={row.kind === 'approval' ? -1 : undefined}
-          data-pending={
-            row.kind === 'approval' &&
-            row.body.state.status === 'pending' &&
-            row.turnId === currentTurn
-              ? true
+              : row.kind + ':' + id
+          const first = id && (!index || rows[index - 1]?.recordId !== id)
+          const next = !segment && id ? after.get(id) : undefined
+          const within = segment
+            ? id
+            : row.kind === 'tool_call' || row.kind === 'approval'
+              ? row.segmentId
               : undefined
-          }
-        >
-          {row.kind !== 'live' && days.has(row.id) && (
-            <div className="na-day">{days.get(row.id)}</div>
-          )}
-          {row.kind === 'approval' ? (
-            <ApprovalCard
-              body={row.body}
-              onAnswer={onAnswer}
-              disabled={disabled || (currentTurn !== undefined && row.turnId !== currentTurn)}
-              waiting={waiting.has(row.body.approvalId)}
-            />
-          ) : (
-            <Entry
-              row={row}
-              final={row.kind === 'agent_message' && results.has(row.id)}
-              rejected={row.kind === 'turn_end' && rejections.has(row.id)}
-            />
-          )}
-        </li>
-      ))}
-    </ol>
+          return (
+            <li
+              key={key}
+              data-row-key={key}
+              data-record-id={segment ? undefined : id}
+              data-segment={within}
+              data-heading={segment ? id : undefined}
+              data-turn={row.turnId}
+              className={row.kind === 'tool_call' || segment ? 'na-compact' : undefined}
+              tabIndex={row.kind === 'approval' || row.kind === 'tool_call' ? -1 : undefined}
+              data-pending={
+                row.kind === 'approval' &&
+                row.body.state.status === 'pending' &&
+                row.turnId === currentTurn
+                  ? true
+                  : undefined
+              }
+            >
+              {first && history?.gapBefore === id && (
+                <button
+                  type="button"
+                  data-layout
+                  className="btn"
+                  onClick={() => void history.loadOlder()}
+                >
+                  {t('timeline.tools.gap')}
+                </button>
+              )}
+              {first && days.has(id) && <div className="na-day">{days.get(id)}</div>}
+              {body(row)}
+              {next && controls(next, 'after')}
+            </li>
+          )
+        })}
+      </ol>
+    </>
   )
 }

@@ -39,12 +39,29 @@ const options = {
   effort: { current: 'high', choices: [{ value: 'high', label: 'High' }] },
   mode: null,
 }
-const first: TimelineRecord = {
+const first: Extract<TimelineRecord, { kind: 'user_message' }> = {
   id: 10,
   at,
   turnId: 't',
   kind: 'user_message',
   body: { text: 'Message' },
+}
+const version = { view: 2, epoch: 'e', revision: '1' } as const
+function page(records: TimelineRecord[], more = false, revision = '1') {
+  const rows = records.map(({ id, ...row }) => ({ ...row, recordId: String(id), revision }))
+  return {
+    ...version,
+    revision,
+    records: rows,
+    turns: [],
+    segments: [],
+    page: {
+      hasBefore: more,
+      hasAfter: false,
+      first: rows[0]?.recordId,
+      last: rows.at(-1)?.recordId,
+    },
+  }
 }
 async function mount(
   current = session,
@@ -61,14 +78,19 @@ async function mount(
     http.get('*/api/machines/m', () => HttpResponse.json(machine)),
     http.get('*/api/projects/p/options', loadOptions),
     http.get('*/api/sessions/s', () => HttpResponse.json(current)),
+    http.get('*/api/sessions/:id/approvals/pending', () =>
+      HttpResponse.json(
+        page(records.filter((r) => r.kind === 'approval' && r.body.state.status === 'pending')),
+      ),
+    ),
+    http.get('*/api/sessions/:id/timeline/changes', () =>
+      HttpResponse.json({ ...version, upper: '1', changes: [] }),
+    ),
     http.get('*/api/sessions/s/records', ({ request }) => {
       const url = new URL(request.url)
       if (url.searchParams.get('before') === '10')
-        return HttpResponse.json({
-          records: [{ ...first, id: 3, body: { text: 'Previous' } }],
-          hasMore: false,
-        })
-      return HttpResponse.json({ records, hasMore: more })
+        return HttpResponse.json(page([{ ...first, id: 3, body: { text: 'Previous' } }]))
+      return HttpResponse.json(page(records, more))
     }),
   )
   await openPage('/sessions/s')
@@ -78,7 +100,8 @@ async function mount(
     { timeout: 4000 },
   )
   const socket = sockets.at(-1)!
-  act(() => socket.push({ type: 'subscribed', session: current }))
+  expect(new URL(socket.url).searchParams.get('view')).toBe('2')
+  act(() => socket.push({ type: 'subscribed', ...version, session: current }))
   await screen.findByRole('heading', { name: 'Shop' })
   return socket
 }
@@ -117,7 +140,8 @@ it('loads the project options for a blank session, applies chosen values, posts 
       },
     }),
   )
-  await screen.findByText('Inspect')
+  expect(screen.queryByText('Inspect')).toBeNull()
+  expect(await screen.findByText('Codex 正在处理')).toBeVisible()
 })
 it('keeps history readable offline and loads earlier messages in order', async () => {
   const socket = await mount({ ...session, currentTurn: turn, options }, [first], true)
@@ -188,7 +212,7 @@ it('keeps an approval visible and disables its choices offline, then permits one
   server.use(
     http.post('*/api/sessions/s/approvals/a/answer', () => {
       answers++
-      return HttpResponse.json({ commandId: 'accepted' })
+      return HttpResponse.json({ view: 2, epoch: 'e', commandId: 'accepted', claimedRevision: '2' })
     }),
   )
   const socket = await mount(
@@ -212,14 +236,18 @@ it('keeps an approval visible and disables its choices offline, then permits one
   // 指令已完成，但审批记录还没送到。中心仍然占用这条审批。
   expect(allow).toBeDisabled()
   fireEvent.click(allow)
-  act(() =>
-    socket.push({
-      type: 'approval',
-      sessionId: 's',
-      recordId: 11,
-      state: { status: 'answered', optionId: 'once' },
-    }),
+  const completed = page(
+    [{ ...pending, body: { ...pending.body, state: { status: 'answered', optionId: 'once' } } }],
+    false,
+    '3',
   )
+  server.use(
+    http.get('*/api/sessions/s/approvals/pending', () => HttpResponse.json(page([], false, '3'))),
+    http.get('*/api/sessions/s/timeline/changes', () =>
+      HttpResponse.json({ ...version, revision: '3', upper: '3', changes: completed.records }),
+    ),
+  )
+  act(() => socket.push({ type: 'timeline_changed', ...version, sessionId: 's', revision: '3' }))
   await screen.findByText(/已回答/)
   expect(answers).toBe(1)
   expect(screen.queryByRole('button', { name: /允许一次/ })).toBeNull()
@@ -296,10 +324,10 @@ it('cannot answer a stale approval or send while a resubscription is catching up
   server.use(
     http.get('*/api/sessions/s/records', async () => {
       await slow
-      return HttpResponse.json({ records: [pending], hasMore: false })
+      return HttpResponse.json(page([pending]))
     }),
   )
-  act(() => socket.push({ type: 'subscribed', session: { ...session, options } }))
+  act(() => socket.push({ type: 'subscribed', ...version, session: { ...session, options } }))
   try {
     expect(allow).toBeDisabled()
     expect(input()).toBeDisabled()
@@ -351,7 +379,7 @@ it('returns to the right approval for review without repeating the last choice',
   const socket = await mount({ ...session, currentTurn: turn, options }, [first, ...approvals])
   server.use(
     http.post('*/api/sessions/s/approvals/:id/answer', () =>
-      HttpResponse.json({ commandId: 'a' + calls++ }),
+      HttpResponse.json({ view: 2, epoch: 'e', commandId: 'a' + calls++, claimedRevision: '2' }),
     ),
   )
   await screen.findByText('Change config')
@@ -492,7 +520,7 @@ it('does not trust an old machine snapshot when moving to another session', asyn
       return HttpResponse.json(offline)
     }),
     http.get('*/api/sessions/s2', () => HttpResponse.json(next)),
-    http.get('*/api/sessions/s2/records', () => HttpResponse.json({ records: [], hasMore: false })),
+    http.get('*/api/sessions/s2/records', () => HttpResponse.json(page([]))),
   )
   try {
     history.pushState(null, '', '/sessions/s2')
@@ -501,7 +529,7 @@ it('does not trust an old machine snapshot when moving to another session', asyn
       expect(socket.sent.some((row) => JSON.parse(row).sessionId === 's2')).toBe(true),
     )
     act(() => socket.push({ type: 'machine', machine: offline }))
-    act(() => socket.push({ type: 'subscribed', session: next }))
+    act(() => socket.push({ type: 'subscribed', ...version, session: next }))
     await waitFor(() => expect(reading).toBe(true))
     expect(screen.queryByText('在线')).toBeNull()
     const draft = screen.queryByRole('textbox', { name: '消息' })

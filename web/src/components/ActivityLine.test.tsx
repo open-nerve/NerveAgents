@@ -1,34 +1,36 @@
 import { render, screen } from '@testing-library/react'
 import { I18nextProvider } from 'react-i18next'
-import { it, expect, vi } from 'vitest'
-import type { SessionView } from '../session/useSession.js'
+import { it, expect } from 'vitest'
+type SessionView = Parameters<typeof ActivityLine>[0]['view']
 import { createI18n } from '../i18n/index.js'
 import { ActivityLine } from './ActivityLine.js'
 
 const view: SessionView = {
   session: undefined,
   records: [],
-  messages: [],
-  activities: [],
-  usage: undefined,
+  pending: [],
+  pendingRevision: '1',
+  confirmed: '1',
+  gapBefore: undefined,
   subscribed: true,
   loading: false,
   refreshing: false,
-  loadingOlder: false,
+
   hasMore: false,
-  removed: false,
+
   error: undefined,
-  olderError: undefined,
-  refresh: vi.fn(),
-  loadOlder: vi.fn(),
-  applyOptions: vi.fn(),
 }
 
 it('does not advertise readiness while sending is blocked, retaining connection and loading status', async () => {
   const i18n = await createI18n('zh')
   const tree = (canSend: boolean, offline = false, refreshing = false) => (
     <I18nextProvider i18n={i18n}>
-      <ActivityLine view={{ ...view, refreshing }} connected canSend={canSend} offline={offline} />
+      <ActivityLine
+        view={{ ...view, refreshing, confirmed: refreshing ? undefined : view.confirmed }}
+        connected
+        canSend={canSend}
+        offline={offline}
+      />
     </I18nextProvider>
   )
   const { rerender } = render(tree(false))
@@ -41,7 +43,7 @@ it('does not advertise readiness while sending is blocked, retaining connection 
   expect(screen.getByText('可以发送消息')).toBeVisible()
 })
 
-it('keeps hidden characters in the tool title visible in both the text and its tooltip', async () => {
+it('shows only verified counts, never rolling titles', async () => {
   const at = '2026-12-01T12:00:00.000Z'
   const active: SessionView = {
     ...view,
@@ -56,21 +58,40 @@ it('keeps hidden characters in the tool title visible in both the text and its t
       createdAt: at,
       updatedAt: at,
     },
-    activities: [
+    records: [
       {
-        title: 'check\u202Efile\nname',
-        kind: 'activity',
-        toolCallId: 'tool',
-        toolKind: 'run',
-        status: 'in_progress',
+        turnId: 't',
+        at,
+        recordId: '4',
+        revision: '1',
+        kind: 'segment',
+        body: {
+          calls: 2,
+          running: 2,
+          queued: 0,
+          succeeded: 0,
+          failed: 0,
+          cancelled: 0,
+          unknown: 0,
+          approvals: 0,
+          pending: 0,
+          approved: 0,
+          refused: 0,
+          expired: 0,
+          answered: 0,
+          lastRecordId: '5',
+        },
       },
     ],
   }
-  render(
-    <I18nextProvider i18n={await createI18n('zh')}>
-      <ActivityLine view={active} connected canSend={false} offline={false} />
-    </I18nextProvider>,
+  const i18n = await createI18n('zh')
+  const tree = (hasMore: boolean) => (
+    <I18nextProvider i18n={i18n}>
+      <ActivityLine view={{ ...active, hasMore }} connected canSend={false} offline={false} />
+    </I18nextProvider>
   )
-  const title = 'check⟦U+202E⟧file⟦U+000A⟧name'
-  expect(screen.getByTitle(title)).toHaveTextContent(title)
+  const { rerender } = render(tree(false))
+  expect(screen.getByText('2 项运行中')).toBeVisible()
+  rerender(tree(true))
+  expect(screen.queryByText('2 项运行中')).toBeNull()
 })

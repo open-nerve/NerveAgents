@@ -110,7 +110,9 @@ export function useMachines() {
       const changes = new Map<string, Machine | null>()
       pendingLists.set(client, changes)
       try {
-        const { items } = await api.request<MachineList>('GET', '/machines', undefined, { signal })
+        const { items } = await api.request<MachineList>('GET', '/machines?view=2', undefined, {
+          signal,
+        })
         return merge(items, changes)
       } finally {
         if (pendingLists.get(client) === changes) pendingLists.delete(client)
@@ -130,7 +132,7 @@ export function useMachine(id: string): UseQueryResult<Machine> {
     queryKey: [...all, id],
     queryFn: async ({ signal, client }) => {
       try {
-        return await api.request<Machine>('GET', path(id), undefined, { signal })
+        return await api.request<Machine>('GET', path(id) + '?view=2', undefined, { signal })
       } catch (error) {
         // 错过移除推送时也要清掉缓存，后续刷新失败不能恢复旧数据。
         if (error instanceof ApiError && error.code === 'machine_not_found') {

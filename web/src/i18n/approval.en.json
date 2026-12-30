@@ -1,5 +1,6 @@
 {
   "pending": "Approval needed",
+  "refused": "Denied",
   "answered": "Answered",
   "expired": "Expired",
   "waiting": "Waiting for the machine to confirm…",

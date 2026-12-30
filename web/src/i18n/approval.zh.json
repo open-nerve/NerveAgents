@@ -1,5 +1,6 @@
 {
   "pending": "需要审批",
+  "refused": "已拒绝",
   "answered": "已回答",
   "expired": "已失效",
   "waiting": "正在等待机器确认…",
