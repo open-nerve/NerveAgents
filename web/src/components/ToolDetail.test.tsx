@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { I18nextProvider } from 'react-i18next'
 import { it, expect, vi } from 'vitest'
-import type { ToolDetail as Detail, ToolReadFailure } from '@nerveagents/protocol'
+import type { ToolDetail as Detail } from '@nerveagents/protocol'
 import { createI18n } from '../i18n/index.js'
 import { ToolDetail } from './ToolDetail.js'
 import type { Pane } from '../session/useToolDetail.js'
@@ -135,13 +135,16 @@ it('renders English labels and text safely without disclosing a call identifier'
   ])
     expect(container.textContent).toContain(word)
 })
-it.each<[ToolReadFailure, string, boolean]>([
+it.each<[NonNullable<Pane['reason']>, string, boolean]>([
+  ['overview_only', '只有概览', false],
+  ['syncing', '等待调用记录同步', false],
+  ['reader_not_ready', '尚未准备好', false],
   ['unsupported', '当前阶段不支持', false],
   ['offline', '离线', false],
   ['upgrade_required', '升级', false],
   ['busy', '繁忙', true],
   ['timeout', '超时', true],
-  ['unavailable', '暂时', true],
+  ['unavailable', '本次读取失败', true],
   ['not_found', '未找到', true],
   ['deleted', '已不存在', false],
   ['ambiguous', '无法确认', false],
@@ -154,8 +157,8 @@ it.each<[ToolReadFailure, string, boolean]>([
   if (reason !== 'deleted') expect(container.textContent).not.toContain('已不存在')
 })
 
-it('执行已结束但原生记录暂不可读时不给无效按钮', async () => {
-  await show({ finished: true, reason: 'unavailable' })
+it('执行已结束但原生记录还在同步时不给无效按钮', async () => {
+  await show({ finished: true, reason: 'syncing' })
   expect(screen.queryByRole('button', { name: '重试' })).toBeNull()
   expect(screen.queryByRole('button', { name: '查看结果' })).toBeNull()
 })

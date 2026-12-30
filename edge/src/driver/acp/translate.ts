@@ -18,7 +18,7 @@ type ToolState = {
   title: string
   command?: string
   cwd?: string
-  /** 最近一次的 `rawInput`，原样 */
+  /** 最近一次的 `rawInput`，不混入仅为概览补充的字段 */
   input?: unknown
   /** 最近一次的 `content` 里的改动和 `locations`，原样 */
   changes?: unknown[]
@@ -189,15 +189,42 @@ function otherInputOf(input: unknown): string | undefined {
   return rest.length > 0 ? json(Object.fromEntries(rest)) : undefined
 }
 
+// codex-acp 补丁在工具通知中补齐原命令和工作目录。它们可用于概览和运行时详情，
+// 不能让只带编号的审批继承这三个字段。审批请求自己的输入不走这个过滤。
+function approvalInput(kind: string, update: Record<string, unknown>) {
+  const input = update.rawInput
+  if (!isRecord(input)) return input
+  const { commandAction } = input
+  if (
+    (isRecord(update._meta) && update._meta.is_mcp_tool_call === true) ||
+    (typeof input.server === 'string' && typeof input.tool === 'string') ||
+    !(
+      (kind === 'read' && (commandAction === 'read' || commandAction === 'listFiles')) ||
+      (kind === 'search' && commandAction === 'search')
+    )
+  )
+    return input
+  const remaining = { ...input }
+  delete remaining.command
+  delete remaining.cwd
+  delete remaining.commandAction
+  return remaining
+}
+
 /** 更新里有的字段才覆盖 */
-function merge(before: ToolState | undefined, update: Record<string, unknown>): ToolState {
+function merge(
+  before: ToolState | undefined,
+  update: Record<string, unknown>,
+  source: 'tool' | 'request',
+): ToolState {
   const state: ToolState = { ...(before ?? { kind: 'other', title: '' }) }
   state.kind = text(update.kind) ?? state.kind
   state.title = text(update.title) ?? state.title
-  if (isGiven(update.rawInput)) state.input = update.rawInput
-  if (isRecord(update.rawInput)) {
-    const command = text(update.rawInput.command)
-    const cwd = text(update.rawInput.cwd)
+  const input = source === 'tool' ? approvalInput(state.kind, update) : update.rawInput
+  if (isGiven(input)) state.input = input
+  if (isRecord(input)) {
+    const command = text(input.command)
+    const cwd = text(input.cwd)
     if (command !== undefined) state.command = command
     if (cwd) state.cwd = cwd
   }
@@ -223,7 +250,7 @@ function shownApproval(
   if (options.some(({ optionId }) => hidden.has(optionId))) return
 
   const toolCall = isRecord(request.toolCall) ? request.toolCall : {}
-  const { command, cwd, kind, title, input } = merge(known, toolCall)
+  const { command, cwd, kind, title, input } = merge(known, toolCall, 'request')
 
   const content = listOf(toolCall.content)
   const changes = together(known?.changes, content.filter(isChange))
@@ -446,7 +473,8 @@ export class Translator {
     const toolCallId = text(update.toolCallId)
     if (!toolCallId) return []
     const { events, approval, uncertain } = this.tracker.observe(this.scope, update)
-    if (approval === 'keep') this.tools.set(toolCallId, merge(this.tools.get(toolCallId), update))
+    if (approval === 'keep')
+      this.tools.set(toolCallId, merge(this.tools.get(toolCallId), update, 'tool'))
     if (approval === 'keep' && !events.length) this.progress?.(update)
     if (approval === 'drop') this.tools.delete(toolCallId)
     if (uncertain) return [...events, ...this.toolGap(update)]

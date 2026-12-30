@@ -1,0 +1,14 @@
+diff --git a/dist/index.js b/dist/index.js
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -41951,7 +41951,9 @@ function startFacts({ id, source, status, command, commandActions, cwd }) {
+     status: toToolStatus(status),
+     ...name === void 0 ? {} : { name },
+     ...action,
+-    ...action.kind === "execute" ? { input: { command, cwd }, terminal: { cwd } } : {}
++    ...action.kind === "execute"
++      ? { input: { command, cwd }, terminal: { cwd } }
++      : { input: { command, cwd, commandAction: commandActions[0].type } }
+   };
+ }
+ function commandActionFacts(actions, command) {

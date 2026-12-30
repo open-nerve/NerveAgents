@@ -1,4 +1,5 @@
-import { safeToolPreview, type ToolSummary } from '@nerveagents/protocol'
+import { maskToolPreview, safeToolPreview, type ToolSummary } from '@nerveagents/protocol'
+import { localSearchInput } from './tool-summary.js'
 import { isRecord } from './wire.js'
 
 const MAX_BYTES = 64 * 1024
@@ -38,18 +39,25 @@ export function initialPreview(note: Record<string, unknown>, summary: ToolSumma
     return safeToolPreview(name) ? name : undefined
   }
   if (!['run_command', 'git_status', 'run_test', 'search'].includes(summary.action)) return
-  if (note.kind === 'read' && summary.hint !== 'ls_files' && summary.hint !== 'rg_files') return
+  if (note.kind === 'search' && !localSearchInput(input)) return
+  if (note.kind === 'read') {
+    if (Array.isArray(note.locations) && note.locations.length) return
+    if (
+      input.commandAction !== undefined
+        ? input.commandAction !== 'listFiles'
+        : summary.hint !== 'ls_files' && summary.hint !== 'rg_files'
+    )
+      return
+  }
   // 网页搜索和动态工具可能也带 kind=search/execute；不能借用其查询或参数。
   if ('query' in input || 'action' in input || input.type === 'webSearch' || 'arguments' in input)
     return
   const text = commandText(input.command)
   if (!text) return
   const end = text.search(/[\r\n]/)
-  const line = end < 0 ? text : text.slice(0, end)
-  // 整行先查，避免裁到一半时漏掉行尾的敏感标志，再核对实际入队的文字。
-  if (!safeToolPreview(line)) return
+  const line = maskToolPreview(end < 0 ? text : text.slice(0, end))
+  if (!line) return
   const points = Array.from(line)
   if (end < 0 && points.length <= MAX_CHARS) return line
-  const clipped = points.slice(0, MAX_CHARS - 1).join('') + '…'
-  return safeToolPreview(clipped) ? clipped : undefined
+  return points.slice(0, MAX_CHARS - 1).join('') + '…'
 }

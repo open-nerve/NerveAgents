@@ -305,6 +305,7 @@ it.each([
   '终止',
   '离开',
   '离线',
+  '离线同时失去原始记录定位',
   '失去能力',
   '能力短暂撤回',
   '更新中出现冲突',
@@ -338,6 +339,12 @@ it.each([
       case '离线':
         h.show(view(), { ...online, status: 'offline' })
         break
+      case '离线同时失去原始记录定位': {
+        const ended = row('succeeded', 'A', '10', '9')
+        ended.body.availability = 'unavailable'
+        h.show(view([ended]), { ...online, status: 'offline' })
+        break
+      }
       case '失去能力':
         h.show(view(), { ...online, toolReaders: [] })
         break
@@ -403,6 +410,56 @@ it('超时后只允许手动重查，不将运行失败当作指令失败', asyn
   expect(h.read().pane?.reason).toBe('unavailable')
   expect(JSON.stringify(h.read().pane)).not.toContain('never disclose')
 })
+it('只有概览、尚未同步和机器读取能力未就绪都不会发请求，真正读取失败后能手动重试', async () => {
+  const h = setup()
+  const r = row('succeeded')
+  const current = view([r])
+  const invalid = row('succeeded', 'invalid/key')
+  h.show(view([invalid]))
+  expect(h.read().reason(invalid)).toBe('overview_only')
+  h.open(invalid)
+  for (const [availability, reason] of [
+    ['unavailable', 'overview_only'],
+    ['pending', 'syncing'],
+    ['unsupported', 'unsupported'],
+    ['ambiguous', 'ambiguous'],
+    ['deleted', 'deleted'],
+  ] as const) {
+    const item = row('succeeded')
+    item.body.availability = availability
+    h.show(view([item]))
+    expect(h.read().reason(item)).toBe(reason)
+    h.open(item)
+  }
+  for (const toolReaders of [
+    [],
+    [...online.toolReaders!, ...online.toolReaders!],
+    [{ kind: 'command', runtime: 'input', history: 'unknown' }],
+  ] satisfies Machine['toolReaders'][]) {
+    h.show(current, { ...online, toolReaders })
+    expect(h.read().reason(r)).toBe('reader_not_ready')
+    h.open(r)
+  }
+  h.show(current)
+  expect(h.read().reason(r)).toBeUndefined()
+  expect(h.requests).toHaveLength(0)
+  h.open(r)
+  await h.resolve(0, {
+    view: 2,
+    epoch: 'old',
+    sessionId: 's',
+    callKey: 'A',
+    ok: false,
+    reason: 'unavailable',
+  })
+  expect(h.read().pane?.reason).toBe('unavailable')
+  expect(h.requests).toHaveLength(1)
+  h.refresh()
+  await h.resolve(1, response('result', 'history'))
+  expect(h.read().pane?.detail?.blocks[0]?.text).toBe('result')
+  expect(h.requests).toHaveLength(2)
+})
+
 it('机器当前连接、行内能力、已核实的段窗口、在线与否缺一不可', () => {
   const h = setup()
   const r = row()
@@ -413,12 +470,12 @@ it('机器当前连接、行内能力、已核实的段窗口、在线与否缺�
   h.show(data, machine('offline'), false)
   expect(h.read().reason(r)).toBe('offline')
   h.show(data, online, false)
-  expect(h.read().reason(r)).toBeDefined()
+  expect(h.read().reason(r)).toBe('syncing')
   h.show(data, {
     ...online,
     toolReaders: [{ kind: 'changes', runtime: 'output', history: 'changes' }],
   })
-  expect(h.read().reason(r)).toBeDefined()
+  expect(h.read().reason(r)).toBe('reader_not_ready')
   const unsupported = row()
   unsupported.body.summary.runtime = 'unsupported'
   h.show(view([unsupported]))
@@ -426,11 +483,11 @@ it('机器当前连接、行内能力、已核实的段窗口、在线与否缺�
   const mismatch = view([r])
   mismatch.members.get('10')!.revision = '7'
   h.show(mismatch)
-  expect(h.read().reason(r)).toBeDefined()
+  expect(h.read().reason(r)).toBe('syncing')
   const loading = view([r])
   loading.members.get('10')!.loading = true
   h.show(loading)
-  expect(h.read().reason(r)).toBeDefined()
+  expect(h.read().reason(r)).toBe('syncing')
   h.open(r)
   expect(h.requests).toHaveLength(0)
 })
@@ -669,7 +726,7 @@ it('终态先到、历史定位稍后补齐时，保留已显示片段并更新�
   waiting.body.availability = 'pending'
   h.show(view([waiting]))
   expect(h.read().pane?.finished).toBe(true)
-  expect(h.read().pane?.reason).toBe('unavailable')
+  expect(h.read().pane?.reason).toBe('syncing')
   h.show(view([row('succeeded', 'A', '10', '10')]))
   expect(h.read().pane?.finished).toBe(true)
   expect(h.read().pane?.detail?.blocks[0]?.text).toBe('snapshot')

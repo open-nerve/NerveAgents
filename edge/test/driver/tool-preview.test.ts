@@ -38,6 +38,13 @@ function read(note: object) {
 const sample = "/bin/bash -lc 'ls -a; head -100 README* | head -120'"
 it.each([
   [sample, sample],
+  ['rg -n "password" src/', 'rg -n "password" src/'],
+  ['curl https://example.invalid/api', 'curl https://example.invalid/api'],
+  ['cat .env.example', 'cat .env.example'],
+  [['tool', '--password', 'two words_MARK', '-v'], "tool --password '***' -v"],
+  ['git log ' + 'x '.repeat(200) + '--password=fixture_MARK', 'git log ' + 'x '.repeat(155) + 'x…'],
+  ['command --password=' + 'x'.repeat(350) + '_MARK --ok', 'command --password=*** --ok'],
+  ['tool --token=fixture_MARK\nsecond_MARK', 'tool --token=***…'],
   [['/bin/bash', '-lc', 'ls -a; head -100 README* | head -120'], sample],
   ['git log --oneline -5 -- src', 'git log --oneline -5 -- src'],
   ['git status   --short', 'git status   --short'],
@@ -79,8 +86,6 @@ it.each([
   'echo \ud800',
   'git log ' + '文'.repeat(22000),
   ['git', 'log', '文'.repeat(22000)],
-  'git log ' + 'x '.repeat(200) + '--password=fixture_MARK',
-  ['git', 'log', 'x '.repeat(200), '--password=fixture_MARK'],
   'git log ' + 'x '.repeat(200) + '\u202e',
 ])('非法输入、过大输入或完整首行不安全时不取预览 %#', (command) => {
   expect(read(start({ command }))).not.toHaveProperty('preview')
@@ -95,6 +100,7 @@ it('只接受结构化命令，网页搜索、文件、审批、输出和委派�
   expect(read(start({ command: 'git log --password=fixture_MARK' }))).toStrictEqual({
     action: 'run_command',
     hint: 'git_log',
+    preview: 'git log --password=***',
     status: 'running',
     runtime: 'unknown',
     history: 'unknown',

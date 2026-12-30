@@ -31,7 +31,7 @@ func TestToolPreview_AllowedFields(t *testing.T) {
 		{"other", "pwd", false},
 		{"run_command", "ls\nmore", false},
 		{"run_command", "ls\u200b", false},
-		{"run_command", "docker login --password-stdin", false},
+		{"run_command", "docker login --password-stdin", true},
 	} {
 		body, err := toolRecordBody(protocol.ToolSummary{Action: tc.action, Preview: &tc.text})
 		require.NoError(t, err)
@@ -57,6 +57,7 @@ func TestToolPreview_WebSearchNeverRetainsQuery(t *testing.T) {
 }
 
 func TestToolPreview_RecheckStoredFields(t *testing.T) {
+	masked := "git log --password=*** --oneline"
 	line, hint := "ls -a", protocol.ToolHint("git_log")
 	for _, tc := range []struct {
 		body    string
@@ -70,7 +71,7 @@ func TestToolPreview_RecheckStoredFields(t *testing.T) {
 		{`{"action":"run_command","hint":{},"preview":"ls -a"}`, nil, &line},
 		{`{"action":"run_command","hint":"git_log","preview":{}}`, &hint, nil},
 		{`{"action":"run_command","hint":"git_log","preview":"git log\nmore"}`, &hint, nil},
-		{`{"action":"run_command","hint":"git_log","preview":"git log --password-stdin"}`, &hint, nil},
+		{`{"action":"run_command","hint":"git_log","preview":"git log --password=fixture_MARK --oneline"}`, &hint, &masked},
 	} {
 		overview := toolOverview(dbgen.HistoryToolsRow{Action: "run_command", Body: json.RawMessage(tc.body)}, nil)
 		assert.Equal(t, protocol.ToolSummary{Action: "run_command", Hint: tc.hint, Preview: tc.preview}, overview.Summary)

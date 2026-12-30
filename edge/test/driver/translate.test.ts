@@ -159,6 +159,71 @@ describe('tool calls', () => {
     expect(other()).toEqual(other(null))
   })
 
+  it.each([
+    ['read', 'read'],
+    ['read', 'listFiles'],
+    ['search', 'search'],
+  ])('概览补充的 %s / %s 输入不能变成同号审批的参数', (kind, commandAction) => {
+    const t = new Translator()
+    const rawInput = { command: 'rg term src', cwd: '/overview', commandAction }
+    const file = commandAction === 'read'
+    const paths = file ? { paths: ['/work/file'] } : {}
+    const [row] = t.update({
+      ...tool,
+      kind,
+      rawInput,
+      ...(file && { locations: [{ path: '/work/file' }] }),
+    })
+    if (row?.type !== 'activity') throw new Error('missing tool call')
+    if (!file) expect(row.summary.preview).toBe(rawInput.command)
+    expect(row.ref.itemType).toBe('commandExecution')
+
+    const toolCall = { toolCallId: 't1', kind: 'execute', title: 'Allow' }
+    expect(t.approval({ toolCall })).toMatchObject({ callKey: row.callKey })
+    expect(ask(t, toolCall).detail).toStrictEqual(paths)
+    const extra = { additionalPermissions: { network: { enabled: true } } }
+    expect(ask(t, { ...toolCall, rawInput: extra }).detail).toStrictEqual({
+      ...paths,
+      otherInput: json(extra),
+    })
+    const own = { command: 'ls -a', cwd: '/work' }
+    expect(ask(t, { ...toolCall, rawInput: own }).detail).toStrictEqual({ ...paths, ...own })
+    expect(ask(t, { ...toolCall, rawInput: { command: 'ls' } }).detail).toStrictEqual({
+      ...paths,
+      command: 'ls',
+    })
+    t.update({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 't1',
+      rawInput: { ...rawInput, ...extra },
+    })
+    expect(ask(t, toolCall).detail).toStrictEqual({ ...paths, otherInput: json(extra) })
+  })
+
+  it('审批自身的参数和未加概览标记的旧调用仍然原样可见', () => {
+    const t = new Translator()
+    const toolCall = { toolCallId: 't1' }
+    const original = { command: 'rg term', cwd: '/work' }
+    t.update({ ...tool, kind: 'search', rawInput: original })
+    expect(ask(t, toolCall).detail).toStrictEqual(original)
+    const extra = { commandAction: 'custom', paths: ['sample'] }
+    expect(ask(t, { ...toolCall, rawInput: { ...original, ...extra } }).detail).toStrictEqual({
+      ...original,
+      otherInput: json(extra),
+    })
+  })
+
+  it('外部工具的同名参数不是本地命令补充字段', () => {
+    const t = new Translator()
+    const own = { command: 'sample', cwd: '/work' }
+    const args = { server: 'sample', tool: 'lookup', commandAction: 'search' }
+    t.update({ ...tool, kind: 'search', rawInput: { ...own, ...args } })
+    expect(ask(t, { toolCallId: 't1' }).detail).toStrictEqual({
+      ...own,
+      otherInput: json(args),
+    })
+  })
+
   it.each<[string, object, object]>([
     ['input that is not an object', { rawInput: ['rm', 1] }, { otherInput: '[\n  "rm",\n  1\n]' }],
     ['an empty directory', { rawInput: { cwd: '' } }, { otherInput: '{\n  "cwd": ""\n}' }],

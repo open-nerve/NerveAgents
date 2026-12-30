@@ -1,13 +1,7 @@
 import { useId, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { TFunction } from 'i18next'
-import type {
-  ApprovalLocation,
-  SegmentRow,
-  SegmentSummary,
-  ToolReadFailure,
-  ToolRow,
-} from '@nerveagents/protocol'
+import type { ApprovalLocation, SegmentRow, SegmentSummary, ToolRow } from '@nerveagents/protocol'
 import {
   ChevronRight,
   BookOpen,
@@ -143,7 +137,7 @@ export function ToolLine({
   online: boolean
   jump(loc: ApprovalLocation): void
   pane?: Pane | undefined
-  reason?: ToolReadFailure | undefined
+  reason?: Pane['reason']
   toggle?(): void
   refresh?: (() => void) | undefined
   children?: React.ReactNode
@@ -162,7 +156,7 @@ export function ToolLine({
       ? Image
       : summary.hint === 'web_search'
         ? Globe
-        : summary.hint === 'ls_files'
+        : summary.hint === 'ls_files' || summary.hint === 'rg_files'
           ? FolderOpen
           : actions[summary.action]
   const action = t(`timeline.tools.action.${summary.action}`)
@@ -184,8 +178,8 @@ export function ToolLine({
           .join(' ')
   const label = (showTarget: boolean) =>
     [
-      action,
-      showTarget && target,
+      summary.hint === 'web_search' ? primary : action,
+      summary.hint !== 'web_search' && showTarget && target,
       when,
       status === 'stale' && t(`timeline.tools.status.${summary.status}`),
       outcome,

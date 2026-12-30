@@ -54,8 +54,16 @@ func checkedHeader(action protocol.ToolAction, hint *protocol.ToolHint, preview 
 	if hint != nil && *hint == "web_search" {
 		return h
 	}
-	if preview != nil && validHeaderField(action, nil, preview) && protocol.SafeToolPreview(*preview) {
-		h.Preview = preview
+	if preview != nil && validHeaderField(action, nil, preview) {
+		text := protocol.MaskToolPreview(*preview)
+		if text == "" || (action == "external" && text != *preview) {
+			return h
+		}
+		// A one-character value may grow when masked.
+		if chars := []rune(text); len(chars) > 320 {
+			text = string(chars[:319]) + "…"
+		}
+		h.Preview = &text
 	}
 	return h
 }

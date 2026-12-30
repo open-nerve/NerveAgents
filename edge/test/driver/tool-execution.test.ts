@@ -165,6 +165,54 @@ it('运行片段不占第二个消费者，结束后清空，查询不发模型�
   expect((await s.detail(first, 'runtime')).reason).toBe('finished')
   expect(s.item).not.toHaveBeenCalled()
 }, 15000)
+it('本地搜索从首报接收运行片段，结束后只按原生编号读历史', async () => {
+  const command = "/bin/bash -lc 'rg term src'"
+  const tool = { do: 'tool', id: 'local_search', kind: 'search' } as const
+  const s = await fixture([
+    {
+      ...tool,
+      titles: ['search'],
+      wire: { rawInput: { command, cwd: '/work', commandAction: 'search' } },
+    },
+    {
+      ...tool,
+      titles: [],
+      wire: { _meta: { terminal_output_delta: { terminal_id: tool.id, data: 'partial' } } },
+    },
+    { do: 'title', title: 'ready' },
+    { do: 'gate', file: 'end' },
+    { ...tool, titles: [], wire: { status: 'completed', rawOutput: { exit_code: 0 } } },
+  ])
+  await s.go()
+  const events = await s.source.until('title_changed')
+  const first = events.find((e) => e.type === 'activity')!
+  expect(first.summary).toMatchObject({
+    action: 'search',
+    preview: command,
+    runtime: 'input_output',
+  })
+  const confirmed = events.find((e) => e.type === 'activity' && e.ref.state === 'confirmed')
+  const active = (confirmed ?? (await s.source.until('activity')).at(-1)) as ToolActivity
+  expect((await s.detail(active, 'runtime')).detail?.blocks).toEqual([
+    { kind: 'command', state: 'present', text: command },
+    { kind: 'output', state: 'present', text: 'partial' },
+  ])
+  await writeFile(join(s.f.dir, 'end'), '')
+  const done = (await s.source.until('turn_end')).filter((e) => e.type === 'activity').at(-1)!
+  expect(done).toMatchObject({
+    callKey: first.callKey,
+    summary: { status: 'succeeded', preview: command },
+    ref: { itemType: 'commandExecution', itemId: tool.id, nativeTurnId: 'first' },
+  })
+  expect(s.item).not.toHaveBeenCalled()
+  expect((await s.detail(done)).detail?.blocks).toContainEqual({
+    kind: 'output',
+    state: 'present',
+    text: 'first',
+  })
+  expect(s.item).toHaveBeenCalledExactlyOnceWith('first', tool.id)
+}, 15000)
+
 it('已有会话边界读取失败不能当空目录继续定位', async () => {
   const s = await fixture([read])
   await s.go()

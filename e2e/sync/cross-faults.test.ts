@@ -225,7 +225,7 @@ const running = (id: string): Step => ({
   id,
   kind: 'execute',
   titles: ['fixture-title'],
-  wire: { rawInput: { command: 'fixture-input --password-stdin' } },
+  wire: { rawInput: { command: 'runner --password fixture-input --check' } },
 })
 const exit = (id: string, code: number): Step => ({
   do: 'tool',
@@ -289,9 +289,9 @@ for (const finish of ['cancel', 'kill', 'late'] as const)
           'running',
         ])
         expect(before.calls.map((r) => r.body.summary.preview)).toEqual([
-          undefined,
+          'runner --password *** --check',
           'fixture: call',
-          undefined,
+          'runner --password *** --check',
         ])
         return before
       }, patient)

@@ -52,6 +52,10 @@ it('ships the pinned adapter and its runtime metadata, without installing Codex'
   const manifest = local(`${adapter}/package.json`)
   expect(manifest.minimumCodexVersion).toMatch(/^\d+\.\d+\.\d+$/)
   expect(manifest.version).toBe(pkg.dependencies[adapter])
+  // 相同版本的上游原包没有这层转发。发布包也必须包含锁文件指定的补丁。
+  const bundled = await readFile(entry)
+  expect(bundled.includes('commandAction: commandActions[0].type')).toBe(true)
+  expect(bundled.equals(await readFile(createRequire(import.meta.url).resolve(adapter)))).toBe(true)
   const { stdout } = await run(process.execPath, [entry, '--version'], isolated)
   expect(stdout.trim()).toBe(`${adapter} ${pkg.dependencies[adapter]}`)
   const { stdout: entries } = await run('tar', ['-tzf', file])
