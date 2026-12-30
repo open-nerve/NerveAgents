@@ -3,6 +3,7 @@ package edgegw
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -37,6 +38,8 @@ type conn struct {
 	ws     *websocket.Conn
 	others sync.WaitGroup // the goroutines besides that of the request
 
+	waiters  map[protocol.ToolIdentifier]*Detail // guarded by Gateway.mu
+	details  chan detailWrite
 	incoming chan protocol.EdgeToCenter // read, and not handled yet
 	queue    chan []byte                // encoded, and not written yet; made once the machine is accepted
 	pongs    chan []byte                // the answer to the latest ping of the machine
@@ -52,6 +55,7 @@ func newConn(g *Gateway) *conn {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	return &conn{
 		gateway: g, options: g.options, id: ids.New(), ctx: ctx, cancel: cancel,
+		waiters: make(map[protocol.ToolIdentifier]*Detail), details: make(chan detailWrite, detailQueue),
 		incoming: make(chan protocol.EdgeToCenter), pongs: make(chan []byte, 1), turn: make(chan struct{}),
 		readOver: make(chan struct{}), began: time.Now(),
 	}
@@ -224,6 +228,10 @@ func (c *conn) serve() {
 		select {
 		case <-c.ctx.Done():
 		case m := <-c.incoming:
+			if reply, ok := m.(*protocol.ToolDetailResult); ok {
+				c.detailResult(reply)
+				continue
+			}
 			batch, records := m.(*protocol.Records)
 			if records && paused[batch.SessionID] {
 				continue
@@ -301,15 +309,22 @@ func (c *conn) receive() (protocol.EdgeToCenter, error) {
 	if name == "unknown" {
 		return nil, errors.New("unidentified machine message")
 	}
+	// Duplicate keys could name two recipients. Never interpret the last
+	// one as a valid route, even to report a failure.
+	if name == "tool_detail_result" && !jsontext.Value(data).IsValid() {
+		c.ignore(data, size, "ambiguous detail result")
+		return nil, nil
+	}
 	m, err := protocol.DecodeEdgeToCenter(data)
 	if err != nil {
 		if name == "records" {
 			return nil, errors.New("invalid records message")
 		}
-		c.ignore(data, size, err.Error())
 		if name == "tool_detail_result" {
+			c.ignore(data, size, "invalid detail result")
 			return failedDetail(data), nil
 		}
+		c.ignore(data, size, err.Error())
 		return nil, nil
 	}
 	if _, again := m.(*protocol.Hello); again {
@@ -337,20 +352,42 @@ func (c *conn) ignore(data []byte, size int64, reason string) {
 func (c *conn) write() {
 	ping := time.NewTicker(c.options.PingInterval)
 	defer ping.Stop()
+	// Once a detail is ready, drain higher-priority traffic before starting
+	// it. Do not even encode a queued request until it can be sent.
+	var pending *detailWrite
 	for !c.ended() {
 		var err error
-		select {
-		case <-c.ctx.Done():
-		case data := <-c.queue:
+		var data []byte
+		if pending == nil {
+			select {
+			case <-c.ctx.Done():
+			case data = <-c.queue:
+			case <-ping.C:
+				err = c.writeControl(opPing, nil)
+			case payload := <-c.pongs:
+				err = c.writeControl(opPong, payload)
+			case detail := <-c.details:
+				pending = &detail
+			}
+		} else {
+			select {
+			case <-c.ctx.Done():
+			case data = <-c.queue:
+			case <-ping.C:
+				err = c.writeControl(opPing, nil)
+			case payload := <-c.pongs:
+				err = c.writeControl(opPong, payload)
+			default:
+				data = pending.frame(c)
+				pending = nil
+			}
+		}
+		if len(data) > 0 {
 			c.writing.Lock()
 			start := time.Now()
 			err = c.writeText(data)
 			c.pause(time.Since(start))
 			c.writing.Unlock()
-		case <-ping.C:
-			err = c.writeControl(opPing, nil)
-		case payload := <-c.pongs:
-			err = c.writeControl(opPong, payload)
 		}
 		if err != nil {
 			c.end(fmt.Errorf("cannot write to the machine: %w", err))

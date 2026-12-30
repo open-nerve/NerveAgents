@@ -133,6 +133,7 @@ func (c *change) endCalls(ctx context.Context, t *turn) error {
 		c.countCall(row.SegmentID, row.Previous, -1)
 		c.countCall(row.SegmentID, "unknown", 1)
 		c.changed.Calls = append(c.changed.Calls, row.RecordID)
+		c.invalidateDetails([]int64{row.RecordID}, "finished")
 	}
 	return nil
 }
@@ -338,6 +339,17 @@ func (c *change) storeCall(ctx context.Context, t *turn, r protocol.DurableRecor
 		return ErrRecordConflict
 	}
 	c.changed.Calls = append(c.changed.Calls, row.RecordID)
+	if !newRow {
+		ids := []int64{row.RecordID}
+		switch {
+		case row.RefState != nil && *row.RefState == "conflict":
+			c.invalidateDetails(ids, "ambiguous")
+		case (old.Status == "running" || old.Status == "pending") && row.Status != "running" && row.Status != "pending":
+			c.invalidateDetails(ids, "finished")
+		case !reflect.DeepEqual(row.BindingVersion, old.BindingVersion) || row.Runtime != old.Runtime || row.History != old.History:
+			c.invalidateDetails(ids, "stale")
+		}
+	}
 	c.countCall(row.SegmentID, old.Status, -1)
 	c.countCall(row.SegmentID, row.Status, 1)
 	if newRow {

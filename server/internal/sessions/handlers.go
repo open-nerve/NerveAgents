@@ -37,6 +37,8 @@ func (s *Service) Routes(r chi.Router, once func(http.Handler) http.Handler) {
 	r.Get("/sessions/{id}/approvals/pending", session(http.StatusOK, s.historyHandler(historyPending)))
 	r.Get("/sessions/{id}/timeline/changes", session(http.StatusOK, s.historyHandler(historyChanges)))
 
+	r.Post("/sessions/{id}/tools/{callKey}/detail", s.handleToolDetail)
+
 	r = r.With(idempotency.OfSession)
 	r.With(checkView(s, "PromptRequestV2", func(v protocol.PromptRequestV2) protocol.ToolIdentifier { return v.Epoch }), once).
 		Post("/sessions/{id}/prompt", session(http.StatusAccepted, s.handlePrompt))

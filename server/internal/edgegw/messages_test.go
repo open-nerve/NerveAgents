@@ -375,19 +375,10 @@ func TestReceive_UnusableDetailDoesNotEndConnection(t *testing.T) {
 	c.SendRaw(padded(bad, 256<<10+1))
 	c.SendRaw([]byte(`{"type":"tool_detail_result","requestId":"untrusted/path"}`))
 	c.Send(report(1))
-	s.wait("m1", "handle", 3)
+	s.wait("m1", "handle", 1)
 	received := s.received()
-	require.Len(t, received, 3)
-	for _, reply := range received[:2] {
-		require.IsType(t, &protocol.ToolDetailResult{}, reply)
-		result := reply.(*protocol.ToolDetailResult)
-		assert.Equal(t, protocol.ToolIdentifier("query"), result.RequestID)
-		assert.False(t, result.OK)
-		require.NotNil(t, result.Reason)
-		assert.Equal(t, protocol.ToolReadFailureUnavailable, *result.Reason)
-		assert.Nil(t, result.Detail)
-	}
-	assert.IsType(t, &protocol.SessionInfo{}, received[2])
+	require.Len(t, received, 1)
+	assert.IsType(t, &protocol.SessionInfo{}, received[0])
 	assert.NotContains(t, s.log.String(), "untrusted/path")
 }
 

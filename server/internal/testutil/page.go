@@ -71,6 +71,7 @@ var answers = []struct {
 	{route(`GET /sessions/[^/]+/segments/[^/]+/records\?.*`), http.StatusOK, "SegmentPage"},
 	{route(`GET /sessions/[^/]+/approvals/pending\?.*`), http.StatusOK, "PendingPage"},
 	{route(`GET /sessions/[^/]+/timeline/changes\?.*`), http.StatusOK, "ChangesPage"},
+	{route(`POST /sessions/[^/]+/tools/[^/]+/detail`), http.StatusOK, "ToolDetailResponse"},
 	{route(`POST /sessions/[^/]+/prompt`), http.StatusAccepted, "PromptResponse"},
 	{route(`POST /sessions/[^/]+/prompt\?view=2`), http.StatusAccepted, "PromptResponse"},
 	{route(`POST /sessions/[^/]+/cancel\?view=2`), http.StatusAccepted, "CommandAccepted"},

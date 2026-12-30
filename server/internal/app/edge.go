@@ -96,7 +96,7 @@ func (e *edge) Handle(ctx context.Context, machineID string, m protocol.EdgeToCe
 		}
 		return nil
 	case *protocol.ToolDetailResult:
-		// No pending detail request can consume this result yet.
+		// Only the gateway can consume a detail result on its original connection.
 		return nil
 	case *protocol.SessionInfo:
 		return e.sessions.Info(ctx, machineID, m)

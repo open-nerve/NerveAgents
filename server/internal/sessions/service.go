@@ -38,6 +38,7 @@ type Options struct {
 
 // Service is the sessions.
 type Service struct {
+	details    *Details
 	trackTools bool // Fixed before the service accepts requests.
 	epoch      protocol.ToolIdentifier
 	store      *store.Store
@@ -79,6 +80,7 @@ func (s *Service) Get(ctx context.Context, id string) (protocol.Session, error) 
 // gathers what the pages have to be told; publish does that at the end, so that
 // each object is pushed once, in its final state.
 type change struct {
+	details *Details
 	timelineChanges
 	tx        *store.Tx
 	sessionID string
@@ -93,7 +95,7 @@ type change struct {
 }
 
 func (s *Service) change(tx *store.Tx, sessionID string) *change {
-	return &change{timelineChanges: timelineChanges{epoch: s.epoch}, tx: tx, sessionID: sessionID, now: s.now(), turns: map[string]*turn{}}
+	return &change{details: s.details, timelineChanges: timelineChanges{epoch: s.epoch}, tx: tx, sessionID: sessionID, now: s.now(), turns: map[string]*turn{}}
 }
 
 // writeFunc changes a session. It gets the session as it was before.

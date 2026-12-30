@@ -105,6 +105,7 @@ func (c *change) revoke(ctx context.Context, ids []int64) error {
 		return fmt.Errorf("revoke conflicting tool references: %w", err)
 	}
 	c.changed.Calls = append(c.changed.Calls, changed...)
+	c.invalidateDetails(changed, "ambiguous")
 	return nil
 }
 

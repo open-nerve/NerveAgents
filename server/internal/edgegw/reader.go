@@ -19,6 +19,15 @@ func (g *Gateway) SetReaders(ctx context.Context, machineID string, readers []pr
 		return
 	}
 	m.active.readers = slices.Clone(readers)
+	// Once a capability goes away, restoring it cannot revive the old read.
+	for _, pending := range m.active.waiters {
+		if !pending.readerCurrent() {
+			pending.withdraw()
+			if !pending.answered {
+				pending.finish(detailReply{failure: "unsupported"})
+			}
+		}
+	}
 }
 
 // Readers is for display. A detail request must check the same list again
