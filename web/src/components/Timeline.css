@@ -139,6 +139,36 @@
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+.na-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  scrollbar-color: #aac4be transparent;
+}
+.na-markdown table {
+  width: 100%;
+  text-align: start;
+  font-size: 0.95rem;
+  line-height: 1.6;
+}
+.na-markdown :is(th, td) {
+  min-width: 7.5em;
+  padding: 9px 14px;
+  vertical-align: top;
+}
+.na-markdown th {
+  text-align: inherit;
+  background: #eaf3f1;
+  font-weight: 650;
+}
+.na-markdown td {
+  border-top: 1px solid var(--border);
+}
+.na-markdown :is(th, td) + :is(th, td) {
+  border-inline-start: 1px solid var(--border);
+}
 .na-markdown pre {
   color: #dcf4f1;
   background: #172f31;
@@ -163,6 +193,10 @@
   }
   .na-history > li {
     margin-block: 18px;
+  }
+  .na-markdown :is(th, td) {
+    min-width: 7em;
+    padding: 7px 10px;
   }
   .na-markdown pre {
     padding: 10px 12px;

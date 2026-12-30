@@ -167,6 +167,103 @@ it('does not inject markup, remote images or executable links from messages', as
   expect(screen.getAllByRole('link')).toHaveLength(1)
 })
 
+const issues = [
+  '| 问题 | 影响 |',
+  '|---|---|',
+  '| **网络中断** | 消息会暂存 |',
+  '| 使用旧备份 | 核对 `A\\|B` |',
+].join('\n')
+
+it('renders Markdown tables between paragraphs of an agent response, with headers and inline text', async () => {
+  const { byId } = await show([
+    agent(1, '已知限制\n\n' + issues + '\n\n后续安排\n\n项目 | 数量\n:--- | ---:\n待办 | 2'),
+    end(2, 'completed'),
+  ])
+  const response = byId(1)
+  expect(response.getByText('已知限制')).toBeVisible()
+  expect(response.getByText('后续安排')).toBeVisible()
+  const tables = response.getAllByRole('table')
+  expect(tables).toHaveLength(2)
+  const first = within(tables[0]!)
+  expect(first.getAllByRole('row')).toHaveLength(3)
+  expect(first.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
+    '问题',
+    '影响',
+  ])
+  expect(first.getAllByRole('cell')).toHaveLength(4)
+  expect(first.getByText('网络中断').tagName).toBe('STRONG')
+  expect(first.getByText('A|B').tagName).toBe('CODE')
+  expect(within(tables[1]!).getByRole('cell', { name: '2' })).toHaveStyle({ textAlign: 'right' })
+})
+
+it('keeps live text, user messages and code literal while formatting a saved table', async () => {
+  const rows: TimelineRecord[] = [
+    { ...row, id: 1, kind: 'user_message', body: { text: issues } },
+    agent(2, '```md\n' + issues + '\n```\n\n未成表 | 仍是段落'),
+  ]
+  const { tree, rerender, byId } = await show(rows)
+  rerender(tree(rows, [{ turnId: row.turnId, messageId: 'm3', text: issues }]))
+  expect(screen.queryByRole('table')).toBeNull()
+  expect(screen.getByText('实时文字').closest('article')?.textContent).toContain(issues)
+  rerender(tree([...rows, agent(3, issues)]))
+  expect(byId(1).getByRole('article').textContent).toContain(issues)
+  expect(byId(2).getByRole('article').querySelector('pre')?.textContent).toContain(issues)
+  expect(byId(2).getByText('未成表 | 仍是段落')).toBeVisible()
+  expect(screen.queryByText('实时文字')).toBeNull()
+  expect(screen.getAllByRole('table')).toHaveLength(1)
+  expect(byId(3).getByRole('cell', { name: '消息会暂存' })).toBeVisible()
+})
+
+it('applies the same link, HTML and image restrictions inside table cells', async () => {
+  const { container } = await show([
+    agent(
+      1,
+      [
+        '来源 | 内容',
+        '---|---',
+        '[指南](https://example.test/guide) | ![缩略图](https://example.test/img)',
+        '[相对地址](/api/me) | <b>原文</b>',
+        '[无效](javascript:run) | https://example.test/text',
+      ].join('\n'),
+    ),
+  ])
+  const table = within(screen.getByRole('table'))
+  expect(table.getAllByRole('link')).toHaveLength(1)
+  expect(table.getByRole('link', { name: '指南' })).toHaveAttribute('rel', 'noopener noreferrer')
+  expect(table.getByText(/未加载图片/)).toBeVisible()
+  expect(table.getByText('<b>原文</b>')).toBeVisible()
+  expect(container.querySelector('b,img')).toBeNull()
+})
+
+it('preserves escaped pipes and fills only missing cells, including when nested in a quote', async () => {
+  await show([agent(1, '> 标签 | 含义\n> ---|---\n> 甲\\|乙 | 任一\n> 待补 |')])
+  const table = screen.getByRole('table')
+  expect(table.closest('blockquote')).not.toBeNull()
+  expect(
+    within(table)
+      .getAllByRole('cell')
+      .map((cell) => cell.textContent),
+  ).toEqual(['甲|乙', '任一', '待补', ''])
+})
+
+it('preserves the last character of a raw table after a byte order mark', async () => {
+  const raw = '甲|乙\n---|---\n一|二|末'
+  const { container } = await show([agent(1, '\uFEFF前言\n\n' + raw)])
+  expect(container.querySelector('pre')?.textContent?.trim()).toBe(raw)
+})
+
+it('keeps extra cells visible and limits padding of sparse tables without losing nearby Markdown', async () => {
+  const uneven = '列一 | 列二\n---|---\n甲 | 乙 | 最后一项'
+  const sparse = '|列'.repeat(50) + '|\n' + '|-'.repeat(50) + '|\n' + '| 值 |\n'.repeat(60)
+  const { container } = await show([
+    agent(1, uneven + '\n\n' + sparse + '\n' + issues + '\n\n**结束**'),
+  ])
+  expect(container.textContent).toContain(uneven)
+  expect(container.textContent).toContain(sparse.trim())
+  expect(screen.getAllByRole('cell')).toHaveLength(4)
+  expect(screen.getByText('结束').tagName).toBe('STRONG')
+})
+
 it('shows a truncation warning and avoids rendering a whole megabyte on initial paint', async () => {
   const text = '# '.repeat((1 << 19) - 2) + 'tail'
   const { container } = await show([{ ...agent(1, text), body: { text, truncated: true } }])

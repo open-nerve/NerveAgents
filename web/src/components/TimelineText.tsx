@@ -1,6 +1,7 @@
-import { memo, useState } from 'react'
+import { memo, useState, type ReactNode } from 'react'
 import Markdown, { type Components } from 'react-markdown'
 import { useTranslation } from 'react-i18next'
+import { remarkTables } from './remarkTables.js'
 
 // 防止命令、路径和审批文字被控制字符隐藏或改写阅读顺序。普通空格由 CSS 原样保留。
 const invisible =
@@ -44,7 +45,22 @@ function BlockedImage({ alt }: { alt?: string | undefined }) {
   )
 }
 
+function MessageTable({ children }: { children?: ReactNode }) {
+  const { t } = useTranslation()
+  return (
+    <div className="na-table-wrap" role="group" aria-label={t('timeline.table')} tabIndex={0}>
+      <table>{children}</table>
+    </div>
+  )
+}
+
 const markdownComponents: Components = {
+  table: MessageTable,
+  th: ({ children, style }) => (
+    <th scope="col" style={style}>
+      {children}
+    </th>
+  ),
   a: ({ href, children }) =>
     href ? (
       <a href={href} target="_blank" rel="noopener noreferrer">
@@ -80,7 +96,11 @@ export const TimelineText = memo(function TimelineText({
   if (markdown && !long && simpleEnough(text)) {
     return (
       <div className="na-markdown">
-        <Markdown components={markdownComponents} urlTransform={webLink}>
+        <Markdown
+          remarkPlugins={[remarkTables]}
+          components={markdownComponents}
+          urlTransform={webLink}
+        >
           {text}
         </Markdown>
       </div>
