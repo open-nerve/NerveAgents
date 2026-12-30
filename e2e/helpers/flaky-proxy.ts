@@ -27,6 +27,8 @@ export interface Proxy {
   /** 下一条这种消息送两遍，紧接着；写了 `before` 就等到对方的这种消息要交出去之前 */
   repeatNext(from: 'center', type: TypeFrom<'center'>, before?: TypeFrom<'edge'>): void
   repeatNext(from: 'edge', type: TypeFrom<'edge'>, before?: TypeFrom<'center'>): void
+  /** 下一次派活的结果即将发往中心时，把这条派活指令再发一次 */
+  repeatPrompt(): void
   /** 下一条这种消息改过再送 */
   changeNext<F extends From, T extends TypeFrom<F>>(
     from: F,
@@ -56,8 +58,9 @@ export interface Proxy {
 interface Rule {
   from: From
   type: string
+  match?(message: CenterToEdge | EdgeToCenter): boolean
   before?(to: WebSocket): boolean | void
-  after?(pair: Pair, to: WebSocket, text: string): void
+  after?(pair: Pair, to: WebSocket, text: string, message: CenterToEdge | EdgeToCenter): void
   /** 真正送出去的 */
   change?(message: object): object
 }
@@ -178,14 +181,16 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
       return fault(new Error(`a message of the ${from}: ${(error as Error).message}`))
     }
     const { type } = message
-    const at = rules.findIndex((rule) => rule.from === from && rule.type === type)
+    const at = rules.findIndex(
+      (rule) => rule.from === from && rule.type === type && (!rule.match || rule.match(message)),
+    )
     const [rule] = at < 0 ? [] : rules.splice(at, 1)
     const to = pair[opposite[from]]
     if (rule?.before?.(to) === false) return note(`${arrow(from)}  ${type}, not delivered`)
     note(`${arrow(from)}  ${type}`)
     messages[from].push(message)
     to.send(rule?.change ? JSON.stringify(rule.change(message)) : text)
-    rule?.after?.(pair, to, text)
+    rule?.after?.(pair, to, text, message)
   }
 
   function cut(): void {
@@ -254,6 +259,25 @@ export async function startProxy(centerUrl: string, fault: (error: Error) => voi
         after(pair, to, text) {
           if (before === undefined) return again(to, text)
           rules.push({ from: opposite[from], type: before, before: () => again(to, text) })
+        },
+      })
+    },
+    repeatPrompt() {
+      rules.push({
+        from: 'center',
+        type: 'command',
+        match: (m) => m.type === 'command' && m.kind === 'prompt',
+        after(_pair, to, text, message) {
+          if (message.type !== 'command') throw new Error('expected a command')
+          rules.push({
+            from: 'edge',
+            type: 'command_result',
+            match: (m) => m.type === 'command_result' && m.commandId === message.commandId,
+            before() {
+              note('center -> edge  prompt, again')
+              to.send(text)
+            },
+          })
         },
       })
     },

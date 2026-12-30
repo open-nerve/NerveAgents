@@ -118,7 +118,7 @@ it('recovers a failed list and shows missing CLI and login information in Englis
   let read = 0
   server.use(
     http.get('*/api/machines', () => {
-      if (!read++) return HttpResponse.error()
+      if (++read <= 2) return HttpResponse.error()
       return HttpResponse.json({
         items: [
           { ...box, agents: [{ kind: 'codex', installed: false }] },
@@ -133,8 +133,11 @@ it('recovers a failed list and shows missing CLI and login information in Englis
     }),
   )
   await openPage('/machines', 'en')
-  fireEvent.click(await screen.findByRole('button', { name: 'Retry' }))
+  const retry = await screen.findByRole('button', { name: 'Retry' })
+  expect(read).toBe(2)
+  fireEvent.click(retry)
   await screen.findByText('Not installed')
+  expect(read).toBe(3)
   expect(screen.getByText('Signed out')).toBeVisible()
 })
 
