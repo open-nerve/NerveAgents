@@ -20,5 +20,18 @@
   "notice": "提示",
   "minutes": "用时 {{minutes}} 分 {{seconds}} 秒",
   "seconds": "用时 {{seconds}} 秒",
-  "image": "未加载图片"
+  "image": "未加载图片",
+  "copySource": "复制原文",
+  "copyCode": "复制代码",
+  "copied": "已复制",
+  "copyFailed": "复制失败，请手动选择文字复制。",
+  "source": "查看原文",
+  "formatted": "查看排版",
+  "latest": "仅显示最近的文字，展开可查看全文。",
+  "complex": "排版过于复杂，已显示原文。",
+  "taskDone": "已完成",
+  "taskOpen": "待完成",
+  "codeBlock": "代码块",
+  "interruptedHint": "末尾的内容可能不完整。继续前请核对机器上的实际改动。",
+  "wrap": "代码自动换行"
 }

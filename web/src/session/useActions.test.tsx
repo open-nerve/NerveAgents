@@ -180,10 +180,10 @@ it('tracks only commands initiated here, matching an early status and retrying o
   await waitFor(() => expect(h.result.current.failures).toEqual([]))
 })
 it('waits for the previous prompt result even if its turn has already ended', async () => {
-  const posted: string[] = []
+  const posted: unknown[] = []
   server.use(
     http.post(prompt, async ({ request }) => {
-      posted.push(((await request.json()) as { text: string }).text)
+      posted.push(await request.json())
       return HttpResponse.json({ turnId: 't', commandId: 'c' })
     }),
   )
@@ -196,9 +196,14 @@ it('waits for the previous prompt result even if its turn has already ended', as
   h.draft('next')
   h.send()
   expect(h.result.current.sending).toBe(true)
-  expect(posted).toEqual(['first'])
+  expect(posted).toEqual([{ text: 'first', expectedOptions: session.chosenOptions }])
+  h.rerender({
+    current: { ...session, chosenOptions: { ...session.chosenOptions, model: 'other' } },
+    online: true,
+  })
   h.command('done')
-  await waitFor(() => expect(posted).toEqual(['first', 'next']))
+  await waitFor(() => expect(posted).toHaveLength(2))
+  expect(posted[1]).toEqual({ text: 'next', expectedOptions: session.chosenOptions })
 })
 it('refreshes after a competing prompt without erasing the losing draft', async () => {
   const h = start()
@@ -435,8 +440,11 @@ it('does not offer to resend after a retry gets no response', async () => {
   await waitFor(() => expect(h.result.current.draft).toBe(''))
   h.command('undelivered')
   act(() => h.result.current.failures[0]!.retry!())
-  await waitFor(() => expect(h.result.current.error?.code).toBe('command_result_unknown'))
-  expect(h.result.current.failures).toEqual([])
+  await waitFor(() => expect(h.result.current.sending).toBe(false))
+  expect(h.result.current.failures).toHaveLength(1)
+  const [uncertain] = h.result.current.failures
+  expect(uncertain).toMatchObject({ status: 'unknown', text: 'original' })
+  expect(uncertain?.retry).toBeUndefined()
   expect(calls).toBe(3)
 })
 it('does not release a more recent cancel when an earlier command finally finishes', async () => {
@@ -716,4 +724,131 @@ it('retires uncertain cancellation and approval after history catches up on reco
   expect(h.result.current.failures).toEqual([])
   h.command('unknown', 'c', 'cancel')
   expect(h.result.current.failures).toEqual([])
+})
+
+it('retains unconfirmed prompt text locally without offering to resend or overwriting a new draft', async () => {
+  const gate = delay()
+  let posts = 0
+  server.use(
+    http.post(prompt, async () => {
+      posts++
+      await gate.promise
+      return HttpResponse.error()
+    }),
+  )
+  const h = start()
+  h.draft('first')
+  h.send()
+  await waitFor(() => expect(posts).toBe(1))
+  gate.resume()
+  await waitFor(() => expect(h.result.current.sending).toBe(false))
+  expect(posts).toBe(2)
+  expect(h.result.current.draft).toBe('')
+  h.draft('next')
+  const [unconfirmed] = h.result.current.failures
+  expect(unconfirmed).toMatchObject({ status: 'unknown', action: 'prompt', text: 'first' })
+  expect(unconfirmed?.retry).toBeUndefined()
+  h.send()
+  await waitFor(() => expect(h.result.current.failures).toHaveLength(2))
+  act(() => unconfirmed!.dismiss!())
+  expect(h.result.current.failures.map((entry) => entry.text)).toEqual(['next'])
+  expect(posts).toBe(4)
+})
+
+it('keeps a queued message when an option update withdraws a different chosen value', async () => {
+  const h = start()
+  let posts = 0
+  server.use(
+    http.post(option, () =>
+      HttpResponse.json({
+        ...session,
+        chosenOptions: { model: 'new', mode: 'ask', effort: 'medium' },
+        options: {
+          model: { current: 'new', choices: [{ value: 'new', label: 'New' }] },
+          mode: { current: 'ask', choices: [{ value: 'ask', label: 'Ask' }] },
+          effort: { current: 'medium', choices: [{ value: 'low', label: 'Low' }] },
+        },
+      }),
+    ),
+    http.post(prompt, () => {
+      posts++
+      return HttpResponse.json({ commandId: 'c', turnId: 't' })
+    }),
+  )
+  h.draft('do not start')
+  act(() => h.result.current.choose('model', 'new'))
+  h.send()
+  await waitFor(() => expect(h.result.current.sending).toBe(false))
+  expect(posts).toBe(0)
+  expect(h.result.current.draft).toBe('do not start')
+  expect(h.result.current.error?.option).toBe('effort')
+})
+
+it('keeps a pending command identifiable until the machine confirms the outcome', async () => {
+  const h = start()
+  server.use(http.post(prompt, () => HttpResponse.json({ turnId: 't', commandId: 'p' })))
+  h.draft('verify this prompt')
+  h.send()
+  await waitFor(() => expect(h.result.current.sending).toBe(false))
+  h.command('unknown', 'p')
+  const [pending] = h.result.current.failures
+  expect(pending?.text).toBe('verify this prompt')
+  expect(pending?.retry).toBeUndefined()
+  h.command('done', 'p')
+  expect(h.result.current.failures).toHaveLength(0)
+})
+
+it('keeps a confirmed answer locked across reconnects, but allows reviewing an unconfirmed one', async () => {
+  const active = { ...session, currentTurn: turn }
+  const rows: TimelineRecord[] = ['a', 'b'].map((id, index) => ({
+    kind: 'approval',
+    turnId: turn.id,
+    id: index + 1,
+    at: turn.startedAt,
+    body: {
+      approvalId: id,
+      title: 'review',
+      toolKind: 'read',
+      detail: {},
+      options: [{ kind: 'allow_once', optionId: 'yes', label: 'Yes' }],
+      state: { status: 'pending' },
+    },
+  }))
+  const h = start(active)
+  h.rerender({ current: active, online: true, records: rows })
+  const sent: string[] = []
+  server.use(
+    http.post(answer, ({ params }) => {
+      sent.push(String(params.id))
+      return HttpResponse.json({ commandId: 'cmd-' + sent.length })
+    }),
+  )
+  act(() => {
+    h.result.current.answer('a', 'yes')
+    h.result.current.answer('b', 'yes')
+  })
+  await waitFor(() => expect(sent).toHaveLength(2))
+  h.command('done', 'cmd-1', 'answer_approval')
+  h.status('reconnecting')
+  h.status('online')
+  h.rerender({ current: active, online: true, records: rows })
+  expect([...h.result.current.waiting]).toEqual(['a'])
+  act(() => {
+    h.result.current.answer('a', 'yes')
+    h.result.current.answer('b', 'yes')
+  })
+  await waitFor(() => expect(sent).toEqual(['a', 'b', 'b']))
+  h.rerender({
+    current: active,
+    online: true,
+    records: rows.map((row) =>
+      row.kind === 'approval' && row.body.approvalId === 'a'
+        ? { ...row, body: { ...row.body, state: { status: 'answered', optionId: 'yes' } } }
+        : row,
+    ),
+  })
+  expect([...h.result.current.waiting]).toEqual(['b'])
+  h.command('done', 'cmd-3', 'answer_approval')
+  h.rerender({ current: session, online: true, records: rows })
+  expect(h.result.current.waiting.size).toBe(0)
 })

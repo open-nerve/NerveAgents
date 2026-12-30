@@ -66,6 +66,7 @@ const files = (count: number, newText = 'new') =>
 /** 截过之后还得是中心收得下的记录 */
 function limitApproval(body: ApprovalRequestedBody): ApprovalRequestedBody {
   const limited = limit(body)
+  if (!limited) throw new Error('unexpected refusal')
   expect(sizeOf(limited)).toBeLessThanOrEqual(MIB)
   const record = { seq: 1, turnId: 't1', at: '2026-01-01T00:00:00.000Z', body: limited }
   const records = [{ ...record, kind: 'approval_requested' }]
@@ -357,12 +358,30 @@ describe('limitApproval', () => {
           paths: ['/b'],
           notes: ['n', 'n'],
           otherInput: '{}',
+          truncated: true,
         },
         'T',
       ),
     })
     const empty = approval({ paths: ['\0'], notes: ['\0'], otherInput: '\0' })
-    expect(limitApproval(empty)).toEqual(approval({}))
+    expect(limitApproval(empty)).toEqual(approval({ truncated: true }))
+  })
+
+  const change = { path: 'a', oldText: 'x', newText: 'y' }
+  it.each<[string, ApprovalRequestedBody]>([
+    ['command', approval({ command: 'ab\0c' })],
+    ['cwd', approval({ cwd: '/\0work' })],
+    ['file path', approval({ diffs: [{ ...change, path: 'a\0' }] })],
+    ['old text', approval({ diffs: [{ ...change, oldText: 'x\0' }] })],
+    ['new text', approval({ diffs: [{ ...change, newText: '\ud800' }] })],
+    ['paths', approval({ paths: ['/a', '/a\0'] })],
+    ['notes', approval({ notes: ['\0'] })],
+    ['other input', approval({ otherInput: 'x\0' })],
+    ['title', approval({}, 'Edit\0')],
+    ['kind', { ...approval({}), toolKind: 'edit\0' }],
+    ['label', { ...approval({}), options: [{ optionId: 'y', kind: 'allow_once', label: 'Y\0' }] }],
+  ])('marks an approval incomplete when cleaning changes only its %s', (_, body) => {
+    expect(limitApproval(body).detail.truncated).toBe(true)
   })
 
   it('cuts the directory, the kind and the labels to 4 KiB each', () => {
@@ -384,6 +403,35 @@ describe('limitApproval', () => {
     expect(limitApproval(make('😀'.repeat(2000))).toolKind).toBe('😀'.repeat(1023))
   })
 
+  it('refuses an approval if its option id alone keeps it over 1 MiB', () => {
+    const make = (optionId: string): ApprovalRequestedBody => ({
+      ...approval({}),
+      options: [{ optionId, kind: 'allow_once', label: 'Yes' }],
+    })
+    const full = padded(MIB, make)
+    expect(limitApproval(full)).toEqual(full)
+    expect(limit(make(full.options[0]!.optionId + 'x'))).toBeUndefined()
+    // 即使把命令截到空也放不下
+    expect(limit({ ...full, detail: { command: 'x' } })).toBeUndefined()
+  })
+
+  it('counts the record and all its lists toward the limit of one batch', () => {
+    const detail = { diffs: files(1), paths: ['a'], notes: ['b'] }
+    const options = Array.from({ length: 9996 }, (_, i) => ({
+      optionId: String(i),
+      kind: 'allow_once' as const,
+      label: 'Yes',
+    }))
+    const full = { ...approval(detail), options }
+    expect(limitApproval(full)).toEqual(full)
+    expect(limit({ ...full, detail: { ...detail, notes: ['b', 'c'] } })).toBeUndefined()
+  })
+
+  it('refuses a change with an empty path after cleaning, even when the change would be omitted', () => {
+    const diffs = [{ path: '\0', oldText: null, newText: 'x'.repeat(MIB) }]
+    expect(limit(approval({ diffs }))).toBeUndefined()
+  })
+
   it('never changes the id of an option', () => {
     const optionId = 'x'.repeat(10_000)
     const long = {
@@ -393,7 +441,9 @@ describe('limitApproval', () => {
     expect(limitApproval(long)).toEqual(long)
     // 传不过去的编号，选了也没用：agent 要的是原样
     const options = ['a\0', 'b\ud83d', 'c'].map((id) => ({ ...long.options[0]!, optionId: id }))
-    expect(limitApproval({ ...long, options }).options).toEqual([options[2]])
+    const limited = limitApproval({ ...long, options })
+    expect(limited.options).toEqual([options[2]])
+    expect(limited.detail.truncated).toBe(true)
   })
 
   it('replaces halves of a pair', () => {

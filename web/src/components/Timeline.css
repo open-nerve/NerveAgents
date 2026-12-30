@@ -6,6 +6,60 @@
   margin-block: 24px;
   scroll-margin-block: 1rem;
 }
+.na-day {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  color: var(--muted);
+  font-size: 0.82rem;
+  margin-block: 6px 18px;
+  font-variant-numeric: tabular-nums;
+}
+.na-day::before,
+.na-day::after {
+  content: '';
+  height: 1px;
+  background: var(--border);
+  flex: 1;
+}
+.na-message-tools,
+.na-code-head,
+.na-message-tool {
+  display: flex;
+  align-items: center;
+}
+.na-message-tools,
+.na-code-head {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.na-message-tools {
+  margin-inline-start: auto;
+  justify-content: end;
+  max-width: 100%;
+}
+.na-message-tool {
+  color: inherit;
+  gap: 5px;
+  padding: 4px 7px;
+  min-width: 30px;
+  min-height: 30px;
+  border-radius: 6px;
+  font-size: 0.82rem;
+  line-height: 1.35;
+}
+.na-message-tool:hover {
+  background: #0c786412;
+  color: var(--accent-strong);
+}
+.na-text > small {
+  display: block;
+  margin-bottom: 6px;
+}
+.na-end.interrupted > p {
+  margin-top: 5px;
+  color: var(--warning);
+}
 .na-no-messages {
   padding: 40px 14px;
   text-align: center;
@@ -30,7 +84,7 @@
   font-size: 0.8rem;
   color: var(--muted);
 }
-.na-agent > header svg,
+.na-agent > header > svg,
 .na-final > header span {
   color: var(--accent);
 }
@@ -120,11 +174,66 @@
 .na-markdown :is(ul, ol) {
   padding-left: 1.6em;
 }
+.na-markdown :is(li, blockquote) > * + :is(p, pre, .na-table-wrap, .na-code, blockquote) {
+  margin-block-start: 0.55em;
+}
+.na-markdown :is(ul, ol) :is(ul, ol) {
+  margin-block: 0.2em;
+}
+.na-markdown li + li {
+  margin-top: 0.16em;
+}
 .na-markdown ul {
   list-style: disc;
 }
 .na-markdown ol {
   list-style: decimal;
+}
+.na-markdown ol[start],
+.na-markdown ol:has(> li:nth-child(100)) {
+  list-style-position: inside;
+  padding-left: 0;
+}
+.na-markdown ul ul {
+  list-style: circle;
+}
+.na-markdown li.task-list-item {
+  list-style: none;
+}
+.na-markdown .task-list-item input[type='checkbox'] {
+  margin-inline: -1.38em 0.32em;
+  height: 1em;
+  width: 1em;
+  vertical-align: -0.1em;
+  appearance: none;
+  border: 1px solid #839793;
+  border-radius: 3px;
+  background: var(--panel);
+  cursor: default;
+  opacity: 1;
+}
+.na-markdown .task-list-item input:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.na-markdown .task-list-item input:checked::after {
+  content: '';
+  display: block;
+  width: 0.35em;
+  height: 0.6em;
+  margin: 0.06em 0 0 0.27em;
+  border: solid white;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+@media (forced-colors: active) {
+  .na-markdown .task-list-item input[type='checkbox'] {
+    appearance: auto;
+  }
+}
+.na-markdown del {
+  color: var(--muted);
+  text-decoration: line-through;
 }
 .na-markdown blockquote {
   border-left: 3px solid #aaccc6;
@@ -169,6 +278,28 @@
 .na-markdown :is(th, td) + :is(th, td) {
   border-inline-start: 1px solid var(--border);
 }
+.na-code {
+  color: #dcf4f1;
+  background: #172f31;
+  border-radius: 10px;
+}
+.na-code-head {
+  padding: 4px 9px 4px 16px;
+  background: #ffffff0c;
+  border-radius: 10px 10px 0 0;
+  border-bottom: 1px solid #ffffff14;
+  font-size: 0.82rem;
+}
+.na-code-head bdi {
+  flex: 1;
+  min-width: 0;
+  color: #bdd8d5;
+}
+.na-code-head .na-message-tool[aria-pressed='true'],
+.na-code-head .na-message-tool:hover {
+  color: white;
+  background: #ffffff17;
+}
 .na-markdown pre {
   color: #dcf4f1;
   background: #172f31;
@@ -177,6 +308,14 @@
   overflow-x: auto;
   line-height: 1.5;
   tab-size: 2;
+}
+.na-code pre {
+  border-radius: 0 0 10px 10px;
+  scrollbar-color: #799492 transparent;
+}
+.na-code pre.na-wrap-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .na-markdown code {
   font-size: 0.92em;

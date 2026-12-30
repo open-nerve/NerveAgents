@@ -216,7 +216,17 @@ function merge(before: ToolState | undefined, update: Record<string, unknown>): 
 function shownApproval(
   request: Record<string, unknown>,
   tools: ReadonlyMap<string, ToolState>,
-): ShownApproval {
+): ShownApproval | undefined {
+  // 不能让未知选项的编号被过滤掉之后，重号的另一项看起来可以安全选择。
+  const options: ApprovalOption[] = []
+  const hidden = new Set<unknown>()
+  for (const item of listOf(request.options)) {
+    const option = optionOf(item)
+    if (option) options.push(option)
+    else if (isRecord(item)) hidden.add(item.optionId)
+  }
+  if (options.some(({ optionId }) => hidden.has(optionId))) return
+
   const toolCall = isRecord(request.toolCall) ? request.toolCall : {}
   const id = text(toolCall.toolCallId)
   const known = id === undefined ? undefined : tools.get(id)
@@ -254,7 +264,7 @@ function shownApproval(
       ...(notes.length > 0 && { notes }),
       ...(otherInput !== undefined && { otherInput }),
     },
-    options: listOf(request.options).flatMap((option) => optionOf(option) ?? []),
+    options,
   }
 }
 
@@ -305,7 +315,8 @@ export class Translator {
   approval(request: unknown): { events: DriverEvent[]; shown?: ShownApproval } {
     const events = this.endMessage()
     try {
-      return { events, shown: shownApproval(isRecord(request) ? request : {}, this.tools) }
+      const shown = shownApproval(isRecord(request) ? request : {}, this.tools)
+      return shown ? { events, shown } : { events }
     } catch {
       return { events }
     }

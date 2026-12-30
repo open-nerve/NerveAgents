@@ -130,7 +130,7 @@ class Reader {
 
   private disconnect() {
     this.reading?.abort()
-    this.turn = undefined
+    this.turn?.clearLive()
     this.publish({ subscribed: false, refreshing: false, loadingOlder: false })
   }
 
@@ -317,33 +317,37 @@ class Reader {
       this.confirmed = page.records.at(-1)?.id ?? 0
     } else {
       let after = this.timeline.after(this.confirmed)
-      let empty = false
-      if (after === 0) {
-        // 最早待审批的记录可能就是 1，或者上次会话还是空的。中心拒绝 after=0。
-        empty = !(await this.page(signal, '?before=2')).records.length
-        signal.throwIfAborted()
-        after = 1
-      }
       for (;;) {
-        const page = await this.page(signal, '?after=' + after)
+        // 中心拒绝 after=0。若上次为空或第 1 条仍待审批，先查后续，再核实编号 1。
+        // 反过来查，首条消息刚好在两次读取之间写入时，进度会永久越过它。
+        const cursor = Math.max(1, after)
+        const page = await this.page(signal, '?after=' + cursor)
         signal.throwIfAborted()
         const last = page.records.at(-1)?.id
-        if (page.hasMore && last !== undefined && last <= after) throw new ApiError('internal')
-        // 两次都读到空时，没有确认过编号 1。下一次仍要包含它。
-        this.confirmed = last === undefined && empty ? 0 : Math.max(after, last ?? 0)
+        if (page.hasMore && last !== undefined && last <= cursor) throw new ApiError('internal')
+        if (after === 0) {
+          await this.page(signal, '?before=2')
+          signal.throwIfAborted()
+        }
+        // 空会话不能凭查询参数跳过编号 1。若只读到第 1 条，下次 timeline.after 会计入它。
+        this.confirmed = Math.max(after, last ?? 0)
         if (!page.hasMore) break
         after = this.confirmed
         this.publish()
       }
     }
-    // 一次可能有多个待审批，甚至都在更早的页。找到本回合的开头为止。
     while (this.more) {
+      // 首次读取被打断后，推送留下的记录可能早于重试读到的最新一页。
+      // 一直往前读到那条记录，补齐中间漏掉的内容，也重新核实那条审批的状态。
+      const gap = this.timeline.records[0]!.id < this.first!
+      // 一次可能有多个待审批，甚至都在更早的页。找到本回合的开头为止。
       const active = this.session?.currentTurn
-      if (
-        active?.status !== 'awaiting_approval' ||
-        this.timeline.records.some((row) => row.turnId === active.id && row.kind === 'user_message')
-      )
-        break
+      const approvals =
+        active?.status === 'awaiting_approval' &&
+        !this.timeline.records.some(
+          (row) => row.turnId === active.id && row.kind === 'user_message',
+        )
+      if (!gap && !approvals) break
       await this.previous(signal)
       signal.throwIfAborted()
     }

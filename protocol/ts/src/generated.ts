@@ -187,7 +187,7 @@ export interface ApprovalDetail {
    */
   otherInput?: string
   /**
-   * 内容超过单条上限，已截断
+   * 审批内容未显示全，可能因长度限制被截断或因无法保存而清理
    */
   truncated?: true
 }

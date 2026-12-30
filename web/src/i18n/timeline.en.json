@@ -20,5 +20,18 @@
   "notice": "Notice",
   "minutes": "Time taken {{minutes}} min {{seconds}} s",
   "seconds": "Time taken {{seconds}} s",
-  "image": "Image not loaded"
+  "image": "Image not loaded",
+  "copySource": "Copy source",
+  "copyCode": "Copy code",
+  "copied": "Copied",
+  "copyFailed": "Select the text and copy manually.",
+  "source": "View source",
+  "formatted": "View formatted text",
+  "latest": "Only the most recent text is shown. Expand to read the full message.",
+  "complex": "This message is too complex to format. Showing the original text.",
+  "taskDone": "Completed",
+  "taskOpen": "Incomplete",
+  "codeBlock": "Code block",
+  "interruptedHint": "The last part of this response may be missing. Check the changes on the machine before continuing.",
+  "wrap": "Wrap code"
 }

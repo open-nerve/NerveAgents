@@ -71,8 +71,8 @@ it('shows the exact prompt, missing file contents, notes and additional argument
   expect(container.querySelector('a')).toBeNull()
 })
 
-it('shows the difference between an empty file and a deletion', async () => {
-  await show({ detail: { diffs: [{ path: 'empty', oldText: 'previous', newText: '' }] } })
+it('shows the difference between an empty new file and a deletion', async () => {
+  await show({ detail: { diffs: [{ path: 'empty', oldText: null, newText: '' }] } })
   expect(screen.getByText('空文件')).toBeVisible()
   expect(screen.queryByText('删除这个文件')).toBeNull()
 })
@@ -181,10 +181,10 @@ it('keeps a thousand files accessible without eagerly constructing every diff', 
   expect(container.querySelectorAll('*').length).toBeLessThan(800)
   expect(container.textContent).toContain('path-0')
   expect(container.textContent).toContain('1000')
-  const next = screen.getByRole('button', { name: '下一组文件' })
+  const next = screen.getByRole('button', { name: '下一组改动' })
   fireEvent.click(next)
   expect(container.textContent).not.toContain('path-0')
-  fireEvent.click(screen.getByRole('button', { name: '上一组文件' }))
+  fireEvent.click(screen.getByRole('button', { name: '上一组改动' }))
   expect(container.textContent).toContain('path-0')
 })
 
@@ -256,4 +256,132 @@ it('shows an approval choice only for one exact match on an answered record', as
   rerender(tree({ ...approval, options, state: { status: 'expired', optionId: 'unique' } }))
   expect(screen.getByText('已失效')).toBeVisible()
   expect(screen.queryByText('允许一次')).toBeNull()
+})
+
+it('distinguishes an empty change fragment from an empty new file and from literal placeholder text', async () => {
+  const { container } = await show({
+    detail: {
+      diffs: [
+        { path: 'a.ts', oldText: 'removed', newText: '' },
+        { path: 'b.ts', oldText: null, newText: '' },
+        { path: 'c.ts', oldText: '空文件', newText: ' ' },
+        { path: 'd.ts', oldText: '', newText: '' },
+      ],
+    },
+  })
+  const entries = [...container.querySelectorAll<HTMLElement>('.approval-change')].map((section) =>
+    within(section),
+  )
+  expect(entries[0]!.getByText('改动后片段')).toBeVisible()
+  expect(entries[0]!.getByText('此处无内容')).toBeVisible()
+  expect(entries[0]!.queryByText('空文件')).toBeNull()
+  expect(entries[1]!.getByText('空文件')).toBeVisible()
+  expect(entries[2]!.getByText('空文件').closest('.na-text')).not.toBeNull()
+  expect(entries[2]!.getByText('仅含空白字符')).toBeVisible()
+  expect(entries[3]!.getAllByText('此处无内容')).toHaveLength(2)
+})
+
+it.each([
+  ['allow_for_session', 'allow_always', "Yes, and don't ask again for these files", '本会话允许'],
+  ['allow_session', 'allow_always', 'Allow for this session', '本会话允许'],
+  [
+    'allow_permissions_session',
+    'allow_always',
+    'Yes, grant these permissions for this session',
+    '本会话允许',
+  ],
+  [
+    'allow_permissions_turn',
+    'allow_once',
+    'Yes, grant these permissions for this turn',
+    '本回合允许',
+  ],
+  [
+    'allow_permissions_turn_strict_auto_review',
+    'allow_once',
+    'Yes, grant for this turn with strict auto review',
+    '本回合允许并严格自动审核',
+  ],
+  ['decline', 'reject_once', 'No, continue without running it', '拒绝并继续'],
+  ['cancel', 'reject_once', 'No, and tell Codex what to do differently', '拒绝并取消本次请求'],
+  [
+    'apply_network_policy_amendment:0',
+    'reject_always',
+    'No, and block this host in the future',
+    '拒绝并屏蔽此主机',
+  ],
+  [
+    'apply_network_policy_amendment:1',
+    'allow_always',
+    'Yes, and allow this host in the future',
+    '允许并记住此主机',
+  ],
+  [
+    'accept_execpolicy_amendment',
+    'allow_always',
+    "Yes, and don't ask again for commands that start with `git status`",
+    '允许并记住命令前缀',
+  ],
+] as const)(
+  'identifies the exact Codex decision for %s before and after answering',
+  async (optionId, kind, label, description) => {
+    const options = [{ optionId, kind, label }]
+    const { tree, rerender, onAnswer } = await show({ options })
+    fireEvent.click(screen.getByRole('button', { name: description }))
+    expect(onAnswer).toHaveBeenCalledWith(approval.approvalId, optionId)
+    expect(screen.getByText(label)).toBeVisible()
+    rerender(tree({ ...approval, options, state: { status: 'answered', optionId } }))
+    expect(screen.getByText(description)).toBeVisible()
+    expect(screen.getByText(label)).toBeVisible()
+  },
+)
+
+it('does not infer a narrower scope from a familiar option ID or label alone', async () => {
+  await show({
+    options: [
+      { optionId: 'allow_session', label: 'Always grant', kind: 'allow_always' },
+      { optionId: 'other', label: 'Allow for this session', kind: 'allow_always' },
+      {
+        optionId: 'allow_permissions_turn',
+        label: 'Yes, grant these permissions for this turn',
+        kind: 'reject_once',
+      },
+    ],
+  })
+  expect(screen.getAllByRole('button', { name: '始终允许' })).toHaveLength(2)
+  expect(screen.getByRole('button', { name: '拒绝' })).toBeVisible()
+})
+
+it('flags missing update contents without inferring a rename and counts changes, including repeated paths', async () => {
+  await show({
+    detail: {
+      diffs: Array.from({ length: 13 }, () => ({ path: 'a', oldText: '', newText: '' })),
+    },
+  })
+  expect(screen.getByText('第 1–12 项改动，共 13 项')).toBeVisible()
+  const button = screen.getByRole('button', { name: '允许一次' })
+  const footer = within(button.closest('footer')!)
+  expect(footer.getByText(/没有提供改动前后的内容/)).toBeVisible()
+  expect(screen.queryByText(/重命名|空文件/)).toBeNull()
+})
+
+it('distinguishes session and persistent choices in the same request in English', async () => {
+  await show(
+    {
+      options: [
+        { optionId: 'allow_session', label: 'Allow for this session', kind: 'allow_always' },
+        { optionId: 'allow_always', label: 'Always allow', kind: 'allow_always' },
+        { optionId: 'decline', label: 'Deny', kind: 'reject_once' },
+        { optionId: 'cancel', label: 'Cancel', kind: 'reject_once' },
+      ],
+    },
+    'en',
+  )
+  for (const name of [
+    'Allow for this session',
+    'Always allow',
+    'Decline and continue',
+    'Decline and cancel this request',
+  ])
+    expect(screen.getByRole('button', { name })).toBeVisible()
 })

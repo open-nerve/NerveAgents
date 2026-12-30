@@ -205,6 +205,15 @@ it('keeps an approval visible and disables its choices offline, then permits one
   await waitFor(() => expect(answers).toBe(1))
   act(() =>
     socket.push({
+      type: 'command',
+      command: { id: 'accepted', sessionId: 's', kind: 'answer_approval', status: 'done' },
+    }),
+  )
+  // 指令已完成，但审批记录还没送到。中心仍然占用这条审批。
+  expect(allow).toBeDisabled()
+  fireEvent.click(allow)
+  act(() =>
+    socket.push({
       type: 'approval',
       sessionId: 's',
       recordId: 11,
@@ -212,6 +221,7 @@ it('keeps an approval visible and disables its choices offline, then permits one
     }),
   )
   await screen.findByText(/已回答/)
+  expect(answers).toBe(1)
   expect(screen.queryByRole('button', { name: /允许一次/ })).toBeNull()
 })
 it('exposes retry only after a locally submitted prompt is known undelivered', async () => {
@@ -411,6 +421,7 @@ it('blocks an undelivered prompt retry while choices are unavailable', async () 
     }),
   )
   await screen.findByText('部分选择已不可用，请核对并重新选择。')
+  expect(screen.queryByText('可以发送消息')).toBeNull()
   expect(btn('重新发送')).toBeDisabled()
   act(() => socket.push({ type: 'session', session: { ...session, options } }))
   expect(btn('重新发送')).toBeEnabled()
@@ -501,4 +512,45 @@ it('does not trust an old machine snapshot when moving to another session', asyn
   await screen.findByText('机器离线，状态未知')
   expect(input()).toHaveValue('')
   expect(input()).toBeDisabled()
+})
+
+it('keeps the follow-up draft when its model disappears while awaiting the first command', async () => {
+  let posts = 0
+  server.use(
+    http.post('*/api/sessions/s/prompt', () =>
+      HttpResponse.json({ turnId: 't', commandId: 'c' + ++posts }),
+    ),
+  )
+  const socket = await mount({ ...session, options })
+  await waitFor(() => expect(input()).toBeEnabled())
+  fireEvent.change(input(), { target: { value: 'first' } })
+  fireEvent.click(btn('发送'))
+  await waitFor(() => expect(input()).toHaveValue(''))
+  act(() => socket.push({ type: 'turn', sessionId: 's', turn }))
+  act(() =>
+    socket.push({
+      type: 'turn',
+      sessionId: 's',
+      turn: { ...turn, status: 'completed', endedAt: at },
+    }),
+  )
+  fireEvent.change(input(), { target: { value: 'next' } })
+  fireEvent.click(btn('发送'))
+  expect(input()).toBeDisabled()
+  expect(posts).toBe(1)
+  const model = { current: 'small', choices: [{ value: 'small', label: 'Small' }] }
+  act(() =>
+    socket.push({ type: 'session', session: { ...session, options: { ...options, model } } }),
+  )
+  await screen.findByText('部分选择已不可用，请核对并重新选择。')
+  act(() =>
+    socket.push({
+      type: 'command',
+      command: { id: 'c1', sessionId: 's', kind: 'prompt', status: 'done' },
+    }),
+  )
+  await waitFor(() => expect(input()).toBeEnabled())
+  expect(posts).toBe(1)
+  expect(input()).toHaveValue('next')
+  expect(screen.getByText(/请核对模型/)).toBeVisible()
 })

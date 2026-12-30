@@ -398,6 +398,21 @@ describe('an approval shows everything it grants', { timeout: 30_000 }, () => {
       },
     ],
     [
+      // 清理后前后内容看起来完全相同，仍要让人知道有内容没有显示。
+      'a file change that disappears when stored',
+      [
+        {
+          do: 'tool',
+          id: 'c1',
+          kind: 'edit',
+          titles: ['Editing files'],
+          diffs: [diff('/work/a', 'xy', 'x\0y')],
+        },
+        request('Edit files', { kind: 'edit' }, 'c1'),
+      ],
+      { diffs: [diff('/work/a', 'xy', 'xy')], truncated: true },
+    ],
+    [
       'what a later adapter may send',
       [
         running('make'),
@@ -486,16 +501,30 @@ describe('an approval shows everything it grants', { timeout: 30_000 }, () => {
     await s.expectWorks()
   })
 
-  it('or ends the turn when it is too long to be stored', async () => {
-    const option = (i: number) => ({
-      optionId: `o${i}`,
-      name: 'x'.repeat(4096),
-      kind: 'allow_once',
-    })
-    const options = Array.from({ length: 600 }, (_, i) => option(i))
-    const ask: Step = { do: 'permission', title: 'Which?', wireAround: { options } }
+  const withOptions = (options: object[]) => request('Which?', {}, undefined, { options })
+  const option = (optionId: string, name = 'Allow') => ({ optionId, name, kind: 'allow_once' })
+  it.each<[string, Step]>([
+    ['an oversized option id', withOptions([option('x'.repeat(1024 * 1024))])],
+    ['too many items', withOptions(Array.from({ length: 10_000 }, (_, i) => option(String(i))))],
+    [
+      'too many long labels',
+      withOptions(Array.from({ length: 600 }, (_, i) => option(String(i), 'x'.repeat(4096)))),
+    ],
+    [
+      'an empty path after cleaning',
+      request('Edit', { content: [{ type: 'diff', path: '\0', oldText: 'x', newText: 'y' }] }),
+    ],
+    [
+      'a duplicate id hidden by an unknown option kind',
+      withOptions([option('yes'), { ...option('yes'), kind: 'ask_later' }]),
+    ],
+  ])('stops before recording an approval with %s', async (_, ask) => {
     const s = await start({ turns: [[ask, { do: 'wait' }]] })
+    const mark = vi.spyOn(s.marks, 'addApproval')
     await s.prompt()
+    await vi.waitFor(() => expect(s.spool.pending('s1').length).toBeGreaterThan(0), slow)
+    // 不能留下没有请求的标记，重启时会给它补一条过期记录。
+    expect(mark).not.toHaveBeenCalled()
     expect(await s.ended()).toMatchObject([
       { kind: 'notice', body: { code: 'internal' } },
       { kind: 'turn_end', body: { reason: 'cancelled' } },

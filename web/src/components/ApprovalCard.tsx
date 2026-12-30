@@ -3,14 +3,32 @@ import { useTranslation } from 'react-i18next'
 import { ShieldQuestion, ShieldCheck, ShieldAlert, TriangleAlert } from 'lucide-react'
 import type { ApprovalBody, ApprovalOption, FileDiff } from '@nerveagents/protocol'
 import { TimelineText, visibleText, previewLength } from './TimelineText.js'
-import { answeredOption } from './approvalChoice.js'
+import { answeredOption, approvalChoice } from './approvalChoice.js'
 import './ApprovalCard.css'
 
 const groupSize = 12
 
+function FileText({ text, excerpt }: { text: string; excerpt: boolean }) {
+  const { t } = useTranslation()
+  if (text === '')
+    return (
+      <div className="approval-file-note">
+        {t(excerpt ? 'approval.emptyPart' : 'approval.empty')}
+      </div>
+    )
+  return (
+    <>
+      {!text.trim() && <div className="approval-file-note">{t('approval.blank')}</div>}
+      <TimelineText approval file text={text} />
+    </>
+  )
+}
+
 function Change({ file }: { file: FileDiff }) {
   const { t } = useTranslation()
   const type = file.deleted ? 'remove' : file.oldText === null ? 'new' : 'modify'
+  // 修改只包含一段差异，空片段不能推断成整个文件为空。
+  const excerpt = type === 'modify'
   return (
     <section className="approval-change">
       <header>
@@ -19,14 +37,14 @@ function Change({ file }: { file: FileDiff }) {
       </header>
       {file.oldText !== null && (
         <div className="approval-old">
-          <strong>{t('approval.before')}</strong>
-          <TimelineText approval file text={file.oldText || t('approval.empty')} />
+          <strong>{t(excerpt ? 'approval.beforePart' : 'approval.before')}</strong>
+          <FileText text={file.oldText} excerpt={excerpt} />
         </div>
       )}
       {(!file.deleted || file.newText) && (
         <div className="approval-new">
-          <strong>{t('approval.after')}</strong>
-          <TimelineText approval file text={file.newText || t('approval.empty')} />
+          <strong>{t(excerpt ? 'approval.afterPart' : 'approval.after')}</strong>
+          <FileText text={file.newText} excerpt={excerpt} />
         </div>
       )}
     </section>
@@ -49,6 +67,7 @@ function Files({ files }: { files: FileDiff[] }) {
             })}
           </span>
           <button
+            data-layout
             className="btn"
             type="button"
             disabled={!start}
@@ -57,6 +76,7 @@ function Files({ files }: { files: FileDiff[] }) {
             {t('approval.previous')}
           </button>
           <button
+            data-layout
             className="btn"
             type="button"
             disabled={limit >= files.length}
@@ -145,7 +165,7 @@ function Option({
 }) {
   const { t } = useTranslation()
   const id = useId()
-  const text = t(`approval.${option.kind}`)
+  const text = t(`approval.${approvalChoice(option)}`)
   const label = option.label && option.label !== text ? visibleText(option.label) : undefined
   const describedBy = [description, label ? id : undefined].filter(Boolean).join(' ') || undefined
   return (
@@ -195,6 +215,8 @@ function useWarnings({ body, notes, paths }: DetailsProps, duplicate: boolean) {
   return [
     duplicate && t('approval.duplicateOptions'),
     missing && t('approval.noDetail'),
+    diffs.some((file) => !file.deleted && file.oldText === '' && file.newText === '') &&
+      t('approval.unspecified'),
     truncated && t('approval.incomplete'),
     long && t('approval.review'),
     none && t('approval.noOptions'),

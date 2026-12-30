@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useSyncExternalStore } from 'react'
 import type { CommandState, Session, OptionId, TimelineRecord } from '@nerveagents/protocol'
 import { submit, type Action } from '../api/actions.js'
 import { ApiError } from '../api/client.js'
+import { unavailable } from '../components/OptionsBar.js'
 import type { LiveSocket } from '../api/ws.js'
 
 interface Context {
@@ -14,7 +15,8 @@ interface Context {
 }
 
 interface Failure {
-  id: string
+  id: string | number
+  dismiss?(): void
   status: 'unknown' | 'undelivered'
   action: Action['kind']
   approval?: { id: number; title: string; approvalId: string }
@@ -39,6 +41,16 @@ function mode(session: Session) {
   return session.chosenOptions.mode ?? session.options?.mode?.current
 }
 
+function pendingApproval(ctx: Context, approvalId: string) {
+  return ctx.records.some(
+    (row) =>
+      row.kind === 'approval' &&
+      row.turnId === ctx.session.currentTurn?.id &&
+      row.body.approvalId === approvalId &&
+      row.body.state.status === 'pending',
+  )
+}
+
 // 同一个页面才能把应答和自己的操作对应起来。换页就丢弃，包括草稿和未送达的正文。
 class Actions {
   private notify: (() => void) | undefined
@@ -52,10 +64,11 @@ class Actions {
     failures: [],
   }
   private requests = 0
+  private localId = 0
   private lifetime!: AbortController
   private connection = 0
   private revision = 0
-  private answering = new Map<string, Action>()
+  private answering = new Map<string, Action | 'confirmed'>()
   private stopping: Action | undefined
   private early = new Map<string, CommandState>()
   private tracked = new Map<string, Action>()
@@ -69,14 +82,24 @@ class Actions {
     private readonly socket: LiveSocket,
   ) {}
   update(ctx: Context) {
-    if (this.ctx?.online && !ctx.online) this.revision++
+    const previous = this.ctx
     this.ctx = ctx
+    if (previous?.online && !ctx.online) this.revision++
+    if (
+      previous?.records !== ctx.records ||
+      previous?.session.currentTurn?.id !== ctx.session.currentTurn?.id
+    ) {
+      for (const [id, state] of this.answering)
+        if (state === 'confirmed' && !pendingApproval(ctx, id)) this.answering.delete(id)
+      if (this.answering.size !== this.view.waiting.size)
+        this.patch({ waiting: new Set(this.answering.keys()) })
+    }
     if (this.stopping?.kind === 'cancel' && this.stopping.turnId !== ctx.session.currentTurn?.id)
       this.release(this.stopping)
     // 另一页已经回答了审批，或者这个回合已经结束，就不能再操作它。
     const failures = this.view.failures.filter((row) => {
       if (!row.valid || row.valid()) return true
-      this.tracked.delete(row.id)
+      if (typeof row.id === 'string') this.tracked.delete(row.id)
       return false
     })
     if (failures.length !== this.view.failures.length) this.patch({ failures })
@@ -89,9 +112,10 @@ class Actions {
     this.revision++
     this.previous?.finish(false)
     this.previous = undefined
-    this.answering.clear()
+    // 已确认送达的回答仍占用审批。其余指令断线后可能收不到结果，允许重新核对。
+    for (const [id, state] of this.answering) if (state !== 'confirmed') this.answering.delete(id)
     this.stopping = undefined
-    this.patch({ waiting: new Set(), cancelling: false })
+    this.patch({ waiting: new Set(this.answering.keys()), cancelling: false })
   }
   current = () => this.view
   observe = (notify: () => void) => {
@@ -139,16 +163,8 @@ class Actions {
   }
 
   private stillRelevant(action: Action) {
-    const active = this.ctx.session.currentTurn?.id
-    if (action.kind === 'cancel') return action.turnId === active
-    if (action.kind === 'answer_approval')
-      return this.ctx.records.some(
-        (row) =>
-          row.kind === 'approval' &&
-          row.turnId === active &&
-          row.body.approvalId === action.approvalId &&
-          row.body.state.status === 'pending',
-      )
+    if (action.kind === 'cancel') return action.turnId === this.ctx.session.currentTurn?.id
+    if (action.kind === 'answer_approval') return pendingApproval(this.ctx, action.approvalId)
     return true
   }
 
@@ -165,6 +181,7 @@ class Actions {
             id: state.id,
             status: 'unknown',
             action: action.kind,
+            ...(action.kind === 'prompt' && { text: action.text }),
             valid: () => this.stillRelevant(action),
           })
         else this.tracked.delete(state.id)
@@ -174,7 +191,15 @@ class Actions {
       return
     }
     this.tracked.delete(state.id)
-    this.release(action)
+    // 指令结果和审批记录分别到达。中心收到 done 后不会释放这条审批，不能再让人回答。
+    if (
+      state.status === 'done' &&
+      action.kind === 'answer_approval' &&
+      this.stillRelevant(action)
+    ) {
+      this.answering.set(action.approvalId, 'confirmed')
+      this.patch({ waiting: new Set(this.answering.keys()) })
+    } else this.release(action)
     if (state.status === 'undelivered' && this.stillRelevant(action)) {
       const failure: Failure = {
         id: state.id,
@@ -270,11 +295,25 @@ class Actions {
     } catch (error) {
       if (!signal.aborted) {
         const reason = problem(error)
-        this.patch({ error: reason })
-        if (reason.code === 'command_result_unknown') {
-          this.forgetRetry(retryId)
-          if (!retryId && action.kind === 'prompt' && this.view.draft === action.text)
-            this.patch({ draft: '' })
+        if (reason.code === 'command_result_unknown' && action.kind === 'prompt') {
+          // 两次请求都没有回信，既不能按未送达重发，也不能把可能仅存的原文清掉。
+          // 本地编号与中心字符串编号分开，用户核对后可以逐条收起。
+          const id = ++this.localId
+          const notice: Failure = {
+            id,
+            status: 'unknown',
+            action: 'prompt',
+            text: action.text,
+            dismiss: () =>
+              this.patch({ failures: this.view.failures.filter((row) => row.id !== id) }),
+          }
+          this.patch({
+            failures: [...this.view.failures.filter((row) => row.id !== retryId), notice],
+            ...(!retryId && this.view.draft === action.text && { draft: '' }),
+          })
+        } else {
+          if (reason.code === 'command_result_unknown') this.forgetRetry(retryId)
+          this.patch({ error: reason })
         }
         void this.ctx.refresh()
       }
@@ -300,10 +339,15 @@ class Actions {
     }
     // 等待中的发送必须带上这次刚确认的选择。不能等 React 重新渲染，
     // 也不能用中途收到的另一页的选项代替本次确认。
-    if (action.kind === 'prompt' && pending) {
-      if (!this.agreed || (!changingMode && expected !== mode(this.agreed)))
+    if (action.kind === 'prompt') {
+      const selection = pending ? this.agreed : this.ctx.session
+      if (!selection || (pending && !changingMode && expected !== mode(selection)))
         return this.rejectChange()
-      return this.post({ ...action, expectedOptions: this.agreed.chosenOptions }, retryId)
+      // 等待选项或上一条指令时，可用列表都可能变化。没有主动改选时仍按点击时的选择提交。
+      const { options, chosenOptions } = selection
+      const invalid = options && unavailable(options, chosenOptions)
+      if (invalid) return this.rejectChange(invalid)
+      if (pending) return this.post({ ...action, expectedOptions: chosenOptions }, retryId)
     }
     return this.post(action, retryId)
   }

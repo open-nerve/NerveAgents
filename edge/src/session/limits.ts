@@ -1,6 +1,7 @@
 // 记录里的内容有多大、怎么截短。大小都是编码成 JSON 之后的 UTF-8 字节数
 /// <reference lib="es2024.string" />
 import type { ApprovalDetail, ApprovalRequestedBody } from '@nerveagents/protocol'
+import { countItems, MAX_LIST_ITEMS } from '../list-items.js'
 
 const MAX_BODY_BYTES = 1024 * 1024
 /** 一段文字的上限。它编码后两头的引号也算在 1 MiB 里 */
@@ -148,8 +149,6 @@ function limitInput(json: string): string {
   return limitText(whole, room)
 }
 
-const cleanAll = (texts: string[]) => texts.map(clean).filter((text) => text !== '')
-
 /** 没有内容的字段不带 */
 function compact({ diffs, paths, notes, otherInput, ...rest }: ApprovalDetail): ApprovalDetail {
   return {
@@ -170,18 +169,22 @@ function cleanApproval(body: ApprovalRequestedBody): ApprovalRequestedBody {
     cut ||= kept !== whole
     return kept
   }
-  const label = (text: string) => limited(clean(text), (whole) => limitText(whole, MAX_LABEL_BYTES))
+  // 清理也可能改变命令、路径或文件内容。和超长被截掉一样，要提醒用户没有显示全。
+  const cleaned = (text: string) => limited(text, clean)
+  const cleanAll = (texts: string[]) => texts.map(cleaned).filter((text) => text !== '')
+  const label = (text: string) =>
+    limited(cleaned(text), (whole) => limitText(whole, MAX_LABEL_BYTES))
   const toolKind = label(body.toolKind)
   const dir = cwd && label(cwd)
-  const title = limited(clean(body.title), (whole) => limitText(whole, MAX_EXTRA_BYTES - 2))
+  const title = limited(cleaned(body.title), (whole) => limitText(whole, MAX_EXTRA_BYTES - 2))
   const options = body.options
     // 编号要原样还给 agent，不能改也不能截。中心存不了的编号选了也没用，不给人看
-    .filter(({ optionId }) => optionId === clean(optionId))
+    .filter(({ optionId }) => optionId === cleaned(optionId))
     .map((option) => ({ ...option, label: label(option.label) }))
   const extras = {
     paths: limited([...new Set(cleanAll(paths))], limitPaths),
     notes: limited(cleanAll(notes), limitNotes),
-    otherInput: limited(clean(otherInput), limitInput),
+    otherInput: limited(cleaned(otherInput), limitInput),
   }
   return {
     approvalId: body.approvalId,
@@ -189,14 +192,14 @@ function cleanApproval(body: ApprovalRequestedBody): ApprovalRequestedBody {
     title,
     detail: compact({
       ...rest,
-      ...(command !== undefined && { command: clean(command) }),
+      ...(command !== undefined && { command: cleaned(command) }),
       ...(dir && { cwd: dir }),
       ...(diffs && {
         diffs: diffs.map(({ path, oldText, newText, ...mark }) => ({
           ...mark,
-          path: clean(path),
-          oldText: oldText === null ? null : clean(oldText),
-          newText: clean(newText),
+          path: cleaned(path),
+          oldText: oldText === null ? null : cleaned(oldText),
+          newText: cleaned(newText),
         })),
       }),
       ...extras,
@@ -211,8 +214,7 @@ function cleanApproval(body: ApprovalRequestedBody): ApprovalRequestedBody {
  * 标题和附带的 `paths`、`notes`、`otherInput` 只有自己的上限，不因为命令长而变少：
  * 不然一条很长的命令就能把跟着它的权限挤掉，用户看不到
  */
-export function limitApproval(input: ApprovalRequestedBody): ApprovalRequestedBody {
-  const whole = cleanApproval(input)
+function shrinkApproval(whole: ApprovalRequestedBody): ApprovalRequestedBody | undefined {
   const { diffs = [], paths = [] } = whole.detail
   const excessOf = (body: ApprovalRequestedBody) => sizeOf(body) - MAX_BODY_BYTES
   if (diffs.length <= MAX_FILES && excessOf(whole) <= 0) return whole
@@ -233,5 +235,15 @@ export function limitApproval(input: ApprovalRequestedBody): ApprovalRequestedBo
   )
   const { command } = body.detail
   if (command) body.detail.command = shorten(command, excessOf(body))
-  return body
+  // 选项编号不能截断。文件和命令都去掉仍超限时，不能把这个审批交给用户。
+  return excessOf(body) <= 0 ? body : undefined
+}
+
+/** 无法安全显示或单独成批也传不出去的审批，在写入回合标记之前拒绝。 */
+export function limitApproval(input: ApprovalRequestedBody): ApprovalRequestedBody | undefined {
+  const whole = cleanApproval(input)
+  if (whole.detail.diffs?.some((diff) => !diff.path)) return
+  const body = shrinkApproval(whole)
+  // 记录本身也是 records 数组的一项。同批的其他记录由打包时另算。
+  if (body && countItems(body) + 1 <= MAX_LIST_ITEMS) return body
 }

@@ -1,11 +1,20 @@
-import { memo, useMemo } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { TimelineRecord, TurnEndBody } from '@nerveagents/protocol'
-import { Bot, CircleAlert, CircleCheck, CircleStop, MessageSquareText } from 'lucide-react'
+import {
+  Bot,
+  CodeXml,
+  BookOpen,
+  CircleAlert,
+  CircleCheck,
+  CircleStop,
+  MessageSquareText,
+} from 'lucide-react'
 import { errorText } from '../api/errors.js'
 import { answeredOption } from './approvalChoice.js'
 import { ApprovalCard } from './ApprovalCard.js'
-import { TimelineText } from './TimelineText.js'
+import { MessageCopy } from './MessageCopy.js'
+import { canFormat, TimelineText } from './TimelineText.js'
 import './Timeline.css'
 
 interface TimelineProps {
@@ -63,22 +72,26 @@ function TurnEnd({ body, rejected }: { body: TurnEndBody; rejected: boolean }) {
           </span>
         )}
       </div>
+      {reason === 'interrupted' && <p>{t('timeline.interruptedHint')}</p>}
       {body.message && <TimelineText text={body.message} />}
     </div>
   )
 }
+
+type LiveMessage = TimelineProps['messages'][number] & { kind: 'live' }
 
 const Entry = memo(function Entry({
   row,
   final,
   rejected,
 }: {
-  row: Exclude<TimelineRecord, { kind: 'approval' }>
+  row: Exclude<TimelineRecord, { kind: 'approval' }> | LiveMessage
   final: boolean
   rejected: boolean
 }) {
   const { t, i18n } = useTranslation()
-  const stamp = (
+  const [source, setSource] = useState(false)
+  const stamp = row.kind !== 'live' && (
     <time dateTime={row.at}>
       {new Date(row.at).toLocaleTimeString(i18n.language, { hour: '2-digit', minute: '2-digit' })}
     </time>
@@ -90,25 +103,52 @@ const Entry = memo(function Entry({
           <header>
             <strong>{t('timeline.you')}</strong>
             {stamp}
+            <MessageCopy text={row.body.text} />
           </header>
           <TimelineText text={row.body.text} />
         </article>
       )
-    case 'agent_message':
+    case 'live':
+    case 'agent_message': {
+      const live = row.kind === 'live'
       return (
-        <article className={'na-agent' + (final ? ' na-final' : '')}>
+        <article className={'na-agent' + (live ? ' na-live' : final ? ' na-final' : '')}>
           <header>
             <Bot size={18} />
             <strong>{t('timeline.agent')}</strong>
-            <span>{t(final ? 'timeline.result' : 'timeline.progress')}</span>
+            <span>
+              {t(live ? 'timeline.live' : final ? 'timeline.result' : 'timeline.progress')}
+            </span>
             {stamp}
+            {!live && (
+              <div className="na-message-tools">
+                {canFormat(row.body.text) && (
+                  <button
+                    data-layout
+                    type="button"
+                    className="na-message-tool"
+                    title={t(source ? 'timeline.formatted' : 'timeline.source')}
+                    aria-label={t(source ? 'timeline.formatted' : 'timeline.source')}
+                    onClick={() => setSource(!source)}
+                  >
+                    {source ? <BookOpen size={16} /> : <CodeXml size={16} />}
+                  </button>
+                )}
+                <MessageCopy text={row.body.text} />
+              </div>
+            )}
           </header>
-          <TimelineText text={row.body.text} markdown />
-          {row.body.truncated && (
+          <TimelineText
+            text={live ? row.text : row.body.text}
+            markdown={!live && !source}
+            live={live}
+          />
+          {!live && row.body.truncated && (
             <strong className="na-truncated">{t('timeline.truncated')}</strong>
           )}
         </article>
       )
+    }
     case 'turn_end':
       return <TurnEnd body={row.body} rejected={rejected} />
     case 'notice': {
@@ -139,7 +179,20 @@ export function Timeline({
   waiting,
   currentTurn,
 }: TimelineProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const days = useMemo(() => {
+    const labels = new Map<number, string>()
+    const format = new Intl.DateTimeFormat(i18n.language)
+    let previous = ''
+    for (const record of records) {
+      const at = Date.parse(record.at)
+      if (!Number.isFinite(at)) continue
+      const day = format.format(at)
+      if (day !== previous) labels.set(record.id, day)
+      previous = day
+    }
+    return labels
+  }, [records, i18n.language])
   const { results, rejections } = useMemo(() => outcomes(records), [records])
   if (!records.length && !messages.length)
     return (
@@ -149,12 +202,21 @@ export function Timeline({
         <p className="muted">{t('timeline.emptyHint')}</p>
       </div>
     )
+  // 实时消息和正式记录共用同一行，保存后保留读者的展开状态和滚动位置。
+  const rows: (TimelineRecord | LiveMessage)[] = [
+    ...records,
+    ...messages.map((message) => ({ ...message, kind: 'live' as const })),
+  ]
   return (
     <ol className="na-history" aria-label={t('timeline.history')}>
-      {records.map((row) => (
+      {rows.map((row) => (
         <li
-          key={row.id}
-          data-record-id={row.id}
+          key={
+            row.kind === 'agent_message' || row.kind === 'live'
+              ? JSON.stringify([row.turnId, row.messageId])
+              : row.id
+          }
+          data-record-id={row.kind === 'live' ? undefined : row.id}
           tabIndex={row.kind === 'approval' ? -1 : undefined}
           data-pending={
             row.kind === 'approval' &&
@@ -164,6 +226,9 @@ export function Timeline({
               : undefined
           }
         >
+          {row.kind !== 'live' && days.has(row.id) && (
+            <div className="na-day">{days.get(row.id)}</div>
+          )}
           {row.kind === 'approval' ? (
             <ApprovalCard
               body={row.body}
@@ -172,20 +237,12 @@ export function Timeline({
               waiting={waiting.has(row.body.approvalId)}
             />
           ) : (
-            <Entry row={row} final={results.has(row.id)} rejected={rejections.has(row.id)} />
+            <Entry
+              row={row}
+              final={row.kind === 'agent_message' && results.has(row.id)}
+              rejected={row.kind === 'turn_end' && rejections.has(row.id)}
+            />
           )}
-        </li>
-      ))}
-      {messages.map((message) => (
-        <li key={JSON.stringify([message.turnId, message.messageId])}>
-          <article className="na-agent na-live">
-            <header>
-              <Bot size={18} />
-              <strong>{t('timeline.agent')}</strong>
-              <span>{t('timeline.live')}</span>
-            </header>
-            <TimelineText text={message.text} />
-          </article>
         </li>
       ))}
     </ol>
