@@ -248,7 +248,7 @@ test('长审批从最后一组切回上一组时先看改动，不跳到批准�
 
 test('横屏短窗口仍有阅读空间，键盘焦点不会被导航按钮遮住', async ({ page }) => {
   await page.setViewportSize({ width: 844, height: 390 })
-  const { pane, latest } = await open(page, rows(1))
+  const { pane, latest, push } = await open(page, rows(1))
   await expect(pane.getByText('段落 29')).toBeVisible()
   await pane.focus()
   await page.keyboard.press('Home')
@@ -259,6 +259,24 @@ test('横屏短窗口仍有阅读空间，键盘焦点不会被导航按钮遮�
   )
   await page.keyboard.press('Tab')
   await expect(pane.getByRole('button', { name: '查看原文' }).first()).toBeFocused()
+  await expect(page.getByRole('button', { name: '取消回合' })).toBeInViewport({
+    ratio: 1,
+    timeout: 2000,
+  })
+  await page.setViewportSize({ width: 568, height: 320 })
+  await expect(page.getByRole('button', { name: '取消回合' })).toBeInViewport({
+    ratio: 1,
+    timeout: 2000,
+  })
+  push({ type: 'turn', sessionId: 's', turn: { ...currentTurn, status: 'completed', endedAt: at } })
+  await expect(page.getByRole('button', { name: '发送', exact: true })).toBeInViewport({
+    ratio: 1,
+    timeout: 2000,
+  })
+  await expect(page.getByRole('textbox', { name: '消息' })).toBeInViewport({
+    ratio: 1,
+    timeout: 2000,
+  })
 })
 
 test('展开实时长文后上翻阅读，正式记录到达时不收起、不跳到底部', async ({ page }) => {

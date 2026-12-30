@@ -247,7 +247,43 @@
     min-height: 32px;
   }
   .conversation-controls {
-    max-height: 32dvh;
-    padding-block: 4px;
+    max-height: 40dvh;
+    padding-block: 2px;
+  }
+  .activity {
+    padding-bottom: 3px;
+  }
+  .composer {
+    padding: 4px 10px;
+  }
+  .composer .options-bar:not(:empty) {
+    padding-bottom: 3px;
+  }
+  .edit-line {
+    margin-top: 3px;
+  }
+  .edit-line textarea {
+    padding-block: 0;
+    min-height: 40px;
+  }
+  .send-hint {
+    margin: 0;
+  }
+}
+@media (min-width: 480px) and (max-height: 540px) {
+  .composer .option-field label {
+    display: flex;
+  }
+  .composer .option-field select {
+    min-width: 0;
+    margin-top: 0;
+  }
+}
+@media (max-height: 359px) {
+  .edit-line textarea {
+    height: 40px;
+  }
+  .composer {
+    padding-block: 2px;
   }
 }
