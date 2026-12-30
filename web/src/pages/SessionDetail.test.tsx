@@ -51,6 +51,7 @@ const card: SegmentRow = {
     closedBy: '11',
   },
 }
+const preview = "/bin/bash -lc 'ls -a; head -100 README* | head -120'"
 const row: ToolRow = {
   ...base,
   kind: 'tool_call',
@@ -59,6 +60,7 @@ const row: ToolRow = {
     callKey: 'call',
     summary: {
       action: 'run_command',
+      preview,
       status: 'succeeded',
       runtime: 'input',
       history: 'input_output',
@@ -127,6 +129,8 @@ it('只有发起页点击后才读取，不预取、不保存，机器离线后�
     act(() => socket.push({ ...version, type: 'subscribed', session }))
     fireEvent.click(await page.findByRole('button', { name: '1 次工具调用' }))
     const button = await page.findByRole('button', { name: /执行命令.*成功/ })
+    expect(button.textContent).toBe(preview)
+    expect(button.title).toContain(preview)
     fireEvent.mouseOver(button)
     return { page, button, socket }
   }
@@ -140,6 +144,7 @@ it('只有发起页点击后才读取，不预取、不保存，机器离线后�
   expect(b.page.queryByText('EXCLUSIVE_IN_MEMORY')).toBeNull()
   expect(requests).toEqual([{ body: { view: 2, epoch: 'example' }, query: '' }])
   expect(a.button).toHaveAttribute('aria-expanded', 'true')
+  expect(a.button.textContent).toBe(preview)
   expect(a.button.closest('.na-tool')).toContainElement(a.page.getByText('EXCLUSIVE_IN_MEMORY'))
   expect(a.page.queryByRole('dialog')).toBeNull()
   fireEvent.click(a.button)
@@ -154,6 +159,7 @@ it('只有发起页点击后才读取，不预取、不保存，机器离线后�
   expect(a.page.queryByText(/机器离线，恢复连接/)).toBeNull()
   fireEvent.click(a.button)
   await a.page.findByText(/机器离线，恢复连接/)
+  expect(a.button.textContent).toBe(preview)
   expect(a.page.queryByRole('button', { name: '重试' })).toBeNull()
   fireEvent.keyDown(a.button, { key: 'Escape' })
   expect(a.button).toHaveAttribute('aria-expanded', 'false')

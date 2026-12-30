@@ -1,0 +1,13 @@
+{
+  "expect": {
+    "keyword": "pattern",
+    "path": "/preview"
+  },
+  "value": {
+    "action": "run_command",
+    "status": "running",
+    "runtime": "unknown",
+    "history": "unknown",
+    "preview": "pwd\nls"
+  }
+}

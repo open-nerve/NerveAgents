@@ -1,4 +1,4 @@
-import type { ToolDetail, ToolHint, ToolSummary } from '@nerveagents/protocol'
+import type { ToolHint, ToolSummary } from '@nerveagents/protocol'
 import type { TFunction } from 'i18next'
 import { visibleText } from './TimelineText.js'
 
@@ -53,58 +53,19 @@ const names = {
 export type Heading = {
   primary: string
   secondary?: string
-  directory?: string
+  prefix?: string
   mono?: boolean
 }
 
-// 仅展开期间从当前已核实的输入块取一行。截断处不拼尾部，输出和报错永远不当输入。
-function preview(detail: ToolDetail, action: ToolSummary['action']): Heading | undefined {
-  const block = detail.blocks[0]
-  if (block?.state !== 'present' || !block.text) return
-  if (action === 'external' && block.kind === 'arguments') {
-    if (block.text.length > 65536) return
-    try {
-      const input: unknown = JSON.parse(block.text)
-      if (!input || typeof input !== 'object' || !('tool' in input) || !('server' in input)) return
-      const { server, tool } = input
-      if (
-        typeof server !== 'string' ||
-        typeof tool !== 'string' ||
-        !server ||
-        !tool ||
-        server.length > 128 ||
-        tool.length > 128
-      )
-        return
-      return { primary: visibleText(tool), secondary: visibleText(server), mono: true }
-    } catch {
-      return
-    }
-  }
-  if (
-    block.kind !== 'command' ||
-    !['run_command', 'git_status', 'run_test', 'search'].includes(action)
-  )
-    return
-  const end = /[\ud800-\udbff]/.test(block.text[319] ?? '') ? 319 : 320
-  const line = block.text.slice(0, end).split(/[\r\n]/, 1)[0]!
-  if (!line.trim()) return
-  const clipped = line.length < block.text.length || detail.blocks[1]?.kind === 'command'
-  const text = visibleText(line.trim()) + (clipped ? '…' : '')
-  const stop = text.indexOf(' ')
-  return stop < 0
-    ? { primary: text, mono: true }
-    : { primary: text.slice(0, stop), secondary: text.slice(stop + 1), mono: true }
-}
-
-export function toolHeading(t: TFunction, summary: ToolSummary, detail?: ToolDetail): Heading {
-  const { action, hint, path, fileCount } = summary
+// 行头只认概览。展开、刷新或关闭详情都不能替换它。
+export function toolHeading(t: TFunction, summary: ToolSummary): Heading {
+  const { action, hint, path, fileCount, preview } = summary
   const title = t(`timeline.tools.action.${action}`)
   if (action === 'read_file' || action === 'change_file') {
     if (path) {
       const split = path.lastIndexOf('/') + 1
       return {
-        directory: visibleText(path.slice(0, split)),
+        prefix: visibleText(path.slice(0, split)),
         primary: visibleText(path.slice(split)),
         mono: true,
       }
@@ -112,10 +73,25 @@ export function toolHeading(t: TFunction, summary: ToolSummary, detail?: ToolDet
     if (fileCount !== undefined)
       return { primary: title, secondary: t('timeline.tools.fileCount', { n: fileCount }) }
   }
+  const known = hint && Object.hasOwn(names, hint) ? names[hint] : undefined
+  if (typeof preview === 'string' && preview) {
+    const text = visibleText(preview)
+    // 机器回传“服务名: 工具名”，窄屏优先留出工具名的位置。
+    if (action === 'external') {
+      const split = text.indexOf(': ')
+      if (split > 0 && split + 2 < text.length)
+        return { prefix: text.slice(0, split + 2), primary: text.slice(split + 2), mono: true }
+    }
+    // 只给已有前缀加重，不重新拼写命令、拆壳或改写空格。
+    const prefix = known ?? (action === 'git_status' ? 'git status' : undefined)
+    const end = prefix && text.startsWith(prefix + ' ') ? prefix.length : text.indexOf(' ')
+    if (end <= 0 || end === text.length - 1 || text === prefix) return { primary: text, mono: true }
+    return { primary: text.slice(0, end), secondary: text.slice(end + 1), mono: true }
+  }
   if (hint === 'ls_files' || hint === 'web_search' || hint === 'view_image')
     return { primary: t(`timeline.tools.hint.${hint}`) }
-  if (hint && Object.hasOwn(names, hint)) {
-    const primary = names[hint]
+  if (known) {
+    const primary = known
     if (hint === 'git_status_short')
       return { primary, secondary: t('timeline.tools.hint.short'), mono: true }
     if (hint === 'rg_search' || hint === 'grep_search')
@@ -123,5 +99,5 @@ export function toolHeading(t: TFunction, summary: ToolSummary, detail?: ToolDet
     return { primary, mono: true }
   }
   if (action === 'git_status') return { primary: 'git status', mono: true }
-  return (detail && preview(detail, action)) ?? { primary: title }
+  return { primary: title }
 }

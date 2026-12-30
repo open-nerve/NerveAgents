@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { ToolItemType, ToolRef, ToolSummary, ToolStatus } from '@nerveagents/protocol'
 import type { ToolActivity } from '../types.js'
 import { initialAction } from './tool-hint.js'
+import { initialPreview } from './tool-preview.js'
 import {
   exitContext,
   type ExitContext,
@@ -352,6 +353,11 @@ export class ToolTracker {
       status: 'pending',
       runtime: 'unknown',
       history: 'unknown',
+    }
+    // 只在实时首报提取。恢复时沿用原行的预览，即使原行没有也不从历史补写。
+    if (start && !restored && !scope.replayed) {
+      const preview = initialPreview(note, summary)
+      if (preview) summary.preview = preview
     }
     const actual = ref.itemType ?? family(note, op)
     const reserved = this.reserved.get(id)

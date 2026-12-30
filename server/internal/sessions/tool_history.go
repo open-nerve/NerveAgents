@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
-	"sync"
 
 	"github.com/jackc/pgx/v5"
 
@@ -285,42 +284,6 @@ func (c *change) applyToolRecord(ctx context.Context, t *turn, r protocol.Durabl
 		}
 		return c.storeCall(ctx, t, r, body, restored)
 	}
-}
-
-// The first report owns the hint. Keep its action beside it so a later
-// reclassification cannot reuse it. Do not store the wire body or reference.
-type toolHeader struct {
-	Action protocol.ToolAction `json:"action"`
-	Hint   protocol.ToolHint   `json:"hint"`
-}
-
-// Only successful pairs of protocol enums enter the cache. A full page of
-// similar calls need not validate the same classification hundreds of times.
-var knownToolHeaders sync.Map
-
-func (h toolHeader) valid() bool {
-	if _, ok := knownToolHeaders.Load(h); ok {
-		return true
-	}
-	raw, err := protocol.Marshal(protocol.ToolSummary{
-		Action: h.Action, Hint: &h.Hint, Status: "unknown", Runtime: "unknown", History: "unknown",
-	})
-	if err != nil || protocol.Validate("ToolSummary", raw) != nil {
-		return false
-	}
-	knownToolHeaders.Store(h, true)
-	return true
-}
-
-func toolRecordBody(summary protocol.ToolSummary) (json.RawMessage, error) {
-	if summary.Hint == nil {
-		return json.RawMessage("{}"), nil
-	}
-	h := toolHeader{Action: summary.Action, Hint: *summary.Hint}
-	if !h.valid() {
-		return nil, skipped("invalid tool hint")
-	}
-	return protocol.Marshal(h)
 }
 
 func (c *change) storeCall(ctx context.Context, t *turn, r protocol.DurableRecord, body protocol.ToolCallBody, restored bool) error {
