@@ -1,0 +1,57 @@
+{
+  "title": "工具调用详情",
+  "open": "查看详情",
+  "loading": "正在读取详情…",
+  "refresh": "刷新",
+  "history": "原生历史",
+  "runtime": "运行片段",
+  "captured": "读取于 {{time}}",
+  "finished": "执行已结束。以下是先前读取的片段。",
+  "ended": "执行已结束。",
+  "result": "查看结果",
+  "working": "运行中，仅显示部分输出。",
+  "exit": "退出码 {{code}}",
+  "duration": "用时 {{ms}} 毫秒",
+  "partial": "原始记录不完整，可能有内容已截断或未提供。",
+  "unknown": "无法确认原始记录是否完整。",
+  "truncated": "本次展示已截断，省略位置已标明。",
+  "legend": "A 新增 · D 删除 · M 修改 · → 移动",
+  "copy": "复制详情",
+  "copyError": "未能自动复制，请手动选择下方文字。",
+  "kind": {
+    "command": "命令",
+    "arguments": "参数",
+    "output": "输出",
+    "change": "文件改动",
+    "result": "结果",
+    "error": "错误"
+  },
+  "state": {
+    "empty": "内容为空",
+    "not_supported": "此工具未提供",
+    "missing": "原始记录缺少此项",
+    "omitted": "〔此处已省略〕"
+  },
+  "reason": {
+    "unsupported": "当前阶段不支持查看详情。",
+    "offline": "机器离线，恢复连接后可查看详情。",
+    "upgrade_required": "请先升级边缘程序再查看详情。",
+    "busy": "查询繁忙，请稍后重试。",
+    "timeout": "查询超时，请稍后重试。",
+    "unavailable": "暂时无法读取详情。",
+    "not_found": "未找到本次调用的详情。",
+    "deleted": "此条原始记录已不存在。",
+    "ambiguous": "无法确认详情属于本次调用。",
+    "stale": "调用信息已变化，请重新查看。",
+    "finished": "执行已结束，等待结果同步。",
+    "cancelled": "本次查询已取消。"
+  },
+  "waiting": {
+    "command": "暂未收到命令",
+    "arguments": "暂未收到参数",
+    "output": "暂未收到输出",
+    "change": "暂未收到文件改动",
+    "result": "暂未收到结果",
+    "error": "暂未收到错误信息"
+  }
+}

@@ -89,6 +89,7 @@ async function open(
           os: null,
           edgeVersion: null,
           agents: [],
+          toolReaders: [{ kind: 'command', runtime: 'input', history: 'input_output' }],
           lastSeenAt: null,
         },
       })
@@ -643,4 +644,96 @@ test('换代后按首个成员身份恢复手动展开', async ({ page }) => {
 
   await expect(header).toHaveAttribute('aria-expanded', 'true', { timeout: 3000 })
   await expect(pane.locator('[data-record-id="150"]')).toHaveCount(1)
+})
+
+test('窄屏详情只在点击时读取，刷新和退出都清空，键盘回到原行', async ({ page, context }) => {
+  const calls: string[] = []
+  const marker = 'fixture-visible-in-one-dialog'
+  const other = await context.newPage()
+  for (const tab of [page, other]) {
+    await tab.setViewportSize({ width: 390, height: 620 })
+    tab.on('request', (req) => {
+      if (req.url().includes('/detail') || req.url().includes('example.invalid'))
+        calls.push(req.url())
+    })
+    const { pane } = await open(tab, rows(301), [], undefined, largeSegment())
+    await pane.getByRole('button', { name: /287 次工具调用/ }).click()
+    await pane.locator('[data-record-id="151"] .na-detail-open').hover()
+  }
+  expect(calls).toEqual([])
+  const next = gate()
+  const url = 'http://reading.test/api/sessions/s/tools/c151/detail'
+  await page.route(url, async (route) => {
+    const req = route.request()
+    expect(req.method()).toBe('POST')
+    expect(req.postDataJSON()).toEqual({ view: 2, epoch: 'first' })
+    expect(await req.headerValue('idempotency-key')).toBeNull()
+    if (calls.length > 1) await next.wait
+    await route.fulfill({
+      json: {
+        view: 2,
+        epoch: 'first',
+        sessionId: 's',
+        callKey: 'c151',
+        ok: true,
+        detail: {
+          source: 'history',
+          capturedAt: at,
+          nativeCoverage: 'partial',
+          truncated: true,
+          blocks: [
+            {
+              kind: 'output',
+              state: 'present',
+              text:
+                marker +
+                calls.length +
+                '<img src="https://example.invalid/">\x1b[' +
+                '字'.repeat(500),
+            },
+            { kind: 'output', state: 'omitted' },
+          ],
+        },
+      },
+    })
+  })
+  const button = page.locator('[data-record-id="151"] .na-detail-open')
+  await button.press('Enter')
+  const modal = page.getByRole('dialog', { name: '工具调用详情' })
+  const pre = modal.locator('pre')
+  await expect(pre).toContainText(marker + '1')
+  await expect(pre).toContainText('\\u001b[')
+  await expect(pre).toContainText('〔此处已省略〕')
+  await expect(modal.locator('img')).toHaveCount(0)
+  expect(await pre.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true)
+  expect(
+    await modal.evaluate(
+      (el) =>
+        el.scrollWidth <= el.clientWidth &&
+        el.ownerDocument.documentElement.scrollWidth <=
+          el.ownerDocument.documentElement.clientWidth,
+    ),
+  ).toBe(true)
+  await expect(other.locator('body')).not.toContainText(marker)
+  expect(calls).toEqual([url])
+  await modal.getByRole('button', { name: '刷新' }).click()
+  await expect(modal).toContainText('正在读取详情')
+  await expect(modal).not.toContainText(marker)
+  next.release()
+  await expect(pre).toContainText(marker + '2')
+  await page.keyboard.press('Escape')
+  await expect(modal).toHaveCount(0)
+  await expect(button).toBeFocused()
+  expect(calls).toEqual([url, url])
+  for (const tab of [page, other]) {
+    await expect(tab.locator('body')).not.toContainText(marker)
+    expect(tab.url()).not.toContain(marker)
+    expect(
+      await tab.evaluate(
+        (value) => JSON.stringify([localStorage, sessionStorage]).includes(value),
+        marker,
+      ),
+    ).toBe(false)
+  }
+  await other.close()
 })

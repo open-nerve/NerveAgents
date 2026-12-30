@@ -1,0 +1,57 @@
+{
+  "title": "Tool details",
+  "open": "View details",
+  "loading": "Reading details…",
+  "refresh": "Refresh",
+  "history": "Native history",
+  "runtime": "Runtime snapshot",
+  "captured": "Read at {{time}}",
+  "finished": "Execution finished. The snapshot below was captured earlier.",
+  "ended": "Execution finished.",
+  "result": "View result",
+  "working": "Still running. Only partial output is available.",
+  "exit": "Exit code {{code}}",
+  "duration": "Duration {{ms}} ms",
+  "partial": "The source is incomplete. Some content may be truncated or unavailable.",
+  "unknown": "Source completeness could not be verified.",
+  "truncated": "Display shortened. Omissions are marked below.",
+  "legend": "A added · D deleted · M modified · → moved",
+  "copy": "Copy details",
+  "copyError": "Could not copy. Select the text below to copy manually.",
+  "kind": {
+    "command": "Command",
+    "arguments": "Arguments",
+    "output": "Output",
+    "change": "File changes",
+    "result": "Result",
+    "error": "Error"
+  },
+  "state": {
+    "empty": "Empty",
+    "not_supported": "Unavailable from this tool",
+    "missing": "Missing from the native record",
+    "omitted": "[Omitted]"
+  },
+  "reason": {
+    "unsupported": "Details are not supported at this stage.",
+    "offline": "Machine offline. Reconnect to view details.",
+    "upgrade_required": "Upgrade Edge to view details.",
+    "busy": "Too many requests. Try again later.",
+    "timeout": "The read timed out. Try again later.",
+    "unavailable": "Details are temporarily unavailable.",
+    "not_found": "No details were found for this call.",
+    "deleted": "The original record no longer exists.",
+    "ambiguous": "Could not verify which call these details belong to.",
+    "stale": "The call changed. Check again.",
+    "finished": "Execution finished. Waiting for the result to sync.",
+    "cancelled": "This request was cancelled."
+  },
+  "waiting": {
+    "command": "No command yet",
+    "arguments": "No arguments yet",
+    "output": "No output yet",
+    "change": "No file changes yet",
+    "result": "No result yet",
+    "error": "No error message yet"
+  }
+}

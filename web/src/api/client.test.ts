@@ -350,3 +350,41 @@ it('keeps a request identity without repeating an uncertain approval', async () 
   ).rejects.toMatchObject({ code: 'command_result_unknown' })
   expect(seen).toEqual([expect.stringMatching(/^[a-f0-9]{32}$/)])
 })
+
+const detailPath = '/sessions/s1/tools/tool/detail'
+
+it('never numbers or retries a detail read, even after a network failure', async () => {
+  const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('network'))
+  await expect(
+    api.request('POST', detailPath, { view: 2, epoch: 'old' }, { idempotent: true }),
+  ).rejects.toMatchObject({ code: 'internal' })
+  expect(fetch).toHaveBeenCalledOnce()
+  const init = fetch.mock.calls[0]![1]!
+  expect(init.cache).toBe('no-store')
+  expect(new Headers(init.headers).has('Idempotency-Key')).toBe(false)
+})
+
+it('aborts the body of a detail read after twelve seconds and reports a read timeout', async () => {
+  vi.useFakeTimers()
+  try {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const response = new Response('{}')
+      response.text = () =>
+        new Promise((_, reject) =>
+          init?.signal?.addEventListener('abort', () => reject(new Error('stopped'))),
+        )
+      return response
+    })
+    const outcome = api
+      .request('POST', detailPath, { view: 2, epoch: 'old' })
+      .catch((e: unknown) => e)
+    await vi.advanceTimersByTimeAsync(11999)
+    expect(fetch.mock.calls[0]![1]?.signal?.aborted).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetch.mock.calls[0]![1]?.signal?.aborted).toBe(true)
+    expect(await outcome).toMatchObject({ name: 'TimeoutError' })
+    expect(fetch).toHaveBeenCalledOnce()
+  } finally {
+    vi.useRealTimers()
+  }
+})

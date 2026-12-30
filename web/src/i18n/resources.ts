@@ -1,3 +1,5 @@
+import enDetail from './detail.en.json'
+import zhDetail from './detail.zh.json'
 import enSettings from './settings.en.json'
 import zhSettings from './settings.zh.json'
 import enChat from './chat.en.json'
@@ -28,6 +30,7 @@ export const resources = {
       settings: zhSettings,
       chat: zhChat,
       timeline: zhTimeline,
+      detail: zhDetail,
       approval: zhApproval,
       create: zhCreate,
       lists: zhLists,
@@ -43,6 +46,7 @@ export const resources = {
       settings: enSettings,
       chat: enChat,
       timeline: enTimeline,
+      detail: enDetail,
       approval: enApproval,
       create: enCreate,
       lists: enLists,
