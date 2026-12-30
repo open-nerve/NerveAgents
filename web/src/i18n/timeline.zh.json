@@ -7,6 +7,7 @@
   "empty": "还没有消息",
   "emptyHint": "发送第一条消息，开始这个会话。",
   "history": "会话记录",
+  "table": "回复中的表格",
   "truncated": "内容过长，已截断",
   "expand": "展开全文",
   "collapse": "收起全文",

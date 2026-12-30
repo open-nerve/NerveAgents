@@ -7,6 +7,7 @@
   "empty": "No messages yet",
   "emptyHint": "Send the first message to start this session.",
   "history": "Session history",
+  "table": "Table in response",
   "truncated": "Content exceeded the limit and was cut short",
   "expand": "Expand text",
   "collapse": "Collapse text",

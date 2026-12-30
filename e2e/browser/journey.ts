@@ -19,6 +19,7 @@ const command = 'cat -- sample.txt'
 const beforeCut = '已读取示例。'
 const duringCut = '核对完毕。'
 const conclusion = '示例符合预期。'
+const report = conclusion + '\n\n| 检查项 | 结果 |\n|---|---|\n| `sample.txt` | 一致 |'
 
 const steps = (cwd: string): Step[] => [
   { do: 'message', id: 'm1', parts: [progress] },
@@ -31,7 +32,7 @@ const steps = (cwd: string): Step[] => [
   { do: 'tool', kind: 'execute', id: 'compare', titles: ['比对文件'], status: 'completed' },
   { do: 'gate', file: 'finish' },
   { do: 'message', id: 'm3', parts: [duringCut] },
-  { do: 'message', id: 'm4', parts: [conclusion] },
+  { do: 'message', id: 'm4', parts: [report] },
 ]
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
@@ -214,7 +215,7 @@ async function checkHistory(page: Page, center: Center, project: string) {
     { kind: 'user_message', body: { text: prompt } },
     { kind: 'agent_message', body: { text: progress } },
     { kind: 'approval', body: { state: { status: 'answered', optionId: 'yes' } } },
-    ...[beforeCut, duringCut, conclusion].map((text) => ({
+    ...[beforeCut, duringCut, report].map((text) => ({
       kind: 'agent_message',
       body: { text },
     })),
@@ -229,6 +230,10 @@ async function checkHistory(page: Page, center: Center, project: string) {
   const final = rows.filter({ hasText: '最终结论' })
   await expect(final).toHaveCount(1)
   await expect(final).toContainText(conclusion)
+  // 断线期间完成的回复保留 Markdown 原文。重连及重开历史时都要显示成表格。
+  const table = final.getByRole('table')
+  await expect(table.getByRole('columnheader')).toHaveText(['检查项', '结果'])
+  await expect(table.getByRole('cell')).toHaveText(['sample.txt', '一致'])
   await expect(rows.last()).toContainText('回合完成')
   return history
 }
