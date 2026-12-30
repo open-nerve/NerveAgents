@@ -177,11 +177,24 @@ func TestRelay_RedisRefusesToSend_IsLoggedOnce(t *testing.T) {
 	r.works()
 	admin := l.client()
 	require.NoError(t, admin.Do(context.Background(), "ACL", "SETUSER", "default", "-publish").Err())
-	for range 10 {
+	const attempts = 10
+	for range attempts {
 		r.Publish(delta("s1", "a secret text"))
 	}
+	// An empty queue still allows the last PUBLISH to be in flight. Restore
+	// permission only after this Redis has refused every attempt.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		entries, err := admin.ACLLog(t.Context(), attempts).Result()
+		require.NoError(c, err)
+		var refused int64
+		for _, entry := range entries {
+			if entry.Reason == "command" && entry.Object == "publish" {
+				refused += entry.Count
+			}
+		}
+		assert.EqualValues(c, attempts, refused)
+	}, timeout, time.Millisecond)
 	waitForLog(t, log, stopped)
-	require.Eventually(t, func() bool { return len(r.queue) == 0 }, timeout, time.Millisecond)
 	assert.Contains(t, log.String(), "NOPERM")
 
 	require.NoError(t, admin.Do(context.Background(), "ACL", "SETUSER", "default", "+publish").Err())
