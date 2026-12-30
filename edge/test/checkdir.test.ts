@@ -353,3 +353,19 @@ describe('the process that looks at the directory', { timeout: 20_000 }, () => {
     await endProcess(pid, top)
   })
 })
+
+it('详情读取取消时释放挂起的目录检查，已取消的读取不再启动子进程', async () => {
+  const stop = new AbortController()
+  const file = at('detail-pid')
+  const options = { signal: stop.signal, command: deafCommand(file), limitMs: 5000 }
+  const read = check('~', ['~'], options)
+  const pid = await pidIn(file)
+  stop.abort()
+  await vi.waitFor(() => expect(isAlive(pid)).toBe(false), { timeout: 1500 })
+  expect(await read).toBe('dir_not_responding')
+  const second = at('detail-not-started')
+  expect(await check('~', ['~'], { ...options, command: deafCommand(second) })).toBe(
+    'dir_not_responding',
+  )
+  expect(await readdir(top)).not.toContain('detail-not-started')
+}, 15000)

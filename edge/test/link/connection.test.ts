@@ -804,3 +804,15 @@ describe('the log', () => {
     expect(times.reduce((sum, n) => sum + n)).toBe(failures)
   })
 })
+
+it('a malformed temporary read or cancel cannot interrupt a following receipt', async () => {
+  const { goOnline, until, messages, connection } = start()
+  const peer = await goOnline()
+  for (const type of ['tool_detail_read', 'tool_detail_cancel']) {
+    peer.ws.send(JSON.stringify({ type, requestId: WORDS }))
+  }
+  peer.send(ack(3))
+  await until(ack(3))
+  expect(messages()).toEqual([ack(3)])
+  expect(connection.state).toBe('online')
+})

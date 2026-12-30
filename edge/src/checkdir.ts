@@ -32,21 +32,29 @@ const refused = (code: keyof typeof REASONS) => new EdgeError(code, REASONS[code
 
 const failed = () => new EdgeError('internal', 'the directory could not be checked')
 
-function enter(limitMs: number): Promise<void> {
+function enter(limitMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(refused('dir_not_responding'))
   if (checking < MAX_CHECKS) {
     checking++
     return Promise.resolve()
   }
   return new Promise((resolve, reject) => {
-    const ready = () => {
+    const cleanup = () => {
       clearTimeout(timer)
+      waiting.delete(ready)
+      signal?.removeEventListener('abort', cancel)
+    }
+    const ready = () => {
+      cleanup()
       resolve()
     }
-    const timer = setTimeout(() => {
-      waiting.delete(ready)
+    const cancel = () => {
+      cleanup()
       reject(refused('dir_not_responding'))
-    }, limitMs)
+    }
+    const timer = setTimeout(cancel, limitMs)
     waiting.add(ready)
+    signal?.addEventListener('abort', cancel, { once: true })
   })
 }
 
@@ -62,18 +70,21 @@ function leave(): void {
 export async function checkDir(
   path: string,
   allowedRoots: string[],
-  /** 测试用 */
-  { limitMs = LIMIT_MS, command = [process.execPath, CHILD] } = {},
+  {
+    limitMs = LIMIT_MS,
+    command = [process.execPath, CHILD],
+    signal,
+  }: { limitMs?: number; command?: string[]; signal?: AbortSignal } = {},
 ): Promise<{ resolvedPath: string }> {
   const question = { path, allowedRoots, home: homedir() }
   const deadline = performance.now() + limitMs
-  await enter(limitMs)
+  await enter(limitMs, signal)
   const left = deadline - performance.now()
-  if (left <= 0) {
+  if (left <= 0 || signal?.aborted) {
     leave()
     throw refused('dir_not_responding')
   }
-  const output = await ask(question, command, left)
+  const output = await ask(question, command, left, signal)
   const answer = parse(output)
   if ('code' in answer) throw refused(answer.code)
   return answer
@@ -93,7 +104,12 @@ function parse(output: string): Answer {
 }
 
 /** 起一个进程，返回它答的一行。不管它答没答，最后都杀掉，不等它真的结束 */
-function ask(question: Question, [file = '', ...args]: string[], limitMs: number): Promise<string> {
+function ask(
+  question: Question,
+  [file = '', ...args]: string[],
+  limitMs: number,
+  signal?: AbortSignal,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     let child: ChildProcess
     try {
@@ -114,6 +130,7 @@ function ask(question: Question, [file = '', ...args]: string[], limitMs: number
     const end = (settle: () => void) => {
       if (finished) return
       finished = true
+      signal?.removeEventListener('abort', cancel)
       settle()
       clearTimeout(timer)
       child.kill('SIGKILL')
@@ -122,7 +139,9 @@ function ask(question: Question, [file = '', ...args]: string[], limitMs: number
       child.stdin?.destroy()
       child.stdout?.destroy()
     }
-    const timer = setTimeout(() => end(() => reject(refused('dir_not_responding'))), limitMs)
+    const cancel = () => end(() => reject(refused('dir_not_responding')))
+    const timer = setTimeout(cancel, limitMs)
+    signal?.addEventListener('abort', cancel, { once: true })
     const fail = () => end(() => reject(failed()))
     child.on('error', fail).on('close', fail)
     let output = ''

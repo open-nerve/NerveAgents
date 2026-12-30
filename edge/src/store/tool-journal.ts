@@ -3,8 +3,14 @@
 import { createHash } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { DurableRecord, RecordRejection, RecordsAck } from '@nerveagents/protocol'
+import type {
+  DurableRecord,
+  RecordRejection,
+  RecordsAck,
+  ToolDetailRead,
+} from '@nerveagents/protocol'
 import { isDurableRecord, parseCenterToEdge } from '@nerveagents/protocol/validate'
+import { toolEvidence, type ToolRecord } from './tool-evidence.js'
 import { EdgeError } from '../errors.js'
 import { appendAt, parseJson, removeFile, syncDir, writeWhole } from './files.js'
 
@@ -211,6 +217,10 @@ export class ToolJournal {
   }
   get unfinished() {
     return !!(this.saving || this.state.work)
+  }
+  /** 只返回需要复核的一行。不能在每次点击时复制整轮进度。 */
+  evidence(q: ToolDetailRead, queue: readonly { tool?: ToolRecord; end?: string }[]) {
+    return toolEvidence(q, this.entries.values(), queue, new Set(this.rejected.map((r) => r.seq)))
   }
   progress(turnId: string) {
     return structuredClone([...this.entries.values()].filter((p) => p.turnId === turnId))

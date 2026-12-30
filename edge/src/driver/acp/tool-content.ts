@@ -1,3 +1,4 @@
+import { plain, wholeEscape } from '../../detail-text.js'
 import type { ToolContentBlock, ToolDetail, ToolItemType } from '@nerveagents/protocol'
 import type { ToolActivity } from '../types.js'
 import { isRecord, toolIdentifier } from './wire.js'
@@ -14,21 +15,15 @@ const BLOCKS = 10_000
 const record = (value: unknown): Value => (isRecord(value) ? value : {})
 const string = (value: unknown) => (typeof value === 'string' ? value : undefined)
 
-function plain(text: string) {
-  return text.replace(/[\p{Cc}\p{Cs}\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu, (c) =>
-    c === '\t' || c === '\n' ? c : '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'),
-  )
-}
-
 function start(bytes: Buffer, n: number) {
   let end = Math.min(bytes.length, n)
   while ((bytes[end]! & 0xc0) === 0x80) end--
-  return Buffer.from(bytes.subarray(0, end))
+  return Buffer.from(bytes.subarray(0, wholeEscape(bytes, end, false)))
 }
 function end(bytes: Buffer, n: number) {
   let offset = Math.max(0, bytes.length - n)
   while ((bytes[offset]! & 0xc0) === 0x80) offset++
-  return Buffer.from(bytes.subarray(offset))
+  return Buffer.from(bytes.subarray(wholeEscape(bytes, offset, true)))
 }
 const byteSize = (fragment?: Fragment) =>
   fragment ? fragment.head.length + (fragment.tail?.length ?? 0) : 0
@@ -37,6 +32,8 @@ const byteSize = (fragment?: Fragment) =>
 function append(kind: Kind, value: string, limit: number, previous?: Fragment): Fragment {
   const half = Math.floor(limit / 2)
   if (value.length > limit * 2) {
+    // 多读一个 UTF-16 码元，避免把边界上的代理对拆开后误转义。
+    const lookahead = half + 1
     return {
       kind,
       head: previous?.tail
@@ -44,11 +41,11 @@ function append(kind: Kind, value: string, limit: number, previous?: Fragment): 
         : start(
             Buffer.concat([
               previous?.head ?? Buffer.alloc(0),
-              Buffer.from(plain(value.slice(0, half))),
+              Buffer.from(plain(value.slice(0, lookahead))),
             ]),
             half,
           ),
-      tail: end(Buffer.from(plain(value.slice(-half))), half),
+      tail: end(Buffer.from(plain(value.slice(-lookahead))), half),
     }
   }
   const delta = Buffer.from(plain(value))
@@ -102,13 +99,13 @@ function fileHeader(path: unknown, kind: Value) {
   if (!name) return
   switch (kind.type) {
     case 'add':
-      return '新增 ' + name
+      return 'A ' + name
     case 'delete':
-      return '删除 ' + name
+      return 'D ' + name
     case 'update': {
-      if (kind.move_path == null) return '修改 ' + name
+      if (kind.move_path == null) return 'M ' + name
       const target = pathOf(kind.move_path)
-      if (target) return '修改 ' + name + ' → ' + target
+      if (target) return 'M ' + name + ' → ' + target
     }
   }
 }
@@ -297,9 +294,8 @@ function collect(s: Snapshot, note: Value) {
 /** 驱动共享一份，存正在执行的片段。按最近更新顺序释放，空条目也占预算。 */
 export class RuntimeContent {
   private readonly entries = new Map<string, Snapshot>()
-  private readonly evicted = new Set<string>()
   private bytes = 0
-  observe(row: ToolActivity, note: Value) {
+  observe(row: ToolActivity, note: Value, observed = false) {
     const { callKey, ref, summary } = row
     const { itemType } = ref
     if (
@@ -328,19 +324,16 @@ export class RuntimeContent {
     const s: Snapshot = this.entries.get(callKey) ?? {
       identity,
       type: itemType,
-      lost: this.evicted.has(callKey),
+      lost: observed,
     }
     this.clear(callKey)
     if (s.identity !== identity) return
     collect(s, note)
     this.bytes += weight(s)
     this.entries.set(callKey, s)
-    // 只留下有界的编号。若同一调用稍后又有增量，先标明中间的缺口。
-    while (this.bytes + this.evicted.size * 192 > MACHINE_BYTES || this.entries.size > 4096) {
-      const key = this.entries.keys().next().value!
-      this.clear(key)
-      this.evicted.add(key)
-      if (this.evicted.size > 4096) this.evicted.delete(this.evicted.keys().next().value!)
+    // 是否见过该调用由当前执行实例保管，避免片段和丢弃标记先后被逐出。
+    while (this.bytes > MACHINE_BYTES || this.entries.size > 4096) {
+      this.clear(this.entries.keys().next().value!)
     }
   }
 
@@ -359,7 +352,6 @@ export class RuntimeContent {
   }
 
   clear(callKey: string) {
-    this.evicted.delete(callKey)
     const s = this.entries.get(callKey)
     if (!s) return
     this.entries.delete(callKey)

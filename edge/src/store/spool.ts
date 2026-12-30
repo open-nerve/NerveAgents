@@ -1,7 +1,13 @@
 // 中心还没确认的记录。每个会话一个文件，逐行 JSON：第一行是格式版本、下一个编号和最近已确认的结尾对应的回合编号，之后一行一条记录
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { DurableRecord, RecordsAck, RecordRejection } from '@nerveagents/protocol'
+import type {
+  DurableRecord,
+  RecordsAck,
+  RecordRejection,
+  ToolDetailRead,
+} from '@nerveagents/protocol'
+import { invalidates, toolEvidence, type ToolRecord } from './tool-evidence.js'
 import { isDurableRecord } from '@nerveagents/protocol/validate'
 import {
   ToolJournal,
@@ -46,6 +52,7 @@ export interface Spool {
   append(sessionId: string, record: NewRecord, lastSeq?: number): Promise<number>
   /** 新模式从第一次写入开始携带 eventId，失败重试须交回原来的记录。 */
   appendTracked(sessionId: string, record: NewRecord, lastSeq?: number): Promise<number>
+  toolEvidence(q: ToolDetailRead): ReturnType<typeof toolEvidence>
   progress(sessionId: string, turnId: string): Progress[]
   confirmed(sessionId: string): number
   rejections(sessionId: string): RecordRejection[]
@@ -71,6 +78,7 @@ export interface Spool {
 }
 
 interface Entry {
+  tool?: ToolRecord
   seq: number
   line: string
   end?: string
@@ -103,8 +111,17 @@ function firstAfter(entries: Entry[], seq: number) {
 const toNumber = (value: unknown) =>
   Number.isSafeInteger(value) && (value as number) > 0 ? (value as number) : 0
 
-function entryOf(seq: number, line: string, record: NewRecord): Entry {
-  return record.kind === 'turn_end' ? { seq, line, end: record.turnId } : { seq, line }
+function entryOf(seq: number, line: string, record: DurableRecord): Entry {
+  // 只引用已校验的内部快照，不留额外的命令、审批或消息正文。
+  if (record.kind === 'turn_end') return { seq, line, end: record.turnId }
+  if (
+    record.kind === 'tool_call' ||
+    record.kind === 'tool_update' ||
+    record.kind === 'tool_scope' ||
+    record.kind === 'tool_tracking'
+  )
+    return { seq, line, tool: record }
+  return { seq, line }
 }
 
 /** 只在已经写成的有效记录里找，不能把尚未确认的结尾提前写到文件头里 */
@@ -414,6 +431,21 @@ export async function openSpool(dir: string, opts: { limitBytes?: number } = {})
     damaged,
     append: (id, record, lastSeq) => append(id, record, lastSeq),
     appendTracked: (id, record, lastSeq) => append(id, record, lastSeq, true),
+    toolEvidence(q) {
+      const id = q.sessionId
+      checkId(id)
+      halted(id)
+      const store = journals.get(id)
+      if (
+        verifying.has(id) ||
+        paused.has(id) ||
+        store?.blocked ||
+        (store?.reserved && invalidates(q, store.reserved))
+      )
+        throw uncertain()
+      const entries = sessions.get(id)?.entries ?? []
+      return store?.evidence(q, entries) ?? toolEvidence(q, [], entries, new Set())
+    },
     progress(id, turnId) {
       halted(id)
       return journals.get(id)?.progress(turnId) ?? []

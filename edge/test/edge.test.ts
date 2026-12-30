@@ -10,6 +10,7 @@ import { openCommandStore } from '../src/store/commands.js'
 import { hashPrompt, openRunningTurns, type RunningTurn } from '../src/store/running-turns.js'
 import { openSpool } from '../src/store/spool.js'
 import {
+  alive,
   adaptersOf,
   cleanup as endAgents,
   expectNoAdapters,
@@ -756,3 +757,141 @@ describe('the description of an uncaught error', () => {
     expect(describeCrash(undefined)).toEqual({ error: 'undefined', stack: undefined })
   })
 })
+
+it(
+  '执行进程等审批时，另两个只读进程可以停在本轮早先调用，心跳和答复照常',
+  { timeout: 30000 },
+  async () => {
+    const { f, desk, config } = await setUp({
+      turns: [
+        [
+          {
+            do: 'tool',
+            id: 'earlier',
+            kind: 'read',
+            titles: ['read'],
+            status: 'completed',
+            wire: {
+              name: 'exec_command',
+              rawInput: { command: 'sample' },
+              rawOutput: { exit_code: 0 },
+            },
+          },
+          { do: 'permission', title: 'check' },
+          say('m1', 'done'),
+        ],
+      ],
+    })
+    // 只替换这次测试在临时目录里创建的 CLI。审批等仍走真实 Edge 连接与适配器。
+    await writeFile(
+      f.cliPath,
+      String.raw`#!/usr/bin/env node
+if(process.argv[2]==='--version'){console.log('codex-cli 0.179.0');process.exit()}
+if(process.argv[2]!=='app-server'||process.argv[3]!=='--stdio')process.exit(2)
+const fs=require('node:fs')
+const root=__dirname
+require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+  const {method,id,params}=JSON.parse(line)
+  const send=result=>process.stdout.write(JSON.stringify({id,result})+'\n')
+  if(method==='initialize')return send({userAgent:'test/0.179.0 (Linux)'})
+  if(method==='initialized')return
+  if(method==='thread/read')return send({thread:{id:params.threadId,cwd:root,turns:[],historyMode:'paginated'}})
+  if(method==='thread/turns/list')return send({data:[{id:'current',itemsView:'notLoaded',items:[]}],nextCursor:null})
+  if(method!=='thread/items/read'||params.turnId!=='current'||params.itemIds[0]!=='earlier')process.exit(3)
+  const watcher=fs.watch(root,()=>{
+    if(!fs.existsSync(root+'/release'))return
+    watcher.close()
+    send({data:[{turnId:'current',item:{id:'earlier',type:'commandExecution',command:'sample',status:'completed',aggregatedOutput:'single-view',cwd:root}}]})
+  })
+  fs.writeFileSync(root+'/reading-'+process.pid,'')
+})
+`,
+    )
+    const edge = await launch(config)
+    const peer = await desk.serve()
+    await vi.waitFor(
+      () =>
+        expect(
+          peer.received.some((m) => m.type === 'machine_status' && m.toolReaders?.length),
+        ).toBe(true),
+      patient,
+    )
+    const cmd = desk.prompt(peer, f, { trackTools: true })
+    expect((await desk.result(cmd)).ok).toBe(true)
+    const approval = await desk.recorded('approval_requested')
+    if (approval.kind !== 'approval_requested') throw Error()
+    const call = await vi.waitFor(() => {
+      const latest = desk
+        .raw()
+        .findLast(
+          (r) =>
+            (r.kind === 'tool_update' || r.kind === 'tool_call') &&
+            r.body.ref?.itemId === 'earlier' &&
+            r.body.ref.state === 'confirmed',
+        )
+      if (!latest || (latest.kind !== 'tool_call' && latest.kind !== 'tool_update'))
+        throw Error('no confirmed tool')
+      return latest
+    }, patient)
+    const { ref, callKey } = call.body
+    if (!ref) throw Error()
+    const identity = { turnId: 't1', sessionId: 's1', callKey, bindingVersion: ref.bindingVersion }
+    const ask = (requestId: string) =>
+      peer.send({
+        type: 'tool_detail_read',
+        requestId,
+        ...identity,
+        ref,
+        projectId: 'p',
+        machineId: 'm1',
+        phase: 'history',
+        remainingMs: 8000,
+        cwd: f.dir,
+      })
+    const readers = async () =>
+      (await readdir(f.dir)).filter((p) => p.startsWith('reading-')).map((p) => Number(p.slice(8)))
+    expect(await readers()).toEqual([])
+    ask('one')
+    ask('two')
+    await vi.waitFor(async () => expect(await readers()).toHaveLength(2), patient)
+    ask('three')
+    expect(await peer.heard('tool_detail_result')).toMatchObject({
+      requestId: 'three',
+      ok: false,
+      reason: 'busy',
+    })
+    const ponged = new Promise((resolve) => peer.ws.once('pong', resolve))
+    peer.ws.ping()
+    await ponged
+    const answer = desk.command(peer, 'answer_approval', {
+      sessionId: 's1',
+      approvalId: approval.body.approvalId,
+      optionId: 'yes',
+    })
+    expect((await desk.result(answer)).ok).toBe(true)
+    await desk.recorded('approval_resolved')
+    await desk.recorded('turn_end')
+    await vi.waitFor(() => expect(edge.status().waitingRecords).toBe(0), patient)
+    peer.send({ type: 'tool_detail_cancel', requestId: 'one', ...identity })
+    const stillAlive = async () =>
+      (await Promise.all((await readers()).map(alive))).filter(Boolean).length
+    await vi.waitFor(async () => expect(await stillAlive()).toBe(1), patient)
+    await writeFile(join(f.dir, 'release'), '')
+    await vi.waitFor(
+      () =>
+        expect(peer.received.filter((m) => m.type === 'tool_detail_result')).toMatchObject([
+          { requestId: 'three', reason: 'busy' },
+          {
+            requestId: 'two',
+            ok: true,
+            detail: { source: 'history', blocks: [{ text: 'sample' }, { text: 'single-view' }] },
+          },
+        ]),
+      patient,
+    )
+    expect(await stillAlive()).toBe(0)
+    expect(await readers()).toHaveLength(2)
+    expect((await methodsSeen(f)).filter((m) => m === 'session/prompt')).toHaveLength(1)
+    expect(JSON.stringify([desk.raw(), edge.lines])).not.toContain('single-view')
+  },
+)

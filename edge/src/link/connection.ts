@@ -259,6 +259,13 @@ class Line {
     try {
       if (!isBinary) return parseCenterToEdge(data.toString())
     } catch (error) {
+      // 仅隔离能识别的临时读取消息。消息类型不明或可靠回执损坏仍按原规则断线。
+      try {
+        const frame = JSON.parse(data.toString()) as { type?: unknown } | null
+        if (frame?.type === 'tool_detail_read' || frame?.type === 'tool_detail_cancel') return
+      } catch {
+        // 不是完整的 JSON。
+      }
       reason = error instanceof ProtocolError ? error.message : 'unknown'
     }
     this.log.warn('a message of the center cannot be read', { reason })

@@ -64,7 +64,13 @@ async function fixture(steps: Step[]) {
   const detail = (row: ToolActivity, phase: 'history' | 'runtime' = 'history') =>
     driver.readToolDetail!(
       row.ref,
-      { phase, cwd: f.dir, callKey: row.callKey, authorized: async () => true },
+      {
+        phase,
+        cwd: f.dir,
+        callKey: row.callKey,
+        executionId: row.executionId,
+        authorized: async () => true,
+      },
       Date.now() + 2000,
       new AbortController().signal,
     )

@@ -561,6 +561,7 @@ export function createAcpDriver(
   return {
     blockedCommands: profile.blockedCommands,
     toolReaders: (status, signal) => background.track(access.capabilities(status, signal)),
+    checkToolDetail: (ref, state) => access.check(ref, state),
     readToolDetail: (ref, state, deadline, signal) =>
       background.track(access.read(ref, state, deadline, signal)),
     detect: () => background.track(detectAgent(profile, { versionMs, signInMs }, background)),

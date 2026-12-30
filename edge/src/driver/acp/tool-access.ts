@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import type { AgentStatus, ToolReaderCapability, ToolRef } from '@nerveagents/protocol'
-import type { AgentProfile, ReadState, ReadResult, ToolActivity } from '../types.js'
+import type { AgentProfile, ReadState, ReadTarget, ReadResult, ToolActivity } from '../types.js'
 import { RetiredIds } from './tool-tracker.js'
 import { parseVersion } from '../version.js'
 import { HistoryReader, ReadError } from './history-reader.js'
@@ -22,7 +22,10 @@ function failure(reason: NonNullable<ReadResult['reason']>): ReadResult {
 export class ToolAccess {
   readonly reader: HistoryReader
   private readonly content = new RuntimeContent()
-  private readonly running = new Map<string, { cwd: string; ref: ToolRef }>()
+  private readonly running = new Map<
+    string,
+    { cwd: string; ref: ToolRef; executionId: string; observed: boolean }
+  >()
   private readonly revoked = new RetiredIds()
   private readonly reading = new Map<string, Set<AbortController>>()
   constructor(private readonly profile: Profile) {
@@ -53,8 +56,14 @@ export class ToolAccess {
       return row
     }
     if (summary.status === 'running' || summary.status === 'pending') {
-      this.running.set(callKey, { ref, cwd })
-      if (note) this.content.observe(row, note)
+      const observed = this.running.get(callKey)?.observed ?? false
+      this.running.set(callKey, {
+        ref,
+        cwd,
+        executionId: row.executionId,
+        observed: observed || !!note,
+      })
+      if (note) this.content.observe(row, note, observed)
     } else this.finish(callKey)
     return {
       ...row,
@@ -74,6 +83,20 @@ export class ToolAccess {
     this.revoked.add(key)
     for (const pending of this.reading.get(key) ?? []) pending.abort()
     // 重连/重启还会独立核对本机未确认的修正和持久引用版本。
+  }
+  check(ref: ToolRef, state: ReadTarget): ReadResult['reason'] {
+    if (this.revoked.has(state.callKey)) return 'stale'
+    const running = this.running.get(state.callKey)
+    if (state.phase === 'history')
+      return running ? 'stale' : historyTarget(ref) ? undefined : 'ambiguous'
+    if (!running) return 'finished'
+    if (
+      !state.executionId ||
+      running.executionId !== state.executionId ||
+      running.cwd !== state.cwd ||
+      !isDeepStrictEqual(running.ref, ref)
+    )
+      return 'stale'
   }
   async read(
     ref: ToolRef,
@@ -112,15 +135,12 @@ export class ToolAccess {
     }
     try {
       await check()
+      const reason = this.check(ref, state)
+      if (reason) return failure(reason)
       if (state.phase === 'runtime') {
-        const running = this.running.get(callKey)
-        if (!running) return failure('finished')
-        if (running.cwd !== state.cwd || !isDeepStrictEqual(running.ref, ref))
-          return failure('stale')
         const detail = this.content.read(callKey)
         return detail ? { ok: true, detail } : failure('unavailable')
       }
-      if (this.running.has(callKey)) return failure('stale')
       if (!historyTarget(ref)) return failure('ambiguous')
       const thread = await this.reader.open(ref.threadId, state.cwd, until)
       let item

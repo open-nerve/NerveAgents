@@ -28,16 +28,22 @@ export type ToolActivity = {
   late?: true
 }
 
-export type ReadState = {
+export type ReadTarget = {
+  /** 运行片段必须同时属于此执行实例。 */
+  executionId?: string
   callKey: string
   phase: 'runtime' | 'history'
   /** 原调用的工作目录。只由本机核实，不从当前会话推断。 */
   cwd: string
+}
+export type ReadState = ReadTarget & {
   authorized(signal: AbortSignal): Promise<boolean>
 }
 export type ReadResult = Pick<ToolDetailResult, 'ok' | 'reason' | 'detail'>
 export interface AgentDriver {
   toolReaders?(status: AgentStatus, signal: AbortSignal): Promise<readonly ToolReaderCapability[]>
+  /** 最后一次同步复核，覆盖查完至真正发送之间的变动。 */
+  checkToolDetail?(ref: ToolRef, state: ReadTarget): ReadResult['reason']
   readToolDetail?(
     ref: ToolRef,
     state: ReadState,

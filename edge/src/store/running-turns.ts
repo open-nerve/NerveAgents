@@ -63,6 +63,15 @@ export interface RunningTurns {
   addApproval(sessionId: string, approvalId: string): Promise<void>
   resolveApproval(sessionId: string, approvalId: string): Promise<void>
   clear(sessionId: string, turnId?: string): Promise<void>
+  /** 只给出本回合核对详情所需的身份，不复制其他会话、消息进度和审批。 */
+  binding(
+    sessionId: string,
+    turnId: string,
+  ):
+    | (Pick<RunningTurn, 'agent' | 'cwd' | 'nativeSessionId'> & {
+        tracking?: Pick<Tracking, 'executionId' | 'delivery'>
+      })
+    | undefined
   all(): RunningTurn[]
   readonly damaged: string[]
 }
@@ -252,6 +261,20 @@ export async function openRunningTurns(dir: string): Promise<RunningTurns> {
       })
     },
 
+    binding(sessionId, turnId) {
+      if (unsynced.has(sessionId) || damaged.includes(sessionId)) throw conflict()
+      const current = entries.get(sessionId)
+      if (!current || current.turnId !== turnId) return
+      const { agent, cwd, nativeSessionId, tracking } = current
+      return {
+        agent,
+        cwd,
+        nativeSessionId,
+        ...(tracking && {
+          tracking: { executionId: tracking.executionId, delivery: tracking.delivery },
+        }),
+      }
+    },
     all: () => structuredClone([...entries.values()]),
   }
 }

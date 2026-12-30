@@ -11,6 +11,7 @@ import { codeOf, EdgeError } from './errors.js'
 import { createCommandHandler } from './link/commands.js'
 import { createConnection, type LinkState } from './link/connection.js'
 import { createStatusReporter } from './link/status.js'
+import { createToolDetails } from './link/tool-detail.js'
 import { createUplink } from './link/uplink.js'
 import { createLogger, type Logger } from './log.js'
 import { createRecovery } from './recovery.js'
@@ -72,6 +73,7 @@ export async function runEdge(
   const uplink = createUplink({
     connection,
     spool,
+    invalidateDetails: (id, record) => details.invalidate(id, record),
     rejectApproval: (sessionId, turnId, approvalId) =>
       sessions.rejectApproval(sessionId, turnId, approvalId),
     rewatch: (sessionId) => handler.rewatch(sessionId),
@@ -114,6 +116,16 @@ export async function runEdge(
   })
   const reporter = createStatusReporter({ drivers, uplink, clock, log })
 
+  const details = createToolDetails({
+    clock,
+    uplink,
+    runningTurns,
+    drivers,
+    machineId: config.machineId,
+    readers: () => reporter.latest?.toolReaders,
+    checkDir: (path, options) => checkDir(path, config.allowedRoots, options),
+  })
+
   let recovering = true
   const started = attempt('recovery', recovery.start).then(() => {
     recovering = false
@@ -147,6 +159,9 @@ export async function runEdge(
 
   function receive(m: CenterToEdge, source: symbol): void {
     switch (m.type) {
+      case 'tool_detail_read':
+      case 'tool_detail_cancel':
+        return details.receive(m, source)
       case 'command':
         return handler.received(m)
       case 'command_result_ack':
@@ -158,6 +173,8 @@ export async function runEdge(
       case 'records_paused':
         return uplink.pause(m.sessionId, source)
       case 'session_gone':
+        // 先禁止回看，不等前面的执行指令收尾。
+        uplink.gone(m.sessionId)
         return handler.gone(m.sessionId)
       case 'watch':
         return handler.watch(m.sessionId, m.on)
@@ -170,7 +187,9 @@ export async function runEdge(
     ending ??= {
       // 不等它：它在等的事，要下面这句来打断
       handled: attempt('commands', () => handler.stop()),
-      ended: attempt('sessions', () => Promise.all([reporter.stop(), sessions.stop()])),
+      ended: attempt('sessions', () =>
+        Promise.all([details.stop(), reporter.stop(), sessions.stop()]),
+      ),
     }
     return ending
   }

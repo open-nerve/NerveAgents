@@ -1415,3 +1415,58 @@ it('拒收落盘与重试接连中止，另一会话照常确认，旧连接同�
   expect(reopened.rejections('s1')).toEqual([{ seq: 2, reason: 'approval_unavailable' }])
   expect(cancel).toHaveBeenCalledTimes(1)
 })
+
+describe('single-use detail replies', () => {
+  it('yields to control traffic, rechecks when drained, and keeps a bounded queue', async () => {
+    const { uplink, source, line, add, spool } = await start()
+    uplink.online(source)
+    line.block()
+    uplink.send(status)
+    const stop = new AbortController()
+    const build = vi.fn(
+      () =>
+        ({
+          type: 'tool_detail_result',
+          requestId: 'req',
+          sessionId: 's',
+          turnId: 't',
+          callKey: 'key',
+          bindingVersion: 1,
+          ok: false,
+          reason: 'busy',
+        }) as const,
+    )
+    const addDetail = () => uplink.detail(source, 's', stop.signal, build)
+    expect(addDetail()).toBe(true)
+    await add('s')
+    uplink.send(result('approval'))
+    await line.says('machine_status', 's: 1', 'result approval')
+    expect(build).not.toHaveBeenCalled()
+    expect(Array.from({ length: 10 }, addDetail).filter(Boolean).length).toBeLessThan(10)
+    stop.abort()
+    const fresh = new AbortController()
+    expect(uplink.detail(source, 's', fresh.signal, build)).toBe(true)
+    line.flush(true)
+    await line.says('tool_detail_result')
+    expect(build).toHaveBeenCalledOnce()
+    expect(spool.pendingCount()).toBe(1)
+    expect(uplink.detail(Symbol(), 's', fresh.signal, build)).toBe(false)
+  })
+
+  it('drops queued details on session deletion and replacement', async () => {
+    const { uplink, source, line, again } = await start()
+    uplink.online(source)
+    line.block()
+    uplink.send(status)
+    const build = vi.fn(() => undefined)
+    const signal = new AbortController().signal
+    expect(uplink.detail(source, 's', signal, build)).toBe(true)
+    expect(uplink.detail(source, 'other', signal, build)).toBe(true)
+    uplink.gone('s')
+    expect(uplink.canRead(source, 's')).toBe(false)
+    again()
+    line.flush(true)
+    await line.says('machine_status')
+    expect(build).not.toHaveBeenCalled()
+  })
+})

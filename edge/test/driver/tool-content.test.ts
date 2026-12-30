@@ -92,10 +92,10 @@ describe('原生历史只读指定字段', () => {
       ],
     })!
     expect(content(detail, 'change')).toStrictEqual([
-      '新增 a\nPLUS_MARK',
-      '删除 b\nMINUS_MARK',
-      '修改 c → d\n@@\n-BEFORE\n+AFTER',
-      '修改 e',
+      'A a\nPLUS_MARK',
+      'D b\nMINUS_MARK',
+      'M c → d\n@@\n-BEFORE\n+AFTER',
+      'M e',
       'missing',
     ])
     expect(detail.nativeCoverage).toBe('partial')
@@ -348,7 +348,7 @@ it('早先片段因全机上限丢弃后，后续内容标出缺口', () => {
   const large = delta('x'.repeat(65536))
   for (let i = 0; i < 130; i++) runtime.observe(active('commandExecution', 'key_' + i), large)
   expect(runtime.read('key_0')).toBeUndefined()
-  runtime.observe(active('commandExecution', 'key_0'), delta('LATER_MARK'))
+  runtime.observe(active('commandExecution', 'key_0'), delta('LATER_MARK'), true)
   const detail = runtime.read('key_0')!
   expect(detail.truncated).toBe(true)
   expect(content(detail, 'output')).toStrictEqual(['omitted', 'LATER_MARK'])
@@ -364,4 +364,28 @@ it('位置提示不能替换先前的完整命令，终态与重放不能开启�
   expect(runtime.read('call')).toBeUndefined()
   runtime.observe({ ...row, replayed: true }, input)
   expect(runtime.read('call')).toBeUndefined()
+})
+
+it('超长命令的预裁剪边界不拆分完整字符再转义', () => {
+  const runtime = new RuntimeContent()
+  const head = 'a'.repeat(16383)
+  const tail = 'b'.repeat(16383)
+  const value = head + '🦀' + 'x'.repeat(80000) + '🦀' + tail
+  runtime.observe(active(), note({ rawInput: { command: value } }))
+  const blocks = content(runtime.read('call')!, 'command')
+  expect(blocks[0]?.slice(-2)).toBe('aa')
+  expect(blocks[2]?.slice(0, 2)).toBe('bb')
+  expect(blocks).toEqual([head, 'omitted', tail])
+})
+
+it('运行片段两端不能留下半个控制符转义', () => {
+  const runtime = new RuntimeContent()
+  const head = 'a'.repeat(16383)
+  const tail = 'b'.repeat(16383)
+  const value = head + '\u202e' + 'x'.repeat(100000) + '\u0000' + tail
+  runtime.observe(active(), note({ rawInput: { command: value } }))
+  const blocks = content(runtime.read('call')!, 'command')
+  expect(blocks[0]?.slice(-2)).toBe('aa')
+  expect(blocks[2]?.slice(0, 2)).toBe('bb')
+  expect(blocks).toEqual([head, 'omitted', tail])
 })

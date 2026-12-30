@@ -254,3 +254,27 @@ it('新标记改名后目录同步失败，不能覆盖未确认的文件', asyn
   await store.clear('s1', 't1')
   await store.mark('s1', { ...turn, tracking, turnId: 't2' })
 })
+
+it('读取详情只取原回合身份，不复制其他会话、消息进度和审批编号', async () => {
+  const turns = await openRunningTurns(await tempDir())
+  await turns.mark('s1', {
+    ...turn,
+    tracking: { commandId: 'cmd', executionId: 'run', delivery: 'prepared' },
+  })
+  await turns.advance('s1', 't1', 'attempting')
+  await turns.advance('s1', 't1', 'delivered')
+  await turns.addNativeId('s1', 'm', 'example')
+  await turns.addApproval('s1', 'card')
+  expect(turns.binding('s1', 'other')).toBeUndefined()
+  expect(turns.binding('other', 't1')).toBeUndefined()
+  const expected = {
+    agent: 'codex',
+    cwd: '/work',
+    nativeSessionId: 'n1',
+    tracking: { executionId: 'run', delivery: 'delivered' },
+  }
+  const result = turns.binding('s1', 't1')
+  expect(result).toEqual(expected)
+  result!.tracking!.executionId = 'other'
+  expect(turns.binding('s1', 't1')).toEqual(expected)
+})

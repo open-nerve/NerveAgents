@@ -292,13 +292,33 @@ it('原生调用结束即清除片段，只能核对自己的运行引用', asyn
   const read = (callKey: string) =>
     access.read(
       bound,
-      { ...context, phase: 'runtime', callKey },
+      { ...context, phase: 'runtime', callKey, executionId: 'run' },
       Date.now() + 1000,
       AbortSignal.timeout(2000),
     )
   expect((await access.read(bound, context, Date.now() + 2000, AbortSignal.timeout(2000))).ok).toBe(
     false,
   )
+  expect(
+    (
+      await access.read(
+        bound,
+        { ...context, phase: 'runtime', executionId: 'other' },
+        Date.now() + 1000,
+        AbortSignal.timeout(2000),
+      )
+    ).ok,
+  ).toBe(false)
+  expect(
+    (
+      await access.read(
+        bound,
+        { ...context, phase: 'runtime' },
+        Date.now() + 1000,
+        AbortSignal.timeout(2000),
+      )
+    ).ok,
+  ).toBe(false)
   expect((await read('key')).detail?.blocks[0]?.text).toBe('sample')
   expect((await read('other')).ok).toBe(false)
   access.observe({ ...row, summary: { ...row.summary, status: 'succeeded' } }, '/project')
@@ -324,4 +344,39 @@ it('大量冲突也不能让早先已经作废的调用重新可查', async () =
     ok: false,
     reason: 'stale',
   })
+})
+
+it('超过两轮容量的已逐出片段，后续增量仍然说明缺口', async () => {
+  const { access } = await setup()
+  const observe = (i: number, data: string) =>
+    access.observe(
+      {
+        type: 'activity',
+        executionId: 'run',
+        first: data === 'start',
+        callKey: 'c' + i,
+        ref: bound,
+        summary: {
+          action: 'run_command',
+          runtime: 'input_output',
+          history: 'input_output',
+          status: 'running',
+        },
+      },
+      '/project',
+      { toolCallId: 'call_2', _meta: { terminal_output_delta: { data, terminal_id: 'call_2' } } },
+    )
+  for (let i = 0; i < 8194; i++) observe(i, 'start')
+  observe(0, 'end')
+  const result = await access.read(
+    bound,
+    { ...context, phase: 'runtime', callKey: 'c0', executionId: 'run' },
+    Date.now() + 1000,
+    AbortSignal.timeout(1000),
+  )
+  expect(result.detail?.truncated).toBe(true)
+  expect(result.detail?.blocks.slice(-2)).toEqual([
+    { kind: 'output', state: 'omitted' },
+    { kind: 'output', state: 'present', text: 'end' },
+  ])
 })
