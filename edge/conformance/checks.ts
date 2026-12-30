@@ -145,17 +145,27 @@ async function replay({ driver, dir }: Bench, nativeSessionId: string) {
   const events: DriverEvent[] = []
   for await (const event of session.events) events.push(event)
   const prompts: string[] = []
-  const messages = new Map<string, string>()
-  const tools = new Map<string, string>()
+  const replies: Map<string, string>[] = []
+  const tools: Map<string, string>[] = []
   for (const event of events) {
-    if (event.type === 'turn_started') prompts.push(event.text)
+    if (event.type === 'turn_started') {
+      prompts.push(event.text)
+      replies.push(new Map())
+      tools.push(new Map())
+    }
     if (event.type === 'message_delta') {
       expect(event.replayed, 'the history is marked as replayed')
+      const messages = replies.at(-1)
+      expect(messages, 'a replayed reply belongs to a turn')
       messages.set(event.messageId, (messages.get(event.messageId) ?? '') + event.text)
     }
-    if (event.type === 'activity') tools.set(event.toolCallId, event.status)
+    if (event.type === 'activity') {
+      const calls = tools.at(-1)
+      expect(calls, 'a replayed tool call belongs to a turn')
+      calls.set(event.toolCallId, event.status)
+    }
   }
-  return { prompts, messages: [...messages], tools }
+  return { prompts, messages: replies.flatMap((group) => [...group]), replies, tools }
 }
 
 /** 第一处不一样的地方，一样就返回 undefined。只说位置和字符的编号，不给内容 */
@@ -348,7 +358,7 @@ async function changeOptions(bench: Bench): Promise<void> {
 
 async function replayedHistory(bench: Bench): Promise<void> {
   const chat = await carefulChat(bench)
-  await complete(chat, EXACT_TEXT)
+  const turns = [await complete(chat, EXACT_TEXT)]
   const texts = [
     'First write one short sentence saying what you are going to do. Then run the shell command ' +
       '"ls" once. Then write one short sentence about the result.',
@@ -358,6 +368,7 @@ async function replayedHistory(bench: Bench): Promise<void> {
   const turnId = await asking(texts, async (text) => {
     const id = await chat.send(text)
     await chat.end(id, 'completed')
+    turns.push(id)
     const used = chat.live.some(({ turnId, event }) => turnId === id && event.kind === 'activity')
     if (used && chat.records(id, 'agent_message').length > 1) return id
     throw new NotDone('the agent did not write before and after a command')
@@ -365,7 +376,7 @@ async function replayedHistory(bench: Bench): Promise<void> {
   await chat.stop()
   expect(noProcess(bench.processes()), 'no process is left after stopping')
 
-  const { prompts, messages, tools } = await replay(bench, chat.nativeSessionId)
+  const { prompts, replies, tools } = await replay(bench, chat.nativeSessionId)
   const { sent } = chat
   expect(
     prompts.length === sent.length,
@@ -376,18 +387,21 @@ async function replayedHistory(bench: Bench): Promise<void> {
     expect(!changed, `message ${i + 1} is replayed exactly as it was sent (${changed})`)
     expect(hashPrompt(prompts[i]!) === promptHash, 'its hash is the one in the mark of its turn')
   }
-  const recorded = chat.records(turnId, 'agent_message').map((r) => [r.nativeId, r.body.text])
-  expect(
-    JSON.stringify(messages.slice(-recorded.length)) === JSON.stringify(recorded),
-    'the replayed messages have the same ids, texts and order as the records',
-  )
+  // 逐轮核对，不能只比最后一段。工具前后的两条回复也不能合并。
+  for (const [index, id] of turns.entries()) {
+    const recorded = chat.records(id, 'agent_message').map((r) => [r.nativeId, r.body.text])
+    expect(
+      JSON.stringify([...replies[index]!]) === JSON.stringify(recorded),
+      `replayed turn ${index + 1} has the same ids, texts and order as the records`,
+    )
+  }
   // 只看照做了的那个回合：重试之前被拒绝的工具调用，重放出来可能不一样
   const shown = new Map(
     chat.live.flatMap(({ turnId: id, event }) =>
       id === turnId && event.kind === 'activity' ? [[event.toolCallId, event.status]] : [],
     ),
   )
-  const replayed = [...tools].filter(([id]) => shown.has(id))
+  const replayed = [...tools[turns.indexOf(turnId)]!]
   expect(replayed.length > 0, 'the tool calls are replayed')
   expect(
     JSON.stringify(replayed.sort()) === JSON.stringify([...shown].sort()),

@@ -63,6 +63,8 @@ export interface Bench {
   readonly driver: AgentDriver
   /** agent 干活的目录，一开始是空的 */
   readonly dir: string
+  /** 跨进程检查可以指定独立打包的程序和整套代理配置。 */
+  readonly program?: { cli: string; codex: { cliPath: string; adapterCommand: string[] } }
   /** `driver` 换掉这一个会话用的驱动，`manager` 换掉整个会话管理 */
   chat(opts?: {
     idleMs?: number
@@ -109,6 +111,22 @@ export async function within<T>(
   } finally {
     clearTimeout(timer)
   }
+}
+
+/** 等 `work`，`signal` 中止之后只再给它一点时间自己停下 */
+export async function settled(
+  work: Promise<void>,
+  signal: AbortSignal,
+  graceMs: number,
+): Promise<void> {
+  const aborted = new Promise<void>((resolve) => {
+    if (signal.aborted) resolve()
+    else signal.addEventListener('abort', () => resolve())
+  })
+  await Promise.race([work, aborted])
+  await within('a stopped check ends', graceMs, work)
+  // 中止后的宽限只留给清理。检查主动收尾并正常返回，也已经超时或被打断。
+  signal.throwIfAborted()
 }
 
 /** 机器上活着的进程 */
@@ -462,6 +480,7 @@ export async function createBench(input: {
   agent: AgentKind
   driver: AgentDriver
   root: string
+  program?: Bench['program']
   signal: AbortSignal
   note(text: string): void
 }): Promise<Bench & { close(): Promise<void> }> {
@@ -487,6 +506,7 @@ export async function createBench(input: {
   }
   const processes = () => processesOf(root)
   const bench = {
+    ...(input.program && { program: input.program }),
     agent,
     driver,
     dir,

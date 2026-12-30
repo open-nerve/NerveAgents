@@ -50,7 +50,13 @@ export async function startProgram(bench: Bench): Promise<Program> {
   const center = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   await once(center, 'listening')
   const serverUrl = `http://127.0.0.1:${(center.address() as AddressInfo).port}`
-  const config = { serverUrl, insecure: true, machineId: MACHINE, allowedRoots: [root] }
+  const config = {
+    serverUrl,
+    insecure: true,
+    machineId: MACHINE,
+    allowedRoots: [root],
+    ...(bench.program && { agents: { codex: bench.program.codex } }),
+  }
   await mkdir(home)
   await writeFile(join(home, 'config.json'), JSON.stringify(config))
   await writeFile(join(home, 'credential'), randomUUID(), { mode: 0o600 })
@@ -127,7 +133,7 @@ export async function startProgram(bench: Bench): Promise<Program> {
   })
 
   function start(): void {
-    child = spawn(process.execPath, [CLI, 'run'], {
+    child = spawn(process.execPath, [bench.program?.cli ?? CLI, 'run'], {
       cwd: home,
       env: { ...process.env, NERVEAGENTS_HOME: home },
       // 日志里没有对话内容，但检查的输出里只放我们挑过的话
@@ -187,6 +193,7 @@ export async function startProgram(bench: Bench): Promise<Program> {
     },
     async restart() {
       await ended('SIGKILL')
+      expect(child.signalCode === 'SIGKILL', 'the program was killed before restarting')
       isConnected = false
       start()
     },

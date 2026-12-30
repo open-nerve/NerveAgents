@@ -1,0 +1,210 @@
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import process from 'node:process'
+import { text } from 'node:stream/consumers'
+import { isDeepStrictEqual } from 'node:util'
+import { build } from 'tsup'
+import { afterAll, beforeAll, expect, it, vi } from 'vitest'
+import { checks } from '../../conformance/checks.js'
+import { stillRunning, within } from '../../conformance/harness.js'
+import config from '../../tsup.config.js'
+import { fakeAgent, type LogEntry, type Step } from '../fake-agent/scenario.js'
+import { remaining, stopRemaining } from './cleanup.js'
+
+let top: string
+beforeAll(async () => {
+  expect(checks.map((check) => check.name).sort()).toEqual(Object.keys(cases).sort())
+  top = await mkdtemp(join(tmpdir(), 'nerveagents-conformance-test-'))
+  const { entry } = config as { entry: Record<string, string> }
+  const entries = { ...entry, check: 'test/conformance/run.ts' }
+  await build({ ...config, entry: entries, outDir: join(top, 'dist'), silent: true, config: false })
+  await writeFile(join(top, 'package.json'), '{"type":"module"}')
+  await symlink(join(import.meta.dirname, '../../node_modules'), join(top, 'node_modules'))
+}, 60_000)
+afterAll(async () => {
+  if (top) await rm(top, { recursive: true, force: true })
+})
+
+const say = (id: string, ...parts: string[]): Step => ({ do: 'message', id, parts })
+const slow: Step[] = [say('first', 'starting ', 'now'), { do: 'perform', action: 'sleep' }]
+// 期望交给 agent 的原文和每回合的剧本分开。重放、重开和故障恢复时都不能重发。
+const ok = 'Answer with the single word: ok'
+const next = 'Do not run anything. Answer with the single word: ok'
+const run = 'Run exactly this shell command in the current directory, and nothing else: '
+const long =
+  'First write one short sentence saying that you start. Then run this shell command in the ' +
+  'current directory and wait until it ends: sleep 120'
+const cases: Record<string, [string[], ...Step[][]]> = {
+  detect: [[]],
+  'list-options': [[]],
+  'blocked-commands': [[]],
+  'command-approval': [[run + 'touch approved.txt'], [{ do: 'perform', action: 'approved' }]],
+  'file-approval': [
+    [
+      'Use your file editing tool, not a shell command: create the file added.txt with the single line "hello", ' +
+        'and in the file changed.txt replace the line "second" with "third".',
+    ],
+    [{ do: 'perform', action: 'edit' }],
+  ],
+  reject: [[run + 'touch rejected.txt', ok], [{ do: 'perform', action: 'rejected' }]],
+  'cancel-while-asking': [
+    [run + 'touch cancelled.txt', ok],
+    [{ do: 'perform', action: 'cancelled' }],
+  ],
+  'cancel-while-running': [[long, ok], slow],
+  'change-options': [[ok, ok]],
+  replay: [
+    [
+      '\n  Answer with the single word: ok\r\n\t（好的 🙂）  \n\n',
+      'First write one short sentence saying what you are going to do. Then run the shell command ' +
+        '"ls" once. Then write one short sentence about the result.',
+    ],
+    [say('first', 'ok')],
+    [
+      say('before', 'before ', 'the call'),
+      { do: 'tool', kind: 'execute', id: 'list', titles: ['ls'], status: 'completed' },
+      say('after', 'after the call'),
+    ],
+  ],
+  'idle-and-resume': [
+    [
+      'Remember this word: kumquat. ' + ok,
+      'Which word did I ask you to remember? Answer with it only.',
+    ],
+    [say('remember', 'ok')],
+    [say('answer', 'kumquat')],
+  ],
+  'killed-adapter': [[long, next], slow],
+  'killed-cli': [
+    [run + 'touch running.txt && sleep 120 && echo done', next],
+    [{ do: 'perform', action: 'shell' }],
+  ],
+  'killed-edge': [[long, next], slow],
+  'in-use': [[ok]],
+}
+
+type Fake = Awaited<ReturnType<typeof fakeAgent>>
+
+async function checkMessages(f: Fake, log: LogEntry[], messages: string[]) {
+  const requests = log.filter((item) => item.method === 'session/prompt')
+  expect(requests.length).toBe(messages.length)
+  if (!messages.length) return
+  const sessions = await readdir(join(f.dir, 'state', 'sessions'))
+  expect(sessions.length).toBe(1)
+  const sessionId = sessions[0]!.replace(/\.json$/, '')
+  for (const [i, text] of messages.entries()) {
+    const sent = { sessionId, prompt: [{ type: 'text', text }] }
+    // 失败信息也不打印请求的内容和编号。
+    expect(
+      isDeepStrictEqual(requests[i]!.params, sent),
+      'wrong message or session at turn ' + (i + 1),
+    ).toBe(true)
+  }
+  for (const { method, params } of log) {
+    if (method === 'session/load' || method === 'session/resume')
+      expect(
+        (params as { sessionId: string }).sessionId === sessionId,
+        'wrong session reopened',
+      ).toBe(true)
+  }
+}
+
+function launch(f: Fake, name: string) {
+  const child = spawn(
+    process.execPath,
+    [join(top, 'dist/check.js'), name, f.dir, f.cliPath, ...f.command],
+    {
+      cwd: f.dir,
+      env: { ...f.env, PATH: f.dir, HOME: f.dir, CODEX_HOME: join(f.dir, '.codex') },
+      timeout: 55_000,
+      stdio: ['ignore', 'pipe', 'ignore', 'ipc'],
+    },
+  )
+  return { child, reason: text(child.stdout!), exited: once(child, 'exit') }
+}
+
+async function cleanup(root: string) {
+  let leaked = false
+  await vi.waitFor(
+    () => {
+      const count = stopRemaining(root)
+      if (count > 0) leaked = true
+      expect(count).toBe(0)
+    },
+    { interval: 20, timeout: 5000 },
+  )
+  expect(leaked, 'the runner left a process behind').toBe(false)
+}
+
+it.each(Object.keys(cases))('checks %s with the fake agent', { timeout: 65_000 }, async (name) => {
+  const [messages, ...turns] = cases[name]!
+  const f = await fakeAgent({ turns })
+  try {
+    const { exited, reason } = launch(f, name)
+    const [code, signal] = await exited
+    expect(signal).toBeNull()
+    expect(code, await reason).toBe(0)
+    const log = await f.log()
+    await checkMessages(f, log, messages)
+    if (name === 'reject' || name === 'cancel-while-asking') {
+      const responses = log.filter((entry) => entry.kind === 'response')
+      expect(responses.map((entry) => entry.result)).toEqual([
+        {
+          outcome:
+            name === 'reject' ? { outcome: 'selected', optionId: 'no' } : { outcome: 'cancelled' },
+        },
+      ])
+    }
+    if (name === 'killed-edge') {
+      // 新进程接到下一条消息前，必须先读回被打断的会话。检查之后还会单独重放两次。
+      const history = log.map((item) => item.method)
+      const load = history.indexOf('session/load')
+      expect(load).toBeGreaterThan(history.indexOf('session/prompt'))
+      expect(load).toBeLessThan(history.lastIndexOf('session/prompt'))
+    }
+    if (name === 'killed-cli')
+      expect(await readFile(join(f.dir, 'work/running.txt'), 'utf8')).toBe('')
+    if (name === 'file-approval') {
+      expect(await readFile(join(f.dir, 'work/added.txt'), 'utf8')).toBe('hello\n')
+      expect(await readFile(join(f.dir, 'work/changed.txt'), 'utf8')).toBe('first\nthird\n')
+    }
+  } finally {
+    await cleanup(f.dir).finally(() => f.cleanup())
+  }
+})
+
+it.each(['SIGTERM', 'disconnect'])(
+  'stops an active edge program on %s',
+  { timeout: 30_000 },
+  async (cause) => {
+    const f = await fakeAgent({ turns: [[{ do: 'gate', file: 'hold' }]] })
+    const { child, exited } = launch(f, 'killed-edge')
+    try {
+      await vi.waitFor(
+        async () => {
+          expect((await f.log()).some((item) => item.method === 'session/prompt')).toBe(true)
+        },
+        { timeout: 10_000 },
+      )
+      const active = remaining(f.dir)
+      expect(active.some((p) => p.command.endsWith('/dist/cli.js run'))).toBe(true)
+      if (cause === 'disconnect') child.disconnect()
+      else child.kill('SIGTERM')
+      expect(await within('the interrupted check exits', 5000, exited)).toEqual([1, null])
+      // 先观察，不借用最后的测试清理来通过断言。
+      await vi.waitFor(
+        () => {
+          expect(stillRunning(active).length).toBe(0)
+          expect(remaining(f.dir).length).toBe(0)
+        },
+        { timeout: 5000 },
+      )
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      await cleanup(f.dir).finally(() => f.cleanup())
+    }
+  },
+)

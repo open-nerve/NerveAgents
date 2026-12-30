@@ -74,6 +74,8 @@ export type Step =
       wire?: Record<string, unknown>
       wireAround?: Record<string, unknown> // 同样，并进整个请求，在 toolCall 的外面
     }
+  // 只供检查程序用。在剧本目录的 work 子目录里申请审批，批准后实际执行一种固定操作。
+  | { do: 'perform'; action: 'approved' | 'cancelled' | 'rejected' | 'edit' | 'sleep' | 'shell' }
   | { do: 'gate'; file: string } // 等到这个文件出现才往下走，测试靠它控制时机
   | { do: 'wait' } // 等到被取消
   | { do: 'ignore_cancel' } // 取消回合或把审批退回为 cancelled 都继续演，明确拒绝仍结束回合
