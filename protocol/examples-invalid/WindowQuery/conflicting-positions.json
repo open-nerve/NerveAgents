@@ -1,0 +1,12 @@
+{
+  "expect": {
+    "keyword": "not",
+    "path": ""
+  },
+  "value": {
+    "view": 2,
+    "epoch": "old",
+    "before": "1",
+    "around": "2"
+  }
+}

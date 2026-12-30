@@ -1,0 +1,8 @@
+{
+  "view": 2,
+  "epoch": "old",
+  "sessionId": "s1",
+  "callKey": "k1",
+  "ok": false,
+  "reason": "offline"
+}

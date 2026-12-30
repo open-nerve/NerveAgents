@@ -555,5 +555,105 @@
     },
     "reason": "invalid_message",
     "at": "/rejected/0/seq"
+  },
+  {
+    "name": "request for a different reference version",
+    "direction": "CenterToEdge",
+    "message": {
+      "type": "tool_detail_read",
+      "requestId": "request_1",
+      "sessionId": "s1",
+      "turnId": "t1",
+      "callKey": "k1",
+      "bindingVersion": 2,
+      "projectId": "p1",
+      "cwd": "/workspace",
+      "machineId": "m1",
+      "ref": {
+        "driver": "codex",
+        "format": 1,
+        "bindingVersion": 1,
+        "state": "confirmed",
+        "scopeId": "scope_1",
+        "threadId": "thread_1",
+        "nativeTurnId": "turn_1",
+        "itemId": "item_1",
+        "itemType": "commandExecution"
+      },
+      "phase": "history",
+      "remainingMs": 8000
+    },
+    "reason": "invalid_message",
+    "at": "/bindingVersion"
+  },
+  {
+    "name": "history request with unresolved scope",
+    "direction": "CenterToEdge",
+    "message": {
+      "type": "tool_detail_read",
+      "requestId": "request_1",
+      "sessionId": "s1",
+      "turnId": "t1",
+      "callKey": "k1",
+      "bindingVersion": 1,
+      "projectId": "p1",
+      "cwd": "/workspace",
+      "machineId": "m1",
+      "ref": {
+        "driver": "codex",
+        "format": 1,
+        "bindingVersion": 1,
+        "state": "pending",
+        "scopeId": "scope_1"
+      },
+      "phase": "history",
+      "remainingMs": 8000
+    },
+    "reason": "invalid_message",
+    "at": "/ref/state"
+  },
+  {
+    "name": "identity in a cancellation",
+    "direction": "CenterToEdge",
+    "message": {
+      "type": "tool_detail_cancel",
+      "requestId": "request_1",
+      "sessionId": "s1",
+      "turnId": "t1",
+      "callKey": "secr\u0000et",
+      "bindingVersion": 1
+    },
+    "reason": "invalid_message",
+    "at": "/callKey"
+  },
+  {
+    "name": "raw control in a block",
+    "direction": "EdgeToCenter",
+    "message": {
+      "type": "tool_detail_result",
+      "requestId": "request_1",
+      "sessionId": "s1",
+      "turnId": "t1",
+      "callKey": "k1",
+      "bindingVersion": 1,
+      "ok": true,
+      "detail": {
+        "source": "history",
+        "capturedAt": "2026-12-30T00:00:00.000Z",
+        "nativeCoverage": "unknown",
+        "truncated": false,
+        "blocks": [
+          {
+            "kind": "output",
+            "state": "present",
+            "text": "secret\u0000"
+          }
+        ],
+        "exitCode": 0,
+        "durationMs": 5
+      }
+    },
+    "reason": "invalid_message",
+    "at": "/detail/blocks/0/text"
   }
 ]

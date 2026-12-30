@@ -1,0 +1,26 @@
+{
+  "expect": {
+    "keyword": "required",
+    "path": "/next"
+  },
+  "value": {
+    "view": 2,
+    "epoch": "old",
+    "revision": "11",
+    "upper": "11",
+    "changes": [
+      {
+        "kind": "turn",
+        "turnId": "t1",
+        "revision": "8",
+        "body": {
+          "coverage": "complete"
+        }
+      }
+    ],
+    "next": {
+      "kind": "segment",
+      "revision": "9"
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "expect": {
+    "keyword": "additionalProperties",
+    "path": ""
+  },
+  "value": {
+    "type": "tool_detail_cancel",
+    "requestId": "request_1",
+    "sessionId": "s1",
+    "turnId": "t1",
+    "callKey": "k1",
+    "bindingVersion": 1,
+    "commandId": "c1"
+  }
+}

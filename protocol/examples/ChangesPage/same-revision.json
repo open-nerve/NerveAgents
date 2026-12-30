@@ -1,0 +1,61 @@
+{
+  "view": 2,
+  "epoch": "old",
+  "revision": "11",
+  "upper": "11",
+  "changes": [
+    {
+      "kind": "segment",
+      "recordId": "2",
+      "revision": "9",
+      "turnId": "t1",
+      "at": "2026-12-30T00:00:00.000Z",
+      "body": {
+        "lastRecordId": "2",
+        "calls": 1,
+        "queued": 0,
+        "running": 0,
+        "succeeded": 0,
+        "failed": 1,
+        "cancelled": 0,
+        "unknown": 0,
+        "approvals": 0,
+        "pending": 0,
+        "approved": 0,
+        "refused": 0,
+        "answered": 0,
+        "expired": 0,
+        "closedBy": "3"
+      }
+    },
+    {
+      "kind": "segment",
+      "recordId": "4",
+      "revision": "9",
+      "turnId": "t1",
+      "at": "2026-12-30T00:00:00.000Z",
+      "body": {
+        "lastRecordId": "4",
+        "calls": 1,
+        "queued": 0,
+        "running": 0,
+        "succeeded": 0,
+        "failed": 1,
+        "cancelled": 0,
+        "unknown": 0,
+        "approvals": 0,
+        "pending": 0,
+        "approved": 0,
+        "refused": 0,
+        "answered": 0,
+        "expired": 0,
+        "closedBy": "5"
+      }
+    }
+  ],
+  "next": {
+    "revision": "9",
+    "kind": "segment",
+    "recordId": "4"
+  }
+}

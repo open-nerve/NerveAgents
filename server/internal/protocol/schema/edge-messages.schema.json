@@ -177,6 +177,15 @@
           "items": {
             "$ref": "#/$defs/AgentStatus"
           }
+        },
+        "toolReaders": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ToolReaderCapability"
+          },
+          "minItems": 1,
+          "maxItems": 64,
+          "description": "本次完整的可读能力。省略表示没有可用能力。"
         }
       }
     },
@@ -873,6 +882,9 @@
         },
         {
           "$ref": "#/$defs/CommandsState"
+        },
+        {
+          "$ref": "#/$defs/ToolDetailResult"
         }
       ]
     },
@@ -901,6 +913,12 @@
         },
         {
           "$ref": "#/$defs/CommandsPending"
+        },
+        {
+          "$ref": "#/$defs/ToolDetailRead"
+        },
+        {
+          "$ref": "#/$defs/ToolDetailCancel"
         }
       ]
     },
@@ -916,6 +934,320 @@
         },
         "reason": {
           "$ref": "errors.schema.json#/$defs/RecordRejectionReason"
+        }
+      }
+    },
+    "ToolReaderCapability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["driver", "version", "format", "itemType", "runtime", "history"],
+      "properties": {
+        "driver": {
+          "type": "string",
+          "enum": ["codex"]
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "format": {
+          "type": "integer",
+          "enum": [1]
+        },
+        "itemType": {
+          "$ref": "records.schema.json#/$defs/ToolItemType"
+        },
+        "runtime": {
+          "$ref": "records.schema.json#/$defs/ToolCapability"
+        },
+        "history": {
+          "$ref": "records.schema.json#/$defs/ToolCapability"
+        }
+      }
+    },
+    "ToolContentBlock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "state"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["command", "arguments", "output", "change", "result", "error"]
+        },
+        "state": {
+          "type": "string",
+          "enum": ["present", "empty", "not_received", "not_supported", "missing", "omitted"]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f-\\x9f\u061C\u200E\u200F\u2028-\u202E\u2066-\u2069]+$"
+        }
+      },
+      "if": {
+        "properties": {
+          "state": {
+            "enum": ["present"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "text": {}
+        },
+        "required": ["text"]
+      },
+      "else": {
+        "properties": {
+          "text": false
+        }
+      }
+    },
+    "ToolDetail": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "capturedAt", "nativeCoverage", "truncated", "blocks"],
+      "properties": {
+        "source": {
+          "type": "string",
+          "enum": ["runtime", "history"]
+        },
+        "capturedAt": {
+          "$ref": "records.schema.json#/$defs/Timestamp"
+        },
+        "nativeCoverage": {
+          "type": "string",
+          "enum": ["unknown", "partial", "complete"]
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "blocks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ToolContentBlock"
+          },
+          "minItems": 1,
+          "maxItems": 10000
+        },
+        "exitCode": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "if": {
+        "properties": {
+          "truncated": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "blocks": {
+            "type": "array",
+            "contains": {
+              "type": "object",
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "enum": ["omitted"]
+                }
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "blocks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "state": {
+                  "not": {
+                    "type": "string",
+                    "enum": ["omitted"]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "ToolReadFailure": {
+      "type": "string",
+      "enum": [
+        "unsupported",
+        "offline",
+        "upgrade_required",
+        "busy",
+        "timeout",
+        "unavailable",
+        "not_found",
+        "deleted",
+        "ambiguous",
+        "stale",
+        "finished",
+        "cancelled"
+      ]
+    },
+    "ToolDetailRead": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "requestId",
+        "sessionId",
+        "turnId",
+        "callKey",
+        "bindingVersion",
+        "projectId",
+        "cwd",
+        "machineId",
+        "ref",
+        "phase",
+        "remainingMs"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["tool_detail_read"]
+        },
+        "requestId": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "sessionId": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "turnId": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "callKey": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "bindingVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "projectId": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "machineId": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "ref": {
+          "$ref": "records.schema.json#/$defs/ToolRef"
+        },
+        "phase": {
+          "type": "string",
+          "enum": ["runtime", "history"]
+        },
+        "remainingMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8000
+        }
+      }
+    },
+    "ToolDetailCancel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "requestId", "sessionId", "turnId", "callKey", "bindingVersion"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["tool_detail_cancel"]
+        },
+        "requestId": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "sessionId": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "turnId": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "callKey": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "bindingVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "ToolDetailResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "requestId", "sessionId", "turnId", "callKey", "bindingVersion", "ok"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["tool_detail_result"]
+        },
+        "requestId": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "sessionId": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "turnId": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "callKey": {
+          "$ref": "records.schema.json#/$defs/ToolIdentifier"
+        },
+        "bindingVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "detail": {
+          "$ref": "#/$defs/ToolDetail"
+        },
+        "reason": {
+          "$ref": "#/$defs/ToolReadFailure"
+        }
+      },
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": ["detail"],
+        "properties": {
+          "detail": {},
+          "reason": false
+        }
+      },
+      "else": {
+        "required": ["reason"],
+        "properties": {
+          "reason": {},
+          "detail": false
         }
       }
     }

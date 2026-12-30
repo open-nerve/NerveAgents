@@ -1,0 +1,16 @@
+{
+  "expect": {
+    "keyword": "required",
+    "path": ""
+  },
+  "value": {
+    "view": 2,
+    "epoch": "old",
+    "after": "8",
+    "next": {
+      "revision": "9",
+      "kind": "segment",
+      "recordId": "4"
+    }
+  }
+}

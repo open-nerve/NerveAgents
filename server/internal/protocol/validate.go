@@ -413,7 +413,13 @@ func (s definitionSet) check(name string, value any, data []byte) error {
 			name, def = member, s[member]
 		}
 	}
-	if bytes.Contains(data, []byte(`\u0000`)) {
+	detailReply := name == "ToolDetailResult" || name == "ToolDetailResponse"
+	if detailReply && len(data) > 256<<10 {
+		return invalidMessage("", "bytes")
+	}
+	// The driver escapes controls visibly. A malformed block must not lose
+	// its NUL in the legacy free-text cleanup.
+	if !detailReply && name != "ToolDetail" && name != "ToolContentBlock" && bytes.Contains(data, []byte(`\u0000`)) {
 		if found := checkNUL("", value, def); found != nil {
 			return found
 		}
@@ -561,13 +567,41 @@ func (s definitionSet) checkRecordFields(name string, value any) *Error {
 	}
 	switch name {
 	case "Records":
-		items := object["records"].([]any)
-		for i, item := range items {
-			if found := s.checkRecordFields("DurableRecord", item); found != nil {
-				found.At = "/records/" + strconv.Itoa(i) + found.At
-				return found
+		return s.checkList(object, "records", "DurableRecord")
+	case "SegmentPage":
+		return s.checkList(object, "records", "SegmentMember")
+	case "SegmentMember", "ToolRow":
+		if object["kind"] == "tool_call" {
+			return checkChild("body", "ToolOverview")
+		}
+	case "ToolOverview":
+		return checkChild("summary", "ToolSummary")
+	case "MachineStatus":
+		return s.checkList(object, "toolReaders", "ToolReaderCapability")
+	case "ToolReaderCapability":
+		return checkUnsigned(object, "format")
+	case "ToolDetailRead":
+		if found := checkUnsigned(object, "bindingVersion"); found != nil {
+			return found
+		}
+		if found := checkChild("ref", "ToolRef"); found != nil {
+			return found
+		}
+		return checkRead(object)
+	case "ToolDetailCancel":
+		return checkUnsigned(object, "bindingVersion")
+	case "ToolDetailResponse", "ToolDetailResult":
+		if found := checkUnsigned(object, "bindingVersion"); found != nil {
+			return found
+		}
+		return checkChild("detail", "ToolDetail")
+	case "ToolDetail":
+		if v, ok := object["exitCode"]; ok {
+			if _, err := v.(json.Number).Int64(); err != nil {
+				return invalidMessage("/exitCode", "type")
 			}
 		}
+		return checkUnsigned(object, "durationMs")
 	case "DurableRecord", "ToolCallRecord", "ToolUpdateRecord":
 		if object["kind"] == "tool_call" || object["kind"] == "tool_update" {
 			return checkChild("body", "ToolCallBody")
@@ -597,6 +631,32 @@ func (s definitionSet) checkRecordFields(name string, value any) *Error {
 		return checkUnsigned(object, "lastSeq")
 	case "RecordsAck":
 		return checkAck(object)
+	}
+	return nil
+}
+
+func (s definitionSet) checkList(object map[string]any, field, member string) *Error {
+	items, _ := object[field].([]any)
+	for i, item := range items {
+		if found := s.checkRecordFields(member, item); found != nil {
+			found.At = "/" + field + "/" + strconv.Itoa(i) + found.At
+			return found
+		}
+	}
+	return nil
+}
+
+func checkRead(object map[string]any) *Error {
+	if found := checkUnsigned(object, "remainingMs"); found != nil {
+		return found
+	}
+	ref := object["ref"].(map[string]any)
+	if object["bindingVersion"] != ref["bindingVersion"] {
+		return invalidMessage("/bindingVersion", "binding")
+	}
+	pendingRuntime := object["phase"] == "runtime" && ref["state"] == "pending"
+	if ref["state"] != "confirmed" && !pendingRuntime {
+		return invalidMessage("/ref/state", "phase")
 	}
 	return nil
 }

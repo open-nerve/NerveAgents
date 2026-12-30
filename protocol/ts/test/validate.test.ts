@@ -98,6 +98,10 @@ const KEYWORDS: Record<string, string> = {
   'unsafe byte length in summary': 'bytes',
   'repeated rejected sequence': 'order',
   'rejection beyond acknowledgement': 'order',
+  'request for a different reference version': 'binding',
+  'history request with unresolved scope': 'phase',
+  'identity in a cancellation': 'nul',
+  'raw control in a block': 'pattern',
 }
 
 interface PositionCase {

@@ -85,6 +85,7 @@ const UNIONS: Record<string, string[]> = {
     'Live',
     'CommandResult',
     'CommandsState',
+    'ToolDetailResult',
   ],
   CenterToEdge: [
     'HelloOK',
@@ -95,6 +96,8 @@ const UNIONS: Record<string, string[]> = {
     'Command',
     'CommandResultAck',
     'CommandsPending',
+    'ToolDetailRead',
+    'ToolDetailCancel',
   ],
   TimelineRecord: [
     'UserMessageTimelineRecord',
@@ -102,6 +105,28 @@ const UNIONS: Record<string, string[]> = {
     'ApprovalTimelineRecord',
     'TurnEndTimelineRecord',
     'NoticeTimelineRecord',
+  ],
+  HistoryRecord: [
+    'HistoryUserMessage',
+    'HistoryAgentMessage',
+    'HistoryNotice',
+    'HistoryTurnEnd',
+    'ApprovalRow',
+    'SegmentRow',
+  ],
+  SegmentMember: ['ToolRow', 'ApprovalRow'],
+  TimelineChange: ['HistoryRecord', 'TurnCoverage'],
+  CenterToWebV2: [
+    'SubscribedPushV2',
+    'TimelineChangedPush',
+    'TurnPush',
+    'LivePush',
+    'SessionPush',
+    'CommandPush',
+    'MachinePush',
+    'SessionRemovedPush',
+    'MachineRemovedPush',
+    'KeepalivePush',
   ],
   WebToCenter: ['Subscribe', 'Unsubscribe'],
   CenterToWeb: [
@@ -418,6 +443,10 @@ describe('definitions', () => {
     expect(new Set(patterns)).toEqual(
       new Set([
         timestamp,
+        (definition('ToolContentBlock')['properties'] as { text: { pattern: string } }).text
+          .pattern,
+        definition('Revision')['pattern'],
+        definition('PositiveLong')['pattern'],
         definition('ToolIdentifier')['pattern'],
         definition('ToolPath')['pattern'],
         (definition('ToolPath')['not'] as { pattern: string }).pattern,
@@ -431,5 +460,74 @@ describe('definitions', () => {
 
   it('list exactly the agreed error codes', () => {
     expect(enumOf('ErrorCode').sort()).toEqual(ERROR_CODES_IN_PLAN.sort())
+  })
+})
+
+describe('web view 2', () => {
+  it('retains integers beyond the safe number range and enforces int64 bounds', () => {
+    const page = read(join(protocolDir, 'examples/HistoryPage/bigint.json'))
+    const copy = JSON.parse(JSON.stringify(page))
+    expect(validatorFor('HistoryPage')(copy)).toBe(true)
+    expect(copy.records[0].recordId).toBe('9007199254740993')
+    expect(copy.revision).toBe('9223372036854775807')
+    const max = 9223372036854775807n
+    for (const name of ['Revision', 'PositiveLong']) {
+      const validate = validatorFor(name)
+      for (const value of [null, 1, '', '-1', '+1', '1.0', '1e2', '00', '01', ' 1', '1\n', '1\0']) {
+        expect(validate(value), name).toBe(false)
+      }
+      expect(validate('0')).toBe(name === 'Revision')
+      expect(validate(String(max))).toBe(true)
+      for (let place = 1n; place <= max; place *= 10n) {
+        expect(validate(String(max - place))).toBe(true)
+        expect(validate(String(max + place))).toBe(false)
+      }
+    }
+  })
+
+  it('keeps the old and new subscriptions and pushes separate', () => {
+    const old = validatorFor('CenterToWeb')
+    const current = validatorFor('CenterToWebV2')
+    for (const name of [
+      'RecordPush',
+      'ApprovalPush',
+      'SubscribedPush',
+      'SubscribedPushV2',
+      'TimelineChangedPush',
+    ]) {
+      const event = read(join(protocolDir, 'examples', name, 'minimal.json'))
+      const legacy = !Object.hasOwn(event, 'view')
+      expect(old(event), name).toBe(legacy)
+      expect(current(event), name).toBe(!legacy)
+    }
+  })
+
+  it('caps all pages at 200 rows after selecting visible entries', () => {
+    for (const [name, sample] of [
+      ['HistoryPage', 'revision-8'],
+      ['SegmentPage', 'member-first'],
+      ['PendingPage', 'claimed'],
+      ['ChangesPage', 'same-revision'],
+    ] as const) {
+      const page = read(join(protocolDir, 'examples', name, sample + '.json'))
+      const rows = page.records ?? page.changes
+      const validate = validatorFor(name)
+      while (rows.length < 200) rows.push(rows[0])
+      expect(validate(page), name).toBe(true)
+      rows.push(rows[0])
+      expect(validate(page), name).toBe(false)
+    }
+  })
+
+  it('rejects private identifiers and command data at the web boundary', () => {
+    for (const field of ['ref', 'threadId', 'itemId', 'nativeId', 'command', 'output']) {
+      const page = read(join(protocolDir, 'examples/SegmentPage/member-first.json'))
+      const row = page.records[0]
+      for (const value of [row, row.body, row.body.summary]) {
+        value[field] = 'x'
+        expect(validatorFor('SegmentPage')(page), field).toBe(false)
+        delete value[field]
+      }
+    }
   })
 })

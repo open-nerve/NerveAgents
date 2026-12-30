@@ -142,6 +142,8 @@ const unsignedFields = new Set([
   'fileCount',
   'format',
   'bindingVersion',
+  'remainingMs',
+  'durationMs',
 ])
 
 function checkIntegerSyntax(ref: string, raw: string) {
@@ -149,7 +151,9 @@ function checkIntegerSyntax(ref: string, raw: string) {
   // 跳过没有小数、指数和负零的帧，时间戳的小数部分不会触发二次解析。
   if (!/(?:\d[.eE][+-]?\d+|-0)\s*[,}]/.test(raw)) return
   const parsed = JSON.parse(raw, (key, value: unknown, ctx?: { source?: string }) =>
-    typeof value === 'number' && unsignedFields.has(key) && !/^\d+$/.test(ctx!.source!)
+    typeof value === 'number' &&
+    ((unsignedFields.has(key) && !/^\d+$/.test(ctx!.source!)) ||
+      (key === 'exitCode' && !/^-?\d+$/.test(ctx!.source!)))
       ? NaN
       : value,
   )
@@ -201,7 +205,10 @@ function parser<T>(union: string): (raw: string) => T {
     const ref = byKind.get(byKind.has(undefined) ? undefined : (kind as string))
     if (!ref) throw new ProtocolError('invalid_message', '/kind', 'enum')
 
-    if (raw.includes('\\u0000')) {
+    if (type === 'tool_detail_result' && Buffer.byteLength(raw) > 256 * 1024)
+      throw new ProtocolError('invalid_message', '', 'bytes')
+    // 调用详情中的控制字符由读取方转成可见文本，不能在解析时悄悄删除。
+    if (type !== 'tool_detail_result' && raw.includes('\\u0000')) {
       const fault = cleanText(value, definitions.get(refName(ref))!.def)
       if (fault) throw new ProtocolError('invalid_message', fault.at, fault.keyword)
     }
@@ -210,6 +217,10 @@ function parser<T>(union: string): (raw: string) => T {
     if (
       message.type === 'records' ||
       message.type === 'records_ack' ||
+      message.type === 'machine_status' ||
+      message.type === 'tool_detail_read' ||
+      message.type === 'tool_detail_result' ||
+      message.type === 'tool_detail_cancel' ||
       (message.type === 'command' && message.kind === 'prompt')
     ) {
       checkIntegerSyntax(ref, raw)
@@ -220,6 +231,15 @@ function parser<T>(union: string): (raw: string) => T {
         if (fault)
           throw new ProtocolError('invalid_message', `/records/${i}/body/summary/path`, fault)
       }
+    }
+    if (message.type === 'tool_detail_read') {
+      if (message.ref.bindingVersion !== message.bindingVersion)
+        throw new ProtocolError('invalid_message', '/bindingVersion', 'binding')
+      if (
+        message.ref.state !== 'confirmed' &&
+        !(message.phase === 'runtime' && message.ref.state === 'pending')
+      )
+        throw new ProtocolError('invalid_message', '/ref/state', 'phase')
     }
     if (message.type === 'records_ack') checkAck(message)
     return value as T

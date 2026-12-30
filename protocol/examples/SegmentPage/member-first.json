@@ -1,0 +1,55 @@
+{
+  "view": 2,
+  "epoch": "old",
+  "revision": "11",
+  "page": {
+    "first": "10",
+    "last": "10",
+    "hasBefore": false,
+    "hasAfter": true
+  },
+  "segment": {
+    "kind": "segment",
+    "recordId": "10",
+    "revision": "11",
+    "turnId": "t1",
+    "at": "2026-12-30T00:00:00.000Z",
+    "body": {
+      "lastRecordId": "300",
+      "calls": 287,
+      "queued": 0,
+      "running": 0,
+      "succeeded": 285,
+      "failed": 0,
+      "cancelled": 1,
+      "unknown": 1,
+      "approvals": 3,
+      "pending": 2,
+      "approved": 0,
+      "refused": 1,
+      "answered": 0,
+      "expired": 0
+    }
+  },
+  "records": [
+    {
+      "kind": "tool_call",
+      "recordId": "10",
+      "revision": "11",
+      "turnId": "t1",
+      "at": "2026-12-30T00:00:00.000Z",
+      "segmentId": "10",
+      "body": {
+        "callKey": "A",
+        "summary": {
+          "action": "read_file",
+          "status": "succeeded",
+          "runtime": "unknown",
+          "history": "unknown"
+        },
+        "availability": "pending",
+        "approvals": []
+      }
+    }
+  ]
+}

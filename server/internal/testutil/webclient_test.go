@@ -33,19 +33,41 @@ func TestWebClient_SendsWhatItIsTold_AndTellsHowTheConnectionHasEnded(t *testing
 }
 
 func TestPushed_KnowsEveryMessage(t *testing.T) {
-	files, err := filepath.Glob("../../../protocol/examples/*Push/*.json")
+	t.Run("first", func(t *testing.T) { testPushed(t, false) })
+	t.Run("view2", func(t *testing.T) { testPushed(t, true) })
+}
+
+func testPushed(t *testing.T, v2 bool) {
+	files, err := filepath.Glob("../../../protocol/examples/*Push*/*.json")
 	require.NoError(t, err)
 	var messages []string
+	suffix := ""
+	definitions := pushes
+	if v2 {
+		suffix = "?view=2"
+		definitions = pushesV2
+	}
 	kinds := map[string]bool{}
 	for _, file := range files {
+		name := filepath.Base(filepath.Dir(file))
+		switch name {
+		case "SubscribedPushV2", "TimelineChangedPush":
+			if !v2 {
+				continue
+			}
+		case "SubscribedPush", "RecordPush", "ApprovalPush":
+			if v2 {
+				continue
+			}
+		}
 		data, err := os.ReadFile(file) //nolint:gosec // an example of the repository
 		require.NoError(t, err)
 		messages = append(messages, string(data))
-		kinds[filepath.Base(filepath.Dir(file))] = true
+		kinds[name] = true
 	}
-	require.Len(t, kinds, len(pushes))
+	require.Len(t, kinds, len(definitions))
 
-	c := DialWeb(t, serve(t, func(ctx context.Context, conn *websocket.Conn) { write(ctx, t, conn, messages...) }), nil)
+	c := DialWeb(t, serve(t, func(ctx context.Context, conn *websocket.Conn) { write(ctx, t, conn, messages...) })+suffix, nil)
 	c.ExpectClosed()
 	require.Len(t, c.Left(), len(messages))
 	for i, m := range c.Left() {

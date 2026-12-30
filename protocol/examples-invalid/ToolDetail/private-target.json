@@ -1,0 +1,29 @@
+{
+  "expect": {
+    "keyword": "additionalProperties",
+    "path": ""
+  },
+  "value": {
+    "source": "history",
+    "capturedAt": "2026-12-30T00:00:00.000Z",
+    "nativeCoverage": "unknown",
+    "truncated": false,
+    "blocks": [
+      {
+        "kind": "output",
+        "state": "empty"
+      }
+    ],
+    "ref": {
+      "driver": "codex",
+      "format": 1,
+      "bindingVersion": 1,
+      "state": "confirmed",
+      "scopeId": "scope_1",
+      "threadId": "thread_1",
+      "nativeTurnId": "turn_1",
+      "itemId": "item_1",
+      "itemType": "commandExecution"
+    }
+  }
+}

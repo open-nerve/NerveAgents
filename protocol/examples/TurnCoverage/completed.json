@@ -1,0 +1,9 @@
+{
+  "kind": "turn",
+  "turnId": "t2",
+  "revision": "18",
+  "body": {
+    "coverage": "complete",
+    "finalRecordId": "305"
+  }
+}

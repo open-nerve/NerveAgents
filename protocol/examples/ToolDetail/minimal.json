@@ -1,0 +1,12 @@
+{
+  "source": "history",
+  "capturedAt": "2026-12-30T00:00:00.000Z",
+  "nativeCoverage": "unknown",
+  "truncated": false,
+  "blocks": [
+    {
+      "kind": "output",
+      "state": "empty"
+    }
+  ]
+}

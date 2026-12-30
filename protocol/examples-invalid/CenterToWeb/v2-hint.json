@@ -1,0 +1,13 @@
+{
+  "expect": {
+    "keyword": "oneOf",
+    "path": ""
+  },
+  "value": {
+    "type": "timeline_changed",
+    "sessionId": "s1",
+    "view": 2,
+    "epoch": "old",
+    "revision": "8"
+  }
+}

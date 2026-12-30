@@ -16,15 +16,18 @@ const maxFrameBytes = 4 << 20
 // The Go type of each "type" of message.
 var (
 	edgeMessages = map[string]func() EdgeToCenter{
-		"hello":          func() EdgeToCenter { return new(Hello) },
-		"machine_status": func() EdgeToCenter { return new(MachineStatus) },
-		"records":        func() EdgeToCenter { return new(Records) },
-		"session_info":   func() EdgeToCenter { return new(SessionInfo) },
-		"live":           func() EdgeToCenter { return new(Live) },
-		"command_result": func() EdgeToCenter { return new(CommandResult) },
-		"commands_state": func() EdgeToCenter { return new(CommandsState) },
+		"hello":              func() EdgeToCenter { return new(Hello) },
+		"tool_detail_result": func() EdgeToCenter { return new(ToolDetailResult) },
+		"machine_status":     func() EdgeToCenter { return new(MachineStatus) },
+		"records":            func() EdgeToCenter { return new(Records) },
+		"session_info":       func() EdgeToCenter { return new(SessionInfo) },
+		"live":               func() EdgeToCenter { return new(Live) },
+		"command_result":     func() EdgeToCenter { return new(CommandResult) },
+		"commands_state":     func() EdgeToCenter { return new(CommandsState) },
 	}
 	centerMessages = map[string]func() CenterToEdge{
+		"tool_detail_read":   func() CenterToEdge { return new(ToolDetailRead) },
+		"tool_detail_cancel": func() CenterToEdge { return new(ToolDetailCancel) },
 		"hello_ok":           func() CenterToEdge { return new(HelloOK) },
 		"hello_rejected":     func() CenterToEdge { return new(HelloRejected) },
 		"records_ack":        func() CenterToEdge { return new(RecordsAck) },

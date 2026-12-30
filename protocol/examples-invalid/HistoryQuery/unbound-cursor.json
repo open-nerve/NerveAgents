@@ -1,0 +1,10 @@
+{
+  "expect": {
+    "keyword": "required",
+    "path": ""
+  },
+  "value": {
+    "view": 2,
+    "before": "10"
+  }
+}

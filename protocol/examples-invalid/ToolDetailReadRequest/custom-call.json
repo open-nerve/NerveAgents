@@ -1,0 +1,11 @@
+{
+  "expect": {
+    "keyword": "additionalProperties",
+    "path": ""
+  },
+  "value": {
+    "view": 2,
+    "epoch": "old",
+    "callKey": "A"
+  }
+}

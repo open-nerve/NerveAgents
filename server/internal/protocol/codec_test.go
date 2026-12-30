@@ -595,6 +595,36 @@ func TestUnionPayloads_DecodeIntoTheirGeneratedTypes(t *testing.T) {
 // goTypes names the Go type of every object definition. Those without a type of
 // their own, the forms of a command and of a record, go through their carrier.
 var goTypes = map[string]any{
+	"PageWindow":                 protocol.PageWindow{},
+	"HistoryQuery":               protocol.HistoryQuery{},
+	"WindowQuery":                protocol.WindowQuery{},
+	"ToolLocation":               protocol.ToolLocation{},
+	"ApprovalLocation":           protocol.ApprovalLocation{},
+	"ToolOverview":               protocol.ToolOverview{},
+	"HistoryUserMessage":         protocol.HistoryUserMessage{},
+	"HistoryAgentMessage":        protocol.HistoryAgentMessage{},
+	"HistoryNotice":              protocol.HistoryNotice{},
+	"HistoryTurnEnd":             protocol.HistoryTurnEnd{},
+	"ToolRow":                    protocol.ToolRow{},
+	"ApprovalRow":                protocol.ApprovalRow{},
+	"SegmentSummary":             protocol.SegmentSummary{},
+	"SegmentRow":                 protocol.SegmentRow{},
+	"TurnOutcome":                protocol.TurnOutcome{},
+	"TurnCoverage":               protocol.TurnCoverage{},
+	"ChangeCursor":               protocol.ChangeCursor{},
+	"ChangesQuery":               protocol.ChangesQuery{},
+	"HistoryPage":                protocol.HistoryPage{},
+	"SegmentPage":                protocol.SegmentPage{},
+	"PendingPage":                protocol.PendingPage{},
+	"ChangesPage":                protocol.ChangesPage{},
+	"PromptRequestV2":            protocol.PromptRequestV2{},
+	"CancelRequestV2":            protocol.CancelRequestV2{},
+	"AnswerApprovalRequestV2":    protocol.AnswerApprovalRequestV2{},
+	"AnswerApprovalResponseV2":   protocol.AnswerApprovalResponseV2{},
+	"SetOptionRequestV2":         protocol.SetOptionRequestV2{},
+	"ToolDetailReadRequest":      protocol.ToolDetailReadRequest{},
+	"SubscribedPushV2":           protocol.SubscribedPushV2{},
+	"TimelineChangedPush":        protocol.TimelineChangedPush{},
 	"ActivityEvent":              protocol.ActivityEvent{},
 	"AgentMessageBody":           protocol.AgentMessageBody{},
 	"AgentMessageRecord":         protocol.DurableRecord{},
@@ -692,6 +722,13 @@ var goTypes = map[string]any{
 	"SetOptionResult":            protocol.SetOptionResult{},
 	"Subscribe":                  protocol.Subscribe{},
 	"SubscribedPush":             protocol.SubscribedPush{},
+	"ToolContentBlock":           protocol.ToolContentBlock{},
+	"ToolDetail":                 protocol.ToolDetail{},
+	"ToolDetailCancel":           protocol.ToolDetailCancel{},
+	"ToolDetailRead":             protocol.ToolDetailRead{},
+	"ToolDetailResponse":         protocol.ToolDetailResponse{},
+	"ToolDetailResult":           protocol.ToolDetailResult{},
+	"ToolReaderCapability":       protocol.ToolReaderCapability{},
 	"ToolCallBody":               protocol.ToolCallBody{},
 	"ToolCallRecord":             protocol.DurableRecord{},
 	"ToolRef":                    protocol.ToolRef{},
@@ -930,4 +967,60 @@ func TestDecode_PromptLastSeqSyntax(t *testing.T) {
 			assert.Equal(t, "/lastSeq", protocolError(t, protocol.Validate("PromptParams", params)).At)
 		})
 	}
+}
+
+func TestView2_UnionFieldsSurvive(t *testing.T) {
+	bodies := map[string]any{
+		"user_message":  protocol.UserMessageBody{},
+		"agent_message": protocol.AgentMessageBody{},
+		"notice":        protocol.NoticeBody{},
+		"turn_end":      protocol.TurnEndBody{},
+		"approval":      protocol.ApprovalBody{},
+		"segment":       protocol.SegmentSummary{},
+		"turn":          protocol.TurnOutcome{},
+		"tool_call":     protocol.ToolOverview{},
+	}
+	for union, carrier := range map[string]any{
+		"HistoryRecord":  protocol.HistoryRecord{},
+		"SegmentMember":  protocol.SegmentMember{},
+		"TimelineChange": protocol.TimelineChange{},
+	} {
+		for _, member := range leaves(t, union) {
+			for _, s := range samplesOf(t, member) {
+				require.NoError(t, protocol.Validate(union, s.data), s.name)
+				assertKeeps(t, carrier, s.data, s.name)
+				var item protocol.TimelineChange
+				require.NoError(t, json.Unmarshal(s.data, &item), s.name)
+				require.Contains(t, bodies, item.Kind, s.name)
+				assertKeeps(t, bodies[item.Kind], item.Body, s.name)
+			}
+		}
+	}
+}
+
+func TestView2_UsesExactDecimalStrings(t *testing.T) {
+	data := readFile(t, "examples/HistoryPage/bigint.json")
+	page, err := protocol.Decode[protocol.HistoryPage]("HistoryPage", data)
+	require.NoError(t, err)
+	require.Len(t, page.Records, 1)
+	assert.Equal(t, protocol.PositiveLong("9007199254740993"), page.Records[0].RecordID)
+	assert.Equal(t, protocol.Revision("9223372036854775807"), page.Revision)
+	for _, name := range []string{"Revision", "PositiveLong"} {
+		for _, bad := range []string{`1`, `"01"`, `"-1"`, `"+1"`, `"1e1"`, `"1.0"`, `"1\u0000"`, `"1\n"`, `"9223372036854775808"`} {
+			assert.Error(t, protocol.Validate(name, []byte(bad)), name)
+		}
+	}
+	assert.NoError(t, protocol.Validate("Revision", []byte(`"0"`)))
+	assert.Error(t, protocol.Validate("PositiveLong", []byte(`"0"`)))
+}
+
+func TestView2_SegmentSummaryByteLimit(t *testing.T) {
+	data := string(readFile(t, "examples/SegmentPage/old-epoch.json"))
+	withPath := func(path string) []byte {
+		return []byte(strings.Replace(data, `"summary": {`, `"summary": {"path":"`+path+`",`, 1))
+	}
+	path := strings.Repeat("中", 170) + "ab"
+	require.NoError(t, protocol.Validate("SegmentPage", withPath(path)))
+	err := protocol.Validate("SegmentPage", withPath(path+"x"))
+	assert.Equal(t, "/records/0/body/summary/path", protocolError(t, err).At)
 }

@@ -35,6 +35,27 @@ type TimelineRecord struct {
 	Body      json.RawMessage `json:"body"`
 }
 
+// TimelineChange is a visible row or a turn's coverage in view 2. A turn
+// has no record position or timestamp. Kind determines the type of Body.
+type TimelineChange struct {
+	Kind            string          `json:"kind"`
+	TurnID          string          `json:"turnId"`
+	Revision        Revision        `json:"revision"`
+	RecordID        PositiveLong    `json:"recordId,omitempty"`
+	At              Timestamp       `json:"at,omitempty"`
+	MessageID       *string         `json:"messageId,omitempty"`       // agent_message
+	SegmentID       *PositiveLong   `json:"segmentId,omitempty"`       // tool_call or approval
+	Call            *ToolLocation   `json:"call,omitempty"`            // linked approval
+	AnswerCommandID *ToolIdentifier `json:"answerCommandId,omitempty"` // claimed approval
+	Body            json.RawMessage `json:"body"`
+}
+
+// HistoryRecord represents a main timeline row.
+type HistoryRecord TimelineChange
+
+// SegmentMember represents a tool call or approval within a segment.
+type SegmentMember TimelineChange
+
 // Command is an instruction of the center to the edge program.
 type Command struct {
 	Type      string          `json:"type"`
@@ -49,22 +70,36 @@ type LiveEvent = json.RawMessage
 // EdgeToCenter is a message from the edge program to the center.
 type EdgeToCenter interface{ edgeToCenter() }
 
-func (*Hello) edgeToCenter()         {}
-func (*MachineStatus) edgeToCenter() {}
-func (*Records) edgeToCenter()       {}
-func (*SessionInfo) edgeToCenter()   {}
-func (*Live) edgeToCenter()          {}
-func (*CommandResult) edgeToCenter() {}
-func (*CommandsState) edgeToCenter() {}
+func (*Hello) edgeToCenter()            {}
+func (*ToolDetailResult) edgeToCenter() {}
+func (*MachineStatus) edgeToCenter()    {}
+func (*Records) edgeToCenter()          {}
+func (*SessionInfo) edgeToCenter()      {}
+func (*Live) edgeToCenter()             {}
+func (*CommandResult) edgeToCenter()    {}
+func (*CommandsState) edgeToCenter()    {}
 
 // CenterToEdge is a message from the center to the edge program.
 type CenterToEdge interface{ centerToEdge() }
 
 func (*HelloOK) centerToEdge()          {}
 func (*HelloRejected) centerToEdge()    {}
+func (*ToolDetailRead) centerToEdge()   {}
+func (*ToolDetailCancel) centerToEdge() {}
 func (*RecordsAck) centerToEdge()       {}
 func (*SessionGone) centerToEdge()      {}
 func (*Watch) centerToEdge()            {}
 func (*Command) centerToEdge()          {}
 func (*CommandResultAck) centerToEdge() {}
 func (*CommandsPending) centerToEdge()  {}
+
+// Matches checks the wire identity. A read may advance to history while the
+// request is in flight, but cannot go back to a running snapshot. The caller
+// must also recheck the connection, access, phase and binding before delivery.
+func (read *ToolDetailRead) Matches(result *ToolDetailResult) bool {
+	if result == nil || (read.Phase == "history" && result.Detail != nil && result.Detail.Source != "history") {
+		return false
+	}
+	return result.RequestID == read.RequestID && result.SessionID == read.SessionID &&
+		result.TurnID == read.TurnID && result.CallKey == read.CallKey && result.BindingVersion == read.BindingVersion
+}

@@ -1,0 +1,24 @@
+{
+  "type": "tool_detail_read",
+  "requestId": "request_1",
+  "sessionId": "s1",
+  "turnId": "t1",
+  "callKey": "k1",
+  "bindingVersion": 1,
+  "projectId": "p1",
+  "cwd": "/workspace",
+  "machineId": "m1",
+  "ref": {
+    "driver": "codex",
+    "format": 1,
+    "bindingVersion": 1,
+    "state": "confirmed",
+    "scopeId": "scope_1",
+    "threadId": "thread_1",
+    "nativeTurnId": "turn_1",
+    "itemId": "item_1",
+    "itemType": "commandExecution"
+  },
+  "phase": "history",
+  "remainingMs": 8000
+}

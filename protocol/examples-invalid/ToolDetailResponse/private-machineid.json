@@ -1,0 +1,33 @@
+{
+  "expect": {
+    "keyword": "additionalProperties",
+    "path": ""
+  },
+  "value": {
+    "view": 2,
+    "epoch": "old",
+    "sessionId": "s1",
+    "callKey": "k1",
+    "ok": true,
+    "detail": {
+      "source": "history",
+      "capturedAt": "2026-12-30T00:00:00.000Z",
+      "nativeCoverage": "unknown",
+      "truncated": false,
+      "blocks": [
+        {
+          "kind": "command",
+          "state": "present",
+          "text": "true"
+        },
+        {
+          "kind": "output",
+          "state": "empty"
+        }
+      ],
+      "exitCode": 0,
+      "durationMs": 5
+    },
+    "machineId": "x"
+  }
+}

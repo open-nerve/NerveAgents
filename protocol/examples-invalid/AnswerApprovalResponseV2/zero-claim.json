@@ -1,0 +1,12 @@
+{
+  "expect": {
+    "keyword": "pattern",
+    "path": "/claimedRevision"
+  },
+  "value": {
+    "view": 2,
+    "epoch": "old",
+    "commandId": "cmd_2",
+    "claimedRevision": "0"
+  }
+}

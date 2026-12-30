@@ -1,0 +1,59 @@
+{
+  "view": 2,
+  "epoch": "old",
+  "revision": "8",
+  "page": {
+    "first": "200",
+    "last": "200",
+    "hasBefore": true,
+    "hasAfter": false
+  },
+  "records": [
+    {
+      "kind": "notice",
+      "recordId": "200",
+      "revision": "8",
+      "turnId": "t1",
+      "at": "2026-12-30T00:00:00.000Z",
+      "body": {
+        "code": "agent_not_signed_in",
+        "message": "需登录"
+      }
+    }
+  ],
+  "segments": [
+    {
+      "kind": "segment",
+      "recordId": "10",
+      "revision": "8",
+      "turnId": "t1",
+      "at": "2026-12-30T00:00:00.000Z",
+      "body": {
+        "lastRecordId": "300",
+        "calls": 287,
+        "queued": 0,
+        "running": 1,
+        "succeeded": 284,
+        "failed": 0,
+        "cancelled": 1,
+        "unknown": 1,
+        "approvals": 3,
+        "pending": 2,
+        "approved": 0,
+        "refused": 1,
+        "answered": 0,
+        "expired": 0
+      }
+    }
+  ],
+  "turns": [
+    {
+      "kind": "turn",
+      "turnId": "t1",
+      "revision": "8",
+      "body": {
+        "coverage": "complete"
+      }
+    }
+  ]
+}

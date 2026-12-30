@@ -1,0 +1,18 @@
+{
+  "expect": {
+    "keyword": "contains",
+    "path": "/blocks"
+  },
+  "value": {
+    "source": "history",
+    "capturedAt": "2026-12-30T00:00:00.000Z",
+    "nativeCoverage": "unknown",
+    "truncated": true,
+    "blocks": [
+      {
+        "kind": "output",
+        "state": "empty"
+      }
+    ]
+  }
+}

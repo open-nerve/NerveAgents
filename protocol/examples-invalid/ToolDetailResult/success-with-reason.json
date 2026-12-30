@@ -1,0 +1,28 @@
+{
+  "expect": {
+    "keyword": "false schema",
+    "path": "/reason"
+  },
+  "value": {
+    "type": "tool_detail_result",
+    "requestId": "request_1",
+    "sessionId": "s1",
+    "turnId": "t1",
+    "callKey": "k1",
+    "bindingVersion": 1,
+    "ok": true,
+    "detail": {
+      "source": "history",
+      "capturedAt": "2026-12-30T00:00:00.000Z",
+      "nativeCoverage": "unknown",
+      "truncated": false,
+      "blocks": [
+        {
+          "kind": "output",
+          "state": "empty"
+        }
+      ]
+    },
+    "reason": "busy"
+  }
+}

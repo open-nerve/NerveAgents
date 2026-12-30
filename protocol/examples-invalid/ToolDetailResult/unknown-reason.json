@@ -1,0 +1,16 @@
+{
+  "expect": {
+    "keyword": "enum",
+    "path": "/reason"
+  },
+  "value": {
+    "type": "tool_detail_result",
+    "requestId": "request_1",
+    "sessionId": "s1",
+    "turnId": "t1",
+    "callKey": "k1",
+    "bindingVersion": 1,
+    "ok": false,
+    "reason": "other"
+  }
+}
