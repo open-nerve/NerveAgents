@@ -207,3 +207,15 @@ it('explains offline state, rejects blank or too long names and allows a failed 
   expect(screen.queryByRole('heading', { name: 'Studio' })).toBeNull()
   expect(screen.getByRole('link', { name: '全部机器' })).toBeVisible()
 })
+
+it('keeps the machine link but drops stale online status if refresh fails', async () => {
+  ready()
+  server.use(http.get('*/api/machines', () => HttpResponse.json({ items: [box] })))
+  await openPage()
+  await screen.findByText('在线')
+  server.use(http.get('*/api/machines', () => HttpResponse.error()))
+  fireEvent(window, new Event('visibilitychange'))
+  await screen.findByText('暂时连不上中心')
+  expect(screen.queryByText('在线')).toBeNull()
+  expect(screen.getByRole('link', { name: /Studio/ })).toHaveAttribute('href', '/machines/m1')
+})

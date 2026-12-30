@@ -46,7 +46,12 @@ const first: TimelineRecord = {
   kind: 'user_message',
   body: { text: 'Message' },
 }
-async function mount(current = session, records: TimelineRecord[] = [], more = false) {
+async function mount(
+  current = session,
+  records: TimelineRecord[] = [],
+  more = false,
+  loadOptions: () => Response | Promise<Response> = () => HttpResponse.json(options),
+) {
   const sockets = signedIn()
   remember('scope', '1')
   server.use(
@@ -54,7 +59,7 @@ async function mount(current = session, records: TimelineRecord[] = [], more = f
       HttpResponse.json({ id: 'p', machineId: 'm', path: '/shop', name: 'Web' }),
     ),
     http.get('*/api/machines/m', () => HttpResponse.json(machine)),
-    http.get('*/api/projects/p/options', () => HttpResponse.json(options)),
+    http.get('*/api/projects/p/options', loadOptions),
     http.get('*/api/sessions/s', () => HttpResponse.json(current)),
     http.get('*/api/sessions/s/records', ({ request }) => {
       const url = new URL(request.url)
@@ -67,8 +72,10 @@ async function mount(current = session, records: TimelineRecord[] = [], more = f
     }),
   )
   await openPage('/sessions/s')
-  await waitFor(() =>
-    expect(sockets.at(-1)?.sent.some((row) => JSON.parse(row).type === 'subscribe')).toBe(true),
+  await waitFor(
+    () =>
+      expect(sockets.at(-1)?.sent.some((row) => JSON.parse(row).type === 'subscribe')).toBe(true),
+    { timeout: 4000 },
   )
   const socket = sockets.at(-1)!
   act(() => socket.push({ type: 'subscribed', session: current }))
@@ -357,4 +364,141 @@ it('returns to the right approval for review without repeating the last choice',
   fireEvent.click(screen.getByRole('button', { name: /重新核对.*Change config/ }))
   expect(document.activeElement?.getAttribute('data-record-id')).toBe('12')
   expect(calls).toBe(2)
+})
+
+it('does not bring a removed project back when a later refresh fails', async () => {
+  await mount({ ...session, options }, [first])
+  await screen.findByText('Message')
+  let missing = true
+  server.use(
+    http.get('*/api/projects/p', () =>
+      missing
+        ? HttpResponse.json({ error: { code: 'project_not_found' } }, { status: 404 })
+        : HttpResponse.error(),
+    ),
+  )
+  fireEvent(window, new Event('focus'))
+  await screen.findByText('中心找不到这个项目。')
+  expect(screen.queryByRole('textbox')).toBeNull()
+  missing = false
+  fireEvent.click(btn('重试'))
+  await screen.findByText('暂时连不上中心')
+  expect(screen.queryByText('Message')).toBeNull()
+  expect(screen.queryByRole('textbox')).toBeNull()
+})
+
+it('blocks an undelivered prompt retry while choices are unavailable', async () => {
+  server.use(
+    http.post('*/api/sessions/s/prompt', () => HttpResponse.json({ turnId: 't', commandId: 'c' })),
+  )
+  const socket = await mount({ ...session, options })
+  await screen.findByText('还没有消息')
+  fireEvent.change(input(), { target: { value: 'Hello' } })
+  fireEvent.click(btn('发送'))
+  await waitFor(() => expect(input()).toHaveValue(''))
+  act(() =>
+    socket.push({
+      type: 'command',
+      command: { id: 'c', sessionId: 's', kind: 'prompt', status: 'undelivered' },
+    }),
+  )
+  await screen.findByText('指令未送达机器。')
+  await waitFor(() => expect(btn('重新发送')).toBeEnabled())
+  act(() =>
+    socket.push({
+      type: 'session',
+      session: { ...session, options, chosenOptions: { model: 'unavailable' } },
+    }),
+  )
+  await screen.findByText('部分选择已不可用，请核对并重新选择。')
+  expect(btn('重新发送')).toBeDisabled()
+  act(() => socket.push({ type: 'session', session: { ...session, options } }))
+  expect(btn('重新发送')).toBeEnabled()
+})
+
+it('requests fresh choices when a first-turn read spans a machine reconnect', async () => {
+  let release!: () => void
+  const slow = new Promise<void>((r) => {
+    release = r
+  })
+  let requests = 0
+  const socket = await mount(session, [], false, async () => {
+    const value = ++requests === 1 ? 'old' : 'new'
+    if (value === 'old') await slow
+    return HttpResponse.json({
+      ...options,
+      mode: { current: value, choices: [{ value, label: value }] },
+    })
+  })
+  await waitFor(() => expect(requests).toBe(1))
+  act(() => socket.push({ type: 'machine', machine: { ...machine, status: 'offline' } }))
+  await screen.findByText('机器离线，状态未知')
+  act(() => socket.push({ type: 'machine', machine }))
+  try {
+    await waitFor(() => expect(requests).toBe(2))
+  } finally {
+    release()
+  }
+  expect(await screen.findByRole('combobox', { name: '档位' })).toHaveValue('new')
+  await waitFor(() => expect(input()).toBeEnabled())
+})
+
+it('keeps the draft but pauses sending until a failed project refresh recovers', async () => {
+  await mount({ ...session, options }, [first])
+  await screen.findByText('Message')
+  fireEvent.change(input(), { target: { value: 'Draft' } })
+  server.use(http.get('*/api/projects/p', () => HttpResponse.error()))
+  fireEvent(window, new Event('focus'))
+  await screen.findByText('暂时连不上中心')
+  expect(screen.getByText('Message')).toBeVisible()
+  expect(input()).toHaveValue('Draft')
+  expect(btn('发送')).toBeDisabled()
+  server.use(
+    http.get('*/api/projects/p', () =>
+      HttpResponse.json({ id: 'p', machineId: 'm', path: '/shop', name: 'Web' }),
+    ),
+  )
+  fireEvent.click(btn('重试'))
+  await waitFor(() => expect(btn('发送')).toBeEnabled())
+  expect(input()).toHaveValue('Draft')
+})
+
+it('does not trust an old machine snapshot when moving to another session', async () => {
+  const socket = await mount({ ...session, options }, [first])
+  await waitFor(() => expect(input()).toBeEnabled())
+  fireEvent.change(input(), { target: { value: 'First draft' } })
+  let release!: () => void
+  const slow = new Promise<void>((r) => {
+    release = r
+  })
+  let reading = false
+  const next = { ...session, id: 's2', title: 'Other', options }
+  const offline = { ...machine, status: 'offline' as const }
+  server.use(
+    http.get('*/api/machines/m', async () => {
+      reading = true
+      await slow
+      return HttpResponse.json(offline)
+    }),
+    http.get('*/api/sessions/s2', () => HttpResponse.json(next)),
+    http.get('*/api/sessions/s2/records', () => HttpResponse.json({ records: [], hasMore: false })),
+  )
+  try {
+    history.pushState(null, '', '/sessions/s2')
+    fireEvent(window, new PopStateEvent('popstate'))
+    await waitFor(() =>
+      expect(socket.sent.some((row) => JSON.parse(row).sessionId === 's2')).toBe(true),
+    )
+    act(() => socket.push({ type: 'machine', machine: offline }))
+    act(() => socket.push({ type: 'subscribed', session: next }))
+    await waitFor(() => expect(reading).toBe(true))
+    expect(screen.queryByText('在线')).toBeNull()
+    const draft = screen.queryByRole('textbox', { name: '消息' })
+    if (draft) expect(draft).toBeDisabled()
+  } finally {
+    release()
+  }
+  await screen.findByText('机器离线，状态未知')
+  expect(input()).toHaveValue('')
+  expect(input()).toBeDisabled()
 })

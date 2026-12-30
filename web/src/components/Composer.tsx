@@ -4,7 +4,7 @@ import { ArrowUp, Square, X } from 'lucide-react'
 import type { Session, SessionOptions } from '@nerveagents/protocol'
 import { ApiError } from '../api/client.js'
 import type { useActions } from '../session/useActions.js'
-import { OptionsBar, available } from './OptionsBar.js'
+import { OptionsBar } from './OptionsBar.js'
 import { TimelineText, visibleText } from './TimelineText.js'
 import { Feedback } from './Feedback.js'
 
@@ -12,10 +12,12 @@ type Controls = ReturnType<typeof useActions>
 export function OperationFeedback({
   actions,
   enabled,
+  invalid,
   running,
 }: {
   actions: Controls
   enabled: boolean
+  invalid: boolean
   running: boolean
 }) {
   const { t } = useTranslation()
@@ -73,7 +75,7 @@ export function OperationFeedback({
                 !enabled ||
                 actions.sending ||
                 actions.changing !== undefined ||
-                (failure.action === 'prompt' ? running : !running)
+                (failure.action === 'prompt' ? running || invalid : !running)
               }
               onClick={failure.retry}
             >
@@ -92,12 +94,14 @@ export function Composer({
   options,
   online,
   canSend,
+  invalid,
 }: {
   session: Session
   actions: Controls
   options: SessionOptions | undefined
   online: boolean
   canSend: boolean
+  invalid: boolean
 }) {
   const { t } = useTranslation()
   const { draft, changing, sending, cancelling } = actions
@@ -109,7 +113,6 @@ export function Composer({
       ).length > 1048576,
     [draft, session.chosenOptions],
   )
-  const invalid = options && !available(options, session.chosenOptions)
   const blocked = !canSend || sending || !draft.trim() || large || running || invalid
   return (
     <div className="composer">

@@ -2,9 +2,18 @@ import { useTranslation } from 'react-i18next'
 import { CircleCheck, LoaderCircle, ShieldQuestion, WifiOff } from 'lucide-react'
 import type { SessionView } from '../session/useSession.js'
 
-export function ActivityLine({ view, offline }: { view: SessionView; offline: boolean }) {
+export function ActivityLine({
+  view,
+  offline,
+  connected,
+}: {
+  view: SessionView
+  offline: boolean
+  connected: boolean
+}) {
   const { t } = useTranslation()
-  const { session, activities, subscribed } = view
+  const { session, activities } = view
+  const subscribed = connected && view.subscribed
   const turn = session?.currentTurn
   if (!offline && subscribed && (view.loading || view.refreshing || view.error))
     return view.error ? null : (

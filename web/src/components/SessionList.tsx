@@ -3,7 +3,6 @@ import { Link } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { ChevronLeft, ChevronRight, MessageSquareText, MessagesSquare } from 'lucide-react'
 import type { Machine, Project, Session } from '@nerveagents/protocol'
-import { useConnectionStatus } from '../app/live.js'
 import { codexStatus } from '../api/machines.js'
 import { useSessions } from '../api/sessions.js'
 import { Feedback, Loading } from './Feedback.js'
@@ -11,7 +10,7 @@ import { NewSession, NewSessionBlock } from './NewSessionDialog.js'
 import { ResourceActions } from './ResourceActions.js'
 import './SessionList.css'
 
-type Props = { project: Project; machine: Machine }
+type Props = { project: Project; machine: Machine; connected: boolean }
 type Page = { page: number; dialog?: { id: string; order: string[] } }
 const pageSize = 40
 
@@ -26,10 +25,9 @@ function TurnState({ row, online }: { row: Session; online: boolean }) {
   return <span className={'session-state ' + status}>{t(`lists.${status}`)}</span>
 }
 
-function List({ project, machine }: Props) {
+function List({ project, machine, connected }: Props) {
   const { t, i18n } = useTranslation()
   const { query, edit } = useSessions(project.id)
-  const connected = useConnectionStatus() === 'online'
   const online = connected && machine.status === 'online' && !query.isError && !query.isFetching
   const heading = useRef<HTMLHeadingElement>(null)
   const rows = query.data
@@ -67,7 +65,12 @@ function List({ project, machine }: Props) {
         <h2 tabIndex={-1} ref={heading}>
           {t('lists.title')}
         </h2>
-        <NewSession project={project} machine={machine} onCreated={() => setView({ page: 0 })} />
+        <NewSession
+          project={project}
+          machine={machine}
+          connected={connected && !query.isError}
+          onCreated={() => setView({ page: 0 })}
+        />
       </header>
       <NewSessionBlock machine={machine} />
       {query.error && <Feedback error={query.error} onRetry={() => void query.refetch()} />}
@@ -109,6 +112,7 @@ function List({ project, machine }: Props) {
                 </div>
                 <TurnState online={online} row={row} />
                 <ResourceActions
+                  paused={!connected || query.isError}
                   compact
                   onDialogChange={(open) => pin(row.id, open)}
                   name={title}

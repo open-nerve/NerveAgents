@@ -25,11 +25,25 @@ export function useProjects(machineId: string) {
 }
 
 export function useProject(id: string) {
-  return useQuery({
+  const query = useQuery({
     queryKey: ['projects', id],
     gcTime: 0,
-    queryFn: ({ signal }) => api.request<Project>('GET', path(id), undefined, { signal }),
+    queryFn: async ({ signal }) => {
+      try {
+        return await api.request<Project>('GET', path(id), undefined, { signal })
+      } catch (error) {
+        // 404 要替换缓存中的项目，后续断网时不能再用旧项目打开会话。
+        if (error instanceof ApiError && error.code === 'project_not_found') return null
+        throw error
+      }
+    },
   })
+  const { data, error, refetch } = query
+  return {
+    data,
+    error: error ?? (data === null ? new ApiError('project_not_found', 404) : null),
+    refetch,
+  }
 }
 
 export function refreshProjects(client: QueryClient) {

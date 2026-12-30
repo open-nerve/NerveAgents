@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { ArrowUpRight, Monitor, Network, Plus } from 'lucide-react'
-import { useMachines } from '../api/machines.js'
+import { useMachineConnection, useMachines } from '../api/machines.js'
 import { MachineAdvice, MachineFacts, Status } from '../components/MachineStatus.js'
 import { AddMachineDialog, EnrollCodes } from '../components/AddMachineDialog.js'
 import { Feedback, Loading } from '../components/Feedback.js'
@@ -10,7 +10,8 @@ import './machines.css'
 
 export function Machines() {
   const { t } = useTranslation()
-  const { data: machines, error, refetch } = useMachines()
+  const { data: machines, error, refetch, isFetchedAfterMount } = useMachines()
+  const connected = useMachineConnection() === 'online'
   const [adding, setAdding] = useState(false)
   const empty = machines?.length === 0
   const add = (
@@ -53,7 +54,7 @@ export function Machines() {
                       <bdi>{machine.name}</bdi>
                     </Link>
                   </h2>
-                  <Status machine={machine} />
+                  <Status machine={machine} stale={!connected || !!error || !isFetchedAfterMount} />
                   <ArrowUpRight className="muted" size={18} />
                 </div>
                 <MachineFacts machine={machine} />

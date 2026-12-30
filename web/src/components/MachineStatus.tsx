@@ -4,8 +4,9 @@ import type { Machine } from '@nerveagents/protocol'
 import { codexStatus, needsEdgeUpgrade } from '../api/machines.js'
 import { useAccount } from '../app/live.js'
 
-export function Status({ machine }: { machine: Machine }) {
+export function Status({ machine, stale }: { machine: Machine; stale: boolean }) {
   const { t } = useTranslation()
+  if (stale) return <span className="status-badge">{t('machines.unknown')}</span>
   return (
     <span className={'status-badge ' + machine.status}>
       <span className={'dot ' + machine.status} />

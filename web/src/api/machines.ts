@@ -1,12 +1,13 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import {
+  useIsFetching,
   useQuery,
   useQueryClient,
   type QueryClient,
   type UseQueryResult,
 } from '@tanstack/react-query'
 import type { AgentStatus, Machine, MachineList } from '@nerveagents/protocol'
-import { useLiveSocket } from '../app/live.js'
+import { useConnectionStatus, useLiveSocket } from '../app/live.js'
 import { api, ApiError } from './client.js'
 
 const all = ['machines'] as const
@@ -53,6 +54,17 @@ function updateDetail(client: QueryClient, id: string, machine: Machine | null) 
 export function forgetMachine(client: QueryClient, id: string) {
   updateDetail(client, id, null)
   updateList(client, id, null)
+}
+
+// 网页握手成功时，机器可能在断线期间离线。等重连触发的刷新完成，
+// 或由推送替换快照后再开放操作。普通的聚焦刷新不打断正在填写的表单。
+export function useMachineConnection(id?: string) {
+  const connection = useConnectionStatus()
+  const fetching = useIsFetching({ queryKey: id === undefined ? all : [...all, id], exact: true })
+  const [recovering, setRecovering] = useState(false)
+  const waiting = connection !== 'online' || (recovering && fetching > 0)
+  if (waiting !== recovering) setRecovering(waiting)
+  return waiting && connection === 'online' ? 'connecting' : connection
 }
 
 function useMachineChanges(id?: string) {

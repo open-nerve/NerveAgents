@@ -15,6 +15,7 @@ export function ResourceActions({
   deleteLabel,
   onDialogChange,
   compact = false,
+  paused = false,
 }: {
   name: string
   label: string
@@ -26,6 +27,7 @@ export function ResourceActions({
   deleteLabel?: string
   onDialogChange?: (open: boolean) => void
   compact?: boolean
+  paused?: boolean
 }) {
   const { t } = useTranslation()
   const [dialog, setDialog] = useState<'rename' | 'remove' | null>(null)
@@ -40,7 +42,7 @@ export function ResourceActions({
     setError(undefined)
   }
   const submit = async () => {
-    if (busy || (dialog === 'rename' && invalid)) return
+    if (paused || busy || (dialog === 'rename' && invalid)) return
     setBusy(true)
     setError(undefined)
     try {
@@ -59,6 +61,7 @@ export function ResourceActions({
       <button
         className={compact ? 'icon-button' : 'btn'}
         title={t('common.rename')}
+        disabled={paused}
         aria-label={compact ? t('common.rename') + ' ' + name : undefined}
         onClick={() => {
           setProposed(name)
@@ -72,6 +75,7 @@ export function ResourceActions({
       <button
         className={compact ? 'icon-button destructive' : 'btn destructive'}
         title={drop}
+        disabled={paused}
         aria-label={compact ? drop + ' ' + name : undefined}
         onClick={() => {
           onDialogChange?.(true)
@@ -109,6 +113,7 @@ export function ResourceActions({
               </div>
             )}
             {error !== undefined && <Feedback error={error} />}
+            {paused && <p role="status">{t('common.networkImpact')}</p>}
             <footer>
               <button type="button" className="btn" onClick={close} disabled={busy}>
                 {t('common.cancel')}
@@ -116,7 +121,7 @@ export function ResourceActions({
               <button
                 type="submit"
                 className={'btn ' + (dialog === 'rename' ? 'primary' : 'danger')}
-                disabled={busy || (dialog === 'rename' && !!invalid)}
+                disabled={paused || busy || (dialog === 'rename' && !!invalid)}
               >
                 {busy ? t('common.saving') : dialog === 'rename' ? t('common.save') : drop}
               </button>

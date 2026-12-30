@@ -3,20 +3,31 @@ import { Link } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { ChevronRight, Folder, FolderOpen, Plus } from 'lucide-react'
 import type { Machine } from '@nerveagents/protocol'
+import type { LiveStatus } from '../api/ws.js'
 import { useProjects } from '../api/projects.js'
 import { AddProjectDialog } from './AddProjectDialog.js'
 import { Feedback, Loading } from './Feedback.js'
 import './projects.css'
 
-export function ProjectList({ machine }: { machine: Machine }) {
+export function ProjectList({
+  machine,
+  connection,
+}: {
+  machine: Machine
+  connection: LiveStatus | 'stale'
+}) {
   const { t } = useTranslation()
   const hint = useId()
   const [adding, setAdding] = useState(false)
   const { data, error, refetch } = useProjects(machine.id)
   const reason =
-    machine.status === 'online'
-      ? undefined
-      : t(machine.status === 'offline' ? 'projects.offline' : 'projects.upgrade')
+    connection === 'stale'
+      ? t('common.networkImpact')
+      : connection !== 'online'
+        ? t(`nav.${connection}`)
+        : machine.status === 'online'
+          ? undefined
+          : t(machine.status === 'offline' ? 'projects.offline' : 'projects.upgrade')
   return (
     <section className="project-list">
       <header>

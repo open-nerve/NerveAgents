@@ -6,7 +6,7 @@ import { ArrowDown, ArrowLeft, ArrowUp, ChevronRight } from 'lucide-react'
 import type { Machine, Project, Session as SessionData } from '@nerveagents/protocol'
 import { ApiError } from '../api/client.js'
 import { useProject } from '../api/projects.js'
-import { codexStatus, useMachine } from '../api/machines.js'
+import { codexStatus, useMachine, useMachineConnection } from '../api/machines.js'
 import { projectOptions } from '../api/newSession.js'
 import { useLiveSocket } from '../app/live.js'
 import { useSession, type SessionView } from '../session/useSession.js'
@@ -14,6 +14,7 @@ import { useActions } from '../session/useActions.js'
 import { Status } from '../components/MachineStatus.js'
 import { Timeline } from '../components/Timeline.js'
 import { ActivityLine } from '../components/ActivityLine.js'
+import { available } from '../components/OptionsBar.js'
 import { Composer, OperationFeedback } from '../components/Composer.js'
 import { Feedback, Loading } from '../components/Feedback.js'
 import './session.css'
@@ -61,18 +62,6 @@ interface Props {
 }
 function ProjectContext(props: Props) {
   const { data, error, refetch } = useProject(props.session.projectId)
-  if (!data || (error instanceof ApiError && error.code === 'project_not_found'))
-    return (
-      <>
-        <Back />
-        {error ? <Feedback error={error} onRetry={() => void refetch()} /> : <Loading />}
-      </>
-    )
-  return <MachineContext {...props} project={data} />
-}
-
-function MachineContext(props: Props & { project: Project }) {
-  const { data, error, refetch } = useMachine(props.project.machineId)
   if (!data)
     return (
       <>
@@ -80,7 +69,42 @@ function MachineContext(props: Props & { project: Project }) {
         {error ? <Feedback error={error} onRetry={() => void refetch()} /> : <Loading />}
       </>
     )
-  return <Chat {...props} machine={data} machineError={error} retry={() => void refetch()} />
+  return (
+    <MachineContext
+      {...props}
+      project={data}
+      projectError={error}
+      retryProject={() => void refetch()}
+    />
+  )
+}
+
+function MachineContext({
+  projectError,
+  retryProject,
+  ...props
+}: Props & { project: Project; projectError: Error | null; retryProject: () => void }) {
+  const { data, error, refetch, isFetchedAfterMount } = useMachine(props.project.machineId)
+  if (!data)
+    return (
+      <>
+        <Back />
+        {error ? <Feedback error={error} onRetry={() => void refetch()} /> : <Loading />}
+      </>
+    )
+  // 切换会话时两次订阅之间可能漏掉机器推送，等本次加载或推送确认后再使用缓存。
+  if (!isFetchedAfterMount) return <Loading />
+  return (
+    <Chat
+      {...props}
+      machine={data}
+      resourceError={projectError ?? error}
+      retry={() => {
+        if (projectError) retryProject()
+        if (error) void refetch()
+      }}
+    />
+  )
 }
 
 function History({
@@ -189,13 +213,14 @@ function Chat({
   session,
   machine,
   project,
-  machineError,
+  resourceError,
   retry,
-}: Props & { machine: Machine; project: Project; machineError: Error | null; retry: () => void }) {
+}: Props & { machine: Machine; project: Project; resourceError: Error | null; retry: () => void }) {
   const { t } = useTranslation()
   const socket = useLiveSocket()
-  const offline = machine.status !== 'online'
-  const online = view.subscribed && !offline && !machineError
+  const connected = useMachineConnection(machine.id) === 'online'
+  const offline = connected && machine.status !== 'online'
+  const online = connected && view.subscribed && !offline && !resourceError
   const ready = online && !view.loading && !view.refreshing && !view.error
   const { blocked } = codexStatus(machine)
   const actions = useActions({
@@ -208,7 +233,8 @@ function Chat({
   })
   const fetchOptions = online && !blocked && !session.options
   const initial = useQuery({
-    queryKey: ['session-options', session.id, project.id],
+    // 掉线时离开原查询并取消读取，重连后不能复用掉线前仍在路上的权限选项。
+    queryKey: ['session-options', session.id, project.id, fetchOptions],
     queryFn: ({ signal }) => projectOptions(project.id, signal),
     enabled: fetchOptions,
     retry: false,
@@ -216,6 +242,7 @@ function Chat({
     gcTime: 0,
   })
   const options = session.options ?? initial.data
+  const invalid = !!options && !available(options, session.chosenOptions)
   const canSend =
     ready &&
     !blocked &&
@@ -242,34 +269,36 @@ function Chat({
             <bdi>{session.title ?? t('lists.untitled')}</bdi>
           </h1>
         </div>
-        {machineError ? (
-          <span className="status-badge">{t('machines.unknown')}</span>
-        ) : (
-          <Status machine={machine} />
-        )}
+        <Status machine={machine} stale={!connected || !!resourceError} />
       </header>
       <History view={view} actions={actions} online={ready} />
       <div className="conversation-controls">
-        {machineError ? (
-          <Feedback error={machineError} onRetry={retry} />
+        {resourceError ? (
+          <Feedback error={resourceError} onRetry={retry} />
         ) : (
-          <ActivityLine view={view} offline={offline} />
+          <ActivityLine view={view} offline={offline} connected={connected} />
         )}
         {view.error && <Feedback error={view.error} onRetry={() => void view.refresh()} />}
-        {blocked && !offline && <Feedback error={new ApiError(blocked, 409)} />}
+        {blocked && connected && !offline && <Feedback error={new ApiError(blocked, 409)} />}
         {fetchOptions &&
           (initial.error ? (
             <Feedback error={initial.error} onRetry={() => void initial.refetch()} />
           ) : (
             initial.isPending && <p className="muted">{t('chat.noOptions')}</p>
           ))}
-        <OperationFeedback actions={actions} enabled={canSend} running={!!session.currentTurn} />
+        <OperationFeedback
+          actions={actions}
+          enabled={canSend}
+          invalid={invalid}
+          running={!!session.currentTurn}
+        />
         <Composer
           session={session}
           actions={actions}
           options={options}
           online={online}
           canSend={canSend}
+          invalid={invalid}
         />
       </div>
     </div>
