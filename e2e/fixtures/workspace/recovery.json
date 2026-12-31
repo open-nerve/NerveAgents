@@ -1,0 +1,143 @@
+{
+  "version": 1,
+  "rounds": 10,
+  "firstId": "9100000000000001",
+  "old": {
+    "beforeCommit": {
+      "status": 504,
+      "accepted": 0
+    },
+    "afterCommit": {
+      "status": 504,
+      "accepted": 1
+    },
+    "expiredAfterHours": 25,
+    "replayedCreates": 2,
+    "deletedReplayStatus": 201
+  },
+  "race": {
+    "kinds": ["create", "send"],
+    "orders": [
+      ["apply", "close", "commit", "first"],
+      ["close", "apply", "commit", "neither"],
+      ["apply", "other", "commit", "first"],
+      ["apply", "close", "rollback", "neither"],
+      ["close", "apply", "rollback", "second"],
+      ["apply", "other", "rollback", "second"]
+    ],
+    "waiting": {
+      "state": "reserved",
+      "visibleWrites": 0
+    },
+    "totals": {
+      "waits": 12,
+      "created": 4,
+      "turns": 4,
+      "userMessages": 4,
+      "commands": 4
+    }
+  },
+  "copies": 7,
+  "sendChain": {
+    "kinds": ["create", "first", "send", "edit", "retry"],
+    "faults": [
+      ["requestLost", "reserved", 0],
+      ["beforeCommit", "reserved", 0],
+      ["afterCommit", "accepted", 1],
+      ["lostReply", "accepted", 1],
+      ["beforeHandoff", "accepted", 1],
+      ["emptySuccess", "accepted", 1],
+      ["http500", "accepted", 1]
+    ],
+    "applyAttempts": 1,
+    "automaticResends": 0,
+    "staleReadOverwrites": 0
+  },
+  "ack": [
+    ["beforeCommit", true, true],
+    ["afterCommit", false, true]
+  ],
+  "firstAttempts": [
+    [[], "notSent"],
+    [["closed", "closed"], "notSent"],
+    [["reserved", "closed"], "pending"],
+    [["accepted", "closed"], "accepted"]
+  ],
+  "conflict": [
+    ["completed", "completed", 0],
+    ["failed", "failed", 0],
+    ["cancelled", "cancelled", 0],
+    ["partial", "failed", 1]
+  ],
+  "blockedRetry": {
+    "visible": false,
+    "addedCommands": 0
+  },
+  "staleClick": ["anotherTurnFinished", "optionsChanged", "optionsRestored"],
+  "staleAddedCommands": 0,
+  "staleKinds": ["first", "send", "retry", "edit", "continue"],
+  "staleContinue": {
+    "confirmedTurn": "lastUnknown",
+    "conditions": ["anotherTurnFinished", "optionsChanged", "optionsRestored"],
+    "applyStatus": 409,
+    "state": "closed",
+    "addedTurns": 0,
+    "addedMessages": 0,
+    "addedCommands": 0
+  },
+  "draftEdits": {
+    "whileReserving": ["other", "sameAgain"],
+    "afterSubmit": ["other", "sameAgain"],
+    "unchanged": "clearOnlySubmittedDraft",
+    "cases": [
+      ["requestLost", "afterSubmit", "other"],
+      ["beforeCommit", "beforeRead", "sameAgain"],
+      ["afterCommit", "unchanged", "unchanged"],
+      ["lostReply", "beforeRead", "other"],
+      ["beforeHandoff", "whileReserving", "other"],
+      ["emptySuccess", "whileReserving", "sameAgain"],
+      ["http500", "afterSubmit", "sameAgain"]
+    ],
+    "wireText": "atClick",
+    "survivingDraft": "latestEdit"
+  },
+  "lateReceipt": {
+    "timelineIdsUnchanged": true,
+    "newReceipts": 1,
+    "addedCommands": 0
+  },
+  "transport": {
+    "phases": ["create", "first"],
+    "prefixes": ["/", "/lab/work"],
+    "disconnect": "afterCommitBeforeHeaders",
+    "samples": [
+      "noId",
+      "malformed",
+      "otherId",
+      "wrongTarget",
+      "wrongPhase",
+      "numericId",
+      "drop",
+      "noCommit",
+      "fail",
+      "delayApply",
+      "socket",
+      "ok"
+    ],
+    "reload": {
+      "reserve": 0,
+      "apply": 0
+    },
+    "afterDisconnect": {
+      "clientCallsPerPhase": 1,
+      "minimumCopiesPerPhase": 1,
+      "acceptedPerPhase": 1,
+      "readOnlyChecksPerPhase": 1,
+      "created": 1,
+      "turns": 1,
+      "userMessages": 1,
+      "commands": 1,
+      "edgeReceipts": 1
+    }
+  }
+}

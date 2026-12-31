@@ -1,0 +1,121 @@
+{
+  "rounds": 10,
+  "sessions": 105,
+  "cards": ["a", "b"],
+  "choices": ["yes", "no"],
+  "title": "same label",
+  "race": {
+    "logins": ["distinct", "shared"],
+    "statuses": [202, 409],
+    "commands": 1,
+    "received": 1
+  },
+  "independent": {
+    "statuses": [202, 202],
+    "commands": 2,
+    "received": 2
+  },
+  "counts": {
+    "columns": ["pending", "answerable"],
+    "initial": [2, 2],
+    "claimed": [2, 1],
+    "acknowledged": [2, 1],
+    "released": [2, 2],
+    "bothClaimed": [2, 0],
+    "resolved": [1, 1],
+    "expired": [0, 0]
+  },
+  "delayed": {
+    "steps": [
+      "freezeFirst",
+      "acceptSecond",
+      "failSecond",
+      "deliverFirst",
+      "reread",
+      "reselect",
+      "lateFailure",
+      "lateAck",
+      "lateResolution"
+    ],
+    "oldStatus": 202,
+    "oldReceived": 2,
+    "status": 409,
+    "matchedRows": 0,
+    "addedCommands": 0,
+    "addedReceipts": 0,
+    "addedReceived": 0,
+    "afterReselect": {
+      "commands": 2,
+      "received": 2
+    }
+  },
+  "replay": {
+    "ageHours": 25,
+    "mutations": [
+      "optionId",
+      "recordId",
+      "revision",
+      "expectedTurnId",
+      "approvalId",
+      "login",
+      "generation"
+    ],
+    "unchangedStatus": 202,
+    "mismatchStatus": 409,
+    "addedCommands": 0,
+    "addedReceived": 0
+  },
+  "restore": {
+    "changeOnly": "generation",
+    "oldStatus": 409,
+    "addedCommands": 0,
+    "addedReceived": 0,
+    "freshStatus": 202
+  },
+  "focus": {
+    "target": "b",
+    "aroundStatus": 400,
+    "reconnects": 0,
+    "wrongAnswers": 0,
+    "lastOnly": true
+  },
+  "snapshot": {
+    "sessions": 42,
+    "pageSize": 40,
+    "lateOrdinal": 1,
+    "resolvedOrdinal": 41,
+    "unchangedTotal": 41,
+    "missingFromNaiveAppend": [1],
+    "staleInNaiveAppend": [41],
+    "expectedFirstRange": [1, 40],
+    "expectedLastPage": [42]
+  },
+  "browser": {
+    "toolChanges": 8,
+    "groups": 2,
+    "openGroups": 1,
+    "pageSize": 1,
+    "unrelatedSessions": 103,
+    "focusOrder": ["a", "b"],
+    "negativeFocus": "a",
+    "toolBatches": 2,
+    "partial": {
+      "loaded": 1,
+      "pendingPages": 1,
+      "completedLists": 0,
+      "commands": 1,
+      "received": 1,
+      "blockedPosts": 0,
+      "answerStatus": 202,
+      "target": "a",
+      "initialToolRows": 1
+    },
+    "expired": {
+      "enabledButtons": 0,
+      "addedPosts": 0,
+      "addedReceipts": 0,
+      "addedCommands": 0,
+      "addedReceived": 0
+    }
+  }
+}

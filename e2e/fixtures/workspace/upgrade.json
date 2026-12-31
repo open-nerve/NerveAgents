@@ -1,0 +1,150 @@
+{
+  "rounds": 10,
+  "sources": [
+    {
+      "schema": 2,
+      "package": "0.1.0",
+      "edge": 1,
+      "append": [3, 4]
+    },
+    {
+      "schema": 3,
+      "package": "0.1.1",
+      "edge": 4,
+      "append": [4]
+    },
+    {
+      "schema": 4,
+      "edge": 4,
+      "append": []
+    }
+  ],
+  "install": {
+    "resume": ["empty", "interruptedAt3"],
+    "deny": ["business2", "business3", "toolsWithoutAccount", "migrationGap", "invalidGeneration"]
+  },
+  "offline": {
+    "deny": [
+      "writableSource",
+      "sourceOid",
+      "candidateOid",
+      "replacedPlaceholder",
+      "migrationGap",
+      "toolsWithoutAccount"
+    ],
+    "sequences": ["goose_db_version_id_seq", "record_id_seq", "workspace_operation_id_seq"],
+    "comparisons": ["beforeSeal", "beforeOpen"],
+    "unexpectedDifferences": 0,
+    "inventedOperations": 0
+  },
+  "batch": {
+    "legacyRepair3": ["frozen", "rejectUpgradeRollback", "retryWithOriginal", "opening"],
+    "upgrade": ["backup", "frozen", "rotated", "sealed", "opening"],
+    "repair": ["frozen", "rejectUpgradeRollback", "retryRepair", "retainPreviousWeb"],
+    "restore": ["repeatSameBackup", "noOriginal", "emptyOriginal"],
+    "rotationWindow": {
+      "outcomes": ["rollback", "disconnectBeforeCommit", "committedReplyLost"],
+      "rereadsPerBatch": 10,
+      "preserveIntent": true
+    },
+    "generationChangesPerBatch": 1,
+    "remainingPendingFromOldGeneration": 0,
+    "retargetedAccepted": 0
+  },
+  "faults": [
+    {
+      "at": "preflight",
+      "change": "fullPageWritesOff",
+      "stops": 0
+    },
+    {
+      "at": "rollback",
+      "change": "originalSynchronousCommitOff",
+      "connectableDatabases": 0
+    },
+    {
+      "at": "opening",
+      "change": "lostReply",
+      "rollbackAllowed": false
+    },
+    {
+      "at": "beforeReady",
+      "change": "bindFailure",
+      "from": "sent",
+      "to": "unknown",
+      "rollbackAllowed": false
+    },
+    {
+      "at": "beforeFinishWeb",
+      "change": "legacyWritesOff",
+      "restoreStops": 0,
+      "repairKeepsMount": true
+    }
+  ],
+  "web": {
+    "preflightDeny": ["corrupt", "missing", "extra", "nameConflict", "wrongSource", "earlierMount"],
+    "preflightStops": 0,
+    "lateWorkspaceWritesAppliedOnOldCenter": 0,
+    "legacyEligibilityAfterRelease": false,
+    "legacyEligibilityAfterRelogin": false,
+    "subpath": "/lab/work",
+    "oldExporter": [true, false],
+    "assets": [7, 7],
+    "sourceChecks": [
+      "runningBinary",
+      "version",
+      "package",
+      "manifest",
+      "sourceContainer",
+      "systemIdentifier",
+      "databaseOid",
+      "schema",
+      "prefix",
+      "previousMount"
+    ],
+    "mixedApproval": {
+      "concurrentRequests": 2,
+      "statuses": [202, 409],
+      "commands": 1,
+      "edgeReceived": 1,
+      "eligibleAfterRestart": false,
+      "explicitNewSelection": 1
+    },
+    "queue": {
+      "legacyMachines": 2,
+      "legacyAfterFirstBatch": 1,
+      "storedProtocol4": true,
+      "minimumPending": 2,
+      "duplicateScope": "persistedReceipts",
+      "gaps": 0,
+      "duplicates": 0
+    },
+    "lateRequests": [
+      "POST /operations",
+      "POST /operations/1/apply",
+      "POST /operations/1/close",
+      "POST /operations/1/ack",
+      "POST /sessions/S/approvals/A/answer",
+      "POST /sessions/S/cancel",
+      "POST /sessions/S/options",
+      "GET /projects/P/options",
+      "POST /sessions/S/tools/T/detail",
+      "POST /enroll-codes",
+      "DELETE /enroll-codes/E",
+      "PATCH /machines/M",
+      "DELETE /machines/M",
+      "POST /machines/M/projects",
+      "PATCH /projects/P",
+      "DELETE /projects/P",
+      "PATCH /sessions/S",
+      "DELETE /sessions/S",
+      "POST /password",
+      "POST /logout"
+    ]
+  },
+  "afterRecovery": {
+    "additionalTurnsPerExplicitSend": 1,
+    "replayCommandIdChanged": false,
+    "edgeQueueReset": false
+  }
+}

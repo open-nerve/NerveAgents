@@ -1,0 +1,172 @@
+{
+  "version": 1,
+  "rounds": 10,
+  "prefixes": ["/", "/lab/work"],
+  "projectNames": ["demo", "demo"],
+  "editor": {
+    "sourceCodePoints": [32, 32, 65, 10, 30002, 32],
+    "differentCodePoints": [66, 32, 10, 20057],
+    "selection": [1, 3, "backward"],
+    "before201": ["different", "same", "sameAgain", "away"],
+    "whileReserving": ["away", "return", "different", "sameAgain"],
+    "secondMachine": ["valid", "wrongCreate", "wrongFirst"],
+    "whileWaiting": ["different", "same", "sameAgain"]
+  },
+  "reload": {
+    "sides": ["before", "after"],
+    "create": ["saveReservation", "postCreate"],
+    "handoff": [
+      "lockSource",
+      "mergeTarget",
+      "verifyTarget",
+      "saveAlias",
+      "removeSource",
+      "ackCreate"
+    ],
+    "first": ["markFirst", "verifyMarker", "postFirst", "deliverFirst"],
+    "lostResponses": [201, 202],
+    "withNext": [
+      "markFirst/after",
+      "verifyMarker/before",
+      "verifyMarker/after",
+      "postFirst/before",
+      "postFirst/after",
+      "deliverFirst/before",
+      "deliverFirst/after"
+    ],
+    "beforeAcceptance": {
+      "browserAttempts": 1,
+      "accepted": 0,
+      "automaticResends": 0
+    },
+    "createInFlight": {
+      "pause": "afterApplyArrivesBeforeAcceptance",
+      "afterRefresh": ["readNumber", "readProject", "doubleClick"],
+      "afterUnlinkedReservation": ["emptyList", "numberNotFoundWithEmptyList"],
+      "outcomes": ["accepted", "closed", "acceptedBeforeClose", "lostCloseReply"],
+      "protection": [
+        "missingKey",
+        "missingAssociation",
+        "numberNotFound",
+        "listUnavailable",
+        "incompleteList",
+        "emptyList",
+        "wrongProjectList"
+      ],
+      "beforeDecision": { "reservations": 1, "apply": 1, "sessions": 0 },
+      "accepted": { "sessions": 1, "ack": 1, "first": 0 },
+      "closed": { "sessions": 0, "ack": 0, "first": 0, "lateStatus": 409 },
+      "withoutProtection": { "reservations": 2, "apply": 2, "sessions": 2 },
+      "observer": {
+        "ownerAcknowledged": [false, true],
+        "unlinked": [
+          "missingKey",
+          "missingAssociation",
+          "listUnavailable",
+          "incompleteList",
+          "wrongProjectList"
+        ],
+        "keepBlocked": {
+          "missingKey": ["wrongNumber", "missingOwner", "wrongKind"],
+          "missingAssociation": ["numberNotFound", "missingSession", "wrongGeneration"],
+          "listUnavailable": ["wrongOwner", "wrongEpoch", "invalidSession"],
+          "incompleteList": ["missingState", "missingReserved", "incompleteList", "anotherPending"],
+          "wrongProjectList": []
+        },
+        "afterVerifiedAcceptance": [
+          "preserveInput",
+          "inspectSession",
+          "edit",
+          "refresh",
+          "discard",
+          "freshDraft",
+          "refresh",
+          "explicitCreate"
+        ],
+        "observerAcknowledgements": 0,
+        "automaticCreates": 0
+      }
+    },
+    "expected": {
+      "priorToCreate": ["draft", 0, 0],
+      "priorToMarker": ["unsent", 1, 0],
+      "priorToAcceptance": ["pending", 1, 0],
+      "accepted": ["history", 1, 1]
+    }
+  },
+  "storage": {
+    "beforeCreate": [["saveReservation", "write"]],
+    "afterCreate": [
+      ["lockSource", "write"],
+      ["mergeTarget", "write"],
+      ["mergeTarget", "quota"],
+      ["verifyTarget", "read"],
+      ["verifyTarget", "corrupt"],
+      ["verifyTarget", "wrongEdit"],
+      ["saveAlias", "write"],
+      ["removeSource", "remove"],
+      ["markFirst", "write"],
+      ["verifyMarker", "read"]
+    ],
+    "withNext": [
+      ["verifyTarget", "wrongNext"],
+      ["verifyTarget", "read"],
+      ["saveAlias", "write"],
+      ["removeSource", "remove"]
+    ],
+    "other": ["badJSON", "wrongOwner", "read", "memory", "discard", "identityPending"],
+    "discardOne": {
+      "edits": ["different", "sameAgain"],
+      "removeAndKeep": [
+        ["first", "next"],
+        ["next", "first"]
+      ],
+      "verify": ["refresh", "backToDraftAlias", "forward"]
+    },
+    "isolateProjects": {
+      "faults": ["badJSON", "wrongOwner", "read"],
+      "damagedProject": [0, 1],
+      "verify": ["refresh", "reenterProject"]
+    }
+  },
+  "peer": [
+    ["permissionsChanged", 1, 0],
+    ["permissionsRestored", 2, 0],
+    ["turnFinished", 0, 1]
+  ],
+  "navigation": {
+    "path": ["session", "draft", "approval", "back", "first", "forward"],
+    "legacy": [
+      ["machines", true],
+      ["machine", true],
+      ["project", true],
+      ["session", true],
+      ["settings", true],
+      ["missingMachine", false],
+      ["missingProject", false],
+      ["missingSession", false]
+    ],
+    "approvalIntents": 1,
+    "additionalWrites": {
+      "create": 0,
+      "first": 0,
+      "send": 0,
+      "approve": 0,
+      "cancel": 0,
+      "options": 0
+    }
+  },
+  "identity": {
+    "paths": ["/", "/lab/work"],
+    "markers": ["loginScope", "generation", "epoch"],
+    "restart": [true, true, false],
+    "restore": [true, false, false],
+    "relogin": [false, true, true],
+    "renew": [true, true, true],
+    "lateClose": 4401,
+    "oldFrameVisible": false,
+    "simultaneousLogins": 2,
+    "authFailure": 401,
+    "businessWrites": 0
+  }
+}
