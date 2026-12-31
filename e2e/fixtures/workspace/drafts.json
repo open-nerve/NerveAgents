@@ -56,7 +56,36 @@
       "beforeDecision": { "reservations": 1, "apply": 1, "sessions": 0 },
       "accepted": { "sessions": 1, "ack": 1, "first": 0 },
       "closed": { "sessions": 0, "ack": 0, "first": 0, "lateStatus": 409 },
-      "withoutProtection": { "reservations": 2, "apply": 2, "sessions": 2 }
+      "withoutProtection": { "reservations": 2, "apply": 2, "sessions": 2 },
+      "observer": {
+        "ownerAcknowledged": [false, true],
+        "unlinked": [
+          "missingKey",
+          "missingAssociation",
+          "listUnavailable",
+          "incompleteList",
+          "wrongProjectList"
+        ],
+        "keepBlocked": {
+          "missingKey": ["wrongNumber", "missingOwner", "wrongKind"],
+          "missingAssociation": ["numberNotFound", "missingSession", "wrongGeneration"],
+          "listUnavailable": ["wrongOwner", "wrongEpoch", "invalidSession"],
+          "incompleteList": ["missingState", "missingReserved", "incompleteList", "anotherPending"],
+          "wrongProjectList": []
+        },
+        "afterVerifiedAcceptance": [
+          "preserveInput",
+          "inspectSession",
+          "edit",
+          "refresh",
+          "discard",
+          "freshDraft",
+          "refresh",
+          "explicitCreate"
+        ],
+        "observerAcknowledgements": 0,
+        "automaticCreates": 0
+      }
     },
     "expected": {
       "priorToCreate": ["draft", 0, 0],
