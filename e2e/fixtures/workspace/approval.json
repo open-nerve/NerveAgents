@@ -97,6 +97,25 @@
     "pageSize": 1,
     "unrelatedSessions": 103,
     "focusOrder": ["a", "b"],
-    "negativeFocus": "a"
+    "negativeFocus": "a",
+    "toolBatches": 2,
+    "partial": {
+      "loaded": 1,
+      "pendingPages": 1,
+      "completedLists": 0,
+      "commands": 1,
+      "received": 1,
+      "blockedPosts": 0,
+      "answerStatus": 202,
+      "target": "a",
+      "initialToolRows": 1
+    },
+    "expired": {
+      "enabledButtons": 0,
+      "addedPosts": 0,
+      "addedReceipts": 0,
+      "addedCommands": 0,
+      "addedReceived": 0
+    }
   }
 }
