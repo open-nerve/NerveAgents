@@ -42,6 +42,11 @@
     "upgrade": ["backup", "frozen", "rotated", "sealed", "opening"],
     "repair": ["frozen", "rejectUpgradeRollback", "retryRepair", "retainPreviousWeb"],
     "restore": ["repeatSameBackup", "noOriginal", "emptyOriginal"],
+    "rotationWindow": {
+      "outcomes": ["rollback", "disconnectBeforeCommit", "committedReplyLost"],
+      "rereadsPerBatch": 10,
+      "preserveIntent": true
+    },
     "generationChangesPerBatch": 1,
     "remainingPendingFromOldGeneration": 0,
     "retargetedAccepted": 0
@@ -110,6 +115,7 @@
       "legacyAfterFirstBatch": 1,
       "storedProtocol4": true,
       "minimumPending": 2,
+      "duplicateScope": "persistedReceipts",
       "gaps": 0,
       "duplicates": 0
     },
