@@ -1,0 +1,139 @@
+{
+  "rounds": 10,
+  "activity": {
+    "initial": ["A", "B", "C", "D", "E", "F", "G"],
+    "pageSize": 5,
+    "moveFirst": "F",
+    "notificationsDelivered": 0,
+    "naiveContinuation": ["G"],
+    "refresh": [
+      ["F", "A", "B", "C", "D"],
+      ["E", "G"]
+    ],
+    "rollbackVersionDelta": 0,
+    "rollbackRowChanges": 0
+  },
+  "firstPage": {
+    "whileHeld": [
+      "addProject",
+      "renameProject",
+      "createSession",
+      "deleteSession",
+      "addApprovals",
+      "deleteProject"
+    ],
+    "legacyProjects": [1, 2, 1],
+    "lateWrites": 0,
+    "pending": 2
+  },
+  "search": {
+    "pageSize": 2,
+    "unrelatedChanges": 3,
+    "pages": [
+      ["A", "B"],
+      ["C", "D"],
+      ["E", "F"]
+    ],
+    "beforeCursorAdded": "0",
+    "afterCursorRemoved": "D",
+    "refresh": [
+      ["0", "A"],
+      ["B", "C"],
+      ["E", "F"]
+    ],
+    "lateWrites": 0,
+    "failedNavigation": ["removed", "unknown"],
+    "preserved": ["query", "session", "draft"]
+  },
+  "approvals": {
+    "pageSize": 40,
+    "resolveLast": {
+      "sessions": 41,
+      "firstRange": [1, 40],
+      "resolve": 40,
+      "continuation": [41],
+      "refreshRange": [1, 39],
+      "remaining": 40
+    },
+    "lateCommit": {
+      "sessions": 42,
+      "hold": 1,
+      "firstRange": [2, 41],
+      "resolve": 41,
+      "continuation": [42],
+      "refreshRange": [1, 40],
+      "remaining": 41,
+      "naiveMissing": [1],
+      "naiveStale": [41]
+    },
+    "unaffectedStatus": 202,
+    "staleStatus": 409,
+    "lateWrites": 0
+  },
+  "cross": {
+    "pageSize": 1,
+    "cards": ["a", "b"],
+    "target": "b",
+    "occupyThenRelease": [
+      [2, 2],
+      [2, 0],
+      [2, 1],
+      [2, 2]
+    ],
+    "resolveSecond": [
+      [2, 2],
+      [2, 0],
+      [1, 0]
+    ],
+    "distinctCommands": 2,
+    "received": 2
+  },
+  "reconnect": {
+    "observed": [1, 2],
+    "unobserved": 3,
+    "hidden": ["unloaded", "collapsed", "failed"],
+    "blueBeforeDelete": 1,
+    "blueAfterDelete": 0,
+    "draftBeforeDelete": 1,
+    "draftAfterDelete": 0
+  },
+  "removals": {
+    "columns": ["machines", "projects", "sessions", "pending", "managementRetries"],
+    "initial": [2, 2, 3, 3, 0],
+    "revoked": [1, 1, 2, 2, 1],
+    "partialProject": [1, 1, 1, 1, 1],
+    "retryComplete": [0, 0, 0, 0, 0],
+    "draftsKept": ["unloaded", "unknown", "locked", "timeout", "removing", "surviving"],
+    "draftsCleared": ["confirmedRemoved"]
+  },
+  "scale": {
+    "rounds": 10,
+    "small": {
+      "machines": 3,
+      "projects": 12,
+      "sessions": 720,
+      "opened": 12,
+      "batches": [12],
+      "visibleRows": 60
+    },
+    "large": {
+      "machines": 20,
+      "projects": 200,
+      "sessions": 100000,
+      "opened": 21,
+      "batches": [20, 1],
+      "visibleRows": 105
+    },
+    "pageSize": 20,
+    "pages": 16,
+    "keyword": "1",
+    "sameName": "项目10",
+    "sameNameMatches": 20,
+    "timing": ["安装脚本", "兼容", "回归", "回归测试", "无结果样例"],
+    "rapidSwitches": 120,
+    "stableSubscriptions": 1,
+    "afterClose": 0,
+    "staleWrites": 0,
+    "remainingQueries": 0
+  }
+}
