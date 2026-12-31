@@ -8,6 +8,8 @@
     "differentCodePoints": [66, 32, 10, 20057],
     "selection": [1, 3, "backward"],
     "before201": ["different", "same", "sameAgain", "away"],
+    "whileReserving": ["away", "return", "different", "sameAgain"],
+    "secondMachine": ["valid", "wrongCreate", "wrongFirst"],
     "whileWaiting": ["different", "same", "sameAgain"]
   },
   "reload": {
