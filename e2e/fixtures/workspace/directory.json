@@ -106,6 +106,13 @@
     "draftsKept": ["unloaded", "unknown", "locked", "timeout", "removing", "surviving"],
     "draftsCleared": ["confirmedRemoved"]
   },
+  "orderChecks": {
+    "approvalFields": ["recordId", "sessionId", "turnId", "approvalId"],
+    "swapRecordIdsAtRanks": [17, 18],
+    "perProject": ["updatedAt DESC", "id DESC"],
+    "swapSessionsAtRanks": [2, 3],
+    "acceptedSwaps": 0
+  },
   "scale": {
     "rounds": 10,
     "small": {
