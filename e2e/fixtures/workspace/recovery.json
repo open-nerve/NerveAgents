@@ -75,6 +75,37 @@
   },
   "staleClick": ["anotherTurnFinished", "optionsChanged", "optionsRestored"],
   "staleAddedCommands": 0,
+  "staleKinds": ["first", "send", "retry", "edit", "continue"],
+  "staleContinue": {
+    "confirmedTurn": "lastUnknown",
+    "conditions": ["anotherTurnFinished", "optionsChanged", "optionsRestored"],
+    "applyStatus": 409,
+    "state": "closed",
+    "addedTurns": 0,
+    "addedMessages": 0,
+    "addedCommands": 0
+  },
+  "draftEdits": {
+    "whileReserving": ["other", "sameAgain"],
+    "afterSubmit": ["other", "sameAgain"],
+    "unchanged": "clearOnlySubmittedDraft",
+    "cases": [
+      ["requestLost", "afterSubmit", "other"],
+      ["beforeCommit", "beforeRead", "sameAgain"],
+      ["afterCommit", "unchanged", "unchanged"],
+      ["lostReply", "beforeRead", "other"],
+      ["beforeHandoff", "whileReserving", "other"],
+      ["emptySuccess", "whileReserving", "sameAgain"],
+      ["http500", "afterSubmit", "sameAgain"]
+    ],
+    "wireText": "atClick",
+    "survivingDraft": "latestEdit"
+  },
+  "lateReceipt": {
+    "timelineIdsUnchanged": true,
+    "newReceipts": 1,
+    "addedCommands": 0
+  },
   "transport": {
     "phases": ["create", "first"],
     "prefixes": ["/", "/lab/work"],
