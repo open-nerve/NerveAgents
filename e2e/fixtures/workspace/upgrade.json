@@ -127,6 +127,7 @@
       "POST /sessions/S/approvals/A/answer",
       "POST /sessions/S/cancel",
       "POST /sessions/S/options",
+      "GET /projects/P/options",
       "POST /sessions/S/tools/T/detail",
       "POST /enroll-codes",
       "DELETE /enroll-codes/E",

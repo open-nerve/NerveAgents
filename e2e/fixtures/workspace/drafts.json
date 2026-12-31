@@ -39,6 +39,25 @@
       "accepted": 0,
       "automaticResends": 0
     },
+    "createInFlight": {
+      "pause": "afterApplyArrivesBeforeAcceptance",
+      "afterRefresh": ["readNumber", "readProject", "doubleClick"],
+      "afterUnlinkedReservation": ["emptyList", "numberNotFoundWithEmptyList"],
+      "outcomes": ["accepted", "closed", "acceptedBeforeClose", "lostCloseReply"],
+      "protection": [
+        "missingKey",
+        "missingAssociation",
+        "numberNotFound",
+        "listUnavailable",
+        "incompleteList",
+        "emptyList",
+        "wrongProjectList"
+      ],
+      "beforeDecision": { "reservations": 1, "apply": 1, "sessions": 0 },
+      "accepted": { "sessions": 1, "ack": 1, "first": 0 },
+      "closed": { "sessions": 0, "ack": 0, "first": 0, "lateStatus": 409 },
+      "withoutProtection": { "reservations": 2, "apply": 2, "sessions": 2 }
+    },
     "expected": {
       "priorToCreate": ["draft", 0, 0],
       "priorToMarker": ["unsent", 1, 0],
@@ -66,7 +85,20 @@
       ["saveAlias", "write"],
       ["removeSource", "remove"]
     ],
-    "other": ["badJSON", "wrongOwner", "read", "memory", "discard", "identityPending"]
+    "other": ["badJSON", "wrongOwner", "read", "memory", "discard", "identityPending"],
+    "discardOne": {
+      "edits": ["different", "sameAgain"],
+      "removeAndKeep": [
+        ["first", "next"],
+        ["next", "first"]
+      ],
+      "verify": ["refresh", "backToDraftAlias", "forward"]
+    },
+    "isolateProjects": {
+      "faults": ["badJSON", "wrongOwner", "read"],
+      "damagedProject": [0, 1],
+      "verify": ["refresh", "reenterProject"]
+    }
   },
   "peer": [
     ["permissionsChanged", 1, 0],
